@@ -54,3 +54,25 @@ pub fn stop_and_join_all(workers: &mut Vec<ActiveWorker>) {
         }
     }
 }
+
+/// Joins and removes any workers whose thread has already finished.
+pub fn reap_finished_workers(workers: &mut Vec<ActiveWorker>) -> Vec<u32> {
+    let mut reaped = Vec::new();
+    let mut i = 0usize;
+    while i < workers.len() {
+        let is_done = workers[i]
+            .thread
+            .as_ref()
+            .is_none_or(JoinHandle::is_finished);
+        if is_done {
+            let mut worker = workers.remove(i);
+            reaped.push(worker.volume_id);
+            if let Some(handle) = worker.thread.take() {
+                let _ = handle.join();
+            }
+        } else {
+            i += 1;
+        }
+    }
+    reaped
+}

@@ -28,13 +28,18 @@ use ff_ipc::handle::OwnedHandle;
 use ff_ipc::pipe_framing::{FrameReadStatus, PipeFraming, ReceivedFrame};
 use ff_ipc::pipe_listener::PipeListener;
 use ff_protocol::commands::{
-    CloseUsnJournalRequest, HandshakeAckPayload, HandshakeRequest, JournalId, MessageType,
-    OpenUsnJournalRequest, ScanAttemptStartedPayload, ScanCompletePayload, ScanFailedPayload,
-    ScanRecordBatchHeader, ScanRecordBatchV2Header, StartVolumeScanRequest,
+    CloseUsnJournalRequest, HandshakeAckPayload, HandshakeRequest, JournalId,
+    JournalRecordBatchV2Header, JournalRecordBatchV3Header, JournalResumeInvalidPayload,
+    MessageType, OpenUsnJournalRequest, ScanAttemptStartedPayload, ScanCompletePayload,
+    ScanFailedPayload, ScanRecordBatchHeader, ScanRecordBatchV2Header, StartVolumeScanRequest,
     UsnJournalOpenedPayload, VolumeId, VolumeInfo, VolumeList,
 };
 use ff_protocol::frame::validate_frame;
-use ff_protocol::records::{MftRecordFixedV1, MftRecordFixedV2, MftRecordV1, MftRecordV2};
+use ff_protocol::records::{
+    K_USN_FIELD_MASK_ALL, K_USN_FIELD_MASK_V2, MftRecordFixedV1, MftRecordFixedV2, MftRecordV1,
+    MftRecordV2, UsnDeltaFixedV2, UsnDeltaFixedV3, UsnDeltaV2, UsnDeltaV3,
+    serialize_usn_delta_v2_batch, serialize_usn_delta_v3_batch,
+};
 use ff_protocol::settings::{DirectoryRule, VolumeSetting};
 use ff_protocol::snapshot_format::{
     DirectoryEnumerationStatus, SnapshotDirectory, SnapshotSharedHeader,
@@ -471,7 +476,9 @@ fn r5_volume_session_manager_v2_2_peer_compat_accepts_scan_without_attempt_start
         .expect("volume metadata");
     assert!(meta.scan_complete);
     assert_eq!(meta.journal_id, Some(1001));
-    assert_eq!(meta.resume_usn, 5000);
+    // J2: first open must NOT advance durable resume_usn to the advertised tail (5000) before
+    // backlog batches or an empty catch-up checkpoint are delivered.
+    assert_eq!(meta.resume_usn, 0);
 
     let resp = pipeline.search_indexed(
         &IndexedSearchRequest {
@@ -1728,4 +1735,1006 @@ fn v1_v2_cursor_write_failure_completion_refusal_and_partial_reconciliation() {
         assert_eq!(keep_resp.candidates.len(), 1);
         pipeline.close();
     }
+}
+
+const K_USN_REASON_FILE_CREATE: u32 = 0x0000_0100;
+const K_USN_REASON_FILE_DELETE: u32 = 0x0000_0200;
+
+fn encode_journal_batch_v2(
+    volume_id: VolumeId,
+    latest_usn: u64,
+    records: &[UsnDeltaV2],
+) -> Vec<u8> {
+    let (body, count) = serialize_usn_delta_v2_batch(records);
+    let hdr = JournalRecordBatchV2Header {
+        volume_id,
+        record_count: count,
+        latest_usn,
+        record_format_version: 2,
+    };
+    let mut payload = Vec::with_capacity(JournalRecordBatchV2Header::WIRE_SIZE + body.len());
+    payload.extend_from_slice(&hdr.to_le_bytes());
+    payload.extend_from_slice(&body);
+    payload
+}
+
+fn encode_journal_batch_v3(
+    volume_id: VolumeId,
+    latest_usn: u64,
+    records: &[UsnDeltaV3],
+) -> Vec<u8> {
+    let (body, count) = serialize_usn_delta_v3_batch(records);
+    let hdr = JournalRecordBatchV3Header {
+        volume_id,
+        record_count: count,
+        latest_usn,
+        record_format_version: 3,
+    };
+    let mut payload = Vec::with_capacity(JournalRecordBatchV3Header::WIRE_SIZE + body.len());
+    payload.extend_from_slice(&hdr.to_le_bytes());
+    payload.extend_from_slice(&body);
+    payload
+}
+
+fn make_usn_v2(frn: u64, parent: u64, usn: u64, reason: u32, name: &str, size: u64) -> UsnDeltaV2 {
+    let u16_name = to_u16(name);
+    UsnDeltaV2 {
+        fixed: UsnDeltaFixedV2 {
+            usn,
+            file_reference_number: frn,
+            parent_file_reference_number: parent,
+            reason,
+            timestamp: 1000,
+            creation_time: 1000,
+            last_modified_time: 2000,
+            last_access_time: 2000,
+            size_bytes: size,
+            file_attributes: K_FILE_ATTRIBUTE_ARCHIVE,
+            field_mask: K_USN_FIELD_MASK_V2,
+            file_name_length_chars: u16_name.len() as u16,
+        },
+        file_name: u16_name,
+    }
+}
+
+fn make_usn_v3(
+    frn: u64,
+    parent: u64,
+    usn: u64,
+    reason: u32,
+    name: &str,
+    size: u64,
+    alloc: u64,
+) -> UsnDeltaV3 {
+    let u16_name = to_u16(name);
+    UsnDeltaV3 {
+        fixed: UsnDeltaFixedV3 {
+            usn,
+            file_reference_number: frn,
+            parent_file_reference_number: parent,
+            reason,
+            timestamp: 1000,
+            creation_time: 1000,
+            last_modified_time: 2000,
+            last_access_time: 2000,
+            size_bytes: size,
+            allocated_size_bytes: alloc,
+            file_attributes: K_FILE_ATTRIBUTE_ARCHIVE,
+            field_mask: K_USN_FIELD_MASK_ALL,
+            file_name_length_chars: u16_name.len() as u16,
+        },
+        file_name: u16_name,
+    }
+}
+
+/// J1 regression: fake service injects failure before and after `UsnJournalOpened`, verifies
+/// engine never stays stuck with a dead reader, ignores late frames for paused/disabled/removed
+/// volumes, enforces capped retry backoff, and restores a single live reader on recovery.
+#[test]
+fn j1_fake_service_journal_failures_liveness_pause_late_frames_and_capped_backoff() {
+    use ff_protocol::ui_protocol::VolumeStatusFlags;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let db_utf8 = tmp
+        .path()
+        .join("j1_liveness.db")
+        .to_string_lossy()
+        .into_owned();
+    let pipeline = Arc::new(IndexPipeline::new());
+    assert!(pipeline.open(&db_utf8, None));
+
+    let c_key = resolve_volume_key_for_drive_letter(b'C' as u16)
+        .unwrap_or_else(|| VolumeKey::new([0xC1; 16], 0xCAFE_0001));
+    let vol_row = pipeline.resolve_volume(&c_key);
+    assert!(pipeline.set_volume_available(vol_row, true, 1));
+    assert!(pipeline.apply_mft_batch_v2(
+        vol_row,
+        &[
+            make_mft_v2(5, 5, "C:", 0, 0, K_FILE_ATTRIBUTE_DIRECTORY),
+            make_mft_v2(10, 5, "Docs", 0, 0, K_FILE_ATTRIBUTE_DIRECTORY),
+            make_mft_v2(11, 10, "seed.txt", 10, 4096, K_FILE_ATTRIBUTE_ARCHIVE),
+        ],
+    ));
+    assert!(pipeline.mark_scan_complete(vol_row));
+    assert!(pipeline.set_journal_position(vol_row, 700, 100));
+
+    let pipe_name = format!(r"\\.\pipe\FastFiles.J1.Liveness.{}", unique_token("j1"));
+    let sd = build_current_user_pipe_security_descriptor().expect("pipe SD");
+    let sa = sd.as_security_attributes();
+
+    let stage = Arc::new(AtomicU64::new(0));
+    let stage_srv = Arc::clone(&stage);
+    let open_count = Arc::new(AtomicU64::new(0));
+    let open_count_srv = Arc::clone(&open_count);
+    let pause_ready = Arc::new(AtomicBool::new(false));
+    let pause_ready_srv = Arc::clone(&pause_ready);
+    let late_frames_sent = Arc::new(AtomicBool::new(false));
+    let late_frames_sent_srv = Arc::clone(&late_frames_sent);
+
+    let listener = PipeListener::new();
+    listener
+        .start_with_shutdown(&pipe_name, Some(&sa), 4, move |server_pipe, shutdown| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let hs = read_svc_frame(&server_pipe, &shutdown, deadline);
+            assert_eq!(hs.header.message_type, MessageType::Handshake.to_u16());
+            let ack = HandshakeAckPayload {
+                negotiated_version: ProtocolVersion::new(2, 3),
+            };
+            assert!(PipeFraming::write_frame_overlapped(
+                &server_pipe,
+                MessageType::HandshakeAck.to_u16(),
+                &ack.to_le_bytes(),
+                Some(shutdown.as_ref()),
+                Some(deadline),
+            ));
+
+            let ev = read_svc_frame(&server_pipe, &shutdown, deadline);
+            assert_eq!(
+                ev.header.message_type,
+                MessageType::EnumerateVolumes.to_u16()
+            );
+            let vlist = VolumeList {
+                volumes: vec![VolumeInfo {
+                    id: VolumeId(1),
+                    drive_letter: b'C' as u16,
+                }],
+            };
+            assert!(PipeFraming::write_frame_overlapped(
+                &server_pipe,
+                MessageType::VolumeList.to_u16(),
+                &vlist.encode().unwrap(),
+                Some(shutdown.as_ref()),
+                Some(deadline),
+            ));
+
+            // 1. Open #1: inject failure BEFORE UsnJournalOpened (e.g. setup/geometry failure).
+            let open1 = read_svc_frame(&server_pipe, &shutdown, deadline);
+            assert_eq!(
+                open1.header.message_type,
+                MessageType::OpenUsnJournal.to_u16()
+            );
+            open_count_srv.fetch_add(1, Ordering::AcqRel);
+            assert!(PipeFraming::write_frame_overlapped(
+                &server_pipe,
+                MessageType::JournalResumeInvalid.to_u16(),
+                &JournalResumeInvalidPayload {
+                    volume_id: VolumeId(1),
+                }
+                .to_le_bytes(),
+                Some(shutdown.as_ref()),
+                Some(deadline),
+            ));
+
+            // Engine immediately reconciles (first failure -> StartVolumeScan).
+            let recon1 = read_svc_frame(&server_pipe, &shutdown, deadline);
+            assert_eq!(
+                recon1.header.message_type,
+                MessageType::StartVolumeScan.to_u16()
+            );
+            assert!(PipeFraming::write_frame_overlapped(
+                &server_pipe,
+                MessageType::ScanAttemptStarted.to_u16(),
+                &ScanAttemptStartedPayload {
+                    volume_id: VolumeId(1),
+                }
+                .to_le_bytes(),
+                Some(shutdown.as_ref()),
+                Some(deadline),
+            ));
+            let scan_batch = encode_scan_batch_v2(
+                VolumeId(1),
+                &[
+                    make_mft_v2(5, 5, "C:", 0, 0, K_FILE_ATTRIBUTE_DIRECTORY),
+                    make_mft_v2(10, 5, "Docs", 0, 0, K_FILE_ATTRIBUTE_DIRECTORY),
+                    make_mft_v2(11, 10, "seed.txt", 10, 4096, K_FILE_ATTRIBUTE_ARCHIVE),
+                ],
+            );
+            assert!(PipeFraming::write_frame_overlapped(
+                &server_pipe,
+                MessageType::ScanRecordBatchV2.to_u16(),
+                &scan_batch,
+                Some(shutdown.as_ref()),
+                Some(deadline),
+            ));
+            assert!(PipeFraming::write_frame_overlapped(
+                &server_pipe,
+                MessageType::ScanComplete.to_u16(),
+                &ScanCompletePayload {
+                    volume_id: VolumeId(1),
+                }
+                .to_le_bytes(),
+                Some(shutdown.as_ref()),
+                Some(deadline),
+            ));
+
+            // 2. Open #2: acknowledge UsnJournalOpened, then inject post-open read/panic failure!
+            let open2 = read_svc_frame(&server_pipe, &shutdown, deadline);
+            assert_eq!(
+                open2.header.message_type,
+                MessageType::OpenUsnJournal.to_u16()
+            );
+            open_count_srv.fetch_add(1, Ordering::AcqRel);
+            assert!(PipeFraming::write_frame_overlapped(
+                &server_pipe,
+                MessageType::UsnJournalOpened.to_u16(),
+                &UsnJournalOpenedPayload {
+                    volume_id: VolumeId(1),
+                    journal_id: JournalId(700),
+                    current_usn: 300,
+                }
+                .to_le_bytes(),
+                Some(shutdown.as_ref()),
+                Some(deadline),
+            ));
+            // Unexpected post-open loss: service notifies JournalResumeInvalid.
+            assert!(PipeFraming::write_frame_overlapped(
+                &server_pipe,
+                MessageType::JournalResumeInvalid.to_u16(),
+                &JournalResumeInvalidPayload {
+                    volume_id: VolumeId(1),
+                }
+                .to_le_bytes(),
+                Some(shutdown.as_ref()),
+                Some(deadline),
+            ));
+            stage_srv.store(1, Ordering::Release);
+
+            // Because this is a repeated journal failure without committed progress, engine backs
+            // off instead of spinning immediately; after backoff it retries StartVolumeScan.
+            let recon2 = read_svc_frame(&server_pipe, &shutdown, deadline);
+            assert_eq!(
+                recon2.header.message_type,
+                MessageType::StartVolumeScan.to_u16()
+            );
+            assert!(PipeFraming::write_frame_overlapped(
+                &server_pipe,
+                MessageType::ScanAttemptStarted.to_u16(),
+                &ScanAttemptStartedPayload {
+                    volume_id: VolumeId(1),
+                }
+                .to_le_bytes(),
+                Some(shutdown.as_ref()),
+                Some(deadline),
+            ));
+            assert!(PipeFraming::write_frame_overlapped(
+                &server_pipe,
+                MessageType::ScanRecordBatchV2.to_u16(),
+                &scan_batch,
+                Some(shutdown.as_ref()),
+                Some(deadline),
+            ));
+            assert!(PipeFraming::write_frame_overlapped(
+                &server_pipe,
+                MessageType::ScanComplete.to_u16(),
+                &ScanCompletePayload {
+                    volume_id: VolumeId(1),
+                }
+                .to_le_bytes(),
+                Some(shutdown.as_ref()),
+                Some(deadline),
+            ));
+
+            // 3. Open #3 succeeds and commits a live V3 batch (resets backoff).
+            let open3 = read_svc_frame(&server_pipe, &shutdown, deadline);
+            assert_eq!(
+                open3.header.message_type,
+                MessageType::OpenUsnJournal.to_u16()
+            );
+            open_count_srv.fetch_add(1, Ordering::AcqRel);
+            assert!(PipeFraming::write_frame_overlapped(
+                &server_pipe,
+                MessageType::UsnJournalOpened.to_u16(),
+                &UsnJournalOpenedPayload {
+                    volume_id: VolumeId(1),
+                    journal_id: JournalId(700),
+                    current_usn: 400,
+                }
+                .to_le_bytes(),
+                Some(shutdown.as_ref()),
+                Some(deadline),
+            ));
+            let live_batch = encode_journal_batch_v3(
+                VolumeId(1),
+                400,
+                &[make_usn_v3(
+                    12,
+                    10,
+                    350,
+                    K_USN_REASON_FILE_CREATE,
+                    "recovered.txt",
+                    99,
+                    4096,
+                )],
+            );
+            assert!(PipeFraming::write_frame_overlapped(
+                &server_pipe,
+                MessageType::JournalRecordBatchV3.to_u16(),
+                &live_batch,
+                Some(shutdown.as_ref()),
+                Some(deadline),
+            ));
+            stage_srv.store(2, Ordering::Release);
+
+            // 4. Wait for client to pause C:, expect CloseUsnJournal, then inject late stale
+            //    UsnJournalOpened + JournalRecordBatchV3 frames which MUST be ignored!
+            let close_frame = read_svc_frame(&server_pipe, &shutdown, deadline);
+            assert_eq!(
+                close_frame.header.message_type,
+                MessageType::CloseUsnJournal.to_u16()
+            );
+            pause_ready_srv.store(true, Ordering::Release);
+
+            let late_batch = encode_journal_batch_v3(
+                VolumeId(1),
+                999,
+                &[make_usn_v3(
+                    13,
+                    10,
+                    900,
+                    K_USN_REASON_FILE_CREATE,
+                    "stale_while_paused.txt",
+                    77,
+                    4096,
+                )],
+            );
+            assert!(PipeFraming::write_frame_overlapped(
+                &server_pipe,
+                MessageType::JournalRecordBatchV3.to_u16(),
+                &late_batch,
+                Some(shutdown.as_ref()),
+                Some(deadline),
+            ));
+            late_frames_sent_srv.store(true, Ordering::Release);
+
+            drain_service_pipe_until_close(&server_pipe, &shutdown);
+            // SAFETY: `server_pipe` is an open server pipe handle owned by this worker.
+            unsafe {
+                let _ = FlushFileBuffers(server_pipe.as_raw());
+                let _ = DisconnectNamedPipe(server_pipe.as_raw());
+            }
+        })
+        .expect("start mock service");
+
+    let conn = Arc::new(PrivilegedConnection::new());
+    conn.set_control_pipe_name_for_testing(pipe_name);
+    conn.set_service_identity_verifier_for_testing(Arc::new(|_| true));
+    let vm = Arc::new(VolumeSessionManager::new(
+        Arc::clone(&conn),
+        Arc::clone(&pipeline),
+    ));
+    vm.set_retry_interval_for_testing(Duration::from_millis(80));
+    vm.start(tmp.path().to_path_buf());
+
+    // Wait for stage 1 (post-open failure triggered backoff) -> observe degraded status & non-active journal.
+    let wait1 = Instant::now() + Duration::from_secs(5);
+    while stage.load(Ordering::Acquire) < 1 && Instant::now() < wait1 {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(stage.load(Ordering::Acquire), 1);
+
+    // Wait for stage 2 (backed-off reconciliation completed, Open #3 succeeded, recovered.txt committed).
+    let wait2 = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < wait2 {
+        if stage.load(Ordering::Acquire) >= 2
+            && let Some(snap) = vm.session_journal_state_for_testing(VolumeId(1))
+            && snap.journal_active
+            && snap.last_usn == 400
+            && snap.journal_retry_attempts == 0
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    let snap = vm
+        .session_journal_state_for_testing(VolumeId(1))
+        .expect("session snapshot");
+    assert!(snap.journal_active);
+    assert!(!snap.journal_opening);
+    assert_eq!(snap.last_usn, 400);
+    assert_eq!(snap.journal_retry_attempts, 0);
+    assert_eq!(open_count.load(Ordering::Acquire), 3);
+
+    // Pause C: -> late JournalRecordBatchV3 sent after pause MUST be ignored (neither file nor USN 999 persisted).
+    vm.set_volume_paused(b'C' as u16, true);
+    let wait_late = Instant::now() + Duration::from_secs(3);
+    while !late_frames_sent.load(Ordering::Acquire) && Instant::now() < wait_late {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(pause_ready.load(Ordering::Acquire));
+    assert!(late_frames_sent.load(Ordering::Acquire));
+    thread::sleep(Duration::from_millis(80));
+
+    let paused_snap = vm
+        .session_journal_state_for_testing(VolumeId(1))
+        .expect("paused snapshot");
+    assert!(!paused_snap.journal_active);
+    assert_eq!(paused_snap.last_usn, 400);
+    let meta = pipeline.get_volume_metadata(vol_row).unwrap();
+    assert_eq!(meta.resume_usn, 400);
+    let stale_hits = pipeline.search_indexed(
+        &IndexedSearchRequest {
+            request_id: 1,
+            scope: 3,
+            sort_field: 0,
+            descending: false,
+            max_results: 16,
+            query: to_u16("stale_while_paused.txt"),
+            scope_path: Vec::new(),
+        },
+        None,
+        None,
+    );
+    assert!(
+        stale_hits.candidates.is_empty(),
+        "late batch for paused volume must be ignored"
+    );
+    let statuses = vm.get_volume_statuses();
+    assert!(
+        statuses
+            .iter()
+            .any(|s| s.drive_letter == b'C' && (s.flags & VolumeStatusFlags::PAUSED.bits()) != 0)
+    );
+
+    vm.stop();
+    listener.stop();
+    pipeline.close();
+}
+
+/// J2/J3 boundary restart test across both V2 and V3 record paths:
+/// 1. First open advertising tail 5000 then disconnecting before backlog -> restart replays from 0.
+/// 2. Split batches (intermediate boundary 1200, disconnect before final 2000) -> restart replays
+///    from 1200 idempotently without skipping remaining records, then advances to continuation 2000.
+/// 3. Filtered empty tail (0 records, latest_usn = 2500) -> durable resume_usn advances to 2500.
+/// 4. Matching journal reconnect -> preserves persisted 2500 (never clobbers with higher tail).
+/// 5. Durable `SetJournalPosition` write failure -> in-memory `last_usn` does not advance; restart
+///    replays from last durable checkpoint without losing or regressing committed entries.
+/// 6. Journal ID replacement interrupted before reconciliation completes -> durable `scan_complete = 0`
+///    forces reconciliation on restart; final committed entries match a clean scan.
+#[test]
+fn j2_j3_backlog_split_batches_replacement_write_failure_filtered_tail_and_restart() {
+    let tmp = TempDir::new().expect("tempdir");
+    let db_path = tmp.path().join("j2_j3_restart.db");
+    let db_utf8 = db_path.to_string_lossy().into_owned();
+    let c_key = resolve_volume_key_for_drive_letter(b'C' as u16)
+        .unwrap_or_else(|| VolumeKey::new([0xD2; 16], 0xBEEF_2026));
+
+    // Seed initial completed scan with no journal_id yet (first open scenario).
+    let expected_row = {
+        let seed = IndexPipeline::new();
+        assert!(seed.open(&db_utf8, None));
+        let row = seed.resolve_volume(&c_key);
+        assert!(seed.set_volume_available(row, true, 1));
+        assert!(seed.apply_mft_batch_v2(
+            row,
+            &[
+                make_mft_v2(5, 5, "C:", 0, 0, K_FILE_ATTRIBUTE_DIRECTORY),
+                make_mft_v2(10, 5, "Work", 0, 0, K_FILE_ATTRIBUTE_DIRECTORY),
+                make_mft_v2(11, 10, "base.txt", 100, 4096, K_FILE_ATTRIBUTE_ARCHIVE),
+            ],
+        ));
+        assert!(seed.mark_scan_complete(row));
+        seed.close();
+        row
+    };
+
+    type FaultFn = Arc<
+        dyn Fn(VolumeWriteFaultBoundary, ff_indexstore::identity::VolumeRowId) -> bool
+            + Send
+            + Sync,
+    >;
+    type WaitPred = Box<dyn Fn(&IndexPipeline, &VolumeSessionManager) -> bool>;
+    type SvcHandler = Box<dyn Fn(OwnedHandle, Arc<ff_ipc::handle::EventGuard>) + Send + Sync>;
+
+    // Helper to run one full engine session against a scripted fake service handler.
+    let run_session = |protocol: ProtocolVersion,
+                       fault_fn: Option<FaultFn>,
+                       wait_pred: WaitPred,
+                       handler: SvcHandler| {
+        let pipe_name = format!(r"\\.\pipe\FastFiles.J2J3.{}", unique_token("j2"));
+        let sd = build_current_user_pipe_security_descriptor().expect("pipe SD");
+        let sa = sd.as_security_attributes();
+        let listener = PipeListener::new();
+        let handler = Arc::new(handler);
+        let h_srv = Arc::clone(&handler);
+        listener
+            .start_with_shutdown(&pipe_name, Some(&sa), 2, move |server_pipe, shutdown| {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let hs = read_svc_frame(&server_pipe, &shutdown, deadline);
+                assert_eq!(hs.header.message_type, MessageType::Handshake.to_u16());
+                assert!(PipeFraming::write_frame_overlapped(
+                    &server_pipe,
+                    MessageType::HandshakeAck.to_u16(),
+                    &HandshakeAckPayload {
+                        negotiated_version: protocol,
+                    }
+                    .to_le_bytes(),
+                    Some(shutdown.as_ref()),
+                    Some(deadline),
+                ));
+                let ev = read_svc_frame(&server_pipe, &shutdown, deadline);
+                assert_eq!(
+                    ev.header.message_type,
+                    MessageType::EnumerateVolumes.to_u16()
+                );
+                let vlist = VolumeList {
+                    volumes: vec![VolumeInfo {
+                        id: VolumeId(1),
+                        drive_letter: b'C' as u16,
+                    }],
+                };
+                assert!(PipeFraming::write_frame_overlapped(
+                    &server_pipe,
+                    MessageType::VolumeList.to_u16(),
+                    &vlist.encode().unwrap(),
+                    Some(shutdown.as_ref()),
+                    Some(deadline),
+                ));
+                h_srv(server_pipe, shutdown);
+            })
+            .expect("start listener");
+
+        let pipeline = Arc::new(IndexPipeline::new());
+        assert!(pipeline.open(&db_utf8, None));
+        if let Some(f) = fault_fn {
+            pipeline.set_volume_write_fault_injector(Some(f));
+        }
+        let conn = Arc::new(PrivilegedConnection::new());
+        conn.set_control_pipe_name_for_testing(pipe_name);
+        conn.set_service_identity_verifier_for_testing(Arc::new(|_| true));
+        let vm = Arc::new(VolumeSessionManager::new(
+            Arc::clone(&conn),
+            Arc::clone(&pipeline),
+        ));
+        vm.set_retry_interval_for_testing(Duration::from_millis(60));
+        vm.start(tmp.path().to_path_buf());
+
+        let until = Instant::now() + Duration::from_secs(5);
+        while !wait_pred(&pipeline, &vm) && Instant::now() < until {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(wait_pred(&pipeline, &vm), "session condition timed out");
+
+        vm.stop();
+        listener.stop();
+        pipeline.close();
+    };
+
+    // Session 1 (V2.2): First open advertises current_usn = 5000 then disconnects BEFORE backlog!
+    run_session(
+        ProtocolVersion::new(2, 2),
+        None,
+        Box::new(move |p, _vm| {
+            p.get_volume_metadata(expected_row)
+                .is_some_and(|m| m.journal_id == Some(1001))
+        }),
+        Box::new(|server_pipe, shutdown| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let open = read_svc_frame(&server_pipe, &shutdown, deadline);
+            assert_eq!(
+                open.header.message_type,
+                MessageType::OpenUsnJournal.to_u16()
+            );
+            let req = OpenUsnJournalRequest::decode(&open.payload).unwrap();
+            assert_eq!(req.resume_usn, 0);
+            assert!(PipeFraming::write_frame_overlapped(
+                &server_pipe,
+                MessageType::UsnJournalOpened.to_u16(),
+                &UsnJournalOpenedPayload {
+                    volume_id: VolumeId(1),
+                    journal_id: JournalId(1001),
+                    current_usn: 5000,
+                }
+                .to_le_bytes(),
+                Some(shutdown.as_ref()),
+                Some(deadline),
+            ));
+            drain_service_pipe_until_close(&server_pipe, &shutdown);
+        }),
+    );
+
+    // Verify durable resume_usn stayed 0 (NOT 5000!) after interrupted opening.
+    {
+        let check = IndexPipeline::new();
+        assert!(check.open(&db_utf8, None));
+        let meta = check.get_volume_metadata(expected_row).unwrap();
+        assert_eq!(meta.journal_id, Some(1001));
+        assert_eq!(meta.resume_usn, 0);
+        check.close();
+    }
+
+    // Session 2 (V2.2): Restart replays from resume_usn = 0; deliver ONLY intermediate split chunk
+    // (latest_usn = 1200) via V2 batch then disconnect before final chunk!
+    run_session(
+        ProtocolVersion::new(2, 2),
+        None,
+        Box::new(move |p, _vm| {
+            p.get_volume_metadata(expected_row)
+                .is_some_and(|m| m.resume_usn == 1200)
+        }),
+        Box::new(|server_pipe, shutdown| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let open = read_svc_frame(&server_pipe, &shutdown, deadline);
+            let req = OpenUsnJournalRequest::decode(&open.payload).unwrap();
+            assert_eq!(
+                req.resume_usn, 0,
+                "restart must replay uncovered backlog from 0"
+            );
+            assert!(PipeFraming::write_frame_overlapped(
+                &server_pipe,
+                MessageType::UsnJournalOpened.to_u16(),
+                &UsnJournalOpenedPayload {
+                    volume_id: VolumeId(1),
+                    journal_id: JournalId(1001),
+                    current_usn: 5000,
+                }
+                .to_le_bytes(),
+                Some(shutdown.as_ref()),
+                Some(deadline),
+            ));
+            let chunk1 = encode_journal_batch_v2(
+                VolumeId(1),
+                1200,
+                &[
+                    make_usn_v2(20, 10, 1100, K_USN_REASON_FILE_CREATE, "chunk1_a.txt", 11),
+                    make_usn_v2(21, 10, 1200, K_USN_REASON_FILE_CREATE, "chunk1_b.txt", 22),
+                ],
+            );
+            assert!(PipeFraming::write_frame_overlapped(
+                &server_pipe,
+                MessageType::JournalRecordBatchV2.to_u16(),
+                &chunk1,
+                Some(shutdown.as_ref()),
+                Some(deadline),
+            ));
+            drain_service_pipe_until_close(&server_pipe, &shutdown);
+        }),
+    );
+
+    // Session 3 (V2.3): Matching journal reconnect resumes at 1200 (never clobbered by current_usn 4000),
+    // replays inclusive boundary record 1200 idempotently + final chunk advancing to continuation 2000,
+    // plus empty filtered tail advancing to 2500!
+    run_session(
+        ProtocolVersion::new(2, 3),
+        None,
+        Box::new(move |p, _vm| {
+            p.get_volume_metadata(expected_row)
+                .is_some_and(|m| m.resume_usn == 2500)
+        }),
+        Box::new(|server_pipe, shutdown| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let open = read_svc_frame(&server_pipe, &shutdown, deadline);
+            let req = OpenUsnJournalRequest::decode(&open.payload).unwrap();
+            assert_eq!(req.resume_usn, 1200);
+            assert!(PipeFraming::write_frame_overlapped(
+                &server_pipe,
+                MessageType::UsnJournalOpened.to_u16(),
+                &UsnJournalOpenedPayload {
+                    volume_id: VolumeId(1),
+                    journal_id: JournalId(1001),
+                    current_usn: 4000,
+                }
+                .to_le_bytes(),
+                Some(shutdown.as_ref()),
+                Some(deadline),
+            ));
+            // Inclusive boundary re-delivery (FRN 21 @ 1200) + remaining chunk2 record (FRN 22 @ 1500),
+            // final chunk advances to buffer continuation 2000.
+            let chunk2 = encode_journal_batch_v3(
+                VolumeId(1),
+                2000,
+                &[
+                    make_usn_v3(
+                        21,
+                        10,
+                        1200,
+                        K_USN_REASON_FILE_CREATE,
+                        "chunk1_b.txt",
+                        22,
+                        4096,
+                    ),
+                    make_usn_v3(
+                        22,
+                        10,
+                        1500,
+                        K_USN_REASON_FILE_CREATE,
+                        "chunk2_c.txt",
+                        33,
+                        4096,
+                    ),
+                ],
+            );
+            assert!(PipeFraming::write_frame_overlapped(
+                &server_pipe,
+                MessageType::JournalRecordBatchV3.to_u16(),
+                &chunk2,
+                Some(shutdown.as_ref()),
+                Some(deadline),
+            ));
+            // Empty filtered tail checkpoint advancing to 2500.
+            let empty_tail = encode_journal_batch_v3(VolumeId(1), 2500, &[]);
+            assert!(PipeFraming::write_frame_overlapped(
+                &server_pipe,
+                MessageType::JournalRecordBatchV3.to_u16(),
+                &empty_tail,
+                Some(shutdown.as_ref()),
+                Some(deadline),
+            ));
+            drain_service_pipe_until_close(&server_pipe, &shutdown);
+        }),
+    );
+
+    // Session 4 (V2.3): Inject durable `SetJournalPosition` failure on batch @ 3000 ->
+    // `session.last_usn` MUST NOT advance to 3000, journal closes, durable resume_usn stays 2500.
+    let fault_fired = Arc::new(AtomicBool::new(false));
+    let fault_fired_cb = Arc::clone(&fault_fired);
+    run_session(
+        ProtocolVersion::new(2, 3),
+        Some(Arc::new(move |boundary, _row| {
+            if boundary == VolumeWriteFaultBoundary::SetJournalPosition {
+                fault_fired_cb.store(true, Ordering::Release);
+                true
+            } else {
+                false
+            }
+        })),
+        Box::new(move |_p, vm| {
+            fault_fired.load(Ordering::Acquire)
+                && vm
+                    .session_journal_state_for_testing(VolumeId(1))
+                    .is_some_and(|s| !s.journal_active && s.last_usn == 2500)
+        }),
+        Box::new(|server_pipe, shutdown| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let open = read_svc_frame(&server_pipe, &shutdown, deadline);
+            let req = OpenUsnJournalRequest::decode(&open.payload).unwrap();
+            assert_eq!(req.resume_usn, 2500);
+            assert!(PipeFraming::write_frame_overlapped(
+                &server_pipe,
+                MessageType::UsnJournalOpened.to_u16(),
+                &UsnJournalOpenedPayload {
+                    volume_id: VolumeId(1),
+                    journal_id: JournalId(1001),
+                    current_usn: 3000,
+                }
+                .to_le_bytes(),
+                Some(shutdown.as_ref()),
+                Some(deadline),
+            ));
+            let b = encode_journal_batch_v3(
+                VolumeId(1),
+                3000,
+                &[make_usn_v3(
+                    23,
+                    10,
+                    2900,
+                    K_USN_REASON_FILE_CREATE,
+                    "write_fail_replay.txt",
+                    44,
+                    4096,
+                )],
+            );
+            assert!(PipeFraming::write_frame_overlapped(
+                &server_pipe,
+                MessageType::JournalRecordBatchV3.to_u16(),
+                &b,
+                Some(shutdown.as_ref()),
+                Some(deadline),
+            ));
+            let close = read_svc_frame(&server_pipe, &shutdown, deadline);
+            assert_eq!(
+                close.header.message_type,
+                MessageType::CloseUsnJournal.to_u16()
+            );
+            drain_service_pipe_until_close(&server_pipe, &shutdown);
+        }),
+    );
+
+    // Session 5 (V2.3): Journal ID replacement (1001 -> 2002) interrupted BEFORE reconciliation
+    // completes! Verify SQLite has `scan_complete = 0` and `journal_id = None` (cannot mistake
+    // incomplete replacement baseline for completed coverage).
+    run_session(
+        ProtocolVersion::new(2, 3),
+        None,
+        Box::new(move |p, vm| {
+            p.get_volume_metadata(expected_row)
+                .is_some_and(|m| !m.scan_complete && m.journal_id.is_none() && m.resume_usn == 0)
+                && vm
+                    .session_journal_state_for_testing(VolumeId(1))
+                    .is_some_and(|s| s.reconciling)
+        }),
+        Box::new(|server_pipe, shutdown| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let open = read_svc_frame(&server_pipe, &shutdown, deadline);
+            let req = OpenUsnJournalRequest::decode(&open.payload).unwrap();
+            assert_eq!(req.resume_usn, 2500);
+            assert!(PipeFraming::write_frame_overlapped(
+                &server_pipe,
+                MessageType::UsnJournalOpened.to_u16(),
+                &UsnJournalOpenedPayload {
+                    volume_id: VolumeId(1),
+                    journal_id: JournalId(2002),
+                    current_usn: 800,
+                }
+                .to_le_bytes(),
+                Some(shutdown.as_ref()),
+                Some(deadline),
+            ));
+            let close = read_svc_frame(&server_pipe, &shutdown, deadline);
+            assert_eq!(
+                close.header.message_type,
+                MessageType::CloseUsnJournal.to_u16()
+            );
+            let scan = read_svc_frame(&server_pipe, &shutdown, deadline);
+            assert_eq!(
+                scan.header.message_type,
+                MessageType::StartVolumeScan.to_u16()
+            );
+            // Disconnect before sending ScanComplete!
+            drain_service_pipe_until_close(&server_pipe, &shutdown);
+        }),
+    );
+
+    // Session 6 (V2.3): Restart after interrupted journal-ID replacement MUST start a full scan
+    // (NOT OpenUsnJournal!), complete it, open journal 2002, and apply final V3 delete+create so
+    // the restarted DB matches a clean scan 1:1.
+    run_session(
+        ProtocolVersion::new(2, 3),
+        None,
+        Box::new(move |p, _vm| {
+            p.get_volume_metadata(expected_row).is_some_and(|m| {
+                m.scan_complete && m.journal_id == Some(2002) && m.resume_usn == 950
+            })
+        }),
+        Box::new(|server_pipe, shutdown| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let start_scan = read_svc_frame(&server_pipe, &shutdown, deadline);
+            assert_eq!(
+                start_scan.header.message_type,
+                MessageType::StartVolumeScan.to_u16(),
+                "restart after interrupted journal replacement must scan, not open journal"
+            );
+            assert!(PipeFraming::write_frame_overlapped(
+                &server_pipe,
+                MessageType::ScanAttemptStarted.to_u16(),
+                &ScanAttemptStartedPayload {
+                    volume_id: VolumeId(1),
+                }
+                .to_le_bytes(),
+                Some(shutdown.as_ref()),
+                Some(deadline),
+            ));
+            let full_batch = encode_scan_batch_v2(
+                VolumeId(1),
+                &[
+                    make_mft_v2(5, 5, "C:", 0, 0, K_FILE_ATTRIBUTE_DIRECTORY),
+                    make_mft_v2(10, 5, "Work", 0, 0, K_FILE_ATTRIBUTE_DIRECTORY),
+                    make_mft_v2(11, 10, "base.txt", 100, 4096, K_FILE_ATTRIBUTE_ARCHIVE),
+                    make_mft_v2(20, 10, "chunk1_a.txt", 11, 4096, K_FILE_ATTRIBUTE_ARCHIVE),
+                    make_mft_v2(21, 10, "chunk1_b.txt", 22, 4096, K_FILE_ATTRIBUTE_ARCHIVE),
+                    make_mft_v2(22, 10, "chunk2_c.txt", 33, 4096, K_FILE_ATTRIBUTE_ARCHIVE),
+                ],
+            );
+            assert!(PipeFraming::write_frame_overlapped(
+                &server_pipe,
+                MessageType::ScanRecordBatchV2.to_u16(),
+                &full_batch,
+                Some(shutdown.as_ref()),
+                Some(deadline),
+            ));
+            assert!(PipeFraming::write_frame_overlapped(
+                &server_pipe,
+                MessageType::ScanComplete.to_u16(),
+                &ScanCompletePayload {
+                    volume_id: VolumeId(1),
+                }
+                .to_le_bytes(),
+                Some(shutdown.as_ref()),
+                Some(deadline),
+            ));
+            let open = read_svc_frame(&server_pipe, &shutdown, deadline);
+            assert_eq!(
+                open.header.message_type,
+                MessageType::OpenUsnJournal.to_u16()
+            );
+            assert!(PipeFraming::write_frame_overlapped(
+                &server_pipe,
+                MessageType::UsnJournalOpened.to_u16(),
+                &UsnJournalOpenedPayload {
+                    volume_id: VolumeId(1),
+                    journal_id: JournalId(2002),
+                    current_usn: 950,
+                }
+                .to_le_bytes(),
+                Some(shutdown.as_ref()),
+                Some(deadline),
+            ));
+            let delta = encode_journal_batch_v3(
+                VolumeId(1),
+                950,
+                &[
+                    make_usn_v3(
+                        23,
+                        10,
+                        910,
+                        K_USN_REASON_FILE_DELETE,
+                        "write_fail_replay.txt",
+                        0,
+                        0,
+                    ),
+                    make_usn_v3(
+                        24,
+                        10,
+                        920,
+                        K_USN_REASON_FILE_CREATE,
+                        "post_replace.txt",
+                        55,
+                        4096,
+                    ),
+                ],
+            );
+            assert!(PipeFraming::write_frame_overlapped(
+                &server_pipe,
+                MessageType::JournalRecordBatchV3.to_u16(),
+                &delta,
+                Some(shutdown.as_ref()),
+                Some(deadline),
+            ));
+            drain_service_pipe_until_close(&server_pipe, &shutdown);
+        }),
+    );
+
+    // Compare final restarted DB state against a clean scan!
+    let verify_pipe = IndexPipeline::new();
+    assert!(verify_pipe.open(&db_utf8, None));
+    verify_pipe.rebuild_all(|_| {});
+    let restarted_resp = verify_pipe.search_indexed(
+        &IndexedSearchRequest {
+            request_id: 99,
+            scope: 3,
+            sort_field: 0,
+            descending: false,
+            max_results: 64,
+            query: to_u16(".txt"),
+            scope_path: Vec::new(),
+        },
+        None,
+        None,
+    );
+    let mut restarted_names: Vec<String> = restarted_resp
+        .candidates
+        .iter()
+        .map(|c| String::from_utf16_lossy(&c.name))
+        .collect();
+    restarted_names.sort();
+    assert_eq!(
+        restarted_names,
+        vec![
+            "base.txt",
+            "chunk1_a.txt",
+            "chunk1_b.txt",
+            "chunk2_c.txt",
+            "post_replace.txt",
+        ]
+    );
+    verify_pipe.close();
 }

@@ -11,12 +11,20 @@ use std::time::{Duration, Instant};
 
 use ff_indexsvc::command_surface::{is_allowed_client_request, should_revalidate};
 use ff_indexsvc::connection_registry::ConnectionRegistry;
+use ff_indexsvc::journal_worker_boundary::{JournalWorkerSignal, run_journal_worker_boundary};
 use ff_indexsvc::scan_attempt_barrier::{ScanAttemptBarrierDecision, apply_scan_attempt_barrier};
 use ff_indexsvc::scan_worker_boundary::{ScanWorkerExceptionKind, run_scan_worker_boundary};
 use ff_indexsvc::service_connection::decode_start_volume_scan_for_version;
+use ff_indexsvc::service_worker_lifecycle::{ActiveWorker, reap_finished_workers};
+use ff_indexsvc::usn_journal_reader::JournalStreamOutcome;
 use ff_indexsvc::volume_scanner::ScanRunResult;
-use ff_protocol::commands::{MessageType, StartVolumeScanRequest, VolumeId};
+use ff_protocol::commands::{
+    JournalResumeInvalidPayload, MessageType, StartVolumeScanRequest, VolumeId,
+};
+use ff_protocol::frame::FRAME_HEADER_SIZE;
 use ff_protocol::version::ProtocolVersion;
+use parking_lot::Mutex;
+use std::sync::Arc;
 use tempfile::NamedTempFile;
 
 #[test]
@@ -230,4 +238,174 @@ fn start_volume_scan_rejects_v1_payload_on_v2_3_connection() {
         Some(req)
     );
     assert!(decode_start_volume_scan_for_version(&v2_payload, v1_0).is_none());
+}
+
+#[test]
+fn j1_journal_worker_boundary_releases_ownership_reaps_dead_workers_and_signals_loss() {
+    let registry = Arc::new(ConnectionRegistry::new());
+    let write_mutex = Mutex::new(());
+    let v1_id = VolumeId(11);
+    let v2_ver = ProtocolVersion::new(3, 0);
+    let v1_ver = ProtocolVersion::new(1, 0);
+
+    // 1. On v2+, setup/read/parse/resume-invalid failures release registry lease and send
+    //    per-volume `JournalResumeInvalid` without aborting the connection (`transport_failed == false`).
+    for outcome in [
+        JournalStreamOutcome::SetupFailed,
+        JournalStreamOutcome::ReadFailed,
+        JournalStreamOutcome::ParseFailed,
+        JournalStreamOutcome::ResumePositionInvalid,
+    ] {
+        let tmp = NamedTempFile::new().expect("tmp");
+        let lease = registry
+            .try_acquire_usn_journal_lease(100, v1_id)
+            .expect("acquire lease");
+        assert_eq!(registry.usn_journal_owner(v1_id), Some(100));
+
+        let stop = AtomicBool::new(false);
+        let tf = AtomicBool::new(false);
+        let sig = run_journal_worker_boundary(
+            tmp.as_file().as_handle(),
+            &write_mutex,
+            &registry,
+            100,
+            v1_id,
+            lease,
+            v2_ver,
+            &stop,
+            &tf,
+            || outcome,
+            |_| {},
+        );
+        assert_eq!(sig, JournalWorkerSignal::NotifiedResumeInvalid(outcome));
+        assert!(!tf.load(Ordering::Acquire));
+        assert_eq!(
+            registry.usn_journal_owner(v1_id),
+            None,
+            "lease must be released immediately on unexpected journal exit ({outcome:?})"
+        );
+
+        let bytes = std::fs::read(tmp.path()).expect("read pipe file");
+        assert_eq!(
+            bytes.len(),
+            FRAME_HEADER_SIZE + JournalResumeInvalidPayload::WIRE_SIZE
+        );
+        let hdr = ff_protocol::frame::FrameHeader::from_le_bytes(
+            bytes[..FRAME_HEADER_SIZE].try_into().unwrap(),
+        );
+        assert_eq!(hdr.message_type, MessageType::JournalResumeInvalid.to_u16());
+        let decoded =
+            JournalResumeInvalidPayload::decode(&bytes[FRAME_HEADER_SIZE..]).expect("payload");
+        assert_eq!(decoded.volume_id, v1_id);
+    }
+
+    // 2. Worker panic on v2+ catches unwind, releases lease, and notifies peer.
+    {
+        let tmp = NamedTempFile::new().expect("tmp");
+        let lease = registry
+            .try_acquire_usn_journal_lease(100, v1_id)
+            .expect("acquire lease");
+        let stop = AtomicBool::new(false);
+        let tf = AtomicBool::new(false);
+        let sig = run_journal_worker_boundary(
+            tmp.as_file().as_handle(),
+            &write_mutex,
+            &registry,
+            100,
+            v1_id,
+            lease,
+            v2_ver,
+            &stop,
+            &tf,
+            || -> JournalStreamOutcome { panic!("simulated journal reader panic") },
+            |_| {},
+        );
+        assert_eq!(
+            sig,
+            JournalWorkerSignal::Panicked {
+                notified_peer: true
+            }
+        );
+        assert!(!tf.load(Ordering::Acquire));
+        assert_eq!(registry.usn_journal_owner(v1_id), None);
+        assert_eq!(
+            std::fs::read(tmp.path()).unwrap().len(),
+            FRAME_HEADER_SIZE + JournalResumeInvalidPayload::WIRE_SIZE
+        );
+    }
+
+    // 3. On legacy v1 (which lacks JournalResumeInvalid), unexpected failure or panic aborts
+    //    the connection via `transport_failed = true` and releases the lease so engine reconnects.
+    {
+        let tmp = NamedTempFile::new().expect("tmp");
+        let lease = registry
+            .try_acquire_usn_journal_lease(200, v1_id)
+            .expect("acquire lease");
+        let stop = AtomicBool::new(false);
+        let tf = AtomicBool::new(false);
+        let sig = run_journal_worker_boundary(
+            tmp.as_file().as_handle(),
+            &write_mutex,
+            &registry,
+            200,
+            v1_id,
+            lease,
+            v1_ver,
+            &stop,
+            &tf,
+            || JournalStreamOutcome::ReadFailed,
+            |_| {},
+        );
+        assert_eq!(
+            sig,
+            JournalWorkerSignal::AbortedConnection(JournalStreamOutcome::ReadFailed)
+        );
+        assert!(tf.load(Ordering::Acquire));
+        assert_eq!(registry.usn_journal_owner(v1_id), None);
+        assert_eq!(std::fs::read(tmp.path()).unwrap().len(), 0);
+    }
+
+    // 4. Intentional cancellation emits no loss frame, leaves transport_failed false, and releases lease.
+    {
+        let tmp = NamedTempFile::new().expect("tmp");
+        let lease = registry
+            .try_acquire_usn_journal_lease(300, v1_id)
+            .expect("acquire lease");
+        let stop = AtomicBool::new(true);
+        let tf = AtomicBool::new(false);
+        let sig = run_journal_worker_boundary(
+            tmp.as_file().as_handle(),
+            &write_mutex,
+            &registry,
+            300,
+            v1_id,
+            lease,
+            v2_ver,
+            &stop,
+            &tf,
+            || JournalStreamOutcome::Cancelled,
+            |_| {},
+        );
+        assert_eq!(sig, JournalWorkerSignal::Cancelled);
+        assert!(!tf.load(Ordering::Acquire));
+        assert_eq!(registry.usn_journal_owner(v1_id), None);
+        assert_eq!(std::fs::read(tmp.path()).unwrap().len(), 0);
+    }
+
+    // 5. `reap_finished_workers` removes and joins completed journal threads.
+    let mut workers = vec![ActiveWorker {
+        volume_id: v1_id.0,
+        stop_flag: Arc::new(AtomicBool::new(false)),
+        thread: Some(std::thread::spawn(|| {})),
+    }];
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut reaped = Vec::new();
+    while reaped.is_empty() && Instant::now() < deadline {
+        reaped = reap_finished_workers(&mut workers);
+        if reaped.is_empty() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    assert_eq!(reaped, vec![v1_id.0]);
+    assert!(workers.is_empty());
 }

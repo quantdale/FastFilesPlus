@@ -12,10 +12,10 @@ use ff_ipc::handle::{EventGuard, OwnedHandle};
 use ff_ipc::pipe_framing::{FrameReadStatus, ReceivedFrame, read_frame_overlapped_detailed};
 use ff_protocol::commands::{
     CloseUsnJournalRequest, HandshakeAckPayload, HandshakeRejectPayload, HandshakeRejectReason,
-    HandshakeRequest, IncompatibleVersionPayload, JournalResumeInvalidPayload, MessageType,
-    OpenUsnJournalRequest, ScanAttemptStartedPayload, StartVolumeScanRequest,
-    StartVolumeScanRequestV1, StopVolumeScanRequest, VolumeId, VolumeList,
-    are_start_volume_scan_flags_valid, is_scan_cursor_length_valid,
+    HandshakeRequest, IncompatibleVersionPayload, MessageType, OpenUsnJournalRequest,
+    ScanAttemptStartedPayload, StartVolumeScanRequest, StartVolumeScanRequestV1,
+    StopVolumeScanRequest, VolumeId, VolumeList, are_start_volume_scan_flags_valid,
+    is_scan_cursor_length_valid,
 };
 use ff_protocol::diagnostics::{
     DiagnosticCategory, DiagnosticCode, DiagnosticEvent, DiagnosticFormat, append_diagnostic,
@@ -25,17 +25,19 @@ use ff_protocol::version::{
     supports_scan_attempt_started,
 };
 use parking_lot::Mutex;
-use windows_sys::Win32::System::IO::CancelIoEx;
 
 use crate::client_authentication::{ClientIdentity, revalidate_client, verify_client_at_handshake};
 use crate::command_surface::{is_allowed_client_request, should_revalidate};
 use crate::connection_registry::{ConnectionId, ConnectionRegistry};
 use crate::diagnostics_hardening::write_service_lifecycle_log;
+use crate::journal_worker_boundary::{JournalWorkerSignal, run_journal_worker_boundary};
 use crate::scan_attempt_barrier::{ScanAttemptBarrierDecision, apply_scan_attempt_barrier};
 use crate::scan_worker_boundary::run_scan_worker_boundary;
-use crate::service_worker_lifecycle::{ActiveWorker, stop_and_join, stop_and_join_all};
+use crate::service_worker_lifecycle::{
+    ActiveWorker, reap_finished_workers, stop_and_join, stop_and_join_all,
+};
 use crate::staleness_monitor::check_staleness_now;
-use crate::usn_journal_reader::{JournalStreamOutcome, run_usn_journal_stream};
+use crate::usn_journal_reader::run_usn_journal_stream;
 use crate::volume_enumeration::{enumerate_fixed_ntfs_volumes, resolve_volume_id_to_drive_letter};
 use crate::volume_scanner::{ScanRunResult, run_volume_scan};
 use crate::write_deadline::{write_empty_frame_with_deadline, write_frame_with_deadline};
@@ -222,7 +224,7 @@ pub fn run_ctrl_connection(
     pipe: OwnedHandle,
     shutdown_event: Option<&EventGuard>,
     install_dir: &Path,
-    registry: &ConnectionRegistry,
+    registry: &Arc<ConnectionRegistry>,
 ) {
     let pipe = Arc::new(pipe);
     let connection_id: ConnectionId = (pipe.as_raw() as usize) as u64;
@@ -244,6 +246,8 @@ pub fn run_ctrl_connection(
         let mut last_revalidated = Instant::now();
 
         while !disconnect && !transport_failed.load(Ordering::Acquire) {
+            let _ = reap_finished_workers(&mut active_scans);
+            let _ = reap_finished_workers(&mut active_journals);
             let next_revalidate_at = last_revalidated + K_REVALIDATION_INTERVAL;
             let wake_deadline = idle_deadline.min(next_revalidate_at);
 
@@ -415,69 +419,86 @@ pub fn run_ctrl_connection(
                     else {
                         break;
                     };
-                    if !registry.try_mark_usn_journal_opened(connection_id, request.volume_id) {
-                        break;
-                    }
+                    let _ = reap_finished_workers(&mut active_journals);
                     stop_and_join(&mut active_journals, request.volume_id.0);
+                    let Some(lease_token) =
+                        registry.try_acquire_usn_journal_lease(connection_id, request.volume_id)
+                    else {
+                        break;
+                    };
 
                     let stop_flag = Arc::new(AtomicBool::new(false));
                     let worker_stop = Arc::clone(&stop_flag);
                     let worker_pipe = Arc::clone(&pipe);
                     let worker_mutex = Arc::clone(&write_mutex);
                     let worker_transport = Arc::clone(&transport_failed);
+                    let worker_registry = Arc::clone(registry);
                     let volume_id = request.volume_id;
                     let resume_usn = request.resume_usn;
 
                     match thread::Builder::new()
                         .name(format!("ff-usn-{}", volume_id.0))
                         .spawn(move || {
-                            let res = catch_unwind(AssertUnwindSafe(|| {
-                                let outcome = run_usn_journal_stream(
-                                    worker_pipe.as_handle(),
-                                    &worker_mutex,
-                                    volume_id,
-                                    drive_letter,
-                                    resume_usn,
-                                    negotiated_version,
-                                    &worker_stop,
-                                    Some(&worker_transport),
-                                );
-                                if worker_transport.load(Ordering::Acquire) {
-                                    // SAFETY: `worker_pipe` is held alive by `Arc`.
-                                    unsafe {
-                                        let _ = CancelIoEx(worker_pipe.as_raw(), std::ptr::null());
-                                    }
-                                }
-                                if outcome == JournalStreamOutcome::ResumePositionInvalid
-                                    && negotiated_version.major != 1
-                                {
-                                    let payload =
-                                        JournalResumeInvalidPayload { volume_id }.to_le_bytes();
-                                    let _guard = worker_mutex.lock();
-                                    if !write_frame_with_deadline(
+                            run_journal_worker_boundary(
+                                worker_pipe.as_handle(),
+                                &worker_mutex,
+                                &worker_registry,
+                                connection_id,
+                                volume_id,
+                                lease_token,
+                                negotiated_version,
+                                &worker_stop,
+                                &worker_transport,
+                                || {
+                                    run_usn_journal_stream(
                                         worker_pipe.as_handle(),
-                                        MessageType::JournalResumeInvalid.to_u16(),
-                                        &payload,
+                                        &worker_mutex,
+                                        volume_id,
+                                        drive_letter,
+                                        resume_usn,
+                                        negotiated_version,
+                                        &worker_stop,
                                         Some(&worker_transport),
-                                    ) {
-                                        // SAFETY: `worker_pipe` is held alive by `Arc`.
-                                        unsafe {
-                                            let _ =
-                                                CancelIoEx(worker_pipe.as_raw(), std::ptr::null());
+                                    )
+                                },
+                                |signal| match signal {
+                                    JournalWorkerSignal::Cancelled => {}
+                                    JournalWorkerSignal::NotifiedResumeInvalid(outcome) => {
+                                        if outcome
+                                            != crate::usn_journal_reader::JournalStreamOutcome::ResumePositionInvalid
+                                        {
+                                            append_boundary_diagnostic(
+                                                DiagnosticCode::Unknown,
+                                                volume_id.0.to_string(),
+                                                "journal-worker-unexpected-exit",
+                                            );
+                                            write_service_lifecycle_log(
+                                                "journal worker ended unexpectedly: notified engine to recover",
+                                            );
                                         }
                                     }
-                                }
-                            }));
-                            if res.is_err() {
-                                append_boundary_diagnostic(
-                                    DiagnosticCode::Unknown,
-                                    String::new(),
-                                    "journal-worker-panic",
-                                );
-                                write_service_lifecycle_log(
-                                    "journal worker panic boundary: journal stream ends; engine reconciles",
-                                );
-                            }
+                                    JournalWorkerSignal::AbortedConnection(_) => {
+                                        append_boundary_diagnostic(
+                                            DiagnosticCode::Unknown,
+                                            volume_id.0.to_string(),
+                                            "journal-worker-connection-abort",
+                                        );
+                                        write_service_lifecycle_log(
+                                            "journal worker failure: connection abort requested for recovery",
+                                        );
+                                    }
+                                    JournalWorkerSignal::Panicked { .. } => {
+                                        append_boundary_diagnostic(
+                                            DiagnosticCode::Unknown,
+                                            volume_id.0.to_string(),
+                                            "journal-worker-panic",
+                                        );
+                                        write_service_lifecycle_log(
+                                            "journal worker panic boundary: lease released and recovery signaled",
+                                        );
+                                    }
+                                },
+                            );
                         }) {
                         Ok(handle) => {
                             active_journals.push(ActiveWorker {
@@ -487,6 +508,11 @@ pub fn run_ctrl_connection(
                             });
                         }
                         Err(_) => {
+                            let _ = registry.release_usn_journal_lease(
+                                connection_id,
+                                request.volume_id,
+                                lease_token,
+                            );
                             break;
                         }
                     }
@@ -496,10 +522,12 @@ pub fn run_ctrl_connection(
                     let Some(request) = CloseUsnJournalRequest::decode(&frame.payload) else {
                         break;
                     };
-                    if !registry.try_close_usn_journal(connection_id, request.volume_id) {
+                    let _ = reap_finished_workers(&mut active_journals);
+                    if registry.is_usn_journal_owned_by_other(connection_id, request.volume_id) {
                         break;
                     }
                     stop_and_join(&mut active_journals, request.volume_id.0);
+                    let _ = registry.try_close_usn_journal(connection_id, request.volume_id);
                 }
 
                 MessageType::Heartbeat => {

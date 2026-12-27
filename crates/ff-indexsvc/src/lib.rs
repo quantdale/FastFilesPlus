@@ -7,6 +7,7 @@ pub mod command_surface;
 pub mod connection_registry;
 pub mod diagnostics_hardening;
 pub mod dll_hardening;
+pub mod journal_worker_boundary;
 pub mod privilege_verification;
 pub mod scan_attempt_barrier;
 pub mod scan_worker_boundary;

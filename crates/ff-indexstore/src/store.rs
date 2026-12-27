@@ -1365,6 +1365,60 @@ impl Store {
         .is_ok()
     }
 
+    /// Durably clears scan completion and journal cursor metadata before starting a
+    /// reconciliation pass (e.g. after journal identity replacement or resume invalidation)
+    /// so an interrupted reconciliation can never be mistaken for completed coverage on restart.
+    pub fn invalidate_volume_for_reconciliation(&self, volume_row_id: VolumeRowId) -> bool {
+        let Some(conn) = self.conn.as_ref() else {
+            return false;
+        };
+        conn.execute(
+            "UPDATE volumes SET scan_complete=0, scan_cursor=NULL, journal_id=NULL, resume_usn=0 WHERE id=?1;",
+            params![volume_row_id.0],
+        )
+        .is_ok()
+    }
+
+    /// Atomically marks reconciliation complete and optionally persists the reconciled
+    /// `(journal_id, resume_usn)` baseline in a single SQLite transaction.
+    pub fn complete_reconciliation_metadata(
+        &self,
+        volume_row_id: VolumeRowId,
+        now_timestamp: u64,
+        journal_baseline: Option<(u64, u64)>,
+    ) -> bool {
+        let Some(conn) = self.conn.as_ref() else {
+            return false;
+        };
+        if !exec_sql(conn, "BEGIN IMMEDIATE;") {
+            return false;
+        }
+        let ok = if let Some((journal_id, resume_usn)) = journal_baseline {
+            conn.execute(
+                "UPDATE volumes SET scan_complete=1, scan_cursor=NULL, last_reconciliation_time=?1, journal_id=?2, resume_usn=?3 WHERE id=?4;",
+                params![
+                    now_timestamp as i64,
+                    journal_id as i64,
+                    resume_usn as i64,
+                    volume_row_id.0
+                ],
+            )
+            .is_ok()
+        } else {
+            conn.execute(
+                "UPDATE volumes SET scan_complete=1, scan_cursor=NULL, last_reconciliation_time=?1 WHERE id=?2;",
+                params![now_timestamp as i64, volume_row_id.0],
+            )
+            .is_ok()
+        };
+        if ok && exec_sql(conn, "COMMIT;") {
+            true
+        } else {
+            let _ = exec_sql(conn, "ROLLBACK;");
+            false
+        }
+    }
+
     pub fn set_scan_cursor(&self, volume_row_id: VolumeRowId, cursor: &[u8]) -> bool {
         let Some(conn) = self.conn.as_ref() else {
             return false;

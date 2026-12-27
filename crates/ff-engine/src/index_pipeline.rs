@@ -124,6 +124,8 @@ pub enum VolumeWriteFaultBoundary {
     ApplyMftBatch,
     SetScanCursor,
     MarkScanComplete,
+    SetJournalPosition,
+    InvalidateForReconciliation,
     ReconciliationEnumIds,
     ReconciliationRemoveChunk { chunk_index: usize },
     SetLastReconciliationTime,
@@ -856,6 +858,8 @@ struct PipelineState {
     volume_write_fault_injector: Option<VolumeWriteFaultInjector>,
     cached_volume_prefixes: HashMap<VolumeRowId, Vec<u16>>,
     cached_volume_root_frns: HashMap<VolumeRowId, FileId>,
+    managed_artifact_data_dirs: Vec<Vec<u16>>,
+    managed_artifact_log_dirs: Vec<Vec<u16>>,
     volume_data_epochs: HashMap<VolumeRowId, u64>,
     volume_configuration_epochs: HashMap<VolumeRowId, u64>,
     volume_rules: HashMap<VolumeRowId, VolumeSetting>,
@@ -955,6 +959,8 @@ impl IndexPipeline {
                 volume_write_fault_injector: None,
                 cached_volume_prefixes: HashMap::new(),
                 cached_volume_root_frns: HashMap::new(),
+                managed_artifact_data_dirs: Vec::new(),
+                managed_artifact_log_dirs: Vec::new(),
                 volume_data_epochs: HashMap::new(),
                 volume_configuration_epochs: HashMap::new(),
                 volume_rules: HashMap::new(),
@@ -1165,6 +1171,12 @@ impl IndexPipeline {
     ) -> CompactRebuildOutcome {
         if !allow_during_shutdown && self.counters.shutdown_requested.load(Ordering::Acquire) {
             return CompactRebuildOutcome::default();
+        }
+        if let Some(path) = cache_path
+            && let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            self.add_managed_artifact_data_dir(parent);
         }
         // Resolve any missing volume drive prefixes outside the pipeline mutex first.
         let unresolved: Vec<(VolumeRowId, VolumeKey)> = {
@@ -1599,6 +1611,9 @@ impl IndexPipeline {
         s.volume_configuration_epochs.clear();
         s.cached_volume_prefixes.clear();
         s.cached_volume_root_frns.clear();
+        s.managed_artifact_data_dirs.clear();
+        s.managed_artifact_log_dirs.clear();
+        register_default_managed_artifact_dirs_locked(&mut s, db_path_utf8);
         for compiled in s.compiled_volume_rules.values_mut() {
             compiled.clear_cache();
         }
@@ -1695,6 +1710,8 @@ impl IndexPipeline {
         self.recompute_compact_bypass_locked(&s);
         s.cached_volume_prefixes.clear();
         s.cached_volume_root_frns.clear();
+        s.managed_artifact_data_dirs.clear();
+        s.managed_artifact_log_dirs.clear();
         s.volume_data_epochs.clear();
         s.volume_configuration_epochs.clear();
         advance_query_visible_epoch_locked(
@@ -2369,6 +2386,7 @@ impl IndexPipeline {
         changes: &[EntryChange],
         renamed_dirs: &HashSet<FileId>,
     ) -> bool {
+        let mut non_internal_mutations = 0usize;
         let (needs_reconciliation, recon_cb) = {
             let mut s = self.state.lock();
             let has_rules = s.volume_rules.contains_key(&volume_id);
@@ -2381,19 +2399,39 @@ impl IndexPipeline {
                 }
             }
 
+            // Evaluate owned-artifact exclusion BEFORE applying the batch so moves/renames
+            // into managed directories and removals of previously indexed entries are classified
+            // against pre-mutation ownership (including earlier mutations in the same batch).
+            let mut batch_overlay: HashMap<FileId, Option<(FileId, Vec<u16>)>> = HashMap::new();
+            for c in changes {
+                if !should_suppress_compact_invalidation_for_change(
+                    &s,
+                    &batch_overlay,
+                    volume_id,
+                    c,
+                ) {
+                    non_internal_mutations += 1;
+                }
+                match c.kind {
+                    EntryChangeKind::Upsert => {
+                        batch_overlay.insert(
+                            c.record.id,
+                            Some((c.record.parent_id, c.record.name.clone())),
+                        );
+                    }
+                    EntryChangeKind::Remove => {
+                        batch_overlay.insert(c.record.id, None);
+                    }
+                }
+            }
+
             if !s.store.apply_batch(volume_id, changes) {
                 return false;
             }
-            // Ignore self-induced USN churn from the engine's own cache/DB/log artifacts so
-            // persisting `fastfiles.ffidx` or checkpointing `fastfiles.db` on an indexed volume
-            // never triggers an infinite compact-index rebuild feedback loop.
-            let non_internal_mutations = changes
-                .iter()
-                .filter(|c| {
-                    c.kind == EntryChangeKind::Remove
-                        || !is_internal_engine_artifact_name_u16(&c.record.name)
-                })
-                .count();
+            // Ignore self-induced USN churn ONLY from proven managed engine locations so
+            // persisting `fastfiles.ffidx`, checkpointing `fastfiles.db`, or rotating
+            // `diagnostics.log` never triggers a rebuild loop while user files with identical
+            // basenames elsewhere always invalidate compact search results.
             if non_internal_mutations > 0 {
                 self.note_compact_source_mutation_locked(non_internal_mutations as u64);
             }
@@ -2656,11 +2694,80 @@ impl IndexPipeline {
 
     pub fn set_journal_position(&self, id: VolumeRowId, journal_id: u64, resume_usn: u64) -> bool {
         let s = self.state.lock();
+        if s.volume_write_fault_injector
+            .as_ref()
+            .is_some_and(|f| f(VolumeWriteFaultBoundary::SetJournalPosition, id))
+        {
+            return false;
+        }
         let ok = s.store.set_journal_position(id, journal_id, resume_usn);
         if ok {
             record_metadata_only_update(&self.counters);
         }
         ok
+    }
+
+    pub fn invalidate_volume_for_reconciliation(&self, id: VolumeRowId) -> bool {
+        let s = self.state.lock();
+        if s.volume_write_fault_injector
+            .as_ref()
+            .is_some_and(|f| f(VolumeWriteFaultBoundary::InvalidateForReconciliation, id))
+        {
+            return false;
+        }
+        let ok = s.store.invalidate_volume_for_reconciliation(id);
+        if ok {
+            record_metadata_only_update(&self.counters);
+        }
+        ok
+    }
+
+    pub fn complete_reconciliation_metadata(
+        &self,
+        id: VolumeRowId,
+        now_timestamp: u64,
+        journal_baseline: Option<(u64, u64)>,
+    ) -> bool {
+        let s = self.state.lock();
+        if let Some(f) = s.volume_write_fault_injector.as_ref()
+            && (f(VolumeWriteFaultBoundary::SetLastReconciliationTime, id)
+                || f(VolumeWriteFaultBoundary::MarkScanComplete, id)
+                || (journal_baseline.is_some()
+                    && f(VolumeWriteFaultBoundary::SetJournalPosition, id)))
+        {
+            return false;
+        }
+        let ok = s
+            .store
+            .complete_reconciliation_metadata(id, now_timestamp, journal_baseline);
+        if ok {
+            record_metadata_only_update(&self.counters);
+        }
+        ok
+    }
+
+    /// Explicitly configures the managed engine data/cache and log directories used to
+    /// distinguish self-induced engine artifact USN writes from user files with identical names.
+    pub fn set_managed_artifact_dirs(&self, data_dirs: &[PathBuf], log_dirs: &[PathBuf]) {
+        let mut s = self.state.lock();
+        s.managed_artifact_data_dirs.clear();
+        s.managed_artifact_log_dirs.clear();
+        for dir in data_dirs {
+            push_unique_managed_dir(&mut s.managed_artifact_data_dirs, dir);
+        }
+        for dir in log_dirs {
+            push_unique_managed_dir(&mut s.managed_artifact_log_dirs, dir);
+        }
+    }
+
+    pub fn add_managed_artifact_data_dir(&self, dir: &Path) {
+        let mut s = self.state.lock();
+        push_unique_managed_dir(&mut s.managed_artifact_data_dirs, dir);
+    }
+
+    pub fn add_managed_artifact_log_dir(&self, dir: &Path) {
+        let mut s = self.state.lock();
+        push_unique_managed_dir(&mut s.managed_artifact_log_dirs, dir);
     }
 
     pub fn set_last_reconciliation_time(&self, id: VolumeRowId, now_timestamp: u64) -> bool {
@@ -5952,32 +6059,297 @@ fn find_subtree_root_locked(
     })
 }
 
-/// Returns `true` for internal FastFiles engine database, cache, and log filenames so
-/// self-induced NTFS USN events from saving `fastfiles.ffidx`, checkpointing `fastfiles.db`,
-/// or rotating `diagnostics.log` do not trigger an infinite compact-index rebuild loop.
-fn is_internal_engine_artifact_name_u16(name: &[u16]) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EngineArtifactKind {
+    DataOrCache,
+    Log,
+}
+
+fn normalize_windows_dir_u16(path: &Path) -> Option<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    let mut raw: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if raw.is_empty() {
+        return None;
+    }
+    for ch in &mut raw {
+        if *ch == b'/' as u16 {
+            *ch = b'\\' as u16;
+        }
+    }
+    // Strip Win32 extended-length prefix `\\?\` when present.
+    if raw.len() >= 4
+        && raw[0] == b'\\' as u16
+        && raw[1] == b'\\' as u16
+        && raw[2] == b'?' as u16
+        && raw[3] == b'\\' as u16
+    {
+        raw.drain(0..4);
+    }
+    while raw.last() == Some(&(b'\\' as u16)) {
+        raw.pop();
+    }
+    if raw.is_empty() {
+        return None;
+    }
+    for ch in &mut raw {
+        if *ch >= b'A' as u16 && *ch <= b'Z' as u16 {
+            *ch += 32;
+        }
+    }
+    Some(raw)
+}
+
+fn push_unique_managed_dir(dirs: &mut Vec<Vec<u16>>, path: &Path) {
+    if let Some(norm) = normalize_windows_dir_u16(path)
+        && !dirs.iter().any(|d| d == &norm)
+    {
+        dirs.push(norm);
+    }
+}
+
+fn register_default_managed_artifact_dirs_locked(s: &mut PipelineState, db_path_utf8: &str) {
+    let is_memory = db_path_utf8.is_empty()
+        || db_path_utf8 == ":memory:"
+        || db_path_utf8.starts_with("file::memory:");
+    if !is_memory {
+        let db_path = Path::new(db_path_utf8);
+        if let Some(parent) = db_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            push_unique_managed_dir(&mut s.managed_artifact_data_dirs, parent);
+            push_unique_managed_dir(&mut s.managed_artifact_log_dirs, &parent.join("logs"));
+        }
+    }
+    if let Some(log_path_str) = ff_protocol::diagnostics::diagnostic_log_path()
+        && let Some(log_parent) = Path::new(&log_path_str).parent()
+        && !log_parent.as_os_str().is_empty()
+    {
+        push_unique_managed_dir(&mut s.managed_artifact_log_dirs, log_parent);
+    }
+}
+
+/// Classifies internal FastFiles engine database, cache, and log filenames so self-induced
+/// NTFS USN events inside proven managed engine directories do not trigger an infinite
+/// compact-index rebuild loop.
+fn classify_internal_engine_artifact_name_u16(name: &[u16]) -> Option<EngineArtifactKind> {
     if name.is_empty() || name.len() > 64 {
-        return false;
+        return None;
     }
     let mut lower = [0u8; 64];
     for (i, &u) in name.iter().enumerate() {
         if u > 0x7f {
-            return false;
+            return None;
         }
         lower[i] = (u as u8).to_ascii_lowercase();
     }
     let slice = &lower[..name.len()];
-    matches!(
+    if matches!(
         slice,
         b"fastfiles.db"
             | b"fastfiles.db-wal"
             | b"fastfiles.db-shm"
             | b"fastfiles.db-journal"
             | b"fastfiles.ffidx"
-            | b"diagnostics.log"
-            | b"diagnostics.log.1"
-            | b"diagnostics.log.rotlock"
     ) || slice.starts_with(b"fastfiles.ffidx.tmp")
+    {
+        Some(EngineArtifactKind::DataOrCache)
+    } else if matches!(
+        slice,
+        b"diagnostics.log" | b"diagnostics.log.1" | b"diagnostics.log.rotlock"
+    ) {
+        Some(EngineArtifactKind::Log)
+    } else {
+        None
+    }
+}
+
+fn is_ascii_alpha_u16(ch: u16) -> bool {
+    (b'A' as u16..=b'Z' as u16).contains(&ch) || (b'a' as u16..=b'z' as u16).contains(&ch)
+}
+
+fn is_drive_prefix_u16(seg: &[u16]) -> bool {
+    seg.len() >= 2 && is_ascii_alpha_u16(seg[0]) && seg[1] == b':' as u16
+}
+
+fn resolve_volume_drive_prefix_lower_u16(
+    s: &PipelineState,
+    volume_id: VolumeRowId,
+    root_name: &[u16],
+) -> Option<[u16; 2]> {
+    if is_drive_prefix_u16(root_name) {
+        let mut letter = root_name[0];
+        if letter >= b'A' as u16 && letter <= b'Z' as u16 {
+            letter += 32;
+        }
+        return Some([letter, b':' as u16]);
+    }
+    if let Some(prefix) = s.cached_volume_prefixes.get(&volume_id)
+        && is_drive_prefix_u16(prefix)
+    {
+        let mut letter = prefix[0];
+        if letter >= b'A' as u16 && letter <= b'Z' as u16 {
+            letter += 32;
+        }
+        return Some([letter, b':' as u16]);
+    }
+    if let Some(setting) = s.volume_rules.get(&volume_id) {
+        let bytes = setting.key.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            return Some([u16::from(bytes[0].to_ascii_lowercase()), b':' as u16]);
+        }
+    }
+    None
+}
+
+fn lookup_entry_name_and_parent(
+    s: &PipelineState,
+    volume_id: VolumeRowId,
+    file_id: FileId,
+) -> Option<(FileId, Vec<u16>)> {
+    if !s.projection.needs_reload(volume_id) {
+        let entry = s.projection.find(volume_id, file_id)?;
+        let name = s.projection.names().get(entry.name_id).to_vec();
+        return Some((entry.parent_frn, name));
+    }
+    let rec = s.store.find_entry(volume_id, file_id)?;
+    Some((rec.parent_id, rec.name))
+}
+
+fn resolve_parent_dir_path_lower_u16(
+    s: &PipelineState,
+    volume_id: VolumeRowId,
+    parent_id: FileId,
+) -> Option<Vec<u16>> {
+    const MAX_DEPTH: usize = 256;
+    let mut segments: Vec<Vec<u16>> = Vec::new();
+    let mut cur = parent_id;
+    let mut root_name = Vec::new();
+    let mut reached_root = false;
+
+    for _ in 0..MAX_DEPTH {
+        let (next_parent, name) = lookup_entry_name_and_parent(s, volume_id, cur)?;
+        if next_parent == cur {
+            root_name = name;
+            reached_root = true;
+            break;
+        }
+        if name.is_empty() {
+            return None;
+        }
+        segments.push(name);
+        cur = next_parent;
+    }
+    if !reached_root {
+        return None;
+    }
+    let drive_prefix = resolve_volume_drive_prefix_lower_u16(s, volume_id, &root_name)?;
+    let mut out = Vec::with_capacity(64);
+    out.extend_from_slice(&drive_prefix);
+    for seg in segments.iter().rev() {
+        out.push(b'\\' as u16);
+        for &ch in seg {
+            let lowered = if ch == b'/' as u16 {
+                b'\\' as u16
+            } else if ch >= b'A' as u16 && ch <= b'Z' as u16 {
+                ch + 32
+            } else {
+                ch
+            };
+            out.push(lowered);
+        }
+    }
+    while out.last() == Some(&(b'\\' as u16)) {
+        out.pop();
+    }
+    Some(out)
+}
+
+fn is_dir_in_managed_locations(
+    s: &PipelineState,
+    kind: EngineArtifactKind,
+    dir_lower_u16: &[u16],
+) -> bool {
+    let list = match kind {
+        EngineArtifactKind::DataOrCache => &s.managed_artifact_data_dirs,
+        EngineArtifactKind::Log => &s.managed_artifact_log_dirs,
+    };
+    list.iter()
+        .any(|managed| managed.as_slice() == dir_lower_u16)
+}
+
+fn is_proven_managed_artifact(
+    s: &PipelineState,
+    volume_id: VolumeRowId,
+    parent_id: FileId,
+    name: &[u16],
+) -> bool {
+    let Some(kind) = classify_internal_engine_artifact_name_u16(name) else {
+        return false;
+    };
+    let has_any_dirs = match kind {
+        EngineArtifactKind::DataOrCache => !s.managed_artifact_data_dirs.is_empty(),
+        EngineArtifactKind::Log => !s.managed_artifact_log_dirs.is_empty(),
+    };
+    if !has_any_dirs {
+        return false;
+    }
+    let Some(parent_dir) = resolve_parent_dir_path_lower_u16(s, volume_id, parent_id) else {
+        return false;
+    };
+    is_dir_in_managed_locations(s, kind, &parent_dir)
+}
+
+fn lookup_entry_with_overlay(
+    s: &PipelineState,
+    overlay: &HashMap<FileId, Option<(FileId, Vec<u16>)>>,
+    volume_id: VolumeRowId,
+    file_id: FileId,
+) -> Option<(FileId, Vec<u16>)> {
+    if let Some(entry_opt) = overlay.get(&file_id) {
+        return entry_opt.clone();
+    }
+    lookup_entry_name_and_parent(s, volume_id, file_id)
+}
+
+fn should_suppress_compact_invalidation_for_change(
+    s: &PipelineState,
+    overlay: &HashMap<FileId, Option<(FileId, Vec<u16>)>>,
+    volume_id: VolumeRowId,
+    change: &EntryChange,
+) -> bool {
+    match change.kind {
+        EntryChangeKind::Upsert => {
+            if !is_proven_managed_artifact(
+                s,
+                volume_id,
+                change.record.parent_id,
+                &change.record.name,
+            ) {
+                return false;
+            }
+            // If this file previously existed outside managed locations (or under a user filename)
+            // and was moved/renamed into a managed directory, invalidate compact search so the
+            // old user entry is evicted.
+            if let Some((prev_parent, prev_name)) =
+                lookup_entry_with_overlay(s, overlay, volume_id, change.record.id)
+                && !is_proven_managed_artifact(s, volume_id, prev_parent, &prev_name)
+            {
+                return false;
+            }
+            true
+        }
+        EntryChangeKind::Remove => {
+            // Suppress removal ONLY if the pre-mutation entry is proven to have been a managed
+            // engine artifact in a managed directory (e.g. atomic `fastfiles.ffidx` replacement
+            // or `diagnostics.log.rotlock` cleanup). Ambiguous removals invalidate conservatively.
+            let Some((prev_parent, prev_name)) =
+                lookup_entry_with_overlay(s, overlay, volume_id, change.record.id)
+            else {
+                return false;
+            };
+            is_proven_managed_artifact(s, volume_id, prev_parent, &prev_name)
+        }
+    }
 }
 
 fn strip_volume_root_name(

@@ -86,6 +86,8 @@ struct VolumeSession {
     scan_cursor: Vec<u8>,
     journal_id: u64,
     last_usn: u64,
+    advertised_tail_usn: u64,
+    pending_journal_baseline: Option<(u64, u64)>,
     last_reconciliation_time: u64,
     scan_active: bool,
     attempt_id: u64,
@@ -93,11 +95,30 @@ struct VolumeSession {
     scan_batch_failed: bool,
     reconciling: bool,
     reconcile_failed: bool,
+    journal_opening: bool,
     journal_active: bool,
+    journal_generation: u64,
     batch_count: u64,
     total_records_received: u64,
     setting: VolumeSetting,
     retry: RetryState,
+    journal_retry: RetryState,
+}
+
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionJournalSnapshot {
+    pub journal_opening: bool,
+    pub journal_active: bool,
+    pub journal_id: u64,
+    pub last_usn: u64,
+    pub advertised_tail_usn: u64,
+    pub scan_complete: bool,
+    pub scan_active: bool,
+    pub reconciling: bool,
+    pub reconcile_failed: bool,
+    pub retry_attempts: u32,
+    pub journal_retry_attempts: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -185,10 +206,16 @@ impl ManagerState {
             if session.scan_active {
                 flags |= VolumeStatusFlags::SCANNING;
             }
-            if session.reconciling || session.reconcile_failed {
+            if session.reconciling
+                || session.reconcile_failed
+                || session.journal_retry.phase != RetryPhase::None
+            {
                 flags |= VolumeStatusFlags::NEEDS_RECONCILIATION;
             }
-            if !session.scan_complete || session.retry.phase != RetryPhase::None {
+            if !session.scan_complete
+                || session.retry.phase != RetryPhase::None
+                || session.journal_retry.phase != RetryPhase::None
+            {
                 flags |= VolumeStatusFlags::PARTIALLY_INDEXED;
             }
             if self.is_drive_paused(drive_u16) {
@@ -368,18 +395,30 @@ impl VolumeSessionManager {
                         session.scan_active = false;
                         session.awaiting_attempt_start = false;
                     }
-                    if session.journal_active {
+                    if session.journal_active || session.journal_opening {
                         commands.push(OutboundCommand::CloseJournal {
                             ephemeral_id: session.ephemeral_id,
                         });
                         session.journal_active = false;
+                        session.journal_opening = false;
+                        session.journal_generation = session.journal_generation.wrapping_add(1);
                     }
+                    session.journal_retry = RetryState::default();
                 } else if changed
                     && active
                     && !globally_paused
                     && !paused_drives.contains(&ascii_upper_u16(session.drive_letter))
                 {
                     if session.scan_complete && !session.reconciling && !session.scan_active {
+                        if session.journal_active || session.journal_opening {
+                            commands.push(OutboundCommand::CloseJournal {
+                                ephemeral_id: session.ephemeral_id,
+                            });
+                            session.journal_active = false;
+                            session.journal_opening = false;
+                            session.journal_generation = session.journal_generation.wrapping_add(1);
+                        }
+                        session.pending_journal_baseline = None;
                         session.reconciling = true;
                         session.reconcile_failed = false;
                         session.scan_active = true;
@@ -448,11 +487,13 @@ impl VolumeSessionManager {
                         session.scan_active = false;
                         session.awaiting_attempt_start = false;
                     }
-                    if session.journal_active {
+                    if session.journal_active || session.journal_opening {
                         commands.push(OutboundCommand::CloseJournal {
                             ephemeral_id: session.ephemeral_id,
                         });
                         session.journal_active = false;
+                        session.journal_opening = false;
+                        session.journal_generation = session.journal_generation.wrapping_add(1);
                     }
                 }
                 if stopped_legacy_scan {
@@ -461,6 +502,7 @@ impl VolumeSessionManager {
             } else if active {
                 for session in guard.sessions_by_ephemeral.values_mut() {
                     if !paused_drives.contains(&ascii_upper_u16(session.drive_letter)) {
+                        session.journal_retry = RetryState::default();
                         enqueue_session_activation(
                             session,
                             protocol,
@@ -510,13 +552,16 @@ impl VolumeSessionManager {
                         session.scan_active = false;
                         session.awaiting_attempt_start = false;
                     }
-                    if session.journal_active {
+                    if session.journal_active || session.journal_opening {
                         commands.push(OutboundCommand::CloseJournal {
                             ephemeral_id: session.ephemeral_id,
                         });
                         session.journal_active = false;
+                        session.journal_opening = false;
+                        session.journal_generation = session.journal_generation.wrapping_add(1);
                     }
                 } else if active {
+                    session.journal_retry = RetryState::default();
                     enqueue_session_activation(session, protocol, &mut attempt_seq, &mut commands);
                 }
             }
@@ -607,6 +652,15 @@ impl VolumeSessionManager {
                 {
                     continue;
                 }
+                if session.journal_active || session.journal_opening {
+                    commands.push(OutboundCommand::CloseJournal {
+                        ephemeral_id: session.ephemeral_id,
+                    });
+                    session.journal_active = false;
+                    session.journal_opening = false;
+                    session.journal_generation = session.journal_generation.wrapping_add(1);
+                }
+                session.pending_journal_baseline = None;
                 session.reconciling = true;
                 session.reconcile_failed = false;
                 session.scan_active = true;
@@ -793,6 +847,9 @@ impl VolumeSessionManager {
                     session.scan_active = false;
                     session.awaiting_attempt_start = false;
                     session.journal_active = false;
+                    session.journal_opening = false;
+                    session.journal_generation = session.journal_generation.wrapping_add(1);
+                    session.pending_journal_baseline = None;
                     if session.reconciling {
                         session.reconciling = false;
                         aborted_reconciliations.push(session.volume_row_id);
@@ -891,6 +948,8 @@ impl VolumeSessionManager {
                         .map_or_else(Vec::new, |m| m.scan_cursor.clone()),
                     journal_id: meta.as_ref().and_then(|m| m.journal_id).unwrap_or(0),
                     last_usn: meta.as_ref().map_or(0, |m| m.resume_usn),
+                    advertised_tail_usn: 0,
+                    pending_journal_baseline: None,
                     last_reconciliation_time: meta
                         .as_ref()
                         .map_or(0, |m| m.last_reconciliation_time),
@@ -900,11 +959,14 @@ impl VolumeSessionManager {
                     scan_batch_failed: false,
                     reconciling: false,
                     reconcile_failed: false,
+                    journal_opening: false,
                     journal_active: false,
+                    journal_generation: 0,
                     batch_count: 0,
                     total_records_received: 0,
                     setting,
                     retry: RetryState::default(),
+                    journal_retry: RetryState::default(),
                 };
 
                 let paused =
@@ -1034,7 +1096,7 @@ impl VolumeSessionManager {
     }
 
     fn on_scan_complete(&self, ephemeral_id: VolumeId) {
-        let (row_id, attempt_id, batch_failed, reconciling) = {
+        let (row_id, attempt_id, batch_failed, reconciling, pending_baseline) = {
             let mut guard = self.state.lock();
             let Some(session) = guard.sessions_by_ephemeral.get_mut(&ephemeral_id.0) else {
                 return;
@@ -1046,7 +1108,14 @@ impl VolumeSessionManager {
             let failed = session.scan_batch_failed;
             session.scan_batch_failed = false;
             let rec = session.reconciling;
-            (session.volume_row_id, session.attempt_id, failed, rec)
+            let baseline = session.pending_journal_baseline;
+            (
+                session.volume_row_id,
+                session.attempt_id,
+                failed,
+                rec,
+                baseline,
+            )
         };
 
         let mut commands = Vec::new();
@@ -1082,7 +1151,11 @@ impl VolumeSessionManager {
             let outcome = self.pipeline.finish_reconciliation_pass(row_id);
             let now_secs = current_unix_secs();
             let durable_ok = outcome == ReconciliationPassOutcome::Completed
-                && self.pipeline.set_last_reconciliation_time(row_id, now_secs);
+                && self.pipeline.complete_reconciliation_metadata(
+                    row_id,
+                    now_secs,
+                    pending_baseline,
+                );
 
             let mut guard = self.state.lock();
             let paused = guard.globally_paused;
@@ -1095,20 +1168,24 @@ impl VolumeSessionManager {
                 if durable_ok {
                     session.reconcile_failed = false;
                     session.scan_complete = true;
+                    session.scan_cursor.clear();
                     session.retry = RetryState::default();
                     session.last_reconciliation_time = now_secs;
+                    if let Some((jid, usn)) = session.pending_journal_baseline.take() {
+                        session.journal_id = jid;
+                        session.last_usn = usn;
+                    }
                     if !paused
                         && !paused_drives.contains(&ascii_upper_u16(session.drive_letter))
                         && session.setting.enabled
                         && !session.journal_active
+                        && !session.journal_opening
                     {
-                        commands.push(OutboundCommand::OpenJournal {
-                            ephemeral_id,
-                            resume_usn: session.last_usn,
-                        });
+                        enqueue_journal_open_locked(session, &mut commands);
                     }
                 } else {
                     session.reconcile_failed = true;
+                    session.scan_complete = false;
                     schedule_retry_locked(session, retry_interval);
                 }
             }
@@ -1130,11 +1207,9 @@ impl VolumeSessionManager {
                         && !paused_drives.contains(&ascii_upper_u16(session.drive_letter))
                         && session.setting.enabled
                         && !session.journal_active
+                        && !session.journal_opening
                     {
-                        commands.push(OutboundCommand::OpenJournal {
-                            ephemeral_id,
-                            resume_usn: session.last_usn,
-                        });
+                        enqueue_journal_open_locked(session, &mut commands);
                     }
                 } else {
                     session.scan_complete = false;
@@ -1194,35 +1269,401 @@ impl VolumeSessionManager {
         self.emit_status_if_changed();
     }
 
-    fn on_journal_opened(&self, ephemeral_id: VolumeId, journal_id: u64, first_usn: u64) {
+    fn on_journal_opened(&self, ephemeral_id: VolumeId, journal_id: u64, advertised_tail_usn: u64) {
+        enum OpenAction {
+            Ignore {
+                close_stray: bool,
+            },
+            Mismatch {
+                row_id: VolumeRowId,
+            },
+            FirstOpen {
+                row_id: VolumeRowId,
+                journal_gen: u64,
+                committed_usn: u64,
+            },
+            Matched,
+        }
+
+        let action = {
+            let mut guard = self.state.lock();
+            let connected = guard.running && guard.connection_state == ConnectionState::Active;
+            let globally_paused = guard.globally_paused;
+            let paused_drives = guard.paused_drives.clone();
+            let Some(session) = guard.sessions_by_ephemeral.get_mut(&ephemeral_id.0) else {
+                return;
+            };
+            let drive_paused =
+                globally_paused || paused_drives.contains(&ascii_upper_u16(session.drive_letter));
+            if !connected
+                || drive_paused
+                || !session.setting.enabled
+                || !session.scan_complete
+                || session.scan_active
+                || session.reconciling
+                || !session.journal_opening
+            {
+                OpenAction::Ignore {
+                    close_stray: connected,
+                }
+            } else {
+                session.journal_opening = false;
+                session.advertised_tail_usn = advertised_tail_usn;
+                if session.journal_id != 0 && session.journal_id != journal_id {
+                    // Journal ID changed while offline: fence stream and invalidate durably
+                    // before trusting the new journal baseline.
+                    session.journal_active = false;
+                    session.journal_generation = session.journal_generation.wrapping_add(1);
+                    session.scan_complete = false;
+                    session.scan_cursor.clear();
+                    session.journal_id = 0;
+                    session.last_usn = 0;
+                    session.pending_journal_baseline = None;
+                    OpenAction::Mismatch {
+                        row_id: session.volume_row_id,
+                    }
+                } else if session.journal_id == 0 {
+                    // First identification: keep the committed resume point separate from
+                    // `advertised_tail_usn` so a disconnect before backlog delivery replays
+                    // the uncovered range instead of skipping it.
+                    OpenAction::FirstOpen {
+                        row_id: session.volume_row_id,
+                        journal_gen: session.journal_generation,
+                        committed_usn: session.last_usn,
+                    }
+                } else {
+                    // Matching journal_id: never clobber persisted resume_usn with advertised tail.
+                    session.journal_active = true;
+                    OpenAction::Matched
+                }
+            }
+        };
+
+        match action {
+            OpenAction::Ignore { close_stray } => {
+                if close_stray {
+                    self.execute_commands(&[OutboundCommand::CloseJournal { ephemeral_id }]);
+                }
+            }
+            OpenAction::Matched => {}
+            OpenAction::FirstOpen {
+                row_id,
+                journal_gen,
+                committed_usn,
+            } => {
+                let persisted =
+                    self.pipeline
+                        .set_journal_position(row_id, journal_id, committed_usn);
+                let mut commands = Vec::new();
+                let mut status_changed = false;
+                {
+                    let mut guard = self.state.lock();
+                    let connected =
+                        guard.running && guard.connection_state == ConnectionState::Active;
+                    let globally_paused = guard.globally_paused;
+                    let paused_drives = guard.paused_drives.clone();
+                    let retry_interval = guard.retry_interval;
+                    let Some(session) = guard.sessions_by_ephemeral.get_mut(&ephemeral_id.0) else {
+                        return;
+                    };
+                    let drive_paused = globally_paused
+                        || paused_drives.contains(&ascii_upper_u16(session.drive_letter));
+                    let still_valid = connected
+                        && session.volume_row_id == row_id
+                        && session.journal_generation == journal_gen
+                        && !drive_paused
+                        && session.setting.enabled
+                        && session.scan_complete
+                        && !session.scan_active
+                        && !session.reconciling;
+                    if !still_valid {
+                        if connected {
+                            commands.push(OutboundCommand::CloseJournal { ephemeral_id });
+                        }
+                    } else if persisted {
+                        session.journal_id = journal_id;
+                        session.journal_active = true;
+                    } else {
+                        session.journal_active = false;
+                        session.journal_opening = false;
+                        session.journal_generation = session.journal_generation.wrapping_add(1);
+                        schedule_retry_state_locked(&mut session.journal_retry, retry_interval);
+                        commands.push(OutboundCommand::CloseJournal { ephemeral_id });
+                        status_changed = true;
+                    }
+                }
+                if !commands.is_empty() {
+                    self.execute_commands(&commands);
+                }
+                if status_changed {
+                    self.wake_cv.notify_all();
+                    self.emit_status_if_changed();
+                }
+            }
+            OpenAction::Mismatch { row_id } => {
+                // Durably clear `scan_complete` and stale journal metadata BEFORE trusting
+                // the replacement journal baseline or starting reconciliation.
+                let invalidated = self.pipeline.invalidate_volume_for_reconciliation(row_id);
+                let mut commands = vec![OutboundCommand::CloseJournal { ephemeral_id }];
+                let mut began_reconcile = false;
+
+                {
+                    let mut guard = self.state.lock();
+                    let protocol = guard.negotiated_version;
+                    let connected =
+                        guard.running && guard.connection_state == ConnectionState::Active;
+                    let paused = guard.globally_paused;
+                    let paused_drives = guard.paused_drives.clone();
+                    let retry_interval = guard.retry_interval;
+                    let mut attempt_seq = guard.scan_attempt_seq;
+                    if let Some(session) = guard.sessions_by_ephemeral.get_mut(&ephemeral_id.0)
+                        && session.volume_row_id == row_id
+                    {
+                        if !invalidated {
+                            session.reconcile_failed = true;
+                            session.pending_journal_baseline = None;
+                            schedule_retry_locked(session, retry_interval);
+                        } else {
+                            session.pending_journal_baseline =
+                                Some((journal_id, advertised_tail_usn));
+                            if connected
+                                && !paused
+                                && !paused_drives.contains(&ascii_upper_u16(session.drive_letter))
+                                && session.setting.enabled
+                                && !session.scan_active
+                            {
+                                session.reconciling = true;
+                                session.reconcile_failed = false;
+                                session.scan_active = true;
+                                session.scan_batch_failed = false;
+                                session.awaiting_attempt_start =
+                                    supports_scan_attempt_started(protocol);
+                                attempt_seq = attempt_seq.wrapping_add(1);
+                                session.attempt_id = attempt_seq;
+                                commands.push(OutboundCommand::StartScan {
+                                    ephemeral_id,
+                                    flags: K_START_VOLUME_SCAN_LOW_PRIORITY,
+                                    cursor: Vec::new(),
+                                    protocol,
+                                });
+                                began_reconcile = true;
+                            }
+                        }
+                    }
+                    guard.scan_attempt_seq = attempt_seq;
+                }
+
+                if began_reconcile {
+                    self.pipeline.begin_reconciliation_pass(row_id);
+                }
+                self.update_bulk_scan_flag();
+                self.execute_commands(&commands);
+                self.wake_cv.notify_all();
+                self.emit_status_if_changed();
+            }
+        }
+    }
+
+    fn on_journal_batch(&self, ephemeral_id: VolumeId, next_usn: u64, records: Vec<UsnDeltaV2>) {
+        let is_empty = records.is_empty();
+        self.handle_journal_batch(ephemeral_id, next_usn, is_empty, |row_id| {
+            self.pipeline.apply_usn_batch_v2(row_id, &records)
+        });
+    }
+
+    fn on_journal_batch_v3(&self, ephemeral_id: VolumeId, next_usn: u64, records: Vec<UsnDeltaV3>) {
+        let is_empty = records.is_empty();
+        self.handle_journal_batch(ephemeral_id, next_usn, is_empty, |row_id| {
+            self.pipeline.apply_usn_batch_v3(row_id, &records)
+        });
+    }
+
+    fn handle_journal_batch(
+        &self,
+        ephemeral_id: VolumeId,
+        next_usn: u64,
+        records_empty: bool,
+        apply_fn: impl FnOnce(VolumeRowId) -> bool,
+    ) {
+        let (row_id, journal_id, journal_gen, prev_usn) = {
+            let guard = self.state.lock();
+            if !guard.running || guard.connection_state != ConnectionState::Active {
+                return;
+            }
+            let Some(session) = guard.sessions_by_ephemeral.get(&ephemeral_id.0) else {
+                return;
+            };
+            if guard.is_drive_paused(session.drive_letter)
+                || !session.setting.enabled
+                || !session.journal_active
+                || session.journal_id == 0
+                || session.scan_active
+                || session.reconciling
+            {
+                return;
+            }
+            (
+                session.volume_row_id,
+                session.journal_id,
+                session.journal_generation,
+                session.last_usn,
+            )
+        };
+
+        if !records_empty && !apply_fn(row_id) {
+            self.trigger_reconciliation_on_journal_failure(ephemeral_id, true);
+            return;
+        }
+
+        // Fence against concurrent stream retirement (pause/disable/close/reconcile/disconnect)
+        // before advancing durable progress.
+        let still_live = {
+            let guard = self.state.lock();
+            guard.running
+                && guard.connection_state == ConnectionState::Active
+                && guard
+                    .sessions_by_ephemeral
+                    .get(&ephemeral_id.0)
+                    .is_some_and(|session| {
+                        session.volume_row_id == row_id
+                            && session.journal_generation == journal_gen
+                            && session.journal_active
+                            && session.journal_id == journal_id
+                            && !guard.is_drive_paused(session.drive_letter)
+                            && session.setting.enabled
+                            && !session.scan_active
+                            && !session.reconciling
+                    })
+        };
+        if !still_live {
+            return;
+        }
+
+        let target_usn = next_usn.max(prev_usn);
+        let pos_ok = self
+            .pipeline
+            .set_journal_position(row_id, journal_id, target_usn);
+
+        if !pos_ok {
+            let mut close_needed = false;
+            {
+                let mut guard = self.state.lock();
+                let retry_interval = guard.retry_interval;
+                let connected = guard.running && guard.connection_state == ConnectionState::Active;
+                if let Some(session) = guard.sessions_by_ephemeral.get_mut(&ephemeral_id.0)
+                    && session.volume_row_id == row_id
+                    && session.journal_generation == journal_gen
+                    && session.journal_active
+                {
+                    // Do NOT advance `session.last_usn` past an unpersisted checkpoint; close
+                    // the stream and retry from the last durably stored `last_usn`.
+                    session.journal_active = false;
+                    session.journal_opening = false;
+                    session.journal_generation = session.journal_generation.wrapping_add(1);
+                    schedule_retry_state_locked(&mut session.journal_retry, retry_interval);
+                    close_needed = connected;
+                }
+            }
+            if close_needed {
+                self.execute_commands(&[OutboundCommand::CloseJournal { ephemeral_id }]);
+            }
+            self.wake_cv.notify_all();
+            self.emit_status_if_changed();
+            return;
+        }
+
+        let mut cleared_degraded = false;
+        {
+            let mut guard = self.state.lock();
+            if let Some(session) = guard.sessions_by_ephemeral.get_mut(&ephemeral_id.0)
+                && session.volume_row_id == row_id
+                && session.journal_generation == journal_gen
+                && session.journal_active
+            {
+                session.last_usn = target_usn;
+                if session.journal_retry.phase != RetryPhase::None
+                    || session.journal_retry.attempt_count > 0
+                {
+                    session.journal_retry = RetryState::default();
+                    cleared_degraded = true;
+                }
+            }
+        }
+        if cleared_degraded {
+            self.emit_status_if_changed();
+        }
+        if !records_empty {
+            self.maybe_publish_for_journal_update();
+        }
+    }
+
+    fn on_journal_resume_invalid(&self, ephemeral_id: VolumeId) {
+        self.trigger_reconciliation_on_journal_failure(ephemeral_id, false);
+    }
+
+    fn trigger_reconciliation_on_journal_failure(
+        &self,
+        ephemeral_id: VolumeId,
+        close_open_journal: bool,
+    ) {
+        let (row_id, should_close, prior_attempts) = {
+            let mut guard = self.state.lock();
+            if !guard.running || guard.connection_state != ConnectionState::Active {
+                return;
+            }
+            let globally_paused = guard.globally_paused;
+            let paused_drives = guard.paused_drives.clone();
+            let Some(session) = guard.sessions_by_ephemeral.get_mut(&ephemeral_id.0) else {
+                return;
+            };
+            let drive_paused =
+                globally_paused || paused_drives.contains(&ascii_upper_u16(session.drive_letter));
+            if drive_paused
+                || !session.setting.enabled
+                || (!session.journal_active && !session.journal_opening)
+            {
+                return;
+            }
+            let should_close =
+                close_open_journal && (session.journal_active || session.journal_opening);
+            let prior = session.journal_retry.attempt_count;
+            session.journal_retry.attempt_count =
+                session.journal_retry.attempt_count.saturating_add(1);
+            session.journal_active = false;
+            session.journal_opening = false;
+            session.journal_generation = session.journal_generation.wrapping_add(1);
+            session.pending_journal_baseline = None;
+            session.scan_complete = false;
+            session.scan_cursor.clear();
+            session.journal_id = 0;
+            session.last_usn = 0;
+            (session.volume_row_id, should_close, prior)
+        };
+
+        let invalidated = self.pipeline.invalidate_volume_for_reconciliation(row_id);
         let mut commands = Vec::new();
-        let mut reconcile_row = None;
-        let mut persist_position: Option<(VolumeRowId, u64, u64)> = None;
+        if should_close {
+            commands.push(OutboundCommand::CloseJournal { ephemeral_id });
+        }
+        let mut began_reconcile = false;
 
         {
             let mut guard = self.state.lock();
             let protocol = guard.negotiated_version;
+            let connected = guard.running && guard.connection_state == ConnectionState::Active;
             let paused = guard.globally_paused;
             let paused_drives = guard.paused_drives.clone();
+            let retry_interval = guard.retry_interval;
             let mut attempt_seq = guard.scan_attempt_seq;
-
-            let Some(session) = guard.sessions_by_ephemeral.get_mut(&ephemeral_id.0) else {
-                return;
-            };
-
-            if session.journal_id != 0 && session.journal_id != journal_id {
-                // Journal ID changed while offline: trigger reconciliation rather than resuming stale USN.
-                session.journal_id = journal_id;
-                session.last_usn = first_usn;
-                session.journal_active = false;
-                session.scan_complete = false;
-                session.scan_cursor.clear();
-                commands.push(OutboundCommand::CloseJournal { ephemeral_id });
-                if !paused
+            if let Some(session) = guard.sessions_by_ephemeral.get_mut(&ephemeral_id.0)
+                && session.volume_row_id == row_id
+            {
+                let eligible = connected
+                    && !paused
                     && !paused_drives.contains(&ascii_upper_u16(session.drive_letter))
                     && session.setting.enabled
-                    && !session.scan_active
-                {
+                    && !session.scan_active;
+                if invalidated && prior_attempts == 0 && eligible {
                     session.reconciling = true;
                     session.reconcile_failed = false;
                     session.scan_active = true;
@@ -1236,141 +1677,23 @@ impl VolumeSessionManager {
                         cursor: Vec::new(),
                         protocol,
                     });
+                    began_reconcile = true;
+                } else {
+                    // Repeated journal stream failure or failed durable invalidation: back off
+                    // with capped retries instead of spinning in a tight recovery loop.
+                    session.reconcile_failed = true;
+                    schedule_retry_locked(session, retry_interval);
                 }
-                reconcile_row = Some(session.volume_row_id);
-                persist_position = Some((session.volume_row_id, journal_id, first_usn));
-            } else if session.journal_id == 0 {
-                session.journal_active = true;
-                session.journal_id = journal_id;
-                session.last_usn = first_usn;
-                persist_position = Some((session.volume_row_id, journal_id, first_usn));
-            } else {
-                // Matching journal_id: never clobber persisted resume_usn with first_usn.
-                session.journal_active = true;
             }
             guard.scan_attempt_seq = attempt_seq;
         }
 
-        if let Some((row_id, jid, usn)) = persist_position {
-            let _ = self.pipeline.set_journal_position(row_id, jid, usn);
-        }
-        if let Some(row_id) = reconcile_row {
+        if began_reconcile {
             self.pipeline.begin_reconciliation_pass(row_id);
-            self.update_bulk_scan_flag();
-            self.execute_commands(&commands);
-            self.emit_status_if_changed();
         }
-    }
-
-    fn on_journal_batch(&self, ephemeral_id: VolumeId, next_usn: u64, records: Vec<UsnDeltaV2>) {
-        let row_id = {
-            let guard = self.state.lock();
-            let Some(session) = guard.sessions_by_ephemeral.get(&ephemeral_id.0) else {
-                return;
-            };
-            session.volume_row_id
-        };
-
-        if self.pipeline.apply_usn_batch_v2(row_id, &records) {
-            let journal_id = {
-                let mut guard = self.state.lock();
-                if let Some(session) = guard.sessions_by_ephemeral.get_mut(&ephemeral_id.0) {
-                    session.last_usn = next_usn;
-                    session.journal_id
-                } else {
-                    0
-                }
-            };
-            let _ = self
-                .pipeline
-                .set_journal_position(row_id, journal_id, next_usn);
-            self.maybe_publish_for_journal_update();
-        } else {
-            self.trigger_reconciliation_on_journal_failure(ephemeral_id, true);
-        }
-    }
-
-    fn on_journal_batch_v3(&self, ephemeral_id: VolumeId, next_usn: u64, records: Vec<UsnDeltaV3>) {
-        let row_id = {
-            let guard = self.state.lock();
-            let Some(session) = guard.sessions_by_ephemeral.get(&ephemeral_id.0) else {
-                return;
-            };
-            session.volume_row_id
-        };
-
-        if self.pipeline.apply_usn_batch_v3(row_id, &records) {
-            let journal_id = {
-                let mut guard = self.state.lock();
-                if let Some(session) = guard.sessions_by_ephemeral.get_mut(&ephemeral_id.0) {
-                    session.last_usn = next_usn;
-                    session.journal_id
-                } else {
-                    0
-                }
-            };
-            let _ = self
-                .pipeline
-                .set_journal_position(row_id, journal_id, next_usn);
-            self.maybe_publish_for_journal_update();
-        } else {
-            self.trigger_reconciliation_on_journal_failure(ephemeral_id, true);
-        }
-    }
-
-    fn on_journal_resume_invalid(&self, ephemeral_id: VolumeId) {
-        self.trigger_reconciliation_on_journal_failure(ephemeral_id, false);
-    }
-
-    fn trigger_reconciliation_on_journal_failure(
-        &self,
-        ephemeral_id: VolumeId,
-        close_open_journal: bool,
-    ) {
-        let mut commands = Vec::new();
-        let row_id = {
-            let mut guard = self.state.lock();
-            let protocol = guard.negotiated_version;
-            let paused = guard.globally_paused;
-            let paused_drives = guard.paused_drives.clone();
-            let mut attempt_seq = guard.scan_attempt_seq;
-            let Some(session) = guard.sessions_by_ephemeral.get_mut(&ephemeral_id.0) else {
-                return;
-            };
-            if close_open_journal && session.journal_active {
-                commands.push(OutboundCommand::CloseJournal { ephemeral_id });
-            }
-            session.journal_active = false;
-            session.scan_complete = false;
-            session.scan_cursor.clear();
-            session.last_usn = 0;
-            if !paused
-                && !paused_drives.contains(&ascii_upper_u16(session.drive_letter))
-                && session.setting.enabled
-                && !session.scan_active
-            {
-                session.reconciling = true;
-                session.reconcile_failed = false;
-                session.scan_active = true;
-                session.scan_batch_failed = false;
-                session.awaiting_attempt_start = supports_scan_attempt_started(protocol);
-                attempt_seq = attempt_seq.wrapping_add(1);
-                session.attempt_id = attempt_seq;
-                commands.push(OutboundCommand::StartScan {
-                    ephemeral_id,
-                    flags: K_START_VOLUME_SCAN_LOW_PRIORITY,
-                    cursor: Vec::new(),
-                    protocol,
-                });
-            }
-            let r = session.volume_row_id;
-            guard.scan_attempt_seq = attempt_seq;
-            r
-        };
-
-        self.pipeline.begin_reconciliation_pass(row_id);
         self.update_bulk_scan_flag();
         self.execute_commands(&commands);
+        self.wake_cv.notify_all();
         self.emit_status_if_changed();
     }
 
@@ -1474,6 +1797,29 @@ impl VolumeSessionManager {
                                     None => rem,
                                 });
                             }
+                        } else if session.scan_complete
+                            && !session.scan_active
+                            && !session.reconciling
+                            && !session.journal_active
+                            && !session.journal_opening
+                            && matches!(
+                                session.journal_retry.phase,
+                                RetryPhase::Immediate | RetryPhase::Scheduler
+                            )
+                            && let Some(due) = session.journal_retry.next_retry_at
+                        {
+                            if now >= due {
+                                session.journal_retry.phase = RetryPhase::None;
+                                session.journal_retry.next_retry_at = None;
+                                enqueue_journal_open_locked(session, &mut commands);
+                                status_changed = true;
+                            } else {
+                                let rem = due.saturating_duration_since(now);
+                                retry_wait = Some(match retry_wait {
+                                    Some(cur) => cur.min(rem),
+                                    None => rem,
+                                });
+                            }
                         }
                     }
 
@@ -1492,6 +1838,16 @@ impl VolumeSessionManager {
                             }
                             let elapsed = now_unix.saturating_sub(session.last_reconciliation_time);
                             if elapsed >= K_RECONCILIATION_INTERVAL_SECS {
+                                if session.journal_active || session.journal_opening {
+                                    commands.push(OutboundCommand::CloseJournal {
+                                        ephemeral_id: session.ephemeral_id,
+                                    });
+                                    session.journal_active = false;
+                                    session.journal_opening = false;
+                                    session.journal_generation =
+                                        session.journal_generation.wrapping_add(1);
+                                }
+                                session.pending_journal_baseline = None;
                                 session.reconciling = true;
                                 session.reconcile_failed = false;
                                 session.scan_active = true;
@@ -1670,19 +2026,60 @@ impl VolumeSessionManager {
         self.state.lock().retry_interval = interval;
         self.wake_cv.notify_all();
     }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn session_journal_state_for_testing(
+        &self,
+        ephemeral_id: VolumeId,
+    ) -> Option<SessionJournalSnapshot> {
+        let guard = self.state.lock();
+        guard
+            .sessions_by_ephemeral
+            .get(&ephemeral_id.0)
+            .map(|s| SessionJournalSnapshot {
+                journal_opening: s.journal_opening,
+                journal_active: s.journal_active,
+                journal_id: s.journal_id,
+                last_usn: s.last_usn,
+                advertised_tail_usn: s.advertised_tail_usn,
+                scan_complete: s.scan_complete,
+                scan_active: s.scan_active,
+                reconciling: s.reconciling,
+                reconcile_failed: s.reconcile_failed,
+                retry_attempts: s.retry.attempt_count,
+                journal_retry_attempts: s.journal_retry.attempt_count,
+            })
+    }
+}
+
+fn schedule_retry_state_locked(retry: &mut RetryState, retry_interval: Duration) {
+    if retry.phase != RetryPhase::AwaitingIdleDrop {
+        if retry.attempt_count < K_MAX_FAILED_SCAN_RETRIES {
+            retry.phase = RetryPhase::Immediate;
+            retry.attempt_count += 1;
+            retry.next_retry_at = Some(Instant::now() + retry_interval);
+        } else {
+            retry.phase = RetryPhase::Scheduler;
+            retry.next_retry_at = Some(Instant::now() + K_SCHEDULER_INTERVAL);
+        }
+    }
 }
 
 fn schedule_retry_locked(session: &mut VolumeSession, retry_interval: Duration) {
-    if session.retry.phase != RetryPhase::AwaitingIdleDrop {
-        if session.retry.attempt_count < K_MAX_FAILED_SCAN_RETRIES {
-            session.retry.phase = RetryPhase::Immediate;
-            session.retry.attempt_count += 1;
-            session.retry.next_retry_at = Some(Instant::now() + retry_interval);
-        } else {
-            session.retry.phase = RetryPhase::Scheduler;
-            session.retry.next_retry_at = Some(Instant::now() + K_SCHEDULER_INTERVAL);
-        }
+    schedule_retry_state_locked(&mut session.retry, retry_interval);
+}
+
+fn enqueue_journal_open_locked(session: &mut VolumeSession, commands: &mut Vec<OutboundCommand>) {
+    if session.journal_active || session.journal_opening {
+        return;
     }
+    session.journal_opening = true;
+    session.journal_generation = session.journal_generation.wrapping_add(1);
+    commands.push(OutboundCommand::OpenJournal {
+        ephemeral_id: session.ephemeral_id,
+        resume_usn: session.last_usn,
+    });
 }
 
 fn enqueue_session_activation(
@@ -1695,11 +2092,11 @@ fn enqueue_session_activation(
         return;
     }
     if session.scan_complete {
-        if !session.journal_active {
-            commands.push(OutboundCommand::OpenJournal {
-                ephemeral_id: session.ephemeral_id,
-                resume_usn: session.last_usn,
-            });
+        if !session.journal_active
+            && !session.journal_opening
+            && session.journal_retry.phase == RetryPhase::None
+        {
+            enqueue_journal_open_locked(session, commands);
         }
     } else if !session.scan_active {
         session.scan_active = true;

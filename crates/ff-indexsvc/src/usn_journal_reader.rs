@@ -62,8 +62,232 @@ const K_IDLE_POLL_SLICE_INTERVAL: Duration = Duration::from_millis(25);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JournalStreamOutcome {
-    Ended,
+    /// Intentional stop requested via `should_stop`.
+    Cancelled,
+    /// Resume USN was pruned or rejected by NTFS (`ERROR_JOURNAL_ENTRY_DELETED` / `ERROR_INVALID_PARAMETER`).
     ResumePositionInvalid,
+    /// Privilege, volume open, journal query, or geometry query failed.
+    SetupFailed,
+    /// Unexpected `FSCTL_READ_USN_JOURNAL` error or short read.
+    ReadFailed,
+    /// Corrupt or unparseable USN read buffer.
+    ParseFailed,
+    /// Writing a frame over the control pipe failed.
+    TransportFailed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JournalInfo {
+    pub journal_id: u64,
+    pub next_usn: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VolumeGeometry {
+    pub record_size: u32,
+    pub bytes_per_sector: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JournalReadResult {
+    Ok(usize),
+    ResumeInvalid,
+    Error(u32),
+}
+
+/// Abstract USN journal I/O backend enabling deterministic fault injection and split-buffer
+/// resume tests without touching live NTFS journals.
+pub trait JournalStreamSource {
+    fn ensure_privilege(&mut self) -> bool;
+    fn open_volume(&mut self, drive_letter: char) -> bool;
+    fn query_or_create_journal(&mut self) -> Option<JournalInfo>;
+    fn query_volume_geometry(&mut self) -> Option<VolumeGeometry>;
+    fn read_journal(
+        &mut self,
+        journal_id: u64,
+        start_usn: i64,
+        buf: &mut [u8],
+    ) -> JournalReadResult;
+    fn reenrich_mft(&mut self, frn: u64, geom: VolumeGeometry) -> Option<ParsedMftRecord>;
+    fn idle_wait(&mut self, should_stop: &AtomicBool);
+    fn record_opened_diagnostic(&mut self, _drive_letter: char) {}
+}
+
+struct Win32JournalSource {
+    volume_handle: Option<Win32Handle>,
+    volume_path: String,
+    mft_output_buffer: Vec<u8>,
+    mft_scratch: Vec<u8>,
+}
+
+impl Win32JournalSource {
+    fn new() -> Self {
+        Self {
+            volume_handle: None,
+            volume_path: String::new(),
+            mft_output_buffer: Vec::new(),
+            mft_scratch: Vec::new(),
+        }
+    }
+}
+
+impl JournalStreamSource for Win32JournalSource {
+    fn ensure_privilege(&mut self) -> bool {
+        ensure_backup_privilege_enabled()
+    }
+
+    fn open_volume(&mut self, drive_letter: char) -> bool {
+        let volume_path = format!(r"\\.\{}:", drive_letter.to_ascii_uppercase());
+        let wide_vol = to_wide_null(&volume_path);
+        // SAFETY: Opening raw volume handle with `FILE_FLAG_BACKUP_SEMANTICS`.
+        let raw_vol = unsafe {
+            CreateFileW(
+                wide_vol.as_ptr(),
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                std::ptr::null_mut(),
+            )
+        };
+        let Some(handle) = Win32Handle::from_raw(raw_vol) else {
+            return false;
+        };
+        self.volume_path = volume_path;
+        self.volume_handle = Some(handle);
+        true
+    }
+
+    fn query_or_create_journal(&mut self) -> Option<JournalInfo> {
+        let handle = self.volume_handle.as_ref()?.as_raw();
+        let data = query_or_create_usn_journal(handle)?;
+        Some(JournalInfo {
+            journal_id: data.UsnJournalID,
+            next_usn: data.NextUsn as u64,
+        })
+    }
+
+    fn query_volume_geometry(&mut self) -> Option<VolumeGeometry> {
+        let handle = self.volume_handle.as_ref()?.as_raw();
+        let mut volume_data = NTFS_VOLUME_DATA_BUFFER::default();
+        let mut bytes_returned = 0u32;
+        // SAFETY: `handle` is open; `volume_data` matches `FSCTL_GET_NTFS_VOLUME_DATA`.
+        let got_geom = unsafe {
+            DeviceIoControl(
+                handle,
+                FSCTL_GET_NTFS_VOLUME_DATA,
+                std::ptr::null(),
+                0,
+                (&raw mut volume_data) as *mut core::ffi::c_void,
+                size_of::<NTFS_VOLUME_DATA_BUFFER>() as u32,
+                &mut bytes_returned,
+                std::ptr::null_mut(),
+            )
+        } != 0;
+        if !got_geom {
+            return None;
+        }
+        let geom = VolumeGeometry {
+            record_size: volume_data.BytesPerFileRecordSegment,
+            bytes_per_sector: volume_data.BytesPerSector,
+        };
+        if geom.record_size == 0
+            || geom.record_size > K_MAX_MFT_RECORD_SIZE
+            || geom.bytes_per_sector == 0
+        {
+            return None;
+        }
+        let out_buf_size = offset_of!(NTFS_FILE_RECORD_OUTPUT_BUFFER, FileRecordBuffer)
+            + geom.record_size as usize;
+        self.mft_output_buffer.resize(out_buf_size, 0);
+        self.mft_scratch.resize(geom.record_size as usize, 0);
+        Some(geom)
+    }
+
+    fn read_journal(
+        &mut self,
+        journal_id: u64,
+        start_usn: i64,
+        buf: &mut [u8],
+    ) -> JournalReadResult {
+        let Some(handle) = self.volume_handle.as_ref().map(Win32Handle::as_raw) else {
+            return JournalReadResult::Error(ERROR_INVALID_PARAMETER);
+        };
+        let read_req = READ_USN_JOURNAL_DATA_V0 {
+            StartUsn: start_usn,
+            ReasonMask: 0xFFFF_FFFF,
+            ReturnOnlyOnClose: 0,
+            Timeout: 0,
+            BytesToWaitFor: 0,
+            UsnJournalID: journal_id,
+        };
+        let mut read_bytes_returned = 0u32;
+        // SAFETY: `handle` is open; `read_req` and `buf` match `FSCTL_READ_USN_JOURNAL`.
+        let ok = unsafe {
+            DeviceIoControl(
+                handle,
+                FSCTL_READ_USN_JOURNAL,
+                (&raw const read_req) as *const core::ffi::c_void,
+                size_of::<READ_USN_JOURNAL_DATA_V0>() as u32,
+                buf.as_mut_ptr() as *mut core::ffi::c_void,
+                buf.len() as u32,
+                &mut read_bytes_returned,
+                std::ptr::null_mut(),
+            )
+        } != 0;
+        if !ok {
+            // SAFETY: Thread-local `GetLastError` read.
+            let err = unsafe { GetLastError() };
+            if err == ERROR_JOURNAL_ENTRY_DELETED || err == ERROR_INVALID_PARAMETER {
+                JournalReadResult::ResumeInvalid
+            } else {
+                JournalReadResult::Error(err)
+            }
+        } else {
+            JournalReadResult::Ok(read_bytes_returned as usize)
+        }
+    }
+
+    fn reenrich_mft(&mut self, frn: u64, geom: VolumeGeometry) -> Option<ParsedMftRecord> {
+        let handle = self.volume_handle.as_ref()?.as_raw();
+        try_reenrich_from_mft(
+            handle,
+            frn,
+            geom.record_size,
+            geom.bytes_per_sector,
+            &mut self.mft_output_buffer,
+            &mut self.mft_scratch,
+        )
+    }
+
+    fn idle_wait(&mut self, should_stop: &AtomicBool) {
+        for _ in 0..K_IDLE_POLL_SLICES {
+            if should_stop.load(Ordering::Acquire) {
+                break;
+            }
+            thread::sleep(K_IDLE_POLL_SLICE_INTERVAL);
+        }
+    }
+
+    fn record_opened_diagnostic(&mut self, _drive_letter: char) {
+        let token_state = capture_token_privilege_state();
+        let mut event = DiagnosticEvent {
+            category: DiagnosticCategory::VolumeStateTransition,
+            code: DiagnosticCode::RawVolumeOpen,
+            path: self.volume_path.clone(),
+            state: "usn-journal-opened".to_owned(),
+            outcome: "succeeded".to_owned(),
+            account_name: token_state.account_name,
+            account_sid: token_state.account_sid,
+            privilege_held: token_state.backup_privilege_held,
+            privilege_enabled: token_state.backup_privilege_enabled,
+            error_code: ERROR_SUCCESS,
+            ..Default::default()
+        };
+        event.group_context = format_group_context(&token_state.groups);
+        let _ = append_diagnostic(&event, DiagnosticFormat::Text);
+    }
 }
 
 struct PendingUsnEntry {
@@ -388,167 +612,178 @@ pub fn run_usn_journal_stream(
     should_stop: &AtomicBool,
     transport_failed: Option<&AtomicBool>,
 ) -> JournalStreamOutcome {
-    if !ensure_backup_privilege_enabled() {
-        return JournalStreamOutcome::Ended;
+    let mut source = Win32JournalSource::new();
+    run_usn_journal_stream_with_source(
+        &mut source,
+        pipe,
+        write_mutex,
+        volume_id,
+        drive_letter,
+        resume_usn,
+        negotiated_version,
+        should_stop,
+        transport_failed,
+    )
+}
+
+/// Streams USN journal deltas from `source` starting at `resume_usn`.
+///
+/// Split-buffer resume convention:
+/// - Intermediate chunks within a single `FSCTL_READ_USN_JOURNAL` buffer report
+///   `latest_usn = last_record_usn_in_chunk` (inclusive NTFS record boundary, never
+///   skipping unsent records in subsequent chunks of the same buffer).
+/// - The final chunk of a buffer reports `latest_usn = buffer_next_usn` (strict NTFS
+///   continuation after all records in the buffer).
+/// - If all records in a buffer are filtered out (or a read advances `next_usn` with
+///   zero records), an empty checkpoint batch is sent with `latest_usn = buffer_next_usn`
+///   so the engine advances durably past the filtered tail.
+#[allow(clippy::too_many_arguments)]
+pub fn run_usn_journal_stream_with_source<S: JournalStreamSource>(
+    source: &mut S,
+    pipe: BorrowedHandle<'_>,
+    write_mutex: &Mutex<()>,
+    volume_id: VolumeId,
+    drive_letter: char,
+    resume_usn: u64,
+    negotiated_version: ProtocolVersion,
+    should_stop: &AtomicBool,
+    transport_failed: Option<&AtomicBool>,
+) -> JournalStreamOutcome {
+    run_usn_journal_stream_inner(
+        source,
+        pipe,
+        write_mutex,
+        volume_id,
+        drive_letter,
+        resume_usn,
+        negotiated_version,
+        should_stop,
+        transport_failed,
+        K_BATCH_SIZE,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_usn_journal_stream_inner<S: JournalStreamSource>(
+    source: &mut S,
+    pipe: BorrowedHandle<'_>,
+    write_mutex: &Mutex<()>,
+    volume_id: VolumeId,
+    drive_letter: char,
+    resume_usn: u64,
+    negotiated_version: ProtocolVersion,
+    should_stop: &AtomicBool,
+    transport_failed: Option<&AtomicBool>,
+    batch_record_limit: usize,
+) -> JournalStreamOutcome {
+    let batch_record_limit = batch_record_limit
+        .max(1)
+        .min(K_MAX_BATCH_RECORD_COUNT as usize);
+
+    if should_stop.load(Ordering::Acquire) {
+        return JournalStreamOutcome::Cancelled;
+    }
+    if !source.ensure_privilege() {
+        return JournalStreamOutcome::SetupFailed;
+    }
+    if !source.open_volume(drive_letter) {
+        return JournalStreamOutcome::SetupFailed;
+    }
+    let Some(journal_info) = source.query_or_create_journal() else {
+        return JournalStreamOutcome::SetupFailed;
+    };
+    let Some(geom) = source.query_volume_geometry() else {
+        return JournalStreamOutcome::SetupFailed;
+    };
+    if geom.record_size == 0
+        || geom.record_size > K_MAX_MFT_RECORD_SIZE
+        || geom.bytes_per_sector == 0
+    {
+        return JournalStreamOutcome::SetupFailed;
     }
 
-    let volume_path = format!(r"\\.\{}:", drive_letter.to_ascii_uppercase());
-    let wide_vol = to_wide_null(&volume_path);
-    // SAFETY: Opening raw volume handle with `FILE_FLAG_BACKUP_SEMANTICS`.
-    let raw_vol = unsafe {
-        CreateFileW(
-            wide_vol.as_ptr(),
-            GENERIC_READ,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            std::ptr::null(),
-            OPEN_EXISTING,
-            FILE_FLAG_BACKUP_SEMANTICS,
-            std::ptr::null_mut(),
-        )
-    };
-    let Some(volume_handle) = Win32Handle::from_raw(raw_vol) else {
-        return JournalStreamOutcome::Ended;
-    };
-
-    let Some(journal_data) = query_or_create_usn_journal(volume_handle.as_raw()) else {
-        return JournalStreamOutcome::Ended;
-    };
+    if should_stop.load(Ordering::Acquire) {
+        return JournalStreamOutcome::Cancelled;
+    }
 
     if !send_journal_opened(
         pipe,
         write_mutex,
         volume_id,
-        journal_data.UsnJournalID,
-        journal_data.NextUsn as u64,
+        journal_info.journal_id,
+        journal_info.next_usn,
         transport_failed,
     ) {
-        return JournalStreamOutcome::Ended;
-    }
-
-    {
-        let token_state = capture_token_privilege_state();
-        let mut event = DiagnosticEvent {
-            category: DiagnosticCategory::VolumeStateTransition,
-            code: DiagnosticCode::RawVolumeOpen,
-            path: volume_path,
-            state: "usn-journal-opened".to_owned(),
-            outcome: "succeeded".to_owned(),
-            account_name: token_state.account_name,
-            account_sid: token_state.account_sid,
-            privilege_held: token_state.backup_privilege_held,
-            privilege_enabled: token_state.backup_privilege_enabled,
-            error_code: ERROR_SUCCESS,
-            ..Default::default()
+        return if should_stop.load(Ordering::Acquire) {
+            JournalStreamOutcome::Cancelled
+        } else {
+            JournalStreamOutcome::TransportFailed
         };
-        event.group_context = format_group_context(&token_state.groups);
-        let _ = append_diagnostic(&event, DiagnosticFormat::Text);
     }
 
-    let mut volume_data = NTFS_VOLUME_DATA_BUFFER::default();
-    let mut bytes_returned = 0u32;
-    // SAFETY: `volume_handle` is open; `volume_data` matches `FSCTL_GET_NTFS_VOLUME_DATA`.
-    let got_geom = unsafe {
-        DeviceIoControl(
-            volume_handle.as_raw(),
-            FSCTL_GET_NTFS_VOLUME_DATA,
-            std::ptr::null(),
-            0,
-            (&raw mut volume_data) as *mut core::ffi::c_void,
-            size_of::<NTFS_VOLUME_DATA_BUFFER>() as u32,
-            &mut bytes_returned,
-            std::ptr::null_mut(),
-        )
-    } != 0;
-    if !got_geom {
-        return JournalStreamOutcome::Ended;
-    }
-
-    let record_size = volume_data.BytesPerFileRecordSegment;
-    let bytes_per_sector = volume_data.BytesPerSector;
-    if record_size == 0 || record_size > K_MAX_MFT_RECORD_SIZE || bytes_per_sector == 0 {
-        return JournalStreamOutcome::Ended;
-    }
-
-    let out_buf_size =
-        offset_of!(NTFS_FILE_RECORD_OUTPUT_BUFFER, FileRecordBuffer) + record_size as usize;
-    let mut mft_output_buffer = vec![0u8; out_buf_size];
-    let mut mft_scratch = vec![0u8; record_size as usize];
+    source.record_opened_diagnostic(drive_letter);
 
     let mut start_usn = resume_usn as i64;
     let mut read_buffer = vec![0u8; K_READ_BUFFER_SIZE];
-    let mut batch: Vec<UsnDeltaV3> = Vec::with_capacity(K_BATCH_SIZE);
+    let mut batch: Vec<UsnDeltaV3> = Vec::with_capacity(batch_record_limit);
     let mut pending_entries: Vec<PendingUsnEntry> = Vec::new();
     let mut frn_to_pending: HashMap<u64, usize> = HashMap::new();
     let mut name_scratch: Vec<u16> = Vec::with_capacity(255);
     let max_batch_records_bytes = max_journal_batch_records_bytes(negotiated_version);
     let mut latest_usn_in_batch = resume_usn;
-    let mut outcome = JournalStreamOutcome::Ended;
 
     while !should_stop.load(Ordering::Acquire) {
-        let read_req = READ_USN_JOURNAL_DATA_V0 {
-            StartUsn: start_usn,
-            ReasonMask: 0xFFFF_FFFF,
-            ReturnOnlyOnClose: 0,
-            Timeout: 0,
-            BytesToWaitFor: 0,
-            UsnJournalID: journal_data.UsnJournalID,
-        };
-        let mut read_bytes_returned = 0u32;
-        // SAFETY: `volume_handle` is open; `read_req` and `read_buffer` match `FSCTL_READ_USN_JOURNAL`.
-        let ok = unsafe {
-            DeviceIoControl(
-                volume_handle.as_raw(),
-                FSCTL_READ_USN_JOURNAL,
-                (&raw const read_req) as *const core::ffi::c_void,
-                size_of::<READ_USN_JOURNAL_DATA_V0>() as u32,
-                read_buffer.as_mut_ptr() as *mut core::ffi::c_void,
-                read_buffer.len() as u32,
-                &mut read_bytes_returned,
-                std::ptr::null_mut(),
-            )
-        } != 0;
-
-        if !ok {
-            // SAFETY: Thread-local `GetLastError` read.
-            let err = unsafe { GetLastError() };
-            if err == ERROR_JOURNAL_ENTRY_DELETED || err == ERROR_INVALID_PARAMETER {
-                outcome = JournalStreamOutcome::ResumePositionInvalid;
-            }
-            break;
-        }
-        if (read_bytes_returned as usize) < 8 {
-            break;
+        let read_bytes_returned =
+            match source.read_journal(journal_info.journal_id, start_usn, &mut read_buffer) {
+                JournalReadResult::Ok(n) => n,
+                JournalReadResult::ResumeInvalid => {
+                    return if should_stop.load(Ordering::Acquire) {
+                        JournalStreamOutcome::Cancelled
+                    } else {
+                        JournalStreamOutcome::ResumePositionInvalid
+                    };
+                }
+                JournalReadResult::Error(_) => {
+                    return if should_stop.load(Ordering::Acquire) {
+                        JournalStreamOutcome::Cancelled
+                    } else {
+                        JournalStreamOutcome::ReadFailed
+                    };
+                }
+            };
+        if read_bytes_returned < 8 || read_bytes_returned > read_buffer.len() {
+            return if should_stop.load(Ordering::Acquire) {
+                JournalStreamOutcome::Cancelled
+            } else {
+                JournalStreamOutcome::ReadFailed
+            };
         }
 
         // Pass 1: zero-alloc USN view decoding and FRN deduplication.
-        let valid_bytes = &read_buffer[..read_bytes_returned as usize];
+        let valid_bytes = &read_buffer[..read_bytes_returned];
         let Some(next_usn_u64) =
             collect_deduped_usn_entries(valid_bytes, &mut pending_entries, &mut frn_to_pending)
         else {
-            break;
+            return if should_stop.load(Ordering::Acquire) {
+                JournalStreamOutcome::Cancelled
+            } else {
+                JournalStreamOutcome::ParseFailed
+            };
         };
         let next_usn = next_usn_u64 as i64;
 
         // Pass 2: re-enrich each active FRN at most once via MFT and stream batched deltas.
-        let mut write_failed = false;
         let mut batch_serialized_bytes = 0usize;
         for entry in &pending_entries {
-            if should_stop.load(Ordering::Acquire) || write_failed {
-                break;
+            if should_stop.load(Ordering::Acquire) {
+                return JournalStreamOutcome::Cancelled;
             }
             if entry.superseded {
                 continue;
             }
 
             let enriched = if (entry.reason & K_USN_REASON_FILE_DELETE) == 0 {
-                try_reenrich_from_mft(
-                    volume_handle.as_raw(),
-                    entry.file_reference_number,
-                    record_size,
-                    bytes_per_sector,
-                    &mut mft_output_buffer,
-                    &mut mft_scratch,
-                )
+                source.reenrich_mft(entry.file_reference_number, geom)
             } else {
                 None
             };
@@ -617,9 +852,11 @@ pub fn run_usn_journal_stream(
             };
 
             let wire_bytes = usn_delta_wire_size_bytes(&delta, negotiated_version);
+            // Flush ONLY before pushing a subsequent delta so every in-loop flush is strictly
+            // an intermediate chunk carrying `latest_usn_in_batch` (never advancing past unsent
+            // records in this buffer).
             if !batch.is_empty()
-                && (batch.len() >= K_BATCH_SIZE
-                    || batch.len() >= K_MAX_BATCH_RECORD_COUNT as usize
+                && (batch.len() >= batch_record_limit
                     || wire_bytes > max_batch_records_bytes.saturating_sub(batch_serialized_bytes))
             {
                 if !send_journal_batch(
@@ -631,8 +868,11 @@ pub fn run_usn_journal_stream(
                     negotiated_version,
                     transport_failed,
                 ) {
-                    write_failed = true;
-                    break;
+                    return if should_stop.load(Ordering::Acquire) {
+                        JournalStreamOutcome::Cancelled
+                    } else {
+                        JournalStreamOutcome::TransportFailed
+                    };
                 }
                 batch.clear();
                 batch_serialized_bytes = 0;
@@ -640,53 +880,58 @@ pub fn run_usn_journal_stream(
             batch_serialized_bytes += wire_bytes;
             latest_usn_in_batch = entry.usn;
             batch.push(delta);
-            if batch.len() >= K_BATCH_SIZE {
-                if !send_journal_batch(
-                    pipe,
-                    write_mutex,
-                    volume_id,
-                    &batch,
-                    latest_usn_in_batch,
-                    negotiated_version,
-                    transport_failed,
-                ) {
-                    write_failed = true;
-                    break;
-                }
-                batch.clear();
-                batch_serialized_bytes = 0;
-            }
-        }
-        if write_failed {
-            break;
         }
 
+        if should_stop.load(Ordering::Acquire) {
+            return JournalStreamOutcome::Cancelled;
+        }
+
+        let prev_start_usn = start_usn as u64;
         start_usn = next_usn;
 
+        // Final chunk of this buffer: all preceding intermediate chunks succeeded, so advance
+        // the engine to the exact NTFS buffer continuation `next_usn_u64`.
         if !batch.is_empty() {
             if !send_journal_batch(
                 pipe,
                 write_mutex,
                 volume_id,
                 &batch,
-                latest_usn_in_batch,
+                next_usn_u64,
                 negotiated_version,
                 transport_failed,
             ) {
-                break;
+                return if should_stop.load(Ordering::Acquire) {
+                    JournalStreamOutcome::Cancelled
+                } else {
+                    JournalStreamOutcome::TransportFailed
+                };
             }
             batch.clear();
-        } else if pending_entries.is_empty() {
-            for _ in 0..K_IDLE_POLL_SLICES {
-                if should_stop.load(Ordering::Acquire) {
-                    break;
-                }
-                thread::sleep(K_IDLE_POLL_SLICE_INTERVAL);
+        } else if next_usn_u64 > prev_start_usn {
+            // Filtered tail or empty catch-up read that advanced `next_usn`: emit an empty
+            // checkpoint frame so the engine advances durably without stalling or re-reading.
+            if !send_journal_batch(
+                pipe,
+                write_mutex,
+                volume_id,
+                &[],
+                next_usn_u64,
+                negotiated_version,
+                transport_failed,
+            ) {
+                return if should_stop.load(Ordering::Acquire) {
+                    JournalStreamOutcome::Cancelled
+                } else {
+                    JournalStreamOutcome::TransportFailed
+                };
             }
+        } else {
+            source.idle_wait(should_stop);
         }
     }
 
-    outcome
+    JournalStreamOutcome::Cancelled
 }
 
 #[cfg(test)]
@@ -745,5 +990,394 @@ mod tests {
             &mut scratch,
         );
         assert_eq!(scratch, "new.log".encode_utf16().collect::<Vec<u16>>());
+    }
+
+    type MockReadFn = Box<dyn FnMut(i64, &mut [u8]) -> JournalReadResult>;
+
+    struct MockJournalSource {
+        privilege_ok: bool,
+        open_ok: bool,
+        journal: Option<JournalInfo>,
+        geometry: Option<VolumeGeometry>,
+        reads: std::collections::VecDeque<MockReadFn>,
+        recorded_starts: Vec<i64>,
+        stop_after_idle: Option<std::sync::Arc<AtomicBool>>,
+    }
+
+    impl MockJournalSource {
+        fn healthy(journal_id: u64, next_usn: u64) -> Self {
+            Self {
+                privilege_ok: true,
+                open_ok: true,
+                journal: Some(JournalInfo {
+                    journal_id,
+                    next_usn,
+                }),
+                geometry: Some(VolumeGeometry {
+                    record_size: 1024,
+                    bytes_per_sector: 512,
+                }),
+                reads: std::collections::VecDeque::new(),
+                recorded_starts: Vec::new(),
+                stop_after_idle: None,
+            }
+        }
+
+        fn push_buf(&mut self, bytes: Vec<u8>) {
+            self.reads.push_back(Box::new(move |_start, dst| {
+                let n = bytes.len();
+                dst[..n].copy_from_slice(&bytes);
+                JournalReadResult::Ok(n)
+            }));
+        }
+
+        fn push_result(&mut self, res: JournalReadResult) {
+            self.reads.push_back(Box::new(move |_start, _dst| res));
+        }
+    }
+
+    impl JournalStreamSource for MockJournalSource {
+        fn ensure_privilege(&mut self) -> bool {
+            self.privilege_ok
+        }
+
+        fn open_volume(&mut self, _drive_letter: char) -> bool {
+            self.open_ok
+        }
+
+        fn query_or_create_journal(&mut self) -> Option<JournalInfo> {
+            self.journal
+        }
+
+        fn query_volume_geometry(&mut self) -> Option<VolumeGeometry> {
+            self.geometry
+        }
+
+        fn read_journal(
+            &mut self,
+            _journal_id: u64,
+            start_usn: i64,
+            buf: &mut [u8],
+        ) -> JournalReadResult {
+            self.recorded_starts.push(start_usn);
+            if let Some(mut f) = self.reads.pop_front() {
+                f(start_usn, buf)
+            } else {
+                // Idle read: return start_usn with zero records.
+                buf[..8].copy_from_slice(&(start_usn as u64).to_le_bytes());
+                JournalReadResult::Ok(8)
+            }
+        }
+
+        fn reenrich_mft(&mut self, _frn: u64, _geom: VolumeGeometry) -> Option<ParsedMftRecord> {
+            None
+        }
+
+        fn idle_wait(&mut self, should_stop: &AtomicBool) {
+            if let Some(flag) = &self.stop_after_idle {
+                flag.store(true, Ordering::Release);
+            } else {
+                should_stop.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    fn make_test_pipe_pair() -> (ff_ipc::handle::OwnedHandle, ff_ipc::handle::OwnedHandle) {
+        use std::sync::atomic::AtomicU64;
+        use windows_sys::Win32::Foundation::GENERIC_WRITE;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OVERLAPPED, PIPE_ACCESS_DUPLEX};
+        use windows_sys::Win32::System::Pipes::{
+            CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE, PIPE_WAIT,
+        };
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let name = format!(r"\\.\pipe\FastFiles.UsnTest.{}.{}", std::process::id(), id);
+        let wide = to_wide_null(&name);
+        // SAFETY: Test-local uniquely named pipe pair.
+        let server_raw = unsafe {
+            CreateNamedPipeW(
+                wide.as_ptr(),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                1,
+                1024 * 1024,
+                1024 * 1024,
+                0,
+                std::ptr::null(),
+            )
+        };
+        // SAFETY: `server_raw` was just returned by `CreateNamedPipeW` and is uniquely owned here.
+        let server =
+            unsafe { ff_ipc::handle::OwnedHandle::from_raw(server_raw) }.expect("server pipe");
+        // SAFETY: Connects client end to the freshly created server pipe above.
+        let client_raw = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                0,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED,
+                std::ptr::null_mut(),
+            )
+        };
+        // SAFETY: `client_raw` was just returned by `CreateFileW` and is uniquely owned here.
+        let client =
+            unsafe { ff_ipc::handle::OwnedHandle::from_raw(client_raw) }.expect("client pipe");
+        (server, client)
+    }
+
+    fn read_all_frames_from_pipe(reader: &ff_ipc::handle::OwnedHandle) -> Vec<(u16, Vec<u8>)> {
+        use ff_ipc::pipe_framing::{FrameReadStatus, read_frame_overlapped_detailed};
+        let mut out = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let (status, frame) = read_frame_overlapped_detailed(reader, None, Some(deadline));
+            if status != FrameReadStatus::Ok {
+                break;
+            }
+            let Some(f) = frame else {
+                break;
+            };
+            out.push((f.header.message_type, f.payload));
+        }
+        out
+    }
+
+    #[test]
+    fn j1_journal_reader_distinguishes_setup_read_parse_resume_invalid_and_cancel() {
+        use std::os::windows::io::AsHandle;
+        let write_mutex = Mutex::new(());
+        let ver = ProtocolVersion::new(3, 0);
+
+        // 1. Setup failures: privilege, open, journal query, geometry query (before UsnJournalOpened).
+        for case in 0..4 {
+            let (writer, reader) = make_test_pipe_pair();
+            let mut src = MockJournalSource::healthy(77, 1000);
+            match case {
+                0 => src.privilege_ok = false,
+                1 => src.open_ok = false,
+                2 => src.journal = None,
+                3 => src.geometry = None,
+                _ => unreachable!(),
+            }
+            let stop = AtomicBool::new(false);
+            let tf = AtomicBool::new(false);
+            let outcome = run_usn_journal_stream_inner(
+                &mut src,
+                writer.as_handle(),
+                &write_mutex,
+                VolumeId(1),
+                'C',
+                0,
+                ver,
+                &stop,
+                Some(&tf),
+                2,
+            );
+            drop(writer);
+            assert_eq!(outcome, JournalStreamOutcome::SetupFailed, "case {case}");
+            assert!(
+                read_all_frames_from_pipe(&reader).is_empty(),
+                "setup failure case {case} must not emit UsnJournalOpened"
+            );
+        }
+
+        // 2. ResumePositionInvalid, ReadFailed (error + short read), ParseFailed (after UsnJournalOpened).
+        let post_open_cases: Vec<(JournalReadResult, Option<Vec<u8>>, JournalStreamOutcome)> = vec![
+            (
+                JournalReadResult::ResumeInvalid,
+                None,
+                JournalStreamOutcome::ResumePositionInvalid,
+            ),
+            (
+                JournalReadResult::Error(5),
+                None,
+                JournalStreamOutcome::ReadFailed,
+            ),
+            (
+                JournalReadResult::Ok(4),
+                None,
+                JournalStreamOutcome::ReadFailed,
+            ),
+            (
+                JournalReadResult::Ok(0),
+                Some(vec![1, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0, 0]),
+                JournalStreamOutcome::ParseFailed,
+            ),
+        ];
+        for (res, raw_buf, expected) in post_open_cases {
+            let (writer, reader) = make_test_pipe_pair();
+            let mut src = MockJournalSource::healthy(77, 1000);
+            if let Some(b) = raw_buf {
+                src.push_buf(b);
+            } else {
+                src.push_result(res);
+            }
+            let stop = AtomicBool::new(false);
+            let tf = AtomicBool::new(false);
+            let outcome = run_usn_journal_stream_inner(
+                &mut src,
+                writer.as_handle(),
+                &write_mutex,
+                VolumeId(1),
+                'C',
+                100,
+                ver,
+                &stop,
+                Some(&tf),
+                2,
+            );
+            drop(writer);
+            assert_eq!(outcome, expected);
+            let frames = read_all_frames_from_pipe(&reader);
+            assert_eq!(frames.len(), 1);
+            assert_eq!(frames[0].0, MessageType::UsnJournalOpened.to_u16());
+        }
+
+        // 3. Intentional cancellation returns Cancelled even if a read returns Error after stop.
+        let (writer, _reader) = make_test_pipe_pair();
+        let mut src = MockJournalSource::healthy(77, 1000);
+        let stop_ref = std::sync::Arc::new(AtomicBool::new(false));
+        let stop_clone = std::sync::Arc::clone(&stop_ref);
+        src.reads.push_back(Box::new(move |_start, _dst| {
+            stop_clone.store(true, Ordering::Release);
+            JournalReadResult::Error(995) // ERROR_OPERATION_ABORTED
+        }));
+        let outcome = run_usn_journal_stream_inner(
+            &mut src,
+            writer.as_handle(),
+            &write_mutex,
+            VolumeId(1),
+            'C',
+            100,
+            ver,
+            &stop_ref,
+            None,
+            2,
+        );
+        assert_eq!(outcome, JournalStreamOutcome::Cancelled);
+    }
+
+    #[test]
+    fn j3_split_buffer_resume_convention_intermediate_final_and_filtered_tail_v1_v2_v3() {
+        use ff_protocol::records::{
+            parse_usn_delta_batch, parse_usn_delta_v2_batch, parse_usn_delta_v3_batch,
+        };
+        use std::os::windows::io::AsHandle;
+
+        let write_mutex = Mutex::new(());
+        // Buffer 1: 5 records across USNs 100..500, buffer continuation = 900.
+        // With batch_record_limit = 2:
+        //   Chunk 1 (intermediate): [100, 200] -> latest_usn = 200 (inclusive boundary!)
+        //   Chunk 2 (intermediate): [300, 400] -> latest_usn = 400 (inclusive boundary!)
+        //   Chunk 3 (final):        [500]      -> latest_usn = 900 (exact buffer continuation!)
+        let mut split_buf = Vec::new();
+        split_buf.extend_from_slice(&900u64.to_le_bytes());
+        split_buf.extend_from_slice(&build_v2_record(10, 5, 100, 0x100, "a.txt"));
+        split_buf.extend_from_slice(&build_v2_record(11, 5, 200, 0x100, "b.txt"));
+        split_buf.extend_from_slice(&build_v2_record(12, 5, 300, 0x100, "c.txt"));
+        split_buf.extend_from_slice(&build_v2_record(13, 5, 400, 0x100, "d.txt"));
+        split_buf.extend_from_slice(&build_v2_record(14, 5, 500, 0x100, "e.txt"));
+
+        // Buffer 2: filtered-empty tail (single record with empty filename filtered out, next_usn = 1200).
+        let mut filtered_buf = Vec::new();
+        filtered_buf.extend_from_slice(&1200u64.to_le_bytes());
+        filtered_buf.extend_from_slice(&build_v2_record(15, 5, 1000, 0x100, ""));
+
+        for version in [
+            ProtocolVersion::new(1, 0),
+            ProtocolVersion::new(2, 2),
+            ProtocolVersion::new(3, 0),
+        ] {
+            let (writer, reader) = make_test_pipe_pair();
+            let mut src = MockJournalSource::healthy(555, 1200);
+            src.push_buf(split_buf.clone());
+            src.push_buf(filtered_buf.clone());
+            let stop = AtomicBool::new(false);
+            let outcome = run_usn_journal_stream_inner(
+                &mut src,
+                writer.as_handle(),
+                &write_mutex,
+                VolumeId(7),
+                'C',
+                0,
+                version,
+                &stop,
+                None,
+                2,
+            );
+            drop(writer);
+            assert_eq!(outcome, JournalStreamOutcome::Cancelled);
+
+            // Reader must have queried start_usn = 0, then 900, then 1200 (idle -> stop).
+            assert_eq!(src.recorded_starts, vec![0, 900, 1200]);
+
+            let frames = read_all_frames_from_pipe(&reader);
+            // 1 Opened + 3 chunks from split_buf + 1 empty checkpoint from filtered_buf = 5 frames.
+            assert_eq!(frames.len(), 5, "version {version:?}");
+            assert_eq!(frames[0].0, MessageType::UsnJournalOpened.to_u16());
+
+            let mut observed_latest_usns = Vec::new();
+            let mut observed_counts = Vec::new();
+            for (msg_type, payload) in &frames[1..] {
+                if version.major == 1 {
+                    assert_eq!(*msg_type, MessageType::JournalRecordBatch.to_u16());
+                    let hdr = JournalRecordBatchHeader::decode(
+                        &payload[..JournalRecordBatchHeader::WIRE_SIZE],
+                    )
+                    .unwrap();
+                    let recs = parse_usn_delta_batch(
+                        &payload[JournalRecordBatchHeader::WIRE_SIZE..],
+                        hdr.record_count,
+                    )
+                    .unwrap();
+                    assert_eq!(recs.len() as u32, hdr.record_count);
+                    observed_latest_usns.push(hdr.latest_usn);
+                    observed_counts.push(hdr.record_count);
+                } else if !supports_allocated_size(version) {
+                    assert_eq!(*msg_type, MessageType::JournalRecordBatchV2.to_u16());
+                    let hdr = JournalRecordBatchV2Header::decode(
+                        &payload[..JournalRecordBatchV2Header::WIRE_SIZE],
+                    )
+                    .unwrap();
+                    let recs = parse_usn_delta_v2_batch(
+                        &payload[JournalRecordBatchV2Header::WIRE_SIZE..],
+                        hdr.record_count,
+                    )
+                    .unwrap();
+                    assert_eq!(recs.len() as u32, hdr.record_count);
+                    observed_latest_usns.push(hdr.latest_usn);
+                    observed_counts.push(hdr.record_count);
+                } else {
+                    assert_eq!(*msg_type, MessageType::JournalRecordBatchV3.to_u16());
+                    let hdr = JournalRecordBatchV3Header::decode(
+                        &payload[..JournalRecordBatchV3Header::WIRE_SIZE],
+                    )
+                    .unwrap();
+                    let recs = parse_usn_delta_v3_batch(
+                        &payload[JournalRecordBatchV3Header::WIRE_SIZE..],
+                        hdr.record_count,
+                    )
+                    .unwrap();
+                    assert_eq!(recs.len() as u32, hdr.record_count);
+                    observed_latest_usns.push(hdr.latest_usn);
+                    observed_counts.push(hdr.record_count);
+                }
+            }
+
+            assert_eq!(
+                observed_latest_usns,
+                vec![200, 400, 900, 1200],
+                "version {version:?}"
+            );
+            if version.major == 1 {
+                // Fallback non-MFT records lack full V1 required fields, so V1 serializes 0
+                // representable records per frame while still advancing checkpoints safely.
+                assert_eq!(observed_counts, vec![0, 0, 0, 0]);
+            } else {
+                assert_eq!(observed_counts, vec![2, 2, 1, 0], "version {version:?}");
+            }
+        }
     }
 }

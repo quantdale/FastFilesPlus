@@ -15,8 +15,9 @@ pub struct ConnectionRegistry {
 
 #[derive(Debug, Default)]
 struct RegistryInner {
+    next_journal_lease_token: u64,
     volume_scan_owners: BTreeMap<u32, ConnectionId>,
-    usn_journal_owners: BTreeMap<u32, ConnectionId>,
+    usn_journal_owners: BTreeMap<u32, (ConnectionId, u64)>,
 }
 
 impl ConnectionRegistry {
@@ -49,28 +50,84 @@ impl ConnectionRegistry {
         }
     }
 
-    /// Grants USN journal ownership to `owner` if unowned or already owned by `owner`.
-    pub fn try_mark_usn_journal_opened(&self, owner: ConnectionId, volume_id: VolumeId) -> bool {
+    /// Grants USN journal ownership to `owner` if unowned or already owned by `owner`,
+    /// returning a unique lease token that can safely release the registration on worker exit.
+    pub fn try_acquire_usn_journal_lease(
+        &self,
+        owner: ConnectionId,
+        volume_id: VolumeId,
+    ) -> Option<u64> {
         let mut guard = self.inner.lock();
-        if let Some(&existing) = guard.usn_journal_owners.get(&volume_id.0)
+        if let Some(&(existing, _)) = guard.usn_journal_owners.get(&volume_id.0)
             && existing != owner
         {
-            return false;
+            return None;
         }
-        guard.usn_journal_owners.insert(volume_id.0, owner);
-        true
+        guard.next_journal_lease_token = guard.next_journal_lease_token.wrapping_add(1).max(1);
+        let token = guard.next_journal_lease_token;
+        guard.usn_journal_owners.insert(volume_id.0, (owner, token));
+        Some(token)
+    }
+
+    /// Grants USN journal ownership to `owner` if unowned or already owned by `owner`.
+    pub fn try_mark_usn_journal_opened(&self, owner: ConnectionId, volume_id: VolumeId) -> bool {
+        self.try_acquire_usn_journal_lease(owner, volume_id)
+            .is_some()
     }
 
     /// Releases USN journal ownership iff `requester` currently owns `volume_id`.
     pub fn try_close_usn_journal(&self, requester: ConnectionId, volume_id: VolumeId) -> bool {
         let mut guard = self.inner.lock();
         match guard.usn_journal_owners.get(&volume_id.0) {
-            Some(&existing) if existing == requester => {
+            Some(&(existing, _)) if existing == requester => {
                 guard.usn_journal_owners.remove(&volume_id.0);
                 true
             }
             _ => false,
         }
+    }
+
+    /// Releases USN journal ownership iff `(owner, lease_token)` still matches the active lease.
+    pub fn release_usn_journal_lease(
+        &self,
+        owner: ConnectionId,
+        volume_id: VolumeId,
+        lease_token: u64,
+    ) -> bool {
+        let mut guard = self.inner.lock();
+        match guard.usn_journal_owners.get(&volume_id.0) {
+            Some(&(existing_owner, existing_token))
+                if existing_owner == owner && existing_token == lease_token =>
+            {
+                guard.usn_journal_owners.remove(&volume_id.0);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Returns `true` if another connection currently owns the USN journal for `volume_id`.
+    #[must_use]
+    pub fn is_usn_journal_owned_by_other(
+        &self,
+        requester: ConnectionId,
+        volume_id: VolumeId,
+    ) -> bool {
+        let guard = self.inner.lock();
+        matches!(
+            guard.usn_journal_owners.get(&volume_id.0),
+            Some(&(existing, _)) if existing != requester
+        )
+    }
+
+    /// Returns the current owner of `volume_id`'s USN journal, if any.
+    #[must_use]
+    pub fn usn_journal_owner(&self, volume_id: VolumeId) -> Option<ConnectionId> {
+        self.inner
+            .lock()
+            .usn_journal_owners
+            .get(&volume_id.0)
+            .map(|&(owner, _)| owner)
     }
 
     /// Removes all scan and journal ownership entries held by `owner`.
@@ -81,7 +138,7 @@ impl ConnectionRegistry {
             .retain(|_, &mut entry_owner| entry_owner != owner);
         guard
             .usn_journal_owners
-            .retain(|_, &mut entry_owner| entry_owner != owner);
+            .retain(|_, &mut (entry_owner, _)| entry_owner != owner);
     }
 }
 

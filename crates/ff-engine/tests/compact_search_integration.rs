@@ -1,6 +1,7 @@
 //! Integration tests and real-scale benchmark for the UFFS-inspired `CompactSearchIndex`
 //! and `fastfiles.ffidx` binary cache wired through `IndexPipeline`.
 
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
@@ -557,24 +558,40 @@ fn cold_volume_mft_usn_and_repeated_compact_rebuilds_stay_memory_bounded() {
     );
     assert_eq!(pipe.get_projection_memory_breakdown().entry_count, 0);
 
-    // Build compact index and verify tight vector shrinkage + searchability.
+    // Register synthetic managed engine directories inside C:\ so J4 ownership checks
+    // recognize genuine managed engine writes while user files elsewhere still invalidate.
+    let managed_data_dir = PathBuf::from(r"C:\AppData\FastFiles");
+    let managed_log_dir = PathBuf::from(r"C:\AppData\FastFiles\logs");
+    pipe.set_managed_artifact_dirs(
+        std::slice::from_ref(&managed_data_dir),
+        std::slice::from_ref(&managed_log_dir),
+    );
+    assert!(pipe.apply_mft_batch_v2(
+        vol_id,
+        &[
+            make_mft(20, 5, "AppData", 0, true),
+            make_mft(21, 20, "FastFiles", 0, true),
+            make_mft(22, 21, "logs", 0, true),
+        ],
+    ));
+    // Rebuild compact index so the managed directory hierarchy is included cleanly.
     assert!(pipe.rebuild_compact_index(Some(&cache_path)));
     assert!(!pipe.compact_refresh_due(1));
     let snap1 = pipe.compact_index_snapshot().expect("compact snapshot 1");
-    assert_eq!(snap1.record_count(), 5003);
+    assert_eq!(snap1.record_count(), 5006);
     assert_eq!(
         snap1.records.capacity(),
         snap1.records.len(),
         "CompactSearchIndex.records must shrink_to_fit after build"
     );
 
-    // Self-induced USN events for engine DB/cache/log artifacts must NOT mark compact refresh due
-    // and must NOT populate Projection.
+    // Self-induced USN events for engine DB/cache/log artifacts INSIDE proven managed locations
+    // must NOT mark compact refresh due and must NOT populate Projection.
     let self_usn = vec![
         UsnDeltaV2 {
             fixed: UsnDeltaFixedV2 {
                 file_reference_number: 90_001,
-                parent_file_reference_number: 10,
+                parent_file_reference_number: 21,
                 usn: 500,
                 reason: K_USN_REASON_FILE_CREATE,
                 field_mask: K_USN_FIELD_MASK_ALL,
@@ -588,7 +605,7 @@ fn cold_volume_mft_usn_and_repeated_compact_rebuilds_stay_memory_bounded() {
         UsnDeltaV2 {
             fixed: UsnDeltaFixedV2 {
                 file_reference_number: 90_002,
-                parent_file_reference_number: 10,
+                parent_file_reference_number: 21,
                 usn: 501,
                 reason: K_USN_REASON_RENAME_NEW_NAME,
                 field_mask: K_USN_FIELD_MASK_ALL,
@@ -602,7 +619,7 @@ fn cold_volume_mft_usn_and_repeated_compact_rebuilds_stay_memory_bounded() {
         UsnDeltaV2 {
             fixed: UsnDeltaFixedV2 {
                 file_reference_number: 90_003,
-                parent_file_reference_number: 10,
+                parent_file_reference_number: 22,
                 usn: 502,
                 reason: K_USN_REASON_FILE_CREATE,
                 field_mask: K_USN_FIELD_MASK_ALL,
@@ -617,7 +634,7 @@ fn cold_volume_mft_usn_and_repeated_compact_rebuilds_stay_memory_bounded() {
     assert!(pipe.apply_usn_batch_v2(vol_id, &self_usn));
     assert!(
         !pipe.compact_refresh_due(1),
-        "internal engine artifact USN churn must not trigger self-rebuild feedback loop"
+        "internal engine artifact USN churn in managed locations must not trigger self-rebuild feedback loop"
     );
     assert_eq!(pipe.get_projection_memory_diagnostics().estimated_bytes, 0);
 
@@ -1744,4 +1761,281 @@ fn bench_real_local_fastfiles_db() {
             if trunc { "+" } else { "" }
         );
     }
+}
+
+/// J4 regression test: owned artifact exclusion distinguishes proven managed engine
+/// directories from unrelated user locations across edits, renames, moves, and removals,
+/// while repeated managed save/rotation cycles never trigger a rebuild feedback loop.
+#[test]
+fn j4_owned_artifact_exclusion_distinguishes_managed_vs_user_locations_and_moves() {
+    const K_USN_REASON_FILE_DELETE: u32 = 0x0000_0200;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let db_path = tmp.path().join("fastfiles.db");
+    let cache_path = tmp.path().join("fastfiles.ffidx");
+    let vol_c_key = VolumeKey::new([0xA1; 16], 0x1111_2222);
+    let vol_d_key = VolumeKey::new([0xA2; 16], 0x3333_4444);
+
+    let pipe = IndexPipeline::new();
+    assert!(pipe.open(&db_path.to_string_lossy(), None));
+    let vol_c = pipe.resolve_volume(&vol_c_key);
+    let vol_d = pipe.resolve_volume(&vol_d_key);
+    assert!(pipe.set_volume_available(vol_c, true, 1));
+    assert!(pipe.set_volume_available(vol_d, true, 1));
+    pipe.set_volume_rules(
+        vol_c,
+        VolumeSetting {
+            key: r"C:\".to_owned(),
+            enabled: true,
+            rules: Vec::new(),
+        },
+    );
+    pipe.set_volume_rules(
+        vol_d,
+        VolumeSetting {
+            key: r"D:\".to_owned(),
+            enabled: true,
+            rules: Vec::new(),
+        },
+    );
+
+    // Seed C:\AppData\FastFiles (managed data), C:\AppData\FastFiles\logs (managed logs),
+    // C:\Work (user dir), and D:\AppData\FastFiles (same relative path on a DIFFERENT volume!).
+    assert!(pipe.apply_mft_batch_v2(
+        vol_c,
+        &[
+            make_mft(5, 5, "C:", 0, true),
+            make_mft(10, 5, "Work", 0, true),
+            make_mft(20, 5, "AppData", 0, true),
+            make_mft(21, 20, "FastFiles", 0, true),
+            make_mft(22, 21, "logs", 0, true),
+            make_mft(30, 10, "readme.txt", 64, false),
+        ],
+    ));
+    assert!(pipe.apply_mft_batch_v2(
+        vol_d,
+        &[
+            make_mft(5, 5, "D:", 0, true),
+            make_mft(20, 5, "AppData", 0, true),
+            make_mft(21, 20, "FastFiles", 0, true),
+        ],
+    ));
+
+    pipe.set_managed_artifact_dirs(
+        &[PathBuf::from(r"C:\AppData\FastFiles")],
+        &[PathBuf::from(r"C:\AppData\FastFiles\logs")],
+    );
+    assert!(pipe.rebuild_compact_index(Some(&cache_path)));
+    assert!(!pipe.compact_refresh_due(1));
+
+    let make_usn = |frn: u64, parent: u64, usn: u64, reason: u32, name: &str| UsnDeltaV2 {
+        fixed: UsnDeltaFixedV2 {
+            file_reference_number: frn,
+            parent_file_reference_number: parent,
+            usn,
+            reason,
+            field_mask: K_USN_FIELD_MASK_ALL,
+            size_bytes: 512,
+            file_attributes: K_FILE_ATTRIBUTE_ARCHIVE,
+            file_name_length_chars: name.len() as u16,
+            ..Default::default()
+        },
+        file_name: name.encode_utf16().collect(),
+    };
+
+    // 1. Multiple full managed save + WAL checkpoint + log rotation cycles (create tmp,
+    //    delete old ffidx, rename tmp -> ffidx, update db-wal, rotate diagnostics.log -> .1,
+    //    delete rotlock) must NOT trigger any compact refresh feedback loop.
+    for cycle in 0..3u64 {
+        let base_usn = 100 + cycle * 20;
+        let managed_cycle = vec![
+            make_usn(
+                1000 + cycle,
+                21,
+                base_usn,
+                K_USN_REASON_FILE_CREATE,
+                "fastfiles.ffidx.tmp.99",
+            ),
+            make_usn(
+                1000 + cycle,
+                21,
+                base_usn + 1,
+                K_USN_REASON_RENAME_NEW_NAME,
+                "fastfiles.ffidx",
+            ),
+            make_usn(
+                1050,
+                21,
+                base_usn + 2,
+                K_USN_REASON_FILE_CREATE,
+                "fastfiles.db-wal",
+            ),
+            make_usn(
+                1060,
+                22,
+                base_usn + 3,
+                K_USN_REASON_FILE_CREATE,
+                "diagnostics.log.rotlock",
+            ),
+            make_usn(
+                1061,
+                22,
+                base_usn + 4,
+                K_USN_REASON_FILE_CREATE,
+                "diagnostics.log",
+            ),
+            make_usn(
+                1060,
+                22,
+                base_usn + 5,
+                K_USN_REASON_FILE_DELETE,
+                "diagnostics.log.rotlock",
+            ),
+        ];
+        assert!(pipe.apply_usn_batch_v2(vol_c, &managed_cycle));
+        assert!(
+            !pipe.compact_refresh_due(1),
+            "managed save/log rotation cycle {cycle} must not trigger compact rebuild loop"
+        );
+    }
+
+    // 2. User creates C:\Work\diagnostics.log (same basename, outside managed location):
+    //    MUST invalidate compact index and become visible in indexed search!
+    assert!(pipe.apply_usn_batch_v2(
+        vol_c,
+        &[make_usn(
+            2001,
+            10,
+            300,
+            K_USN_REASON_FILE_CREATE,
+            "diagnostics.log"
+        )]
+    ));
+    assert!(
+        pipe.compact_refresh_due(1),
+        "user diagnostics.log in C:\\Work must invalidate compact index"
+    );
+    assert!(pipe.rebuild_compact_index(Some(&cache_path)));
+    let hits = pipe.search_indexed(
+        &IndexedSearchRequest {
+            request_id: 1,
+            scope: 1,
+            sort_field: 0,
+            descending: false,
+            max_results: 32,
+            query: "diagnostics.log".encode_utf16().collect(),
+            scope_path: r"C:\Work".encode_utf16().collect(),
+        },
+        None,
+        None,
+    );
+    assert_eq!(hits.candidates.len(), 1);
+    assert!(!pipe.compact_refresh_due(1));
+
+    // 3. Same relative path on DIFFERENT volume (D:\AppData\FastFiles\fastfiles.db) is NOT
+    //    managed (volume mismatch!) -> MUST invalidate compact index.
+    assert!(pipe.apply_usn_batch_v2(
+        vol_d,
+        &[make_usn(
+            3001,
+            21,
+            310,
+            K_USN_REASON_FILE_CREATE,
+            "fastfiles.db"
+        )]
+    ));
+    assert!(
+        pipe.compact_refresh_due(1),
+        "same relative path on unrelated volume D: must invalidate compact index"
+    );
+    assert!(pipe.rebuild_compact_index(Some(&cache_path)));
+    assert!(!pipe.compact_refresh_due(1));
+
+    // 4. Moving a user file INTO a managed directory (C:\Work\diagnostics.log -> C:\AppData\FastFiles\logs\diagnostics.log)
+    //    MUST invalidate so the stale C:\Work entry is evicted from compact search!
+    assert!(pipe.apply_usn_batch_v2(
+        vol_c,
+        &[make_usn(
+            2001,
+            22,
+            320,
+            K_USN_REASON_RENAME_NEW_NAME,
+            "diagnostics.log"
+        )]
+    ));
+    assert!(
+        pipe.compact_refresh_due(1),
+        "moving user file into managed dir must invalidate compact index"
+    );
+    assert!(pipe.rebuild_compact_index(Some(&cache_path)));
+    let work_after_move = pipe.search_indexed(
+        &IndexedSearchRequest {
+            request_id: 2,
+            scope: 1,
+            sort_field: 0,
+            descending: false,
+            max_results: 32,
+            query: "diagnostics.log".encode_utf16().collect(),
+            scope_path: r"C:\Work".encode_utf16().collect(),
+        },
+        None,
+        None,
+    );
+    assert!(work_after_move.candidates.is_empty());
+    assert!(!pipe.compact_refresh_due(1));
+
+    // 5. Moving a managed file OUT into a user directory (C:\AppData\FastFiles\fastfiles.ffidx -> C:\Work\fastfiles.ffidx)
+    //    MUST invalidate!
+    assert!(pipe.apply_usn_batch_v2(
+        vol_c,
+        &[make_usn(
+            1002,
+            10,
+            330,
+            K_USN_REASON_RENAME_NEW_NAME,
+            "fastfiles.ffidx"
+        )]
+    ));
+    assert!(
+        pipe.compact_refresh_due(1),
+        "moving managed artifact out to user dir must invalidate compact index"
+    );
+    assert!(pipe.rebuild_compact_index(Some(&cache_path)));
+    assert!(!pipe.compact_refresh_due(1));
+
+    // 6. Removing user file C:\Work\fastfiles.ffidx MUST invalidate!
+    assert!(pipe.apply_usn_batch_v2(
+        vol_c,
+        &[make_usn(
+            1002,
+            10,
+            340,
+            K_USN_REASON_FILE_DELETE,
+            "fastfiles.ffidx"
+        )]
+    ));
+    assert!(
+        pipe.compact_refresh_due(1),
+        "removing user artifact outside managed dir must invalidate compact index"
+    );
+    assert!(pipe.rebuild_compact_index(Some(&cache_path)));
+    assert!(!pipe.compact_refresh_due(1));
+
+    // 7. Ambiguous parent FRN (unknown parent 99999) MUST invalidate conservatively!
+    assert!(pipe.apply_usn_batch_v2(
+        vol_c,
+        &[make_usn(
+            4001,
+            99_999,
+            350,
+            K_USN_REASON_FILE_CREATE,
+            "fastfiles.db"
+        )]
+    ));
+    assert!(
+        pipe.compact_refresh_due(1),
+        "ambiguous parent ownership must invalidate conservatively"
+    );
+
+    pipe.close();
 }
