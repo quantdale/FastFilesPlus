@@ -78,6 +78,7 @@ pub struct ExplorerFileItem {
     pub persistent_indexed: bool,
     pub volume_row_id: i64,
     pub frn: u64,
+    pub frn_high: u64,
     pub parent_frn: u64,
     pub folder_size_known: bool,
     pub folder_size_bytes: u64,

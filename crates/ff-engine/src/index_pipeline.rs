@@ -881,6 +881,9 @@ struct CompactDiskSaveState {
     last_saved_by_path: HashMap<PathBuf, (u64, u64)>,
 }
 
+#[doc(hidden)]
+pub type AggregateTraversalBatchHook = Arc<dyn Fn(VolumeRowId, FileId, usize) + Send + Sync>;
+
 struct PipelineState {
     store: Store,
     projection: Projection,
@@ -891,6 +894,7 @@ struct PipelineState {
     secondary_pruning_fault_injector: Option<SecondaryPruningFaultInjector>,
     projection_alloc_fault_injector: Option<ProjectionAllocFaultInjector>,
     volume_write_fault_injector: Option<VolumeWriteFaultInjector>,
+    aggregate_batch_hook: Option<AggregateTraversalBatchHook>,
     cached_volume_prefixes: HashMap<VolumeRowId, Vec<u16>>,
     cached_volume_root_frns: HashMap<VolumeRowId, FileId>,
     managed_artifact_data_dirs: Vec<Vec<u16>>,
@@ -993,6 +997,7 @@ impl IndexPipeline {
                 secondary_pruning_fault_injector: None,
                 projection_alloc_fault_injector: None,
                 volume_write_fault_injector: None,
+                aggregate_batch_hook: None,
                 cached_volume_prefixes: HashMap::new(),
                 cached_volume_root_frns: HashMap::new(),
                 managed_artifact_data_dirs: Vec::new(),
@@ -4033,31 +4038,75 @@ impl IndexPipeline {
         Some(payload)
     }
 
+    #[doc(hidden)]
+    pub fn set_aggregate_batch_hook_for_testing(&self, hook: Option<AggregateTraversalBatchHook>) {
+        self.state.lock().aggregate_batch_hook = hook;
+    }
+
     #[must_use]
     pub fn get_folder_aggregate(
         &self,
         volume_id: VolumeRowId,
         parent_frn: FileId,
     ) -> Option<FolderAggregate> {
+        self.get_folder_aggregate_until(volume_id, parent_frn, &|| false)
+            .0
+    }
+
+    #[must_use]
+    pub fn get_folder_aggregate_until(
+        &self,
+        volume_id: VolumeRowId,
+        parent_frn: FileId,
+        cancelled: &dyn Fn() -> bool,
+    ) -> (
+        Option<FolderAggregate>,
+        ff_indexstore::entry_record::FolderAggregateTraversalStats,
+    ) {
         let aggregate_lifecycle_epoch = self.counters.lifecycle_epoch.load(Ordering::Acquire);
-        let mut reader = {
+        if cancelled() {
+            return (
+                None,
+                ff_indexstore::entry_record::FolderAggregateTraversalStats {
+                    cancelled: true,
+                    ..Default::default()
+                },
+            );
+        }
+
+        // Open an independent low-memory WAL `StoreReadSession` under the state lock
+        // and immediately release `self.state.lock()` so hot AND cold recursive walks
+        // never block concurrent commits or unrelated readers.
+        let (mut reader, batch_hook) = {
             let s = self.state.lock();
             if self.counters.lifecycle_epoch.load(Ordering::Acquire) != aggregate_lifecycle_epoch
                 || !s.store.is_open()
             {
-                return None;
+                return (None, Default::default());
             }
-            if !s.projection.needs_reload(volume_id) {
-                return s.projection.get_folder_aggregate(volume_id, parent_frn);
-            }
-            let opts = make_read_session_options(&s, None);
+            let mut opts = make_read_session_options(&s, None);
+            opts.low_memory_mode = true;
+            let hook = s.aggregate_batch_hook.clone();
             match s.store.open_read_session_with_options(opts) {
-                Some(r) => r,
+                Some(r) => (r, hook),
                 None => {
+                    // `:memory:` test stores cannot open a second WAL connection; fall
+                    // back to resident projection only when no fault injector caused it.
+                    if s.read_session_fault_injector.is_none()
+                        && !s.projection.needs_reload(volume_id)
+                    {
+                        return match s
+                            .projection
+                            .get_folder_aggregate_with_stats(volume_id, parent_frn)
+                        {
+                            Some((agg, stats)) => (Some(agg), stats),
+                            None => (None, Default::default()),
+                        };
+                    }
                     self.counters
                         .reader_failures
                         .fetch_add(1, Ordering::Relaxed);
-                    return None;
+                    return (None, Default::default());
                 }
             }
         };
@@ -4066,8 +4115,16 @@ impl IndexPipeline {
             &self.counters.active_durable_readers,
             &self.counters.peak_durable_readers,
         );
-        if self.counters.lifecycle_epoch.load(Ordering::Acquire) != aggregate_lifecycle_epoch {
-            return None;
+        if cancelled()
+            || self.counters.lifecycle_epoch.load(Ordering::Acquire) != aggregate_lifecycle_epoch
+        {
+            return (
+                None,
+                ff_indexstore::entry_record::FolderAggregateTraversalStats {
+                    cancelled: cancelled(),
+                    ..Default::default()
+                },
+            );
         }
         if reader.find_entry(volume_id, parent_frn).is_none() {
             if reader.failed() {
@@ -4075,13 +4132,40 @@ impl IndexPipeline {
                     .reader_failures
                     .fetch_add(1, Ordering::Relaxed);
             }
-            return None;
+            return (None, Default::default());
         }
-        if self.counters.lifecycle_epoch.load(Ordering::Acquire) != aggregate_lifecycle_epoch {
-            return None;
+        if cancelled()
+            || self.counters.lifecycle_epoch.load(Ordering::Acquire) != aggregate_lifecycle_epoch
+        {
+            return (
+                None,
+                ff_indexstore::entry_record::FolderAggregateTraversalStats {
+                    cancelled: cancelled(),
+                    ..Default::default()
+                },
+            );
         }
-        let durable = reader.get_folder_aggregate(volume_id, parent_frn);
-        if reader.failed()
+
+        let mut cancel_check = || {
+            cancelled()
+                || self.counters.lifecycle_epoch.load(Ordering::Acquire)
+                    != aggregate_lifecycle_epoch
+        };
+        let mut hook_adapter = |batch_idx: usize| {
+            if let Some(ref h) = batch_hook {
+                h(volume_id, parent_frn, batch_idx);
+            }
+        };
+        let (durable, stats) = reader.get_folder_aggregate_until(
+            volume_id,
+            parent_frn,
+            &mut cancel_check,
+            batch_hook
+                .as_ref()
+                .map(|_| &mut hook_adapter as &mut dyn FnMut(usize)),
+        );
+        if stats.cancelled
+            || reader.failed()
             || self.counters.lifecycle_epoch.load(Ordering::Acquire) != aggregate_lifecycle_epoch
         {
             if reader.failed() {
@@ -4089,17 +4173,20 @@ impl IndexPipeline {
                     .reader_failures
                     .fetch_add(1, Ordering::Relaxed);
             }
-            return None;
+            return (None, stats);
         }
-        Some(FolderAggregate {
-            item_count: durable.item_count,
-            total_size_bytes: durable.total_size_bytes,
-            total_allocated_size_bytes: durable.total_allocated_size_bytes,
-            allocated_bytes_known_count: durable.allocated_bytes_known_count,
-            allocated_bytes_total_count: durable.allocated_bytes_total_count,
-            complete: durable.complete,
-            truncated_or_overflowed: durable.truncated_or_overflowed,
-        })
+        (
+            Some(FolderAggregate {
+                item_count: durable.item_count,
+                total_size_bytes: durable.total_size_bytes,
+                total_allocated_size_bytes: durable.total_allocated_size_bytes,
+                allocated_bytes_known_count: durable.allocated_bytes_known_count,
+                allocated_bytes_total_count: durable.allocated_bytes_total_count,
+                complete: durable.complete,
+                truncated_or_overflowed: durable.truncated_or_overflowed,
+            }),
+            stats,
+        )
     }
 
     pub fn set_projection_memory_budget(&self, maximum_bytes: usize) {

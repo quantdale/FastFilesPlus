@@ -5,12 +5,12 @@ use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
-use crate::entry_record::{EntryRecord, FolderAggregateResult};
+use crate::entry_record::{EntryRecord, FolderAggregateResult, FolderAggregateTraversalStats};
 use crate::fold_classification::{current_windows_os_build, host_fold_signature};
 use crate::identity::{FileId, VolumeRowId};
 use crate::store::{
     EntryUtf8View, candidate_fallback_cap, compute_compact_freshness_digest_and_counts_on_conn,
-    exec_sql, fold_ascii_utf8, is_in_memory_database_path, query_folder_aggregate,
+    exec_sql, fold_ascii_utf8, is_in_memory_database_path, query_folder_aggregate_until,
     query_sqlite_mmap_size, read_entry_record, stream_entries_utf8_on_conn,
     testing_global_admission, testing_staged_delivery,
 };
@@ -664,23 +664,44 @@ impl StoreReadSession {
         volume_row_id: VolumeRowId,
         parent_frn: FileId,
     ) -> FolderAggregateResult {
+        self.get_folder_aggregate_until(volume_row_id, parent_frn, &mut || false, None)
+            .0
+    }
+
+    pub fn get_folder_aggregate_until(
+        &mut self,
+        volume_row_id: VolumeRowId,
+        parent_frn: FileId,
+        cancelled: &mut dyn FnMut() -> bool,
+        on_batch: Option<&mut dyn FnMut(usize)>,
+    ) -> (FolderAggregateResult, FolderAggregateTraversalStats) {
         if !self.is_open() {
             self.failed = true;
-            return FolderAggregateResult::default();
+            return (
+                FolderAggregateResult::default(),
+                FolderAggregateTraversalStats::default(),
+            );
         }
         if self.should_fail(ReadSessionFaultPoint::Aggregate) {
             self.failed = true;
-            return FolderAggregateResult::default();
+            return (
+                FolderAggregateResult::default(),
+                FolderAggregateTraversalStats::default(),
+            );
         }
         let Some(conn) = self.conn.as_ref() else {
             self.failed = true;
-            return FolderAggregateResult::default();
+            return (
+                FolderAggregateResult::default(),
+                FolderAggregateTraversalStats::default(),
+            );
         };
-        let (res, ok) = query_folder_aggregate(conn, volume_row_id, parent_frn);
-        if !ok {
+        let (res, ok, stats) =
+            query_folder_aggregate_until(conn, volume_row_id, parent_frn, cancelled, on_batch);
+        if !ok && !stats.cancelled {
             self.failed = true;
         }
-        res
+        (res, stats)
     }
 
     pub fn reconstruct_path(

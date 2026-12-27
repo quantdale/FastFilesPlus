@@ -11,6 +11,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 
 use crate::entry_record::{
     EntryChange, EntryChangeKind, EntryFieldMask, EntryRecord, FolderAggregateResult,
+    FolderAggregateTraversalStats,
 };
 use crate::fold_classification::{
     current_windows_os_build, host_fold_signature, name_requires_candidate_side_set,
@@ -1714,6 +1715,22 @@ impl Store {
         };
         query_folder_aggregate(conn, volume_row_id, parent_frn).0
     }
+
+    pub fn get_folder_aggregate_with_stats(
+        &self,
+        volume_row_id: VolumeRowId,
+        parent_frn: FileId,
+    ) -> (FolderAggregateResult, FolderAggregateTraversalStats) {
+        let Some(conn) = self.conn.as_ref() else {
+            return (
+                FolderAggregateResult::default(),
+                FolderAggregateTraversalStats::default(),
+            );
+        };
+        let (res, _ok, stats) =
+            query_folder_aggregate_until(conn, volume_row_id, parent_frn, &mut || false, None);
+        (res, stats)
+    }
 }
 
 // --- Shared internal helpers for `Store` and `StoreReadSession` ---
@@ -2010,12 +2027,33 @@ pub(crate) fn query_sqlite_mmap_size(conn: Option<&Connection>) -> i64 {
         .unwrap_or(-1)
 }
 
+const K_AGGREGATE_SQL_BATCH_SIZE: usize = 64;
+
 pub(crate) fn query_folder_aggregate(
     conn: &Connection,
     volume_row_id: VolumeRowId,
     parent_frn: FileId,
 ) -> (FolderAggregateResult, bool) {
+    let (res, ok, _stats) =
+        query_folder_aggregate_until(conn, volume_row_id, parent_frn, &mut || false, None);
+    (res, ok)
+}
+
+pub(crate) fn query_folder_aggregate_until(
+    conn: &Connection,
+    volume_row_id: VolumeRowId,
+    parent_frn: FileId,
+    cancelled: &mut dyn FnMut() -> bool,
+    mut on_batch: Option<&mut dyn FnMut(usize)>,
+) -> (FolderAggregateResult, bool, FolderAggregateTraversalStats) {
     let mut result = FolderAggregateResult::default();
+    let mut stats = FolderAggregateTraversalStats::default();
+    if cancelled() {
+        stats.cancelled = true;
+        return (result, false, stats);
+    }
+
+    stats.sql_statements += 1;
     let exists: Option<i32> = match conn
         .query_row(
             "SELECT 1 FROM entries WHERE volume_id=?1 AND frn_low=?2 AND frn_high=?3;",
@@ -2029,55 +2067,133 @@ pub(crate) fn query_folder_aggregate(
         .optional()
     {
         Ok(v) => v,
-        Err(_) => return (result, false),
+        Err(_) => return (result, false, stats),
     };
     if exists.is_none() {
-        return (result, true);
+        return (result, true, stats);
     }
 
-    let Ok(mut children_stmt) = conn.prepare(
-        "SELECT frn_low, frn_high, size_bytes, allocated_size_bytes, attributes \
+    let Ok(mut single_stmt) = conn.prepare(
+        "SELECT frn_low, frn_high, parent_frn_low, size_bytes, allocated_size_bytes, attributes \
          FROM entries INDEXED BY idx_entries_parent \
          WHERE volume_id=?1 AND parent_frn_low=?2 AND parent_frn_high=?3;",
     ) else {
-        return (result, false);
+        return (result, false, stats);
     };
+    let mut batch_stmt: Option<rusqlite::Statement<'_>> = None;
 
-    let mut stack = vec![(parent_frn, 0usize)];
-    let mut visited = HashSet::new();
-    visited.insert(EntryKey::new(volume_row_id, parent_frn));
+    let mut frontier = std::collections::VecDeque::new();
+    frontier.push_back((parent_frn, 0usize));
+    let mut visited_dirs: HashSet<FileId> = HashSet::new();
+    visited_dirs.insert(parent_frn);
+    stats.peak_visited_dirs = 1;
+    stats.peak_frontier_dirs = 1;
 
     let mut overflowed = false;
     let mut cycle_or_depth_exceeded = false;
+    let mut batch_lows: Vec<i64> = Vec::with_capacity(K_AGGREGATE_SQL_BATCH_SIZE);
+    let mut batch_params_buf: Vec<i64> = Vec::with_capacity(K_AGGREGATE_SQL_BATCH_SIZE + 2);
 
-    while let Some((current, depth)) = stack.pop() {
-        let Ok(mut rows) = children_stmt.query(params![
-            volume_row_id.0,
-            current.low as i64,
-            current.high as i64
-        ]) else {
-            return (FolderAggregateResult::default(), false);
+    while let Some((first_frn, batch_depth)) = frontier.pop_front() {
+        if cancelled() {
+            stats.cancelled = true;
+            return (FolderAggregateResult::default(), false, stats);
+        }
+
+        let batch_high = first_frn.high;
+        batch_lows.clear();
+        batch_lows.push(first_frn.low as i64);
+        while batch_lows.len() < K_AGGREGATE_SQL_BATCH_SIZE {
+            if let Some(&(next_frn, next_depth)) = frontier.front()
+                && next_depth == batch_depth
+                && next_frn.high == batch_high
+            {
+                frontier.pop_front();
+                batch_lows.push(next_frn.low as i64);
+            } else {
+                break;
+            }
+        }
+
+        if let Some(ref mut hook) = on_batch {
+            hook(stats.sql_statements);
+            if cancelled() {
+                stats.cancelled = true;
+                return (FolderAggregateResult::default(), false, stats);
+            }
+        }
+
+        stats.sql_statements += 1;
+        let rows_res = if batch_lows.len() == 1 {
+            single_stmt.query(params![volume_row_id.0, batch_lows[0], batch_high as i64])
+        } else {
+            if batch_stmt.is_none() {
+                let mut sql = String::from(
+                    "SELECT frn_low, frn_high, parent_frn_low, size_bytes, allocated_size_bytes, attributes \
+                     FROM entries INDEXED BY idx_entries_parent \
+                     WHERE volume_id=?1 AND parent_frn_high=?2 AND parent_frn_low IN (",
+                );
+                for idx in 0..K_AGGREGATE_SQL_BATCH_SIZE {
+                    if idx > 0 {
+                        sql.push(',');
+                    }
+                    sql.push('?');
+                    sql.push_str(&(idx + 3).to_string());
+                }
+                sql.push_str(");");
+                let Ok(stmt) = conn.prepare(&sql) else {
+                    return (FolderAggregateResult::default(), false, stats);
+                };
+                batch_stmt = Some(stmt);
+            }
+            batch_params_buf.clear();
+            batch_params_buf.push(volume_row_id.0);
+            batch_params_buf.push(batch_high as i64);
+            batch_params_buf.extend_from_slice(&batch_lows);
+            let pad = batch_lows[0];
+            batch_params_buf.resize(K_AGGREGATE_SQL_BATCH_SIZE + 2, pad);
+            batch_stmt
+                .as_mut()
+                .expect("batch_stmt prepared")
+                .query(rusqlite::params_from_iter(batch_params_buf.iter()))
         };
+
+        let Ok(mut rows) = rows_res else {
+            return (FolderAggregateResult::default(), false, stats);
+        };
+
         loop {
             match rows.next() {
                 Ok(Some(row)) => {
                     let Ok(low) = row.get::<_, i64>(0) else {
-                        return (FolderAggregateResult::default(), false);
+                        return (FolderAggregateResult::default(), false, stats);
                     };
                     let Ok(high) = row.get::<_, i64>(1) else {
-                        return (FolderAggregateResult::default(), false);
+                        return (FolderAggregateResult::default(), false, stats);
+                    };
+                    let Ok(parent_low) = row.get::<_, i64>(2) else {
+                        return (FolderAggregateResult::default(), false, stats);
                     };
                     let child_frn = FileId::new(low as u64, high as u64);
-                    if child_frn == current {
+                    let row_parent = FileId::new(parent_low as u64, batch_high);
+                    if child_frn == row_parent {
                         continue;
                     }
-                    if !visited.insert(EntryKey::new(volume_row_id, child_frn)) {
+                    let size_bytes = row.get::<_, i64>(3).unwrap_or(0) as u64;
+                    let alloc_opt = row.get::<_, Option<i64>>(4).unwrap_or(None);
+                    let attributes = row.get::<_, i64>(5).unwrap_or(0) as u32;
+                    let is_dir_candidate =
+                        (attributes & K_FILE_ATTRIBUTE_DIRECTORY) != 0 || attributes == 0;
+
+                    if is_dir_candidate {
+                        if !visited_dirs.insert(child_frn) {
+                            cycle_or_depth_exceeded = true;
+                            continue;
+                        }
+                    } else if child_frn == parent_frn {
                         cycle_or_depth_exceeded = true;
                         continue;
                     }
-                    let size_bytes = row.get::<_, i64>(2).unwrap_or(0) as u64;
-                    let alloc_opt = row.get::<_, Option<i64>>(3).unwrap_or(None);
-                    let attributes = row.get::<_, i64>(4).unwrap_or(0) as u32;
 
                     result.item_count += 1;
                     saturating_add_assign(
@@ -2094,24 +2210,26 @@ pub(crate) fn query_folder_aggregate(
                         );
                         result.allocated_bytes_known_count += 1;
                     }
-                    if (attributes & K_FILE_ATTRIBUTE_DIRECTORY) != 0 || attributes == 0 {
-                        if depth + 1 >= K_MAX_FOLDER_AGGREGATE_DEPTH {
+                    if is_dir_candidate {
+                        if batch_depth + 1 >= K_MAX_FOLDER_AGGREGATE_DEPTH {
                             cycle_or_depth_exceeded = true;
                         } else {
-                            stack.push((child_frn, depth + 1));
+                            frontier.push_back((child_frn, batch_depth + 1));
                         }
                     }
                 }
                 Ok(None) => break,
-                Err(_) => return (FolderAggregateResult::default(), false),
+                Err(_) => return (FolderAggregateResult::default(), false, stats),
             }
         }
+        stats.peak_visited_dirs = stats.peak_visited_dirs.max(visited_dirs.len());
+        stats.peak_frontier_dirs = stats.peak_frontier_dirs.max(frontier.len());
     }
 
     result.truncated_or_overflowed = overflowed || cycle_or_depth_exceeded;
     result.complete = !result.truncated_or_overflowed
         && result.allocated_bytes_known_count == result.allocated_bytes_total_count;
-    (result, true)
+    (result, true, stats)
 }
 
 #[inline]

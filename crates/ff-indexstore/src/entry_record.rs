@@ -112,6 +112,15 @@ pub struct FolderAggregateResult {
     pub truncated_or_overflowed: bool,
 }
 
+/// Traversal telemetry for recursive folder aggregate computation (G3).
+#[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
+pub struct FolderAggregateTraversalStats {
+    pub sql_statements: usize,
+    pub peak_visited_dirs: usize,
+    pub peak_frontier_dirs: usize,
+    pub cancelled: bool,
+}
+
 impl Default for FolderAggregateResult {
     #[inline]
     fn default() -> Self {

@@ -472,6 +472,37 @@ impl FileListView {
         true
     }
 
+    pub fn update_folder_size_for_identity(
+        &mut self,
+        full_path: &str,
+        volume_row_id: i64,
+        frn_low: u64,
+        frn_high: u64,
+        folder_size_bytes: u64,
+        item_count: u64,
+    ) -> bool {
+        let Some(&idx) = self.path_to_index.get(&full_path.to_lowercase()) else {
+            return false;
+        };
+        let Some(item) = self.items.get_mut(idx) else {
+            return false;
+        };
+        if !item.is_directory
+            || item.volume_row_id != volume_row_id
+            || item.frn != frn_low
+            || item.frn_high != frn_high
+        {
+            return false;
+        }
+        item.folder_size_known = true;
+        item.folder_size_bytes = folder_size_bytes;
+        item.folder_item_count = item_count;
+        if folder_size_bytes > self.max_folder_size_bytes {
+            self.max_folder_size_bytes = folder_size_bytes;
+        }
+        true
+    }
+
     #[must_use]
     pub fn items(&self) -> &[ExplorerFileItem] {
         &self.items

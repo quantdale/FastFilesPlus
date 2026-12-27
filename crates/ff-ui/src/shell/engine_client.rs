@@ -169,11 +169,98 @@ impl SnapshotReadResult {
     }
 }
 
+/// Certainty and coverage of allocated byte totals for a folder aggregate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AllocationCoverage {
+    /// Allocation total is unavailable (legacy V1 reply or 0 known entries).
+    Unknown,
+    /// Allocation bytes were known for a strict subset (`1..total`) of entries.
+    Partial { known_count: u64, total_count: u64 },
+    /// Allocation bytes were known for every eligible entry (including empty 0/0).
+    Complete { total_count: u64 },
+}
+
+/// Named folder aggregate delivery decoded from V1 or V2 wire frames (G1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FolderAggregateDelivery {
+    pub request_id: u64,
+    pub status: FolderAggregateStatus,
+    pub item_count: u64,
+    pub logical_size_bytes: u64,
+    pub allocated_size_bytes: u64,
+    pub allocated_bytes_known_count: u64,
+    pub allocated_bytes_total_count: u64,
+    pub allocation_coverage: AllocationCoverage,
+}
+
+impl FolderAggregateDelivery {
+    #[must_use]
+    pub fn from_v1(res: &FolderAggregateResultPayload) -> Self {
+        Self {
+            request_id: res.request_id,
+            status: res.status,
+            item_count: res.item_count,
+            logical_size_bytes: res.total_size_bytes,
+            allocated_size_bytes: 0,
+            allocated_bytes_known_count: 0,
+            allocated_bytes_total_count: 0,
+            allocation_coverage: AllocationCoverage::Unknown,
+        }
+    }
+
+    #[must_use]
+    pub fn from_v2(res: &FolderAggregateResultV2Payload) -> Self {
+        let allocation_coverage = if res.status == FolderAggregateStatus::NotFound {
+            AllocationCoverage::Unknown
+        } else if res.allocated_bytes_total_count == 0 {
+            if res.item_count == 0 && res.status == FolderAggregateStatus::Resolved {
+                AllocationCoverage::Complete { total_count: 0 }
+            } else {
+                AllocationCoverage::Unknown
+            }
+        } else if res.allocated_bytes_known_count == 0 {
+            AllocationCoverage::Unknown
+        } else if res.allocated_bytes_known_count >= res.allocated_bytes_total_count {
+            AllocationCoverage::Complete {
+                total_count: res.allocated_bytes_total_count,
+            }
+        } else {
+            AllocationCoverage::Partial {
+                known_count: res.allocated_bytes_known_count,
+                total_count: res.allocated_bytes_total_count,
+            }
+        };
+        Self {
+            request_id: res.request_id,
+            status: res.status,
+            item_count: res.item_count,
+            logical_size_bytes: res.total_size_bytes,
+            allocated_size_bytes: res.total_allocated_size_bytes,
+            allocated_bytes_known_count: res.allocated_bytes_known_count,
+            allocated_bytes_total_count: res.allocated_bytes_total_count,
+            allocation_coverage,
+        }
+    }
+
+    #[must_use]
+    pub const fn unavailable(request_id: u64) -> Self {
+        Self {
+            request_id,
+            status: FolderAggregateStatus::NotFound,
+            item_count: 0,
+            logical_size_bytes: 0,
+            allocated_size_bytes: 0,
+            allocated_bytes_known_count: 0,
+            allocated_bytes_total_count: 0,
+            allocation_coverage: AllocationCoverage::Unknown,
+        }
+    }
+}
+
 pub type GenerationCallback = Arc<dyn Fn(u64) + Send + Sync>;
 pub type StatusCallback = Arc<dyn Fn(EngineConnectionState, bool) + Send + Sync>;
 pub type DirectoryErrorCallback = Arc<dyn Fn(&str, DirectoryErrorReason) + Send + Sync>;
-pub type FolderAggregateCallback =
-    Box<dyn FnOnce(u64, FolderAggregateStatus, u64, u64, u64, u64, u64) + Send>;
+pub type FolderAggregateCallback = Box<dyn FnOnce(FolderAggregateDelivery) + Send>;
 pub type IndexedSearchCallback = Box<dyn FnOnce(IndexedSearchResponse) + Send>;
 pub type StorageSnapshotCallback =
     Box<dyn FnOnce(u64, StorageSnapshotStatus, Option<StorageSnapshotPayload>) + Send>;
@@ -566,7 +653,7 @@ impl Inner {
     fn fail_folder_aggregate_callbacks(&self) {
         let pending = std::mem::take(&mut *self.aggregate_callbacks.lock());
         for (request_id, cb) in pending {
-            cb(request_id, FolderAggregateStatus::NotFound, 0, 0, 0, 0, 0);
+            cb(FolderAggregateDelivery::unavailable(request_id));
         }
     }
 
@@ -1260,15 +1347,7 @@ impl Inner {
                     if let Some(res) = FolderAggregateResultPayload::decode(&frame.payload) {
                         let cb = self.aggregate_callbacks.lock().remove(&res.request_id);
                         if let Some(cb) = cb {
-                            cb(
-                                res.request_id,
-                                res.status,
-                                res.item_count,
-                                res.total_size_bytes,
-                                0,
-                                0,
-                                0,
-                            );
+                            cb(FolderAggregateDelivery::from_v1(&res));
                         }
                     }
                 }
@@ -1276,15 +1355,7 @@ impl Inner {
                     if let Some(res) = FolderAggregateResultV2Payload::decode(&frame.payload) {
                         let cb = self.aggregate_callbacks.lock().remove(&res.request_id);
                         if let Some(cb) = cb {
-                            cb(
-                                res.request_id,
-                                res.status,
-                                res.item_count,
-                                res.total_size_bytes,
-                                res.total_allocated_size_bytes,
-                                res.allocated_bytes_known_count,
-                                res.allocated_bytes_total_count,
-                            );
+                            cb(FolderAggregateDelivery::from_v2(&res));
                         }
                     }
                 }
@@ -1728,7 +1799,7 @@ impl EngineClient {
         let connected = self.inner.running.load(Ordering::Acquire)
             && self.inner.pipe_state.lock().pipe.is_some();
         if !connected {
-            callback(request_id, FolderAggregateStatus::NotFound, 0, 0, 0, 0, 0);
+            callback(FolderAggregateDelivery::unavailable(request_id));
             return request_id;
         }
         self.inner
@@ -1747,7 +1818,7 @@ impl EngineClient {
             .write_current_frame(UiMessageType::RequestFolderAggregate.to_u16(), &payload)
             && let Some(cb) = self.inner.aggregate_callbacks.lock().remove(&request_id)
         {
-            cb(request_id, FolderAggregateStatus::NotFound, 0, 0, 0, 0, 0);
+            cb(FolderAggregateDelivery::unavailable(request_id));
         }
         request_id
     }
@@ -2553,7 +2624,7 @@ mod tests {
                     1,
                     10,
                     0,
-                    Box::new(move |_, _, _, _, _, _, _| {
+                    Box::new(move |_delivery| {
                         c.fetch_add(1, Ordering::AcqRel);
                     }),
                 );
@@ -2592,5 +2663,287 @@ mod tests {
                 counter.load(Ordering::Acquire)
             );
         }
+    }
+
+    #[test]
+    fn g1_v1_and_v2_frames_deliver_named_totals_coverage_and_known_zero_over_pipe() {
+        use std::sync::mpsc;
+
+        use ff_ipc::pipe_framing::{
+            FrameReadStatus, read_frame_overlapped_detailed_with_validator, write_frame_overlapped,
+        };
+        use ff_ipc::pipe_listener::{DEFAULT_MAX_CONCURRENT_CONNECTIONS, PipeListener};
+        use ff_protocol::frame::validate_ui_frame;
+        use ff_protocol::ui_protocol::{
+            FolderAggregateResultPayload, FolderAggregateResultV2Payload,
+            RequestFolderAggregatePayload, SubscribeAckPayload,
+        };
+
+        let tok = format!(
+            "{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        );
+        let pipe_name = format!(r"\\.\pipe\FastFiles.G1Agg.{tok}");
+        let section_prefix = format!(r"Local\FastFiles.G1Snap.{tok}");
+        let _section = TestSnapshotMapping::create(&section_prefix, 1);
+
+        let listener = PipeListener::new();
+        let sec_prefix_srv = section_prefix.clone();
+        listener
+            .start_with_shutdown(
+                &pipe_name,
+                None,
+                DEFAULT_MAX_CONCURRENT_CONNECTIONS,
+                move |pipe, shutdown| {
+                    let deadline = Some(Instant::now() + Duration::from_secs(5));
+                    loop {
+                        let (st, frame_opt) = read_frame_overlapped_detailed_with_validator(
+                            &pipe,
+                            Some(shutdown.as_ref()),
+                            Some(Instant::now() + Duration::from_millis(500)),
+                            validate_ui_frame,
+                        );
+                        if st == FrameReadStatus::Timeout {
+                            continue;
+                        }
+                        let Some(frame) = frame_opt else {
+                            break;
+                        };
+                        match UiMessageType::from_u16(frame.header.message_type) {
+                            Some(UiMessageType::Subscribe) => {
+                                let ack = SubscribeAckPayload {
+                                    generation_id: 1,
+                                    section_name: sec_prefix_srv.encode_utf16().collect(),
+                                }
+                                .encode()
+                                .unwrap();
+                                assert!(write_frame_overlapped(
+                                    &pipe,
+                                    UiMessageType::SubscribeAck.to_u16(),
+                                    &ack,
+                                    Some(shutdown.as_ref()),
+                                    deadline,
+                                ));
+                            }
+                            Some(UiMessageType::RequestFolderAggregate) => {
+                                let req =
+                                    RequestFolderAggregatePayload::decode(&frame.payload).unwrap();
+                                match req.parent_frn_low {
+                                    // 1) G1 exact fixture (V2): (7 items, 9000 logical, 12288 alloc, 7/7 known)
+                                    101 => {
+                                        let r = FolderAggregateResultV2Payload {
+                                            request_id: req.request_id,
+                                            status: FolderAggregateStatus::Resolved,
+                                            item_count: 7,
+                                            total_size_bytes: 9_000,
+                                            total_allocated_size_bytes: 12_288,
+                                            allocated_bytes_known_count: 7,
+                                            allocated_bytes_total_count: 7,
+                                        };
+                                        let _ = write_frame_overlapped(
+                                            &pipe,
+                                            UiMessageType::FolderAggregateResultV2.to_u16(),
+                                            &r.to_le_bytes(),
+                                            Some(shutdown.as_ref()),
+                                            deadline,
+                                        );
+                                    }
+                                    // 2) Legacy V1 reply (no allocation coverage)
+                                    102 => {
+                                        let r = FolderAggregateResultPayload {
+                                            request_id: req.request_id,
+                                            status: FolderAggregateStatus::Resolved,
+                                            item_count: 7,
+                                            total_size_bytes: 9_000,
+                                        };
+                                        let _ = write_frame_overlapped(
+                                            &pipe,
+                                            UiMessageType::FolderAggregateResult.to_u16(),
+                                            &r.to_le_bytes(),
+                                            Some(shutdown.as_ref()),
+                                            deadline,
+                                        );
+                                    }
+                                    // 3) Partial allocation coverage (V2, Incomplete)
+                                    103 => {
+                                        let r = FolderAggregateResultV2Payload {
+                                            request_id: req.request_id,
+                                            status: FolderAggregateStatus::Incomplete,
+                                            item_count: 10,
+                                            total_size_bytes: 50_000,
+                                            total_allocated_size_bytes: 32_768,
+                                            allocated_bytes_known_count: 4,
+                                            allocated_bytes_total_count: 10,
+                                        };
+                                        let _ = write_frame_overlapped(
+                                            &pipe,
+                                            UiMessageType::FolderAggregateResultV2.to_u16(),
+                                            &r.to_le_bytes(),
+                                            Some(shutdown.as_ref()),
+                                            deadline,
+                                        );
+                                    }
+                                    // 4) Known zero allocation (3/3 known, 0 bytes)
+                                    104 => {
+                                        let r = FolderAggregateResultV2Payload {
+                                            request_id: req.request_id,
+                                            status: FolderAggregateStatus::Resolved,
+                                            item_count: 3,
+                                            total_size_bytes: 0,
+                                            total_allocated_size_bytes: 0,
+                                            allocated_bytes_known_count: 3,
+                                            allocated_bytes_total_count: 3,
+                                        };
+                                        let _ = write_frame_overlapped(
+                                            &pipe,
+                                            UiMessageType::FolderAggregateResultV2.to_u16(),
+                                            &r.to_le_bytes(),
+                                            Some(shutdown.as_ref()),
+                                            deadline,
+                                        );
+                                    }
+                                    // 5) Large values (> u32::MAX)
+                                    105 => {
+                                        let r = FolderAggregateResultV2Payload {
+                                            request_id: req.request_id,
+                                            status: FolderAggregateStatus::Resolved,
+                                            item_count: 5_000_000_001,
+                                            total_size_bytes: 12_345_678_901_234,
+                                            total_allocated_size_bytes: 12_345_678_905_344,
+                                            allocated_bytes_known_count: 5_000_000_001,
+                                            allocated_bytes_total_count: 5_000_000_001,
+                                        };
+                                        let _ = write_frame_overlapped(
+                                            &pipe,
+                                            UiMessageType::FolderAggregateResultV2.to_u16(),
+                                            &r.to_le_bytes(),
+                                            Some(shutdown.as_ref()),
+                                            deadline,
+                                        );
+                                    }
+                                    // 6) Missing / NotFound
+                                    _ => {
+                                        let r = FolderAggregateResultV2Payload {
+                                            request_id: req.request_id,
+                                            status: FolderAggregateStatus::NotFound,
+                                            item_count: 0,
+                                            total_size_bytes: 0,
+                                            total_allocated_size_bytes: 0,
+                                            allocated_bytes_known_count: 0,
+                                            allocated_bytes_total_count: 0,
+                                        };
+                                        let _ = write_frame_overlapped(
+                                            &pipe,
+                                            UiMessageType::FolderAggregateResultV2.to_u16(),
+                                            &r.to_le_bytes(),
+                                            Some(shutdown.as_ref()),
+                                            deadline,
+                                        );
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                },
+            )
+            .expect("start listener");
+
+        let connected = Arc::new(AtomicBool::new(false));
+        let connected_cb = Arc::clone(&connected);
+        let client = EngineClient::new();
+        client.start(
+            Arc::new(|_| {}),
+            Arc::new(move |st, _| {
+                if st == EngineConnectionState::Connected {
+                    connected_cb.store(true, Ordering::Release);
+                }
+            }),
+            Arc::new(|_, _| {}),
+            Some(&pipe_name),
+        );
+        let wait_conn = Instant::now() + Duration::from_secs(5);
+        while !connected.load(Ordering::Acquire) && Instant::now() < wait_conn {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(connected.load(Ordering::Acquire));
+
+        let ask = |frn: u64| -> FolderAggregateDelivery {
+            let (tx, rx) = mpsc::channel();
+            let req_id = client.request_folder_aggregate(
+                1,
+                frn,
+                0,
+                Box::new(move |d| {
+                    let _ = tx.send(d);
+                }),
+            );
+            let d = rx
+                .recv_timeout(Duration::from_secs(3))
+                .expect("aggregate delivery");
+            assert_eq!(d.request_id, req_id);
+            d
+        };
+
+        // 1) Exact G1 fixture (V2): units preserved with zero positional swapping!
+        let d_exact = ask(101);
+        assert_eq!(d_exact.status, FolderAggregateStatus::Resolved);
+        assert_eq!(d_exact.item_count, 7);
+        assert_eq!(d_exact.logical_size_bytes, 9_000);
+        assert_eq!(d_exact.allocated_size_bytes, 12_288);
+        assert_eq!(
+            d_exact.allocation_coverage,
+            AllocationCoverage::Complete { total_count: 7 }
+        );
+
+        // 2) Legacy V1 frame: logical & count preserved, allocation Unknown!
+        let d_v1 = ask(102);
+        assert_eq!(d_v1.status, FolderAggregateStatus::Resolved);
+        assert_eq!(d_v1.item_count, 7);
+        assert_eq!(d_v1.logical_size_bytes, 9_000);
+        assert_eq!(d_v1.allocated_size_bytes, 0);
+        assert_eq!(d_v1.allocation_coverage, AllocationCoverage::Unknown);
+
+        // 3) Partial allocation coverage
+        let d_partial = ask(103);
+        assert_eq!(d_partial.status, FolderAggregateStatus::Incomplete);
+        assert_eq!(d_partial.item_count, 10);
+        assert_eq!(d_partial.logical_size_bytes, 50_000);
+        assert_eq!(d_partial.allocated_size_bytes, 32_768);
+        assert_eq!(
+            d_partial.allocation_coverage,
+            AllocationCoverage::Partial {
+                known_count: 4,
+                total_count: 10
+            }
+        );
+
+        // 4) Known zero allocation
+        let d_zero = ask(104);
+        assert_eq!(d_zero.status, FolderAggregateStatus::Resolved);
+        assert_eq!(d_zero.item_count, 3);
+        assert_eq!(d_zero.logical_size_bytes, 0);
+        assert_eq!(d_zero.allocated_size_bytes, 0);
+        assert_eq!(
+            d_zero.allocation_coverage,
+            AllocationCoverage::Complete { total_count: 3 }
+        );
+
+        // 5) Large values
+        let d_large = ask(105);
+        assert_eq!(d_large.item_count, 5_000_000_001);
+        assert_eq!(d_large.logical_size_bytes, 12_345_678_901_234);
+        assert_eq!(d_large.allocated_size_bytes, 12_345_678_905_344);
+
+        // 6) Missing / NotFound
+        let d_missing = ask(999);
+        assert_eq!(d_missing.status, FolderAggregateStatus::NotFound);
+        assert_eq!(d_missing.allocation_coverage, AllocationCoverage::Unknown);
+
+        client.stop();
+        listener.stop();
     }
 }

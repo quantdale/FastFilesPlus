@@ -70,6 +70,8 @@ const K_DIRECTORY_WORKER_COUNT: usize = 4;
 const K_MAX_QUEUED_DIRECTORY_REQUESTS: usize = 32;
 const K_MAX_CONCURRENT_ACTIVE_SEARCHES: usize = 2;
 const K_MAX_QUEUED_SEARCHES: usize = 8;
+const K_MAX_CONCURRENT_ACTIVE_AGGREGATES: usize = 2;
+const K_MAX_QUEUED_AGGREGATES: usize = 32;
 const K_MAX_INDEXED_WATCHED_DIRECTORIES: usize = 16_384;
 const K_MAX_DEGRADED_WATCHED_DIRECTORIES: usize = 1_024;
 const K_PIPE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -434,6 +436,209 @@ impl SearchCoordinator {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct AggregateKey {
+    volume_row_id: VolumeRowId,
+    parent_frn: FileId,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AggregateWaiter {
+    client_id: u64,
+    request_id: u64,
+}
+
+struct CoalescedAggregateJob {
+    job_seq: u64,
+    key: AggregateKey,
+    waiters: Vec<AggregateWaiter>,
+}
+
+struct AggregateCoordinatorState {
+    stopping: bool,
+    active_count: usize,
+    next_job_seq: u64,
+    queue: VecDeque<AggregateKey>,
+    queued_jobs: HashMap<AggregateKey, CoalescedAggregateJob>,
+    active_jobs: HashMap<u64, CoalescedAggregateJob>,
+    active_key_to_seq: HashMap<AggregateKey, u64>,
+    completed_traversals: u64,
+    coalesced_requests: u64,
+}
+
+struct AggregateCoordinator {
+    state: Mutex<AggregateCoordinatorState>,
+    cv: Condvar,
+    drained_cv: Condvar,
+    workers: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl AggregateCoordinator {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(AggregateCoordinatorState {
+                stopping: false,
+                active_count: 0,
+                next_job_seq: 1,
+                queue: VecDeque::new(),
+                queued_jobs: HashMap::new(),
+                active_jobs: HashMap::new(),
+                active_key_to_seq: HashMap::new(),
+                completed_traversals: 0,
+                coalesced_requests: 0,
+            }),
+            cv: Condvar::new(),
+            drained_cv: Condvar::new(),
+            workers: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn start(&self, server: &Arc<UiServer>) {
+        {
+            let mut guard = self.state.lock();
+            guard.stopping = false;
+            guard.queue.clear();
+            guard.queued_jobs.clear();
+            guard.active_jobs.clear();
+            guard.active_key_to_seq.clear();
+        }
+        let mut handles = self.workers.lock();
+        handles.clear();
+        for idx in 0..K_MAX_CONCURRENT_ACTIVE_AGGREGATES {
+            let srv = Arc::clone(server);
+            if let Ok(h) = thread::Builder::new()
+                .name(format!("ff-ui-agg-{idx}"))
+                .spawn(move || srv.aggregate_worker_loop())
+            {
+                handles.push(h);
+            }
+        }
+    }
+
+    fn stop(&self) {
+        {
+            let mut guard = self.state.lock();
+            guard.stopping = true;
+            guard.queue.clear();
+            guard.queued_jobs.clear();
+            self.cv.notify_all();
+        }
+        let handles: Vec<JoinHandle<()>> = std::mem::take(&mut *self.workers.lock());
+        for h in handles {
+            let _ = h.join();
+        }
+        let mut guard = self.state.lock();
+        while guard.active_count > 0 {
+            self.drained_cv.wait(&mut guard);
+        }
+    }
+
+    fn enqueue(
+        &self,
+        client_id: u64,
+        request_id: u64,
+        volume_row_id: VolumeRowId,
+        parent_frn: FileId,
+    ) -> Result<(), FolderAggregateStatus> {
+        let key = AggregateKey {
+            volume_row_id,
+            parent_frn,
+        };
+        let waiter = AggregateWaiter {
+            client_id,
+            request_id,
+        };
+        let mut guard = self.state.lock();
+        if guard.stopping {
+            return Err(FolderAggregateStatus::Incomplete);
+        }
+
+        // Coalesce onto an already in-flight traversal for the same folder identity.
+        if let Some(&active_seq) = guard.active_key_to_seq.get(&key)
+            && let Some(job) = guard.active_jobs.get_mut(&active_seq)
+        {
+            job.waiters.push(waiter);
+            guard.coalesced_requests = guard.coalesced_requests.saturating_add(1);
+            return Ok(());
+        }
+
+        // Coalesce onto an already queued traversal for the same folder identity.
+        if let Some(job) = guard.queued_jobs.get_mut(&key) {
+            job.waiters.push(waiter);
+            guard.coalesced_requests = guard.coalesced_requests.saturating_add(1);
+            return Ok(());
+        }
+
+        if guard.queued_jobs.len() >= K_MAX_QUEUED_AGGREGATES {
+            return Err(FolderAggregateStatus::Incomplete);
+        }
+
+        let job_seq = guard.next_job_seq;
+        guard.next_job_seq = guard.next_job_seq.wrapping_add(1).max(1);
+        guard.queued_jobs.insert(
+            key,
+            CoalescedAggregateJob {
+                job_seq,
+                key,
+                waiters: vec![waiter],
+            },
+        );
+        guard.queue.push_back(key);
+        self.cv.notify_one();
+        Ok(())
+    }
+
+    fn remove_client(&self, client_id: u64) {
+        let mut guard = self.state.lock();
+        let mut empty_keys = Vec::new();
+        for (key, job) in &mut guard.queued_jobs {
+            job.waiters.retain(|w| w.client_id != client_id);
+            if job.waiters.is_empty() {
+                empty_keys.push(*key);
+            }
+        }
+        for key in empty_keys {
+            guard.queued_jobs.remove(&key);
+            guard.queue.retain(|k| *k != key);
+        }
+        for job in guard.active_jobs.values_mut() {
+            job.waiters.retain(|w| w.client_id != client_id);
+        }
+    }
+
+    fn is_job_cancelled(&self, job_seq: u64) -> bool {
+        let guard = self.state.lock();
+        guard.stopping
+            || guard
+                .active_jobs
+                .get(&job_seq)
+                .is_none_or(|job| job.waiters.is_empty())
+    }
+
+    fn finish_job(&self, job_seq: u64) -> Vec<AggregateWaiter> {
+        let mut guard = self.state.lock();
+        let waiters = if let Some(job) = guard.active_jobs.remove(&job_seq) {
+            if guard.active_key_to_seq.get(&job.key) == Some(&job_seq) {
+                guard.active_key_to_seq.remove(&job.key);
+            }
+            guard.completed_traversals = guard.completed_traversals.saturating_add(1);
+            job.waiters
+        } else {
+            Vec::new()
+        };
+        guard.active_count = guard.active_count.saturating_sub(1);
+        if guard.active_count == 0 {
+            self.drained_cv.notify_all();
+        }
+        waiters
+    }
+
+    fn stats(&self) -> (u64, u64) {
+        let guard = self.state.lock();
+        (guard.completed_traversals, guard.coalesced_requests)
+    }
+}
+
 const K_MAX_TRACKED_RELEASE_EVENTS: usize = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -647,6 +852,7 @@ pub struct UiServer {
     dir_queue_cv: Condvar,
     dir_workers: Mutex<Vec<JoinHandle<()>>>,
     search_coordinator: SearchCoordinator,
+    aggregate_coordinator: AggregateCoordinator,
     working_set: Mutex<WorkingSetState>,
     last_published_signature: Mutex<Option<(u64, u64)>>,
     volume_drive_cache: Mutex<HashMap<VolumeKey, u16>>,
@@ -696,6 +902,7 @@ impl UiServer {
             dir_queue_cv: Condvar::new(),
             dir_workers: Mutex::new(Vec::new()),
             search_coordinator: SearchCoordinator::new(),
+            aggregate_coordinator: AggregateCoordinator::new(),
             working_set: Mutex::new(WorkingSetState::default()),
             last_published_signature: Mutex::new(None),
             volume_drive_cache: Mutex::new(HashMap::new()),
@@ -789,6 +996,12 @@ impl UiServer {
     }
 
     #[doc(hidden)]
+    #[must_use]
+    pub fn aggregate_coordinator_stats_for_testing(&self) -> (u64, u64) {
+        self.aggregate_coordinator.stats()
+    }
+
+    #[doc(hidden)]
     pub fn simulate_watch_callback_for_testing(
         &self,
         path_u16: &[u16],
@@ -858,6 +1071,7 @@ impl UiServer {
         }
 
         self.search_coordinator.start(self);
+        self.aggregate_coordinator.start(self);
 
         let srv_for_evict = Arc::clone(self);
         self.watcher
@@ -910,6 +1124,7 @@ impl UiServer {
         }
 
         self.search_coordinator.stop();
+        self.aggregate_coordinator.stop();
 
         let clients: Vec<Arc<ClientSession>> = {
             let mut guard = self.clients.lock();
@@ -1415,6 +1630,7 @@ impl UiServer {
     fn retire_client_session(&self, client: &Arc<ClientSession>) {
         client.request_close_and_cancel();
         self.search_coordinator.remove_client(client.id);
+        self.aggregate_coordinator.remove_client(client.id);
         let removed_remaining = {
             let mut guard = self.clients.lock();
             guard.remove(&client.id).map(|_| guard.len())
@@ -1537,11 +1753,44 @@ impl UiServer {
                 let Some(req) = RequestFolderAggregatePayload::decode(payload) else {
                     return;
                 };
-                let result = self.compute_folder_aggregate(&req);
-                client.enqueue_discrete(
-                    UiMessageType::FolderAggregateResultV2,
-                    result.to_le_bytes().to_vec(),
-                );
+                if req.volume_row_id <= 0 {
+                    let result = FolderAggregateResultV2Payload {
+                        request_id: req.request_id,
+                        status: FolderAggregateStatus::NotFound,
+                        item_count: 0,
+                        total_size_bytes: 0,
+                        total_allocated_size_bytes: 0,
+                        allocated_bytes_known_count: 0,
+                        allocated_bytes_total_count: 0,
+                    };
+                    client.enqueue_discrete(
+                        UiMessageType::FolderAggregateResultV2,
+                        result.to_le_bytes().to_vec(),
+                    );
+                    return;
+                }
+                let vol_id = VolumeRowId(req.volume_row_id);
+                let parent_frn = FileId::new(req.parent_frn_low, req.parent_frn_high);
+                if let Err(status) = self.aggregate_coordinator.enqueue(
+                    client.id,
+                    req.request_id,
+                    vol_id,
+                    parent_frn,
+                ) {
+                    let result = FolderAggregateResultV2Payload {
+                        request_id: req.request_id,
+                        status,
+                        item_count: 0,
+                        total_size_bytes: 0,
+                        total_allocated_size_bytes: 0,
+                        allocated_bytes_known_count: 0,
+                        allocated_bytes_total_count: 0,
+                    };
+                    client.enqueue_discrete(
+                        UiMessageType::FolderAggregateResultV2,
+                        result.to_le_bytes().to_vec(),
+                    );
+                }
             }
             UiMessageType::RequestVolumeStatus => {
                 let statuses = self.volume_manager.get_volume_statuses();
@@ -2104,47 +2353,84 @@ impl UiServer {
         }
     }
 
-    fn compute_folder_aggregate(
-        &self,
-        req: &RequestFolderAggregatePayload,
-    ) -> FolderAggregateResultV2Payload {
-        if req.volume_row_id <= 0 {
-            return FolderAggregateResultV2Payload {
-                request_id: req.request_id,
-                status: FolderAggregateStatus::NotFound,
-                item_count: 0,
-                total_size_bytes: 0,
-                total_allocated_size_bytes: 0,
-                allocated_bytes_known_count: 0,
-                allocated_bytes_total_count: 0,
+    fn aggregate_worker_loop(self: &Arc<Self>) {
+        loop {
+            let (job_seq, key) = {
+                let mut guard = self.aggregate_coordinator.state.lock();
+                loop {
+                    if guard.stopping {
+                        return;
+                    }
+                    if let Some(next_key) = guard.queue.pop_front() {
+                        if let Some(job) = guard.queued_jobs.remove(&next_key) {
+                            let seq = job.job_seq;
+                            guard.active_key_to_seq.insert(next_key, seq);
+                            guard.active_jobs.insert(seq, job);
+                            guard.active_count += 1;
+                            break (seq, next_key);
+                        }
+                        continue;
+                    }
+                    self.aggregate_coordinator.cv.wait(&mut guard);
+                }
             };
-        }
-        let vol_id = VolumeRowId(req.volume_row_id);
-        let parent_frn = FileId::new(req.parent_frn_low, req.parent_frn_high);
-        if let Some(agg) = self.pipeline.get_folder_aggregate(vol_id, parent_frn) {
-            let status = if agg.truncated_or_overflowed || !agg.complete {
-                FolderAggregateStatus::Incomplete
+
+            let result_template = if !self.aggregate_coordinator.is_job_cancelled(job_seq) {
+                let coord = &self.aggregate_coordinator;
+                let cancel_check = || coord.is_job_cancelled(job_seq);
+                let (agg_opt, stats) = self.pipeline.get_folder_aggregate_until(
+                    key.volume_row_id,
+                    key.parent_frn,
+                    &cancel_check,
+                );
+                if stats.cancelled {
+                    None
+                } else {
+                    Some(match agg_opt {
+                        Some(agg) => {
+                            let status = if agg.truncated_or_overflowed || !agg.complete {
+                                FolderAggregateStatus::Incomplete
+                            } else {
+                                FolderAggregateStatus::Resolved
+                            };
+                            FolderAggregateResultV2Payload {
+                                request_id: 0,
+                                status,
+                                item_count: agg.item_count,
+                                total_size_bytes: agg.total_size_bytes,
+                                total_allocated_size_bytes: agg.total_allocated_size_bytes,
+                                allocated_bytes_known_count: agg.allocated_bytes_known_count,
+                                allocated_bytes_total_count: agg.allocated_bytes_total_count,
+                            }
+                        }
+                        None => FolderAggregateResultV2Payload {
+                            request_id: 0,
+                            status: FolderAggregateStatus::NotFound,
+                            item_count: 0,
+                            total_size_bytes: 0,
+                            total_allocated_size_bytes: 0,
+                            allocated_bytes_known_count: 0,
+                            allocated_bytes_total_count: 0,
+                        },
+                    })
+                }
             } else {
-                FolderAggregateStatus::Resolved
+                None
             };
-            FolderAggregateResultV2Payload {
-                request_id: req.request_id,
-                status,
-                item_count: agg.item_count,
-                total_size_bytes: agg.total_size_bytes,
-                total_allocated_size_bytes: agg.total_allocated_size_bytes,
-                allocated_bytes_known_count: agg.allocated_bytes_known_count,
-                allocated_bytes_total_count: agg.allocated_bytes_total_count,
-            }
-        } else {
-            FolderAggregateResultV2Payload {
-                request_id: req.request_id,
-                status: FolderAggregateStatus::NotFound,
-                item_count: 0,
-                total_size_bytes: 0,
-                total_allocated_size_bytes: 0,
-                allocated_bytes_known_count: 0,
-                allocated_bytes_total_count: 0,
+
+            let waiters = self.aggregate_coordinator.finish_job(job_seq);
+            if let Some(template) = result_template {
+                for w in waiters {
+                    let client = self.clients.lock().get(&w.client_id).cloned();
+                    if let Some(client) = client {
+                        let mut resp = template;
+                        resp.request_id = w.request_id;
+                        client.enqueue_discrete(
+                            UiMessageType::FolderAggregateResultV2,
+                            resp.to_le_bytes().to_vec(),
+                        );
+                    }
+                }
             }
         }
     }

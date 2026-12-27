@@ -2174,3 +2174,400 @@ fn d3_release_during_registration_33_watch_eviction_and_degraded_to_indexed_race
     publisher.stop();
     pipeline.close();
 }
+
+#[test]
+fn g3_batched_nonblocking_aggregate_coalescing_cancel_writer_progress_cycles_and_oracle() {
+    use std::sync::Barrier;
+
+    use ff_protocol::records::{K_USN_FIELD_MASK_ALL, UsnDeltaFixedV2, UsnDeltaV2};
+    use ff_protocol::ui_protocol::{
+        CancelIndexedSearchPayload, FolderAggregateResultV2Payload, FolderAggregateStatus,
+        RequestFolderAggregatePayload, SubscribeAckPayload,
+    };
+
+    let tmp = TempDir::new().expect("tempdir");
+    let db_utf8 = tmp.path().join("g3_agg.db").to_string_lossy().into_owned();
+    let pipeline = Arc::new(IndexPipeline::new());
+    assert!(pipeline.open(&db_utf8, None));
+
+    let vol_key = VolumeKey {
+        volume_guid: [0x63u8; 16],
+        serial_number: 0x6363_0001,
+    };
+    let vol_id = pipeline.resolve_volume(&vol_key);
+    assert!(pipeline.set_volume_available(vol_id, true, 1));
+
+    const DIR_ATTR: u32 = 0x10;
+    const FILE_ATTR: u32 = 0x20;
+
+    // Build a wide+deep tree under FRN 100:
+    //   100 (TreeRoot)
+    //     -> 20 mid dirs (200..219)
+    //       -> 10 leaf dirs each (200 total leaf dirs, 1000..1199)
+    //         -> 10 files each (2,000 files, size = 1024 + idx, alloc = 4096)
+    // Plus a cycle subtree under FRN 50000: 50001 -> 50002 -> 50001!
+    let mut records = vec![
+        make_mft_v2(5, 5, "C:", 0, 0, DIR_ATTR),
+        make_mft_v2(100, 5, "WideRoot", 0, 0, DIR_ATTR),
+        make_mft_v2(50_000, 5, "CycleRoot", 0, 0, DIR_ATTR),
+        make_mft_v2(50_001, 50_000, "CycleA", 0, 0, DIR_ATTR),
+        make_mft_v2(50_002, 50_001, "CycleB", 0, 0, DIR_ATTR),
+        make_mft_v2(50_003, 50_002, "cycle_file.txt", 500, 4096, FILE_ATTR),
+    ];
+
+    let mut expected_items = 0u64;
+    let mut expected_logical = 0u64;
+    let mut expected_alloc = 0u64;
+    let mut next_file_frn = 10_000u64;
+
+    for m in 0..20u64 {
+        let mid_frn = 200 + m;
+        records.push(make_mft_v2(
+            mid_frn,
+            100,
+            &format!("Mid_{m:02}"),
+            0,
+            0,
+            DIR_ATTR,
+        ));
+        expected_items += 1;
+        for l in 0..10u64 {
+            let leaf_frn = 1000 + m * 10 + l;
+            records.push(make_mft_v2(
+                leaf_frn,
+                mid_frn,
+                &format!("Leaf_{m:02}_{l:02}"),
+                0,
+                0,
+                DIR_ATTR,
+            ));
+            expected_items += 1;
+            for f in 0..10u64 {
+                let sz = 1024 + f * 17;
+                let alloc = 4096;
+                records.push(make_mft_v2(
+                    next_file_frn,
+                    leaf_frn,
+                    &format!("f_{next_file_frn}.bin"),
+                    sz,
+                    alloc,
+                    FILE_ATTR,
+                ));
+                next_file_frn += 1;
+                expected_items += 1;
+                expected_logical += sz;
+                expected_alloc += alloc;
+            }
+        }
+    }
+    assert!(pipeline.apply_mft_batch_v2(vol_id, &records));
+
+    // Reparent CycleA (50_001) under CycleB (50_002) via USN to introduce a true 2-node cycle
+    // inside `CycleRoot` (50_000 -> 50_001 -> 50_002 -> 50_001), while keeping a second entry under 50_000.
+    let cycle_entry = make_mft_v2(50_004, 50_000, "CycleEntry", 0, 0, DIR_ATTR);
+    assert!(pipeline.apply_mft_batch_v2(vol_id, &[cycle_entry]));
+    let cycle_usn = vec![
+        UsnDeltaV2 {
+            fixed: UsnDeltaFixedV2 {
+                usn: 10,
+                file_reference_number: 50_001,
+                parent_file_reference_number: 50_002,
+                reason: 0x2000,
+                timestamp: 10,
+                creation_time: 10,
+                last_modified_time: 10,
+                last_access_time: 10,
+                size_bytes: 0,
+                file_attributes: DIR_ATTR,
+                field_mask: K_USN_FIELD_MASK_ALL,
+                file_name_length_chars: 6,
+            },
+            file_name: to_u16("CycleA"),
+        },
+        UsnDeltaV2 {
+            fixed: UsnDeltaFixedV2 {
+                usn: 11,
+                file_reference_number: 50_002,
+                parent_file_reference_number: 50_004,
+                reason: 0x2000,
+                timestamp: 11,
+                creation_time: 10,
+                last_modified_time: 11,
+                last_access_time: 11,
+                size_bytes: 0,
+                file_attributes: DIR_ATTR,
+                field_mask: K_USN_FIELD_MASK_ALL,
+                file_name_length_chars: 6,
+            },
+            file_name: to_u16("CycleB"),
+        },
+    ];
+    // Note: create a self-cycle on 50_001 <-> 50_002 reachable from 50_001 directly!
+    assert!(pipeline.apply_usn_batch_v2(vol_id, &cycle_usn));
+    // Now set 50_002 parent back to 50_001 so querying 50_001 walks 50_001 -> 50_002 -> 50_001.
+    let close_cycle = vec![UsnDeltaV2 {
+        fixed: UsnDeltaFixedV2 {
+            usn: 12,
+            file_reference_number: 50_002,
+            parent_file_reference_number: 50_001,
+            reason: 0x2000,
+            timestamp: 12,
+            creation_time: 10,
+            last_modified_time: 12,
+            last_access_time: 12,
+            size_bytes: 0,
+            file_attributes: DIR_ATTR,
+            field_mask: K_USN_FIELD_MASK_ALL,
+            file_name_length_chars: 6,
+        },
+        file_name: to_u16("CycleB"),
+    }];
+    assert!(pipeline.apply_usn_batch_v2(vol_id, &close_cycle));
+
+    // 1) Hot vs Cold oracle parity + SQL batching & directory-only visited-set bounds!
+    let (hot_agg, hot_stats) =
+        pipeline.get_folder_aggregate_until(vol_id, FileId::from_ntfs(100), &|| false);
+    let hot_agg = hot_agg.expect("hot aggregate");
+    assert_eq!(hot_agg.item_count, expected_items);
+    assert_eq!(hot_agg.total_size_bytes, expected_logical);
+    assert_eq!(hot_agg.total_allocated_size_bytes, expected_alloc);
+    assert_eq!(hot_agg.allocated_bytes_total_count, expected_items);
+    // 221 directories batched at 64/query -> <= 10 SQL statements (vs 222 unbatched)!
+    assert!(
+        hot_stats.sql_statements <= 12,
+        "expected batched SQL traversal <= 12 statements for 221 dirs, got {}",
+        hot_stats.sql_statements
+    );
+    // Directory-only visited set must stay bounded by directory count (221), NOT 2,220 total entries!
+    assert!(
+        hot_stats.peak_visited_dirs <= 225,
+        "expected directory-only visited set <= 225, got {}",
+        hot_stats.peak_visited_dirs
+    );
+
+    // Cycle detection terminates cleanly and marks truncated_or_overflowed / !complete.
+    let (cycle_agg, _) =
+        pipeline.get_folder_aggregate_until(vol_id, FileId::from_ntfs(50_001), &|| false);
+    let cycle_agg = cycle_agg.expect("cycle aggregate");
+    assert!(cycle_agg.truncated_or_overflowed);
+    assert!(!cycle_agg.complete);
+
+    // Cold volume fallback produces identical totals and batched stats.
+    pipeline.set_projection_memory_budget(1);
+    assert!(pipeline.is_volume_evicted(vol_id));
+    let (cold_agg, cold_stats) =
+        pipeline.get_folder_aggregate_until(vol_id, FileId::from_ntfs(100), &|| false);
+    let cold_agg = cold_agg.expect("cold aggregate");
+    assert_eq!(cold_agg, hot_agg);
+    assert_eq!(cold_stats.sql_statements, hot_stats.sql_statements);
+
+    // 2) Pause traversal mid-walk on UiServer:
+    //    - Coalesce 4 duplicate requests into 1 traversal
+    //    - Same-connection cancel & control frame progress immediately without blocking
+    //    - Independent writer batch commits immediately without blocking behind traversal
+    let sid = current_session_id();
+    let tok = unique_token("g3_srv");
+    let pipe_name = format!(r"\\.\pipe\FastFiles.G3Srv.{tok}");
+    let snap_prefix = format!(r"Local\FastFiles.G3Snap.{tok}");
+    let publisher = Arc::new(SnapshotPublisher::new());
+    assert!(publisher.start(sid, Some(&snap_prefix)));
+    let watcher = Arc::new(DirectoryWatcher::new());
+    let conn = Arc::new(PrivilegedConnection::new());
+    let vm = Arc::new(VolumeSessionManager::new(
+        Arc::clone(&conn),
+        Arc::clone(&pipeline),
+    ));
+    let crawler = Arc::new(BackgroundVolumeCrawler::new(
+        Arc::clone(&pipeline),
+        Arc::clone(&vm),
+    ));
+    let server = Arc::new(UiServer::new(
+        Arc::clone(&pipeline),
+        Arc::clone(&publisher),
+        Arc::clone(&watcher),
+        Arc::clone(&vm),
+        Arc::clone(&crawler),
+    ));
+    assert!(server.start(sid, Some(&pipe_name)));
+    server.publish_snapshot();
+
+    let c1 = connect_pipe_client(&pipe_name);
+    let c2 = connect_pipe_client(&pipe_name);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    for c in [&c1, &c2] {
+        assert!(PipeFraming::write_frame_overlapped(
+            c,
+            UiMessageType::Subscribe.to_u16(),
+            &[],
+            None,
+            Some(deadline),
+        ));
+        let ack_f = read_ui_frame_timeout(c, Duration::from_secs(3)).expect("SubscribeAck");
+        let _ = SubscribeAckPayload::decode(&ack_f.payload).expect("decode SubscribeAck");
+    }
+
+    let pause_enter = Arc::new(Barrier::new(2));
+    let pause_exit = Arc::new(Barrier::new(2));
+    let paused_once = Arc::new(AtomicBool::new(false));
+    {
+        let enter_b = Arc::clone(&pause_enter);
+        let exit_b = Arc::clone(&pause_exit);
+        let once = Arc::clone(&paused_once);
+        pipeline.set_aggregate_batch_hook_for_testing(Some(Arc::new(move |vid, frn, _batch| {
+            if vid == vol_id && frn == FileId::from_ntfs(100) && !once.swap(true, Ordering::AcqRel)
+            {
+                enter_b.wait();
+                exit_b.wait();
+            }
+        })));
+    }
+
+    // Request 1 starts traversal and pauses at the barrier.
+    let send_agg = |c: &OwnedHandle, req_id: u64, v: i64, frn: u64| {
+        let p = RequestFolderAggregatePayload {
+            request_id: req_id,
+            volume_row_id: v,
+            parent_frn_low: frn,
+            parent_frn_high: 0,
+        };
+        assert!(PipeFraming::write_frame_overlapped(
+            c,
+            UiMessageType::RequestFolderAggregate.to_u16(),
+            &p.to_le_bytes(),
+            None,
+            Some(deadline),
+        ));
+    };
+    send_agg(&c1, 1001, vol_id.0, 100);
+    pause_enter.wait();
+
+    // While traversal 1001 is PAUSED:
+    // (a) Enqueue 3 more requests for the SAME folder (1002 on c1, 2001 & 2002 on c2) -> coalesced!
+    send_agg(&c1, 1002, vol_id.0, 100);
+    send_agg(&c2, 2001, vol_id.0, 100);
+    send_agg(&c2, 2002, vol_id.0, 100);
+
+    // (b) Same connection c1 sends CancelIndexedSearch + an instant probe (vol_id=0) ->
+    //     MUST return immediately while the slow traversal is still paused!
+    let t_same_conn = Instant::now();
+    assert!(PipeFraming::write_frame_overlapped(
+        &c1,
+        UiMessageType::CancelIndexedSearch.to_u16(),
+        &CancelIndexedSearchPayload { request_id: 55 }.to_le_bytes(),
+        None,
+        Some(deadline),
+    ));
+    send_agg(&c1, 9001, 0, 0);
+    let mut got_fast_probe = false;
+    let probe_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < probe_deadline {
+        if let Some(f) = read_ui_frame_timeout(&c1, Duration::from_millis(500))
+            && f.header.message_type == UiMessageType::FolderAggregateResultV2.to_u16()
+        {
+            let dec = FolderAggregateResultV2Payload::decode(&f.payload).unwrap();
+            if dec.request_id == 9001 {
+                assert_eq!(dec.status, FolderAggregateStatus::NotFound);
+                got_fast_probe = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        got_fast_probe,
+        "same-connection dispatch must progress while aggregate traversal is paused"
+    );
+    assert!(
+        t_same_conn.elapsed() < Duration::from_millis(500),
+        "same-connection dispatch took too long: {:?}",
+        t_same_conn.elapsed()
+    );
+
+    // (c) Independent writer commits a batch while traversal is paused -> MUST NOT block!
+    let t_writer = Instant::now();
+    let writer_rec = make_mft_v2(99_999, 5, "concurrent_writer.txt", 777, 4096, FILE_ATTR);
+    assert!(pipeline.apply_mft_batch_v2(vol_id, &[writer_rec]));
+    assert!(
+        t_writer.elapsed() < Duration::from_millis(500),
+        "independent writer blocked during paused aggregate traversal: {:?}",
+        t_writer.elapsed()
+    );
+
+    // Release paused traversal -> all 4 coalesced waiters receive identical exact totals
+    // from a SINGLE traversal!
+    pause_exit.wait();
+    pipeline.set_aggregate_batch_hook_for_testing(None);
+
+    let read_expected_agg = |c: &OwnedHandle, expected_ids: &[u64]| {
+        let mut seen = Vec::new();
+        let d = Instant::now() + Duration::from_secs(5);
+        while seen.len() < expected_ids.len() && Instant::now() < d {
+            if let Some(f) = read_ui_frame_timeout(c, Duration::from_millis(500))
+                && f.header.message_type == UiMessageType::FolderAggregateResultV2.to_u16()
+            {
+                let dec = FolderAggregateResultV2Payload::decode(&f.payload).unwrap();
+                if expected_ids.contains(&dec.request_id) {
+                    assert_eq!(dec.item_count, expected_items);
+                    assert_eq!(dec.total_size_bytes, expected_logical);
+                    assert_eq!(dec.total_allocated_size_bytes, expected_alloc);
+                    assert_eq!(dec.status, FolderAggregateStatus::Resolved);
+                    seen.push(dec.request_id);
+                }
+            }
+        }
+        seen.sort();
+        assert_eq!(seen, expected_ids);
+    };
+    read_expected_agg(&c1, &[1001, 1002]);
+    read_expected_agg(&c2, &[2001, 2002]);
+
+    let (completed_traversals, coalesced_requests) =
+        server.aggregate_coordinator_stats_for_testing();
+    assert_eq!(
+        completed_traversals, 1,
+        "4 concurrent requests for the same folder must coalesce into 1 traversal"
+    );
+    assert_eq!(coalesced_requests, 3);
+
+    // 3) Disconnect mid-traversal cancels the walk and releases the WAL read session cleanly!
+    let disc_enter = Arc::new(Barrier::new(2));
+    let disc_exit = Arc::new(Barrier::new(2));
+    let disc_once = Arc::new(AtomicBool::new(false));
+    {
+        let enter_b = Arc::clone(&disc_enter);
+        let exit_b = Arc::clone(&disc_exit);
+        let once = Arc::clone(&disc_once);
+        pipeline.set_aggregate_batch_hook_for_testing(Some(Arc::new(move |vid, frn, _batch| {
+            if vid == vol_id && frn == FileId::from_ntfs(100) && !once.swap(true, Ordering::AcqRel)
+            {
+                enter_b.wait();
+                exit_b.wait();
+            }
+        })));
+    }
+    send_agg(&c1, 3001, vol_id.0, 100);
+    disc_enter.wait();
+    drop(c1);
+    let wait_retire = Instant::now() + Duration::from_secs(3);
+    while server.active_client_count() > 1 && Instant::now() < wait_retire {
+        thread::sleep(Duration::from_millis(10));
+    }
+    disc_exit.wait();
+    pipeline.set_aggregate_batch_hook_for_testing(None);
+
+    let wait_readers = Instant::now() + Duration::from_secs(3);
+    while pipeline.get_read_plane_diagnostics().active_durable_readers > 0
+        && Instant::now() < wait_readers
+    {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        pipeline.get_read_plane_diagnostics().active_durable_readers,
+        0,
+        "cancelled aggregate traversal must release WAL read session promptly"
+    );
+
+    drop(c2);
+    server.stop();
+    publisher.stop();
+    pipeline.close();
+}

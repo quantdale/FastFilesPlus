@@ -1,8 +1,11 @@
 //! Windows 11 Fluent 2 right-side Details & Live Preview inspector pane
 //! (`ExplorerInspectorPane.*`).
 
+use ff_protocol::ui_protocol::FolderAggregateStatus;
 use ff_protocol::windows_path::windows_path_equal;
 use ff_ui_core::explorer_types::{ExplorerFileItem, InspectorPaneMode};
+
+use super::engine_client::{AllocationCoverage, FolderAggregateDelivery};
 use ff_ui_core::seams::uia_identity::uia_hash_str;
 use ff_ui_core::ui_theme::{ColorF, RectF, UiTheme};
 use ff_ui_win32::d2d_renderer::{D2DRenderer, TextStyle};
@@ -170,6 +173,20 @@ fn fill_round_rect(
     }
 }
 
+/// Explicit aggregate settlement state for the inspector's current folder target (G1/G2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InspectorFolderAggregateState {
+    Pending,
+    Resolved {
+        item_count: u64,
+        logical_size_bytes: u64,
+        allocated_size_bytes: u64,
+        allocation_coverage: AllocationCoverage,
+        incomplete: bool,
+    },
+    Unavailable,
+}
+
 pub struct ExplorerInspectorPane {
     pub callbacks: InspectorCallbacks,
     items: Vec<ExplorerFileItem>,
@@ -178,10 +195,7 @@ pub struct ExplorerInspectorPane {
     folder_item_count: usize,
     folder_summary_total_bytes: u64,
     folder_summary_total_bytes_known: bool,
-    folder_agg_bytes: u64,
-    folder_agg_count: u64,
-    folder_agg_allocated: u64,
-    folder_agg_known: bool,
+    folder_agg_state: InspectorFolderAggregateState,
     preview_result: Option<BridgePreviewResult>,
     preview_result_seq: u64,
     preview_bitmap: Option<ID2D1Bitmap1>,
@@ -218,10 +232,7 @@ impl ExplorerInspectorPane {
             folder_item_count: 0,
             folder_summary_total_bytes: 0,
             folder_summary_total_bytes_known: false,
-            folder_agg_bytes: 0,
-            folder_agg_count: 0,
-            folder_agg_allocated: 0,
-            folder_agg_known: false,
+            folder_agg_state: InspectorFolderAggregateState::Pending,
             preview_result: None,
             preview_result_seq: 0,
             preview_bitmap: None,
@@ -258,13 +269,22 @@ impl ExplorerInspectorPane {
             (None, None) => false,
             _ => true,
         };
+        let summary_path_changed =
+            !windows_path_equal(&self.folder_summary_path, folder_summary_path);
+        let prev_was_empty = self.items.is_empty();
+        let next_is_empty = items.is_empty();
         self.items = items;
         self.folder_summary_title = folder_summary_title.to_owned();
         self.folder_item_count = folder_item_count;
         self.folder_summary_total_bytes = folder_summary_total_bytes;
         self.folder_summary_total_bytes_known = folder_summary_total_bytes_known;
         self.folder_summary_path = folder_summary_path.to_owned();
-        self.folder_agg_known = false;
+        if primary_changed
+            || prev_was_empty != next_is_empty
+            || (next_is_empty && summary_path_changed)
+        {
+            self.folder_agg_state = InspectorFolderAggregateState::Pending;
+        }
         if primary_changed || self.items.len() != 1 {
             self.preview_result = None;
             self.preview_bitmap = None;
@@ -276,29 +296,120 @@ impl ExplorerInspectorPane {
         self.copied_payload = None;
     }
 
-    pub fn update_folder_aggregate(
-        &mut self,
-        folder_path: &str,
-        total_bytes: u64,
-        item_count: u64,
-        allocated_bytes: u64,
-        allocated_known: bool,
-    ) {
+    pub fn reset_folder_aggregate_pending(&mut self) {
+        self.folder_agg_state = InspectorFolderAggregateState::Pending;
+    }
+
+    #[must_use]
+    pub const fn folder_aggregate_state(&self) -> InspectorFolderAggregateState {
+        self.folder_agg_state
+    }
+
+    fn matches_folder_target(&self, folder_path: &str) -> bool {
         let matches_single = self.items.len() == 1
             && self.items[0].is_directory
             && windows_path_equal(&self.items[0].full_path, folder_path);
         let matches_current = self.items.is_empty()
             && !self.folder_summary_path.is_empty()
             && windows_path_equal(&self.folder_summary_path, folder_path);
-        if matches_single || matches_current {
-            self.folder_agg_bytes = total_bytes;
-            self.folder_agg_count = item_count;
-            self.folder_agg_allocated = if allocated_known {
-                allocated_bytes
-            } else {
-                total_bytes
-            };
-            self.folder_agg_known = true;
+        matches_single || matches_current
+    }
+
+    pub fn set_folder_aggregate_unavailable(&mut self, folder_path: &str) {
+        if self.matches_folder_target(folder_path) {
+            self.folder_agg_state = InspectorFolderAggregateState::Unavailable;
+        }
+    }
+
+    pub fn apply_folder_aggregate(
+        &mut self,
+        folder_path: &str,
+        delivery: FolderAggregateDelivery,
+    ) -> bool {
+        if !self.matches_folder_target(folder_path) {
+            return false;
+        }
+        self.folder_agg_state = match delivery.status {
+            FolderAggregateStatus::Resolved => InspectorFolderAggregateState::Resolved {
+                item_count: delivery.item_count,
+                logical_size_bytes: delivery.logical_size_bytes,
+                allocated_size_bytes: delivery.allocated_size_bytes,
+                allocation_coverage: delivery.allocation_coverage,
+                incomplete: false,
+            },
+            FolderAggregateStatus::Incomplete => InspectorFolderAggregateState::Resolved {
+                item_count: delivery.item_count,
+                logical_size_bytes: delivery.logical_size_bytes,
+                allocated_size_bytes: delivery.allocated_size_bytes,
+                allocation_coverage: delivery.allocation_coverage,
+                incomplete: true,
+            },
+            FolderAggregateStatus::NotFound | FolderAggregateStatus::Pending => {
+                InspectorFolderAggregateState::Unavailable
+            }
+        };
+        true
+    }
+
+    #[must_use]
+    pub fn format_folder_size_display(&self) -> String {
+        match self.folder_agg_state {
+            InspectorFolderAggregateState::Resolved {
+                item_count,
+                logical_size_bytes,
+                incomplete,
+                ..
+            } => {
+                if incomplete {
+                    format!(
+                        "{} ({} items, incomplete)",
+                        format_size(logical_size_bytes),
+                        format_with_commas(item_count)
+                    )
+                } else {
+                    format!(
+                        "{} ({} items)",
+                        format_size(logical_size_bytes),
+                        format_with_commas(item_count)
+                    )
+                }
+            }
+            InspectorFolderAggregateState::Unavailable => "Unavailable".to_owned(),
+            InspectorFolderAggregateState::Pending => {
+                if self.items.len() == 1
+                    && self.items[0].is_directory
+                    && self.items[0].folder_size_known
+                {
+                    format_size(self.items[0].folder_size_bytes)
+                } else {
+                    "Calculating...".to_owned()
+                }
+            }
+        }
+    }
+
+    #[must_use]
+    pub fn format_folder_allocated_display(&self) -> Option<String> {
+        match self.folder_agg_state {
+            InspectorFolderAggregateState::Resolved {
+                allocated_size_bytes,
+                allocation_coverage,
+                ..
+            } => match allocation_coverage {
+                AllocationCoverage::Complete { .. } => Some(format_size(allocated_size_bytes)),
+                AllocationCoverage::Partial {
+                    known_count,
+                    total_count,
+                } => Some(format!(
+                    "{} (partial, {}/{} known)",
+                    format_size(allocated_size_bytes),
+                    format_with_commas(known_count),
+                    format_with_commas(total_count)
+                )),
+                AllocationCoverage::Unknown => Some("Unknown".to_owned()),
+            },
+            InspectorFolderAggregateState::Unavailable => Some("Unavailable".to_owned()),
+            InspectorFolderAggregateState::Pending => None,
         }
     }
 
@@ -671,13 +782,25 @@ impl ExplorerInspectorPane {
                 theme.text,
             );
             y += 34.0;
-            let count_text = if self.folder_agg_known {
-                format!("{} items", format_with_commas(self.folder_agg_count))
-            } else {
-                format!(
+            let count_text = match self.folder_agg_state {
+                InspectorFolderAggregateState::Resolved {
+                    item_count,
+                    incomplete: false,
+                    ..
+                } => format!("{} items", format_with_commas(item_count)),
+                InspectorFolderAggregateState::Resolved {
+                    item_count,
+                    incomplete: true,
+                    ..
+                } => format!("{} items (incomplete)", format_with_commas(item_count)),
+                InspectorFolderAggregateState::Unavailable => format!(
+                    "{} direct items",
+                    format_with_commas(self.folder_item_count as u64)
+                ),
+                InspectorFolderAggregateState::Pending => format!(
                     "{} items",
                     format_with_commas(self.folder_item_count as u64)
-                )
+                ),
             };
             draw_clipped(
                 ctx,
@@ -688,28 +811,52 @@ impl ExplorerInspectorPane {
                 theme.text_secondary,
             );
             y += 26.0;
-            if self.folder_agg_known || self.folder_summary_total_bytes_known {
-                let bytes = if self.folder_agg_known {
-                    self.folder_agg_bytes
-                } else {
-                    self.folder_summary_total_bytes
-                };
+            let total_size_line = match self.folder_agg_state {
+                InspectorFolderAggregateState::Resolved {
+                    logical_size_bytes,
+                    incomplete,
+                    ..
+                } => {
+                    if incomplete {
+                        Some(format!(
+                            "Total size: {} (incomplete)",
+                            format_size(logical_size_bytes)
+                        ))
+                    } else {
+                        Some(format!("Total size: {}", format_size(logical_size_bytes)))
+                    }
+                }
+                InspectorFolderAggregateState::Unavailable => {
+                    Some("Total size: Unavailable".to_owned())
+                }
+                InspectorFolderAggregateState::Pending => {
+                    if self.folder_summary_total_bytes_known {
+                        Some(format!(
+                            "Total size: {}",
+                            format_size(self.folder_summary_total_bytes)
+                        ))
+                    } else {
+                        Some("Total size: Calculating...".to_owned())
+                    }
+                }
+            };
+            if let Some(line) = total_size_line {
                 draw_clipped(
                     ctx,
                     renderer,
                     &body_fmt,
-                    &format!("Total size: {}", format_size(bytes)),
+                    &line,
                     RectF::new(left, y, right, y + 22.0),
                     theme.text_secondary,
                 );
                 y += 28.0;
             }
-            if self.folder_agg_known && self.folder_agg_allocated > 0 {
+            if let Some(alloc_disp) = self.format_folder_allocated_display() {
                 draw_clipped(
                     ctx,
                     renderer,
                     &body_fmt,
-                    &format!("Size on disk: {}", format_size(self.folder_agg_allocated)),
+                    &format!("Size on disk: {alloc_disp}"),
                     RectF::new(left, y, right, y + 22.0),
                     theme.text_secondary,
                 );
@@ -973,17 +1120,7 @@ impl ExplorerInspectorPane {
 
         // Property rows
         let size_val = if item.is_directory {
-            if self.folder_agg_known {
-                format!(
-                    "{} ({} items)",
-                    format_size(self.folder_agg_bytes),
-                    format_with_commas(self.folder_agg_count)
-                )
-            } else if item.folder_size_known {
-                format_size(item.folder_size_bytes)
-            } else {
-                "Calculating...".to_owned()
-            }
+            self.format_folder_size_display()
         } else {
             format!(
                 "{} ({} bytes)",
@@ -994,13 +1131,11 @@ impl ExplorerInspectorPane {
 
         let mut rows: Vec<(&str, String, HitKind)> =
             vec![("Size", size_val, HitKind::PropertyCopy)];
-        if item.is_directory && self.folder_agg_known && self.folder_agg_allocated > 0 {
-            rows.push((
-                "Size on disk",
-                format_size(self.folder_agg_allocated),
-                HitKind::PropertyCopy,
-            ));
-        } else if !item.is_directory && item.allocated_size_known {
+        if item.is_directory {
+            if let Some(alloc_disp) = self.format_folder_allocated_display() {
+                rows.push(("Size on disk", alloc_disp, HitKind::PropertyCopy));
+            }
+        } else if item.allocated_size_known {
             rows.push((
                 "Size on disk",
                 format_size(item.allocated_size_bytes),

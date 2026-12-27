@@ -134,7 +134,7 @@ use crate::shell_bridge::{
     StorageAnalysisHost,
 };
 
-use super::engine_client::EngineClient;
+use super::engine_client::{EngineClient, FolderAggregateDelivery};
 use super::engine_status_policy::get_engine_status_presentation;
 use super::explorer_chrome::{
     ChromeCommandId, ExplorerChrome, ExplorerChromeCallbacks, K_WM_APP_CHROME_EDIT_ACTION,
@@ -277,13 +277,112 @@ enum ShellAction {
     RequestRepaint,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FolderAggregateTarget {
+    pub pane_idx: usize,
+    pub pane_epoch: u64,
+    pub folder_path: String,
+    pub volume_row_id: i64,
+    pub frn_low: u64,
+    pub frn_high: u64,
+    pub is_selected_child: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AggregateTargetDecision {
+    NoChange,
+    RequestNew,
+    WaitColdIdentity,
+    MarkUnavailable,
+    Cleared,
+}
+
+/// Coordinates active folder aggregate requests across panes and selection transitions (G2).
+#[derive(Default)]
+pub(crate) struct FolderAggregateTracker {
+    active_target: Option<FolderAggregateTarget>,
+    active_request_id: u64,
+    pending_cold: bool,
+}
+
+impl FolderAggregateTracker {
+    pub(crate) fn reconcile(
+        &mut self,
+        next_target: Option<FolderAggregateTarget>,
+        can_await_cold_identity: bool,
+    ) -> AggregateTargetDecision {
+        let Some(target) = next_target else {
+            self.active_target = None;
+            self.active_request_id = 0;
+            self.pending_cold = false;
+            return AggregateTargetDecision::Cleared;
+        };
+
+        let same_target = self.active_target.as_ref().is_some_and(|cur| {
+            cur.pane_idx == target.pane_idx
+                && cur.pane_epoch == target.pane_epoch
+                && cur.is_selected_child == target.is_selected_child
+                && cur.volume_row_id == target.volume_row_id
+                && cur.frn_low == target.frn_low
+                && cur.frn_high == target.frn_high
+                && windows_path_equal(&cur.folder_path, &target.folder_path)
+        });
+
+        if same_target {
+            if target.volume_row_id > 0 && self.active_request_id != 0 {
+                return AggregateTargetDecision::NoChange;
+            }
+            if target.volume_row_id == 0 {
+                if self.pending_cold && !can_await_cold_identity {
+                    self.pending_cold = false;
+                    return AggregateTargetDecision::MarkUnavailable;
+                }
+                return AggregateTargetDecision::NoChange;
+            }
+        }
+
+        self.active_target = Some(target.clone());
+        self.active_request_id = 0;
+        if target.volume_row_id > 0 {
+            self.pending_cold = false;
+            AggregateTargetDecision::RequestNew
+        } else if can_await_cold_identity {
+            self.pending_cold = true;
+            AggregateTargetDecision::WaitColdIdentity
+        } else {
+            self.pending_cold = false;
+            AggregateTargetDecision::MarkUnavailable
+        }
+    }
+
+    pub(crate) fn bind_request_id(&mut self, request_id: u64) {
+        self.active_request_id = request_id;
+    }
+
+    pub(crate) fn matches_inspector_delivery(
+        &self,
+        active_pane_idx: usize,
+        target: &FolderAggregateTarget,
+        request_id: u64,
+    ) -> bool {
+        target.pane_idx == active_pane_idx
+            && request_id != 0
+            && request_id == self.active_request_id
+            && self.active_target.as_ref().is_some_and(|cur| {
+                cur.pane_idx == target.pane_idx
+                    && cur.pane_epoch == target.pane_epoch
+                    && cur.is_selected_child == target.is_selected_child
+                    && cur.volume_row_id == target.volume_row_id
+                    && cur.frn_low == target.frn_low
+                    && cur.frn_high == target.frn_high
+                    && windows_path_equal(&cur.folder_path, &target.folder_path)
+            })
+    }
+}
+
 struct FolderAggregateResultMsg {
-    folder_path: String,
-    found: bool,
-    logical_bytes: u64,
-    allocated_bytes: u64,
-    allocated_known: bool,
-    item_count: u64,
+    target: FolderAggregateTarget,
+    delivery: FolderAggregateDelivery,
 }
 
 struct DirectoryErrorMsg {
@@ -297,6 +396,9 @@ struct PaneViewState {
     last_search_request_id: u64,
     search_started_at: Instant,
     current_loaded_path: String,
+    current_dir_identity: Option<(i64, u64, u64)>,
+    current_dir_from_snapshot: bool,
+    pane_epoch: u64,
     is_partial_fallback: bool,
     directory_status: DirectoryEnumerationStatus,
 }
@@ -375,6 +477,9 @@ impl PaneViewState {
             last_search_request_id: 0,
             search_started_at: Instant::now(),
             current_loaded_path: String::new(),
+            current_dir_identity: None,
+            current_dir_from_snapshot: false,
+            pane_epoch: 1,
             is_partial_fallback: false,
             directory_status: DirectoryEnumerationStatus::Success,
         }
@@ -442,6 +547,7 @@ pub struct WindowShell {
     transient_status: String,
     active_preview_req_id: u64,
     active_preview_path: String,
+    aggregate_tracker: FolderAggregateTracker,
     current_rects: ExplorerShellRects,
     content_rect: RectF,
     left_pane_rect: RectF,
@@ -583,6 +689,7 @@ impl WindowShell {
             transient_status: String::new(),
             active_preview_req_id: 0,
             active_preview_path: String::new(),
+            aggregate_tracker: FolderAggregateTracker::default(),
             current_rects: ExplorerShellRects::default(),
             content_rect: RectF::default(),
             left_pane_rect: RectF::default(),
@@ -2199,6 +2306,17 @@ impl WindowShell {
         if let Some(snap) = self.engine.read_snapshot_cached()
             && let Some(dir) = snap.find_directory(&norm)
         {
+            self.panes[pane_idx].current_dir_from_snapshot = true;
+            self.panes[pane_idx].current_dir_identity =
+                if dir.status == DirectoryEnumerationStatus::Success && dir.volume_row_id != 0 {
+                    Some((
+                        dir.volume_row_id,
+                        dir.directory_id_low,
+                        dir.directory_id_high,
+                    ))
+                } else {
+                    None
+                };
             self.apply_snapshot_directory(pane_idx, &norm, dir, true, show_hidden);
         }
     }
@@ -2208,7 +2326,13 @@ impl WindowShell {
         if norm.is_empty() {
             return;
         }
+        if !windows_path_equal(&self.panes[pane_idx].current_loaded_path, &norm) {
+            self.panes[pane_idx].pane_epoch =
+                self.panes[pane_idx].pane_epoch.wrapping_add(1).max(1);
+        }
         self.panes[pane_idx].current_loaded_path = norm.clone();
+        self.panes[pane_idx].current_dir_identity = None;
+        self.panes[pane_idx].current_dir_from_snapshot = false;
         self.panes[pane_idx].search_state.active = false;
         self.panes[pane_idx].search_state.query.clear();
         self.panes[pane_idx]
@@ -2216,12 +2340,12 @@ impl WindowShell {
             .set_search_mode(false, "", false);
 
         let show_hidden = self.settings.show_hidden_files;
-        let mut agg_target: Option<(i64, u64, u64)> = None;
         if let Some(snap) = self.engine.read_snapshot_cached()
             && let Some(dir) = snap.find_directory(&norm)
         {
-            if dir.volume_row_id != 0 {
-                agg_target = Some((
+            self.panes[pane_idx].current_dir_from_snapshot = true;
+            if dir.status == DirectoryEnumerationStatus::Success && dir.volume_row_id != 0 {
+                self.panes[pane_idx].current_dir_identity = Some((
                     dir.volume_row_id,
                     dir.directory_id_low,
                     dir.directory_id_high,
@@ -2235,44 +2359,43 @@ impl WindowShell {
         }
 
         self.engine.request_directory(&norm);
+    }
 
-        if let Some((vol_id, frn_lo, frn_hi)) = agg_target {
-            let hwnd_val = self.hwnd.0 as usize;
-            let norm_cb = norm.clone();
-            self.engine.request_folder_aggregate(
-                vol_id,
-                frn_lo,
-                frn_hi,
-                Box::new(
-                    move |_req_id, status, logical, allocated, alloc_known, files, folders| {
-                        let msg = FolderAggregateResultMsg {
-                            folder_path: norm_cb,
-                            found: status == FolderAggregateStatus::Resolved,
-                            logical_bytes: logical,
-                            allocated_bytes: allocated,
-                            allocated_known: alloc_known != 0,
-                            item_count: files.saturating_add(folders),
-                        };
-                        let boxed = Box::into_raw(Box::new(msg));
-                        // SAFETY: Posting heap-owned aggregate response to shell window.
-                        if unsafe {
-                            PostMessageW(
-                                Some(HWND(hwnd_val as *mut c_void)),
-                                K_WM_APP_ENGINE_FOLDER_AGGREGATE,
-                                WPARAM(pane_idx),
-                                LPARAM(boxed as isize),
-                            )
-                            .is_err()
-                        } {
-                            // SAFETY: Reclaiming payload on post failure.
-                            unsafe {
-                                drop(Box::from_raw(boxed));
-                            }
-                        }
-                    },
-                ),
-            );
-        }
+    fn dispatch_folder_aggregate_request(&mut self, target: FolderAggregateTarget) {
+        let hwnd_val = self.hwnd.0 as usize;
+        let pane_idx = target.pane_idx;
+        let vol_id = target.volume_row_id;
+        let frn_lo = target.frn_low;
+        let frn_hi = target.frn_high;
+        let target_cb = target;
+        let req_id = self.engine.request_folder_aggregate(
+            vol_id,
+            frn_lo,
+            frn_hi,
+            Box::new(move |delivery| {
+                let msg = FolderAggregateResultMsg {
+                    target: target_cb,
+                    delivery,
+                };
+                let boxed = Box::into_raw(Box::new(msg));
+                // SAFETY: Posting heap-owned aggregate response to shell window.
+                if unsafe {
+                    PostMessageW(
+                        Some(HWND(hwnd_val as *mut c_void)),
+                        K_WM_APP_ENGINE_FOLDER_AGGREGATE,
+                        WPARAM(pane_idx),
+                        LPARAM(boxed as isize),
+                    )
+                    .is_err()
+                } {
+                    // SAFETY: Reclaiming payload on post failure.
+                    unsafe {
+                        drop(Box::from_raw(boxed));
+                    }
+                }
+            }),
+        );
+        self.aggregate_tracker.bind_request_id(req_id);
     }
 
     fn apply_snapshot_directory(
@@ -3319,8 +3442,67 @@ impl WindowShell {
             ExplorerViewKind::Gallery => "Gallery".to_owned(),
             _ => file_name_of(loc.path()),
         };
+
+        // Determine the current folder aggregate target (selected child folder OR open folder)
+        // for both warm and cold paths.
+        let agg_target = if matches!(vk, ExplorerViewKind::Folder | ExplorerViewKind::Search)
+            && selected.len() == 1
+            && selected[0].is_directory
+        {
+            Some(FolderAggregateTarget {
+                pane_idx,
+                pane_epoch: self.panes[pane_idx].pane_epoch,
+                folder_path: normalize_folder_path(&selected[0].full_path),
+                volume_row_id: selected[0].volume_row_id,
+                frn_low: selected[0].frn,
+                frn_high: selected[0].frn_high,
+                is_selected_child: true,
+            })
+        } else if vk == ExplorerViewKind::Folder && selected.is_empty() && !loc.path().is_empty() {
+            let (vol_id, frn_lo, frn_hi) = self.panes[pane_idx]
+                .current_dir_identity
+                .unwrap_or((0, 0, 0));
+            Some(FolderAggregateTarget {
+                pane_idx,
+                pane_epoch: self.panes[pane_idx].pane_epoch,
+                folder_path: normalize_folder_path(loc.path()),
+                volume_row_id: vol_id,
+                frn_low: frn_lo,
+                frn_high: frn_hi,
+                is_selected_child: false,
+            })
+        } else {
+            None
+        };
+
+        let can_await_cold = self.engine_state != EngineConnectionState::Unavailable
+            && !self.panes[pane_idx].current_dir_from_snapshot
+            && self.panes[pane_idx].directory_status == DirectoryEnumerationStatus::Success;
+
         self.inspector
             .set_selection(selected, &title, total_items, total_bytes, true, loc.path());
+
+        match self
+            .aggregate_tracker
+            .reconcile(agg_target.clone(), can_await_cold)
+        {
+            AggregateTargetDecision::RequestNew => {
+                if let Some(target) = agg_target {
+                    self.inspector.reset_folder_aggregate_pending();
+                    self.dispatch_folder_aggregate_request(target);
+                }
+            }
+            AggregateTargetDecision::WaitColdIdentity => {
+                self.inspector.reset_folder_aggregate_pending();
+            }
+            AggregateTargetDecision::MarkUnavailable => {
+                if let Some(target) = agg_target {
+                    self.inspector
+                        .set_folder_aggregate_unavailable(&target.folder_path);
+                }
+            }
+            AggregateTargetDecision::NoChange | AggregateTargetDecision::Cleared => {}
+        }
 
         if self.inspector_mode != InspectorPaneMode::Preview || preview_candidate.is_none() {
             if !self.active_preview_path.is_empty() {
@@ -5745,19 +5927,38 @@ impl WindowShell {
                     // SAFETY: Reclaiming boxed `FolderAggregateResultMsg` from callback.
                     let agg = unsafe { Box::from_raw(lparam.0 as *mut FolderAggregateResultMsg) };
                     let idx = wparam.0.min(1);
-                    if agg.found {
-                        let _ = self.panes[idx].file_list.update_folder_size(
-                            &agg.folder_path,
-                            agg.logical_bytes,
-                            agg.item_count,
+                    let mut changed = false;
+
+                    // Update the file list row ONLY when pane lifetime and folder identity match.
+                    if agg.target.is_selected_child
+                        && agg.target.pane_idx == idx
+                        && agg.target.pane_epoch == self.panes[idx].pane_epoch
+                        && agg.delivery.status != FolderAggregateStatus::NotFound
+                    {
+                        changed |= self.panes[idx].file_list.update_folder_size_for_identity(
+                            &agg.target.folder_path,
+                            agg.target.volume_row_id,
+                            agg.target.frn_low,
+                            agg.target.frn_high,
+                            agg.delivery.logical_size_bytes,
+                            agg.delivery.item_count,
                         );
-                        self.inspector.update_folder_aggregate(
-                            &agg.folder_path,
-                            agg.logical_bytes,
-                            agg.item_count,
-                            agg.allocated_bytes,
-                            agg.allocated_known,
-                        );
+                    }
+
+                    // Gate inspector delivery on active pane, request id, path, and identity,
+                    // ending the pending state on every terminal status (Resolved/Incomplete/NotFound).
+                    let active_pane = self.workspace.active_pane_index().min(1);
+                    if self.aggregate_tracker.matches_inspector_delivery(
+                        active_pane,
+                        &agg.target,
+                        agg.delivery.request_id,
+                    ) {
+                        changed |= self
+                            .inspector
+                            .apply_folder_aggregate(&agg.target.folder_path, agg.delivery);
+                    }
+
+                    if changed {
                         self.request_repaint();
                     }
                 }
@@ -6326,5 +6527,218 @@ mod tests {
         expected.sort();
         assert_eq!(names, expected);
         assert_eq!(names, vec!["beta.txt", "gamma.txt"]);
+    }
+
+    #[test]
+    fn g1_g2_inspector_units_known_zero_rapid_aba_dual_pane_replacement_and_cold_arrival() {
+        use super::super::engine_client::AllocationCoverage;
+        use super::super::inspector_pane::InspectorFolderAggregateState;
+
+        let make_folder_item = |path: &str, vol: i64, frn: u64| ExplorerFileItem {
+            name: file_name_of(path),
+            full_path: path.to_owned(),
+            parent_path: r"C:\Work".to_owned(),
+            is_directory: true,
+            volume_row_id: vol,
+            frn,
+            frn_high: 0,
+            ..Default::default()
+        };
+
+        // --- Part 1 (G1): Inspector preserves exact, legacy V1, partial, known-zero, and unavailable ---
+        let mut inspector = ExplorerInspectorPane::new();
+        let sub_a = make_folder_item(r"C:\Work\Alpha", 1, 100);
+        inspector.set_selection(vec![sub_a.clone()], "Work", 1, 0, true, r"C:\Work");
+        assert_eq!(
+            inspector.folder_aggregate_state(),
+            InspectorFolderAggregateState::Pending
+        );
+        assert_eq!(inspector.format_folder_size_display(), "Calculating...");
+
+        // Exact G1 fixture: (7 items, 9000 logical, 12288 alloc, 7/7 known)
+        let exact = FolderAggregateDelivery {
+            request_id: 1,
+            status: FolderAggregateStatus::Resolved,
+            item_count: 7,
+            logical_size_bytes: 9_000,
+            allocated_size_bytes: 12_288,
+            allocated_bytes_known_count: 7,
+            allocated_bytes_total_count: 7,
+            allocation_coverage: AllocationCoverage::Complete { total_count: 7 },
+        };
+        assert!(inspector.apply_folder_aggregate(r"C:\Work\Alpha", exact));
+        assert!(inspector.format_folder_size_display().contains("7 items"));
+        assert!(!inspector.format_folder_size_display().contains("14 items"));
+        assert_eq!(
+            inspector.format_folder_allocated_display().as_deref(),
+            Some("12.0 KB")
+        );
+
+        // Legacy V1 reply: allocation Unknown, logical & count intact
+        let legacy = FolderAggregateDelivery {
+            request_id: 2,
+            status: FolderAggregateStatus::Resolved,
+            item_count: 7,
+            logical_size_bytes: 9_000,
+            allocated_size_bytes: 0,
+            allocated_bytes_known_count: 0,
+            allocated_bytes_total_count: 0,
+            allocation_coverage: AllocationCoverage::Unknown,
+        };
+        assert!(inspector.apply_folder_aggregate(r"C:\Work\Alpha", legacy));
+        assert!(inspector.format_folder_size_display().contains("7 items"));
+        assert_eq!(
+            inspector.format_folder_allocated_display().as_deref(),
+            Some("Unknown")
+        );
+
+        // Partial + Incomplete reply: ends pending state with incomplete & partial coverage
+        let partial = FolderAggregateDelivery {
+            request_id: 3,
+            status: FolderAggregateStatus::Incomplete,
+            item_count: 10,
+            logical_size_bytes: 50_000,
+            allocated_size_bytes: 32_768,
+            allocated_bytes_known_count: 4,
+            allocated_bytes_total_count: 10,
+            allocation_coverage: AllocationCoverage::Partial {
+                known_count: 4,
+                total_count: 10,
+            },
+        };
+        assert!(inspector.apply_folder_aggregate(r"C:\Work\Alpha", partial));
+        assert!(
+            inspector
+                .format_folder_size_display()
+                .contains("incomplete")
+        );
+        assert!(
+            inspector
+                .format_folder_allocated_display()
+                .unwrap()
+                .contains("partial, 4/10 known")
+        );
+
+        // Known zero allocation: displays "0 B", distinct from "Unknown" and "Unavailable"
+        let known_zero = FolderAggregateDelivery {
+            request_id: 4,
+            status: FolderAggregateStatus::Resolved,
+            item_count: 3,
+            logical_size_bytes: 0,
+            allocated_size_bytes: 0,
+            allocated_bytes_known_count: 3,
+            allocated_bytes_total_count: 3,
+            allocation_coverage: AllocationCoverage::Complete { total_count: 3 },
+        };
+        assert!(inspector.apply_folder_aggregate(r"C:\Work\Alpha", known_zero));
+        assert_eq!(
+            inspector.format_folder_allocated_display().as_deref(),
+            Some("0 B")
+        );
+
+        // NotFound / unavailable ends pending state explicitly
+        assert!(
+            inspector
+                .apply_folder_aggregate(r"C:\Work\Alpha", FolderAggregateDelivery::unavailable(5))
+        );
+        assert_eq!(
+            inspector.folder_aggregate_state(),
+            InspectorFolderAggregateState::Unavailable
+        );
+        assert_eq!(inspector.format_folder_size_display(), "Unavailable");
+
+        // --- Part 2 (G2): Cold selection, rapid A->B->A, dual-pane identical paths, same-path FRN replacement ---
+        let mut tracker = FolderAggregateTracker::default();
+
+        // Cold child selection before snapshot arrives -> WaitColdIdentity, then RequestNew on arrival
+        let cold_a = FolderAggregateTarget {
+            pane_idx: 0,
+            pane_epoch: 1,
+            folder_path: r"C:\Work\Alpha".to_owned(),
+            volume_row_id: 0,
+            frn_low: 0,
+            frn_high: 0,
+            is_selected_child: true,
+        };
+        assert_eq!(
+            tracker.reconcile(Some(cold_a.clone()), true),
+            AggregateTargetDecision::WaitColdIdentity
+        );
+        // If snapshot arrives without indexed coverage, settle Unavailable instead of stranding
+        assert_eq!(
+            tracker.reconcile(Some(cold_a), false),
+            AggregateTargetDecision::MarkUnavailable
+        );
+
+        // Rapid A -> B -> A selection
+        let target_a = FolderAggregateTarget {
+            pane_idx: 0,
+            pane_epoch: 1,
+            folder_path: r"C:\Work\Alpha".to_owned(),
+            volume_row_id: 1,
+            frn_low: 100,
+            frn_high: 0,
+            is_selected_child: true,
+        };
+        let target_b = FolderAggregateTarget {
+            pane_idx: 0,
+            pane_epoch: 1,
+            folder_path: r"C:\Work\Beta".to_owned(),
+            volume_row_id: 1,
+            frn_low: 200,
+            frn_high: 0,
+            is_selected_child: true,
+        };
+        assert_eq!(
+            tracker.reconcile(Some(target_a.clone()), false),
+            AggregateTargetDecision::RequestNew
+        );
+        tracker.bind_request_id(10);
+        assert_eq!(
+            tracker.reconcile(Some(target_b.clone()), false),
+            AggregateTargetDecision::RequestNew
+        );
+        tracker.bind_request_id(11);
+        assert_eq!(
+            tracker.reconcile(Some(target_a.clone()), false),
+            AggregateTargetDecision::RequestNew
+        );
+        tracker.bind_request_id(12);
+
+        // Late replies for req 10 (old A) and req 11 (B) MUST be rejected; only req 12 matches!
+        assert!(!tracker.matches_inspector_delivery(0, &target_a, 10));
+        assert!(!tracker.matches_inspector_delivery(0, &target_b, 11));
+        assert!(tracker.matches_inspector_delivery(0, &target_a, 12));
+
+        // Identical path in pane 1 MUST NOT satisfy pane 0's inspector (and vice versa)
+        let target_a_pane1 = FolderAggregateTarget {
+            pane_idx: 1,
+            ..target_a.clone()
+        };
+        assert!(!tracker.matches_inspector_delivery(0, &target_a_pane1, 12));
+        assert!(!tracker.matches_inspector_delivery(1, &target_a, 12));
+
+        // Same-path replacement (FRN 100 deleted & recreated as FRN 999)
+        let target_a_replaced = FolderAggregateTarget {
+            frn_low: 999,
+            ..target_a.clone()
+        };
+        assert_eq!(
+            tracker.reconcile(Some(target_a_replaced.clone()), false),
+            AggregateTargetDecision::RequestNew
+        );
+        tracker.bind_request_id(13);
+        assert!(!tracker.matches_inspector_delivery(0, &target_a, 12));
+        assert!(tracker.matches_inspector_delivery(0, &target_a_replaced, 13));
+
+        // FileListView identity gating rejects stale FRN 100 after replacement to FRN 999
+        let mut flv = FileListView::new();
+        flv.set_items(vec![make_folder_item(r"C:\Work\Alpha", 1, 999)], false);
+        assert!(!flv.update_folder_size_for_identity(r"C:\Work\Alpha", 1, 100, 0, 1234, 5));
+        assert!(!flv.items()[0].folder_size_known);
+        assert!(flv.update_folder_size_for_identity(r"C:\Work\Alpha", 1, 999, 0, 9000, 7));
+        assert!(flv.items()[0].folder_size_known);
+        assert_eq!(flv.items()[0].folder_size_bytes, 9000);
+        assert_eq!(flv.items()[0].folder_item_count, 7);
     }
 }

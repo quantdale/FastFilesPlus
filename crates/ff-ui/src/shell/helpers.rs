@@ -501,6 +501,7 @@ pub fn snapshot_entry_to_explorer_item(
         persistent_indexed: entry.volume_row_id != 0,
         volume_row_id: entry.volume_row_id,
         frn: entry.file_id_low,
+        frn_high: entry.file_id_high,
         parent_frn: entry.parent_id_low,
         folder_size_known: false,
         folder_size_bytes: 0,

@@ -777,12 +777,31 @@ impl Projection {
         volume_row_id: VolumeRowId,
         parent_frn: FileId,
     ) -> Option<FolderAggregate> {
+        self.get_folder_aggregate_with_stats(volume_row_id, parent_frn)
+            .map(|(agg, _)| agg)
+    }
+
+    pub fn get_folder_aggregate_with_stats(
+        &self,
+        volume_row_id: VolumeRowId,
+        parent_frn: FileId,
+    ) -> Option<(
+        FolderAggregate,
+        crate::entry_record::FolderAggregateTraversalStats,
+    )> {
         let _root = self.find(volume_row_id, parent_frn)?;
         let mut result = FolderAggregate::default();
+        let mut stats = crate::entry_record::FolderAggregateTraversalStats::default();
 
+        // Track only directories (not leaf files) in `visited_dirs`: each entry in
+        // `Projection` has a unique `EntryKey` and single parent, so tracking only
+        // directories preserves full cycle detection while reducing peak traversal state
+        // by an order of magnitude on file-heavy trees.
         let mut stack = vec![(parent_frn, 0usize)];
-        let mut visited = HashSet::new();
-        visited.insert(EntryKey::new(volume_row_id, parent_frn));
+        let mut visited_dirs: HashSet<FileId> = HashSet::new();
+        visited_dirs.insert(parent_frn);
+        stats.peak_visited_dirs = 1;
+        stats.peak_frontier_dirs = 1;
 
         let mut overflowed = false;
         let mut cycle_or_depth_exceeded = false;
@@ -790,7 +809,16 @@ impl Projection {
         while let Some((current, depth)) = stack.pop() {
             for &child_index in self.child_indices(volume_row_id, current) {
                 let child = self.entry_at(child_index);
-                if !visited.insert(EntryKey::new(volume_row_id, child.frn)) {
+                if child.frn == current {
+                    continue;
+                }
+                let is_dir = (child.attributes & K_FILE_ATTRIBUTE_DIRECTORY) != 0;
+                if is_dir {
+                    if !visited_dirs.insert(child.frn) {
+                        cycle_or_depth_exceeded = true;
+                        continue;
+                    }
+                } else if child.frn == parent_frn {
                     cycle_or_depth_exceeded = true;
                     continue;
                 }
@@ -809,7 +837,7 @@ impl Projection {
                     );
                     result.allocated_bytes_known_count += 1;
                 }
-                if (child.attributes & K_FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                if is_dir {
                     if depth + 1 >= K_MAX_PROJECTION_PATH_DEPTH {
                         cycle_or_depth_exceeded = true;
                     } else {
@@ -817,12 +845,14 @@ impl Projection {
                     }
                 }
             }
+            stats.peak_visited_dirs = stats.peak_visited_dirs.max(visited_dirs.len());
+            stats.peak_frontier_dirs = stats.peak_frontier_dirs.max(stack.len());
         }
 
         result.truncated_or_overflowed = overflowed || cycle_or_depth_exceeded;
         result.complete = !result.truncated_or_overflowed
             && result.allocated_bytes_known_count == result.allocated_bytes_total_count;
-        Some(result)
+        Some((result, stats))
     }
 
     pub fn reconstruct_path(
