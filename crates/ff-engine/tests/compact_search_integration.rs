@@ -478,6 +478,184 @@ fn low_rss_cold_start_stale_cache_invalidation_usn_updates_and_snapshots() {
     relaunched.close();
 }
 
+/// Regression test for Issue #1 (steady live `FastFilesEngine.exe` RAM growth):
+/// 1. Cold volumes (`needs_reload == true`) stay at 0 bytes in `Projection` across MFT scans
+///    (including `set_bulk_scan_active(true -> false)`) and live USN streams.
+/// 2. Self-induced USN events for engine artifacts (`fastfiles.ffidx*`, `fastfiles.db*`,
+///    `diagnostics.log*`) do not trigger `compact_refresh_due` feedback loops.
+/// 3. Repeated `rebuild_compact_index` calls keep compact buffers tightly shrunk with bounded
+///    steady-state capacity.
+#[test]
+fn cold_volume_mft_usn_and_repeated_compact_rebuilds_stay_memory_bounded() {
+    let tmp = TempDir::new().expect("tempdir");
+    let db_path = tmp.path().join("fastfiles.db");
+    let cache_path = tmp.path().join("fastfiles.ffidx");
+    let vol_key = VolumeKey::new([0x77u8; 16], 0xDEAD_BEEF);
+
+    // Seed a persisted database with one volume and close it.
+    {
+        let seed = IndexPipeline::new();
+        assert!(seed.open(&db_path.to_string_lossy(), None));
+        let vol_id = seed.resolve_volume(&vol_key);
+        assert!(seed.set_volume_available(vol_id, true, 1));
+        assert!(seed.apply_mft_batch_v2(
+            vol_id,
+            &[
+                make_mft(5, 5, "C:", 0, true),
+                make_mft(10, 5, "Work", 0, true),
+                make_mft(11, 10, "seed_file.txt", 128, false),
+            ],
+        ));
+        seed.close();
+    }
+
+    // Reopen cold (matching production `FastFilesEngine` startup on persisted DBs).
+    let pipe = IndexPipeline::new();
+    assert!(pipe.open(&db_path.to_string_lossy(), None));
+    let vol_id = pipe.resolve_volume(&vol_key);
+    pipe.set_volume_rules(
+        vol_id,
+        VolumeSetting {
+            key: r"C:\".to_owned(),
+            enabled: true,
+            rules: Vec::new(),
+        },
+    );
+    assert!(pipe.is_volume_evicted(vol_id));
+    assert_eq!(pipe.get_projection_memory_diagnostics().estimated_bytes, 0);
+
+    // Simulate an active MFT scan streaming 5,000 records across batches while volume is cold.
+    pipe.set_bulk_scan_active(true);
+    for batch_idx in 0..10u64 {
+        let mut records = Vec::with_capacity(500);
+        for i in 0..500u64 {
+            let frn = 1000 + batch_idx * 500 + i;
+            records.push(make_mft(
+                frn,
+                10,
+                &format!("scanned_item_{frn:05}.bin"),
+                4096,
+                false,
+            ));
+        }
+        assert!(pipe.apply_mft_batch_v2(vol_id, &records));
+    }
+    pipe.set_bulk_scan_active(false);
+
+    // Projection MUST remain completely cold (0 entries, 0 bytes) — never duplicating CompactSearchIndex.
+    assert!(pipe.is_volume_evicted(vol_id));
+    assert_eq!(
+        pipe.get_projection_memory_diagnostics().estimated_bytes,
+        0,
+        "MFT batches on cold volume must not populate Projection"
+    );
+    assert_eq!(pipe.get_projection_memory_breakdown().entry_count, 0);
+
+    // Build compact index and verify tight vector shrinkage + searchability.
+    assert!(pipe.rebuild_compact_index(Some(&cache_path)));
+    assert!(!pipe.compact_refresh_due(1));
+    let snap1 = pipe.compact_index_snapshot().expect("compact snapshot 1");
+    assert_eq!(snap1.record_count(), 5003);
+    assert_eq!(
+        snap1.records.capacity(),
+        snap1.records.len(),
+        "CompactSearchIndex.records must shrink_to_fit after build"
+    );
+
+    // Self-induced USN events for engine DB/cache/log artifacts must NOT mark compact refresh due
+    // and must NOT populate Projection.
+    let self_usn = vec![
+        UsnDeltaV2 {
+            fixed: UsnDeltaFixedV2 {
+                file_reference_number: 90_001,
+                parent_file_reference_number: 10,
+                usn: 500,
+                reason: K_USN_REASON_FILE_CREATE,
+                field_mask: K_USN_FIELD_MASK_ALL,
+                size_bytes: 1024,
+                file_attributes: K_FILE_ATTRIBUTE_ARCHIVE,
+                file_name_length_chars: "fastfiles.ffidx.tmp.1234".len() as u16,
+                ..Default::default()
+            },
+            file_name: "fastfiles.ffidx.tmp.1234".encode_utf16().collect(),
+        },
+        UsnDeltaV2 {
+            fixed: UsnDeltaFixedV2 {
+                file_reference_number: 90_002,
+                parent_file_reference_number: 10,
+                usn: 501,
+                reason: K_USN_REASON_RENAME_NEW_NAME,
+                field_mask: K_USN_FIELD_MASK_ALL,
+                size_bytes: 2048,
+                file_attributes: K_FILE_ATTRIBUTE_ARCHIVE,
+                file_name_length_chars: "fastfiles.ffidx".len() as u16,
+                ..Default::default()
+            },
+            file_name: "fastfiles.ffidx".encode_utf16().collect(),
+        },
+        UsnDeltaV2 {
+            fixed: UsnDeltaFixedV2 {
+                file_reference_number: 90_003,
+                parent_file_reference_number: 10,
+                usn: 502,
+                reason: K_USN_REASON_FILE_CREATE,
+                field_mask: K_USN_FIELD_MASK_ALL,
+                size_bytes: 512,
+                file_attributes: K_FILE_ATTRIBUTE_ARCHIVE,
+                file_name_length_chars: "diagnostics.log".len() as u16,
+                ..Default::default()
+            },
+            file_name: "diagnostics.log".encode_utf16().collect(),
+        },
+    ];
+    assert!(pipe.apply_usn_batch_v2(vol_id, &self_usn));
+    assert!(
+        !pipe.compact_refresh_due(1),
+        "internal engine artifact USN churn must not trigger self-rebuild feedback loop"
+    );
+    assert_eq!(pipe.get_projection_memory_diagnostics().estimated_bytes, 0);
+
+    // Normal user USN mutations DO mark compact refresh due while still keeping Projection at 0 bytes.
+    for round in 0..5u64 {
+        let user_usn = vec![UsnDeltaV2 {
+            fixed: UsnDeltaFixedV2 {
+                file_reference_number: 80_000 + round,
+                parent_file_reference_number: 10,
+                usn: 600 + round,
+                reason: K_USN_REASON_FILE_CREATE,
+                field_mask: K_USN_FIELD_MASK_ALL,
+                size_bytes: 256,
+                file_attributes: K_FILE_ATTRIBUTE_ARCHIVE,
+                file_name_length_chars: format!("user_doc_{round}.txt").len() as u16,
+                ..Default::default()
+            },
+            file_name: format!("user_doc_{round}.txt").encode_utf16().collect(),
+        }];
+        assert!(pipe.apply_usn_batch_v2(vol_id, &user_usn));
+        assert!(pipe.compact_refresh_due(1));
+        assert_eq!(
+            pipe.get_projection_memory_diagnostics().estimated_bytes,
+            0,
+            "USN batches on cold volume must not populate Projection"
+        );
+        assert!(pipe.rebuild_compact_index(None));
+        assert!(!pipe.compact_refresh_due(1));
+    }
+
+    let snap_final = pipe.compact_index_snapshot().expect("final compact snap");
+    assert_eq!(snap_final.records.capacity(), snap_final.records.len());
+    assert_eq!(
+        snap_final.names_utf8.capacity(),
+        snap_final.names_utf8.len()
+    );
+    assert_eq!(
+        snap_final.names_folded.capacity(),
+        snap_final.names_folded.len()
+    );
+    assert_eq!(pipe.get_projection_memory_diagnostics().estimated_bytes, 0);
+    pipe.close();
+}
+
 /// Real-world benchmark against `%LOCALAPPDATA%\FastFiles\fastfiles.db` (run explicitly with
 /// `cargo test --profile release-test -p ff-engine --test compact_search_integration -- --ignored --nocapture`).
 #[test]

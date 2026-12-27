@@ -694,8 +694,22 @@ fn main() {
         thread::Builder::new()
             .name("ff-engine-status-mon".to_owned())
             .spawn(move || {
+                const K_COMPACT_QUIESCE_DELAY: Duration = Duration::from_secs(3);
+                const K_COMPACT_LARGE_REBUILD_COOLDOWN: Duration = Duration::from_secs(30);
+                const K_COMPACT_SMALL_REBUILD_COOLDOWN: Duration = Duration::from_secs(2);
+                const K_COMPACT_MAX_DIRTY_DELAY: Duration = Duration::from_secs(60);
+                const K_COMPACT_DISK_PERSIST_INTERVAL: Duration = Duration::from_secs(10 * 60);
+                const K_COMPACT_LARGE_RECORD_THRESHOLD: usize = 10_000;
+
                 let mut last_conn = ConnectionState::Disconnected;
+                let mut was_scanning = false;
                 let mut last_compact_refresh = Instant::now();
+                let mut last_disk_persist = Instant::now();
+                let mut last_seen_mutations = 0u64;
+                let mut mutations_quiet_since: Option<Instant> = None;
+                let mut dirty_since: Option<Instant> = None;
+                let mut disk_cache_dirty = false;
+
                 while !stop_flag.load(Ordering::Acquire)
                     && !SHUTDOWN_REQUESTED.load(Ordering::Acquire)
                 {
@@ -710,14 +724,85 @@ fn main() {
                             srv.broadcast_engine_status(PrivilegedPathStatus::Active);
                         }
                     }
-                    // Promptly refresh CompactSearchIndex + persist `fastfiles.ffidx`
-                    // whenever live USN/MFT mutations occur so newly created/renamed/deleted
-                    // files are re-indexed in the lock-free cache within ~1s.
-                    if last_compact_refresh.elapsed() >= Duration::from_secs(1)
-                        && pipe_mon.compact_refresh_due(1)
-                    {
-                        last_compact_refresh = Instant::now();
+
+                    let scanning = vm.has_active_scan();
+                    let scan_just_finished = was_scanning && !scanning;
+                    was_scanning = scanning;
+
+                    let pending = pipe_mon.compact_pending_mutations();
+                    if pending == 0 {
+                        dirty_since = None;
+                        mutations_quiet_since = None;
+                        last_seen_mutations = 0;
+                    } else {
+                        dirty_since.get_or_insert_with(Instant::now);
+                        if pending != last_seen_mutations {
+                            last_seen_mutations = pending;
+                            mutations_quiet_since = Some(Instant::now());
+                        }
+                        if scanning {
+                            disk_cache_dirty = true;
+                        }
+                    }
+
+                    // Defer heavy CompactSearchIndex rebuilds and `.ffidx` disk writes while an
+                    // active MFT scan is streaming so we never starve scan batches or trigger a
+                    // self-sustaining 1-second `.ffidx` rewrite loop. Rebuild + persist once on
+                    // scan completion, and coalesce steady-state USN refreshes with cooldowns.
+                    if scan_just_finished && (pending > 0 || disk_cache_dirty) {
                         let _ = pipe_mon.rebuild_compact_index(Some(&cache_mon));
+                        let now = Instant::now();
+                        last_compact_refresh = now;
+                        last_disk_persist = now;
+                        disk_cache_dirty = false;
+                        dirty_since = None;
+                        mutations_quiet_since = None;
+                        last_seen_mutations = 0;
+                    } else if !scanning && pending > 0 {
+                        let cooldown = if pipe_mon.compact_record_count()
+                            >= K_COMPACT_LARGE_RECORD_THRESHOLD
+                        {
+                            K_COMPACT_LARGE_REBUILD_COOLDOWN
+                        } else {
+                            K_COMPACT_SMALL_REBUILD_COOLDOWN
+                        };
+                        let quiet_ready = mutations_quiet_since
+                            .is_some_and(|t| t.elapsed() >= K_COMPACT_QUIESCE_DELAY);
+                        let max_delay_ready =
+                            dirty_since.is_some_and(|t| t.elapsed() >= K_COMPACT_MAX_DIRTY_DELAY);
+                        if last_compact_refresh.elapsed() >= cooldown
+                            && (quiet_ready || max_delay_ready)
+                        {
+                            let persist_disk = last_disk_persist.elapsed()
+                                >= K_COMPACT_DISK_PERSIST_INTERVAL
+                                || !cache_mon.exists();
+                            let persist_arg = if persist_disk {
+                                Some(cache_mon.as_path())
+                            } else {
+                                None
+                            };
+                            let _ = pipe_mon.rebuild_compact_index(persist_arg);
+                            let now = Instant::now();
+                            last_compact_refresh = now;
+                            if persist_disk {
+                                last_disk_persist = now;
+                                disk_cache_dirty = false;
+                            } else {
+                                disk_cache_dirty = true;
+                            }
+                            dirty_since = None;
+                            mutations_quiet_since = None;
+                            last_seen_mutations = 0;
+                        }
+                    } else if !scanning
+                        && pending == 0
+                        && disk_cache_dirty
+                        && last_disk_persist.elapsed() >= K_COMPACT_DISK_PERSIST_INTERVAL
+                    {
+                        if pipe_mon.save_compact_cache_now(&cache_mon) {
+                            last_disk_persist = Instant::now();
+                            disk_cache_dirty = false;
+                        }
                     }
                     thread::sleep(Duration::from_millis(250));
                 }

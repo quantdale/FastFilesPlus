@@ -784,6 +784,18 @@ impl IndexPipeline {
                     epoch,
                 )
             } else {
+                // On large cold-projection rebuilds, release any previous large CompactSearchIndex
+                // before allocating the replacement so two ~180+ MiB indices never coexist in RAM
+                // simultaneously. Concurrent searches fall back cleanly to WAL `StoreReadSession`.
+                {
+                    let mut compact_guard = self.compact_index.write();
+                    if compact_guard
+                        .as_ref()
+                        .is_some_and(|existing| existing.record_count() >= 50_000)
+                    {
+                        *compact_guard = None;
+                    }
+                }
                 // Release SQLite's 256 MiB mmap view and 64 MiB page cache BEFORE allocating the
                 // compact index so cold-start peak RSS stays well below 160 MiB on 500k+ corpora.
                 s.store.release_memory_for_cold_build();
@@ -868,6 +880,12 @@ impl IndexPipeline {
     #[must_use]
     pub fn compact_refresh_due(&self, min_mutations: u64) -> bool {
         self.compact_mutations_since_build.load(Ordering::Acquire) >= min_mutations
+    }
+
+    /// Returns the number of index mutations recorded since the last compact index build.
+    #[must_use]
+    pub fn compact_pending_mutations(&self) -> u64 {
+        self.compact_mutations_since_build.load(Ordering::Acquire)
     }
 
     #[must_use]
@@ -1339,6 +1357,9 @@ impl IndexPipeline {
             return VolumeRowId(0);
         };
         if created {
+            if s.projection.entry_count() == 0 && self.compact_index.read().is_some() {
+                s.projection.mark_volume_cold(id);
+            }
             advance_query_visible_epoch_locked(
                 &mut s,
                 &self.counters,
@@ -1431,6 +1452,13 @@ impl IndexPipeline {
         note_bulk_insert_for_planner_stats_locked(&mut s, changes.len());
 
         let has_rules = s.volume_rules.contains_key(&volume_id);
+        let has_custom_path_rules = s
+            .compiled_volume_rules
+            .get(&volume_id)
+            .is_some_and(|c| c.enabled && !c.rules.is_empty());
+        let skip_projection_for_cold =
+            s.projection.needs_reload(volume_id) && !has_custom_path_rules;
+
         let injected_alloc = s
             .projection_alloc_fault_injector
             .as_ref()
@@ -1445,10 +1473,12 @@ impl IndexPipeline {
             );
         }
 
-        for change in changes {
-            s.projection.upsert(volume_id, &change.record);
+        if !skip_projection_for_cold {
+            for change in changes {
+                s.projection.upsert(volume_id, &change.record);
+            }
+            maybe_report_projection_memory_pressure_locked(&mut s);
         }
-        maybe_report_projection_memory_pressure_locked(&mut s);
 
         let mut rule_excluded = Vec::new();
         {
@@ -1470,7 +1500,11 @@ impl IndexPipeline {
                 let mut scratch = Vec::with_capacity(256);
                 let mut last_uniform_parent: Option<(FileId, bool)> = None;
                 for change in changes {
-                    let included = if (change.record.attributes & K_FILE_ATTRIBUTE_DIRECTORY) == 0
+                    let included = if !compiled.enabled {
+                        false
+                    } else if compiled.rules.is_empty() {
+                        true
+                    } else if (change.record.attributes & K_FILE_ATTRIBUTE_DIRECTORY) == 0
                         && change.record.parent_id != change.record.id
                     {
                         if let Some((cached_parent, cached_inc)) = last_uniform_parent
@@ -1531,8 +1565,11 @@ impl IndexPipeline {
                 });
             let secondary_ok = !injected_prune && s.store.apply_batch(volume_id, &rule_excluded);
             if secondary_ok {
-                let excluded_ids: Vec<FileId> = rule_excluded.iter().map(|c| c.record.id).collect();
-                s.projection.remove_batch(volume_id, &excluded_ids, true);
+                if !skip_projection_for_cold {
+                    let excluded_ids: Vec<FileId> =
+                        rule_excluded.iter().map(|c| c.record.id).collect();
+                    s.projection.remove_batch(volume_id, &excluded_ids, true);
+                }
             } else {
                 if !changes.empty_or_false() {
                     advance_query_visible_epoch_locked(
@@ -1543,18 +1580,25 @@ impl IndexPipeline {
                         false,
                     );
                 }
-                if s.projection.enforce_memory_limit_now() {
-                    advance_residency_epochs_for_structural_change_locked(&mut s, &self.counters);
+                if !skip_projection_for_cold {
+                    if s.projection.enforce_memory_limit_now() {
+                        advance_residency_epochs_for_structural_change_locked(
+                            &mut s,
+                            &self.counters,
+                        );
+                    }
+                    maybe_report_projection_memory_pressure_locked(&mut s);
                 }
-                maybe_report_projection_memory_pressure_locked(&mut s);
                 return false;
             }
         }
 
-        if s.projection.enforce_memory_limit_now() {
-            advance_residency_epochs_for_structural_change_locked(&mut s, &self.counters);
+        if !skip_projection_for_cold {
+            if s.projection.enforce_memory_limit_now() {
+                advance_residency_epochs_for_structural_change_locked(&mut s, &self.counters);
+            }
+            maybe_report_projection_memory_pressure_locked(&mut s);
         }
-        maybe_report_projection_memory_pressure_locked(&mut s);
         if !changes.is_empty() {
             advance_query_visible_epoch_locked(
                 &mut s,
@@ -1641,13 +1685,32 @@ impl IndexPipeline {
             if !s.store.apply_batch(volume_id, changes) {
                 return false;
             }
-            self.compact_mutations_since_build
-                .fetch_add(changes.len() as u64, Ordering::Relaxed);
+            // Ignore self-induced USN churn from the engine's own cache/DB/log artifacts so
+            // persisting `fastfiles.ffidx` or checkpointing `fastfiles.db` on an indexed volume
+            // never triggers an infinite compact-index rebuild feedback loop.
+            let non_internal_mutations = changes
+                .iter()
+                .filter(|c| {
+                    c.kind == EntryChangeKind::Remove
+                        || !is_internal_engine_artifact_name_u16(&c.record.name)
+                })
+                .count();
+            if non_internal_mutations > 0 {
+                self.compact_mutations_since_build
+                    .fetch_add(non_internal_mutations as u64, Ordering::Relaxed);
+            }
             let upsert_count = changes
                 .iter()
                 .filter(|c| c.kind == EntryChangeKind::Upsert)
                 .count();
             note_bulk_insert_for_planner_stats_locked(&mut s, upsert_count);
+
+            let has_custom_path_rules = s
+                .compiled_volume_rules
+                .get(&volume_id)
+                .is_some_and(|c| c.enabled && !c.rules.is_empty());
+            let skip_projection_for_cold =
+                s.projection.needs_reload(volume_id) && !has_custom_path_rules;
 
             let injected_alloc = s
                 .projection_alloc_fault_injector
@@ -1663,14 +1726,16 @@ impl IndexPipeline {
                 );
             }
 
-            for change in changes {
-                match change.kind {
-                    EntryChangeKind::Upsert => {
-                        s.projection
-                            .upsert_partial(volume_id, &change.record, change.fields);
-                    }
-                    EntryChangeKind::Remove => {
-                        s.projection.remove(volume_id, change.record.id);
+            if !skip_projection_for_cold {
+                for change in changes {
+                    match change.kind {
+                        EntryChangeKind::Upsert => {
+                            s.projection
+                                .upsert_partial(volume_id, &change.record, change.fields);
+                        }
+                        EntryChangeKind::Remove => {
+                            s.projection.remove(volume_id, change.record.id);
+                        }
                     }
                 }
             }
@@ -1701,12 +1766,19 @@ impl IndexPipeline {
                         if change.kind != EntryChangeKind::Upsert {
                             continue;
                         }
-                        if compiled.is_entry_included(
-                            projection,
-                            volume_id,
-                            change.record.id,
-                            &mut scratch,
-                        ) {
+                        let included = if !compiled.enabled {
+                            false
+                        } else if compiled.rules.is_empty() {
+                            true
+                        } else {
+                            compiled.is_entry_included(
+                                projection,
+                                volume_id,
+                                change.record.id,
+                                &mut scratch,
+                            )
+                        };
+                        if included {
                             if let Some(rec) = reconciling.as_deref_mut()
                                 && !rec.incomplete
                             {
@@ -1727,17 +1799,20 @@ impl IndexPipeline {
                                 rule_excluded.push(EntryChange::remove(change.record.id));
                                 stack.push((change.record.id, 0usize));
                             }
-                            while let Some((cur_frn, depth)) = stack.pop() {
-                                if depth >= 4096 {
-                                    continue;
-                                }
-                                for &child_idx in projection.child_indices(volume_id, cur_frn) {
-                                    let child = projection.entry_at(child_idx);
-                                    if child.frn == cur_frn || !excluded_frns.insert(child.frn) {
+                            if !skip_projection_for_cold {
+                                while let Some((cur_frn, depth)) = stack.pop() {
+                                    if depth >= 4096 {
                                         continue;
                                     }
-                                    rule_excluded.push(EntryChange::remove(child.frn));
-                                    stack.push((child.frn, depth + 1));
+                                    for &child_idx in projection.child_indices(volume_id, cur_frn) {
+                                        let child = projection.entry_at(child_idx);
+                                        if child.frn == cur_frn || !excluded_frns.insert(child.frn)
+                                        {
+                                            continue;
+                                        }
+                                        rule_excluded.push(EntryChange::remove(child.frn));
+                                        stack.push((child.frn, depth + 1));
+                                    }
                                 }
                             }
                         }
@@ -1767,9 +1842,11 @@ impl IndexPipeline {
                 let secondary_ok =
                     !injected_prune && s.store.apply_batch(volume_id, &rule_excluded);
                 if secondary_ok {
-                    let excluded_ids: Vec<FileId> =
-                        rule_excluded.iter().map(|c| c.record.id).collect();
-                    s.projection.remove_batch(volume_id, &excluded_ids, true);
+                    if !skip_projection_for_cold {
+                        let excluded_ids: Vec<FileId> =
+                            rule_excluded.iter().map(|c| c.record.id).collect();
+                        s.projection.remove_batch(volume_id, &excluded_ids, true);
+                    }
                 } else {
                     if !changes.is_empty() {
                         advance_query_visible_epoch_locked(
@@ -1780,21 +1857,25 @@ impl IndexPipeline {
                             false,
                         );
                     }
-                    if s.projection.enforce_memory_limit_now() {
-                        advance_residency_epochs_for_structural_change_locked(
-                            &mut s,
-                            &self.counters,
-                        );
+                    if !skip_projection_for_cold {
+                        if s.projection.enforce_memory_limit_now() {
+                            advance_residency_epochs_for_structural_change_locked(
+                                &mut s,
+                                &self.counters,
+                            );
+                        }
+                        maybe_report_projection_memory_pressure_locked(&mut s);
                     }
-                    maybe_report_projection_memory_pressure_locked(&mut s);
                     return false;
                 }
             }
 
-            if s.projection.enforce_memory_limit_now() {
-                advance_residency_epochs_for_structural_change_locked(&mut s, &self.counters);
+            if !skip_projection_for_cold {
+                if s.projection.enforce_memory_limit_now() {
+                    advance_residency_epochs_for_structural_change_locked(&mut s, &self.counters);
+                }
+                maybe_report_projection_memory_pressure_locked(&mut s);
             }
-            maybe_report_projection_memory_pressure_locked(&mut s);
             if !changes.is_empty() {
                 advance_query_visible_epoch_locked(
                     &mut s,
@@ -5116,6 +5197,34 @@ fn find_subtree_root_locked(
         canonical_path,
         is_volume_root: false,
     })
+}
+
+/// Returns `true` for internal FastFiles engine database, cache, and log filenames so
+/// self-induced NTFS USN events from saving `fastfiles.ffidx`, checkpointing `fastfiles.db`,
+/// or rotating `diagnostics.log` do not trigger an infinite compact-index rebuild loop.
+fn is_internal_engine_artifact_name_u16(name: &[u16]) -> bool {
+    if name.is_empty() || name.len() > 64 {
+        return false;
+    }
+    let mut lower = [0u8; 64];
+    for (i, &u) in name.iter().enumerate() {
+        if u > 0x7f {
+            return false;
+        }
+        lower[i] = (u as u8).to_ascii_lowercase();
+    }
+    let slice = &lower[..name.len()];
+    matches!(
+        slice,
+        b"fastfiles.db"
+            | b"fastfiles.db-wal"
+            | b"fastfiles.db-shm"
+            | b"fastfiles.db-journal"
+            | b"fastfiles.ffidx"
+            | b"diagnostics.log"
+            | b"diagnostics.log.1"
+            | b"diagnostics.log.rotlock"
+    ) || slice.starts_with(b"fastfiles.ffidx.tmp")
 }
 
 fn strip_volume_root_name(

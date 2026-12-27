@@ -1345,17 +1345,13 @@ impl CompactSearchIndex {
             });
         }
 
-        // Exact row-count pre-allocation from `volumes.entry_count` avoids both a full
-        // `SELECT COUNT(*)` scan and 2x Vec/FlatHashMap over-allocation spikes during cold builds.
-        let known_rows: u64 = store
-            .get_all_volumes_without_entry_counts()
-            .into_iter()
-            .filter(|v| {
-                volumes
-                    .iter()
-                    .any(|cv| cv.row_id == v.row_id && cv.available && !cv.prefix.is_empty())
-            })
-            .map(|v| v.entry_count)
+        // Exact row-count pre-allocation via `Store::count_entries` for available volumes avoids
+        // both 2x Vec/FlatHashMap growth spikes and permanent over-allocation slack when offline
+        // volumes occupy most of `source_db_size`.
+        let known_rows: u64 = volumes
+            .iter()
+            .filter(|cv| cv.available && !cv.prefix.is_empty())
+            .map(|cv| store.count_entries(cv.row_id))
             .sum();
         let est_rows = if known_rows > 0 {
             (known_rows as usize).clamp(4096, 4_000_000)
@@ -1808,7 +1804,27 @@ fn finalize_compact_index(
     };
 
     // 6. Build CSR TrigramIndex in parallel on DFS-ordered records.
-    let trigrams = CsrTrigramIndex::build(&ordered_records, &names_folded);
+    let mut trigrams = CsrTrigramIndex::build(&ordered_records, &names_folded);
+    let mut names_utf8 = names_utf8;
+    let mut names_folded = names_folded;
+    let mut extensions = extensions;
+
+    // Release any pre-allocation slack from long-lived compact buffers so steady-state RSS
+    // stays proportional to live records across repeated rebuilds.
+    ordered_records.shrink_to_fit();
+    names_utf8.shrink_to_fit();
+    names_folded.shrink_to_fit();
+    subtree_end.shrink_to_fit();
+    child_offsets.shrink_to_fit();
+    child_values.shrink_to_fit();
+    trigrams.keys.shrink_to_fit();
+    trigrams.offsets.shrink_to_fit();
+    trigrams.values.shrink_to_fit();
+    trigrams.pruned_keys.shrink_to_fit();
+    trigrams.exceptional.shrink_to_fit();
+    extensions.ext_names.shrink_to_fit();
+    extensions.offsets.shrink_to_fit();
+    extensions.values.shrink_to_fit();
 
     CompactSearchIndex {
         source_db_size,
