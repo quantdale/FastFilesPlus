@@ -216,7 +216,7 @@ function Invoke-ElevatedLocalServiceInstall {
         try { $svc.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Stopped, [TimeSpan]::FromSeconds(30)) } catch { }
     }
 
-    foreach ($procName in @('FastFiles', 'FastFilesEngine', 'FastFilesIndexSvc')) {
+    foreach ($procName in @('FastFiles', 'FastFilesPlus', 'FastFilesEngine', 'FastFilesIndexSvc')) {
         Get-CimInstance Win32_Process -Filter "Name='$procName.exe'" -ErrorAction SilentlyContinue |
             Where-Object {
                 $_.ExecutablePath -and (
@@ -224,7 +224,10 @@ function Invoke-ElevatedLocalServiceInstall {
                     $_.ExecutablePath.StartsWith($localAppPrograms, [StringComparison]::OrdinalIgnoreCase)
                 )
             } |
-            ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+            ForEach-Object {
+                Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue
+                Wait-Process -Id $_.ProcessId -Timeout 5 -ErrorAction SilentlyContinue | Out-Null
+            }
     }
 
     if ($null -eq (Get-ChildItem -LiteralPath "Cert:\LocalMachine\Root\$thumbprint" -ErrorAction SilentlyContinue)) {
@@ -473,7 +476,7 @@ try {
             if (Test-IsElevatedAdministrator) {
                 Invoke-ElevatedLocalServiceInstall -TargetUser $targetUser
             } else {
-                $null = Invoke-PrepareLocalServiceBuild
+                $prep = Invoke-PrepareLocalServiceBuild
                 if ($Elevate) {
                     $pwshExe = (Get-Process -Id $PID).Path
                     $proc = Start-Process -FilePath $pwshExe -Verb RunAs -Wait -PassThru -ArgumentList @(
@@ -483,6 +486,16 @@ try {
                     if ($proc.ExitCode -ne 0) {
                         throw "Elevated install-local-service failed with exit code $($proc.ExitCode)."
                     }
+                    # Stage the signed, pinned --release executable directly onto Desktop + user companion dir
+                    $desktopExe = Join-Path ([Environment]::GetFolderPath('Desktop')) 'FastFilesPlus.exe'
+                    Copy-Item -LiteralPath $prep.Paths.UiExe -Destination $desktopExe -Force
+                    $plusPrograms = Join-Path $env:LOCALAPPDATA 'Programs\FastFilesPlus'
+                    if (-not (Test-Path -LiteralPath $plusPrograms -PathType Container)) {
+                        New-Item -ItemType Directory -Path $plusPrograms -Force | Out-Null
+                    }
+                    Copy-Item -LiteralPath $prep.Paths.EngineExe -Destination (Join-Path $plusPrograms 'FastFilesEngine.exe') -Force
+                    Copy-Item -LiteralPath $prep.Paths.ServiceExe -Destination (Join-Path $plusPrograms 'FastFilesIndexSvc.exe') -Force
+                    Write-Host "PASS: Updated signed pinned FastFilesPlus.exe at '$desktopExe'." -ForegroundColor Green
                 } else {
                     Write-Host 'Prepared signed local-release binaries in target\local-release\ and .local\workstation-pin.env.' -ForegroundColor Green
                     Write-Host 'To finish installing FastFilesIndexSvc, re-run with -Elevate:' -ForegroundColor Yellow
