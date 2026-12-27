@@ -1,0 +1,1666 @@
+//! UI control-plane pipe server (`\\.\pipe\FastFiles.Ui.Ctrl.<SessionId>`),
+//! per-client coalesced `BroadcastWorker`, 4-worker deduplicated `RequestDirectory`
+//! pipeline, `SearchCoordinator` (2 active / 8 queued + cancellation/supersession),
+//! bounded recency-ordered working set (16384 indexed / 1024 degraded),
+//! in-place watcher patching, and `StorageSnapshot` export.
+
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::ptr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use ff_indexstore::identity::{FileId, VolumeKey, VolumeRowId};
+use ff_ipc::handle::{EventGuard, OwnedHandle};
+use ff_ipc::pipe_framing::{
+    FrameReadStatus, read_frame_overlapped_detailed_with_validator, write_frame_overlapped,
+};
+use ff_ipc::pipe_listener::{DEFAULT_MAX_CONCURRENT_CONNECTIONS, PipeListener};
+use ff_protocol::diagnostics::{
+    DiagnosticCategory, DiagnosticCode, DiagnosticEvent, DiagnosticFormat, append_diagnostic,
+};
+use ff_protocol::frame::validate_ui_frame;
+use ff_protocol::snapshot_format::{
+    DirectoryEnumerationStatus, PooledSnapshotDirectory, PooledSnapshotDirectoryBuilder,
+    SnapshotDirectory, SnapshotDirectoryEntry,
+};
+use ff_protocol::storage_snapshot::StorageSnapshotPayload;
+use ff_protocol::ui_protocol::{
+    CancelIndexedSearchPayload, DirectoryErrorPayload, DirectoryErrorReason, EngineStatusPayload,
+    FolderAggregateResultV2Payload, FolderAggregateStatus, ForgetUnavailableVolumePayload,
+    ForgetUnavailableVolumeResultPayload, IndexedSearchRequest, IndexedSearchResponse,
+    IndexedSearchStatus, NewGenerationPayload, PrivilegedPathStatus,
+    ReleaseDirectoryWatchesAckPayload, RequestDirectoryPayload, RequestFolderAggregatePayload,
+    SetIndexingPausedPayload, StorageSnapshotReady, StorageSnapshotStatus, SubscribeAckPayload,
+    UiMessageType, VolumeStatusRecord, encode_unavailable_volumes, encode_volume_status,
+    parse_indexed_search_request, parse_release_directory_watches_request,
+    parse_request_storage_snapshot, serialize_indexed_search_response,
+    serialize_indexed_search_response_v2, serialize_storage_snapshot_ready,
+};
+use ff_protocol::windows_path::{compare_windows_path_u16, is_same_or_descendant_windows_path_u16};
+use ff_setup::identifiers::ui_ctrl_pipe_name;
+use ff_setup::security_descriptors::build_current_user_pipe_security_descriptor;
+use parking_lot::{Condvar, Mutex};
+use windows_sys::Win32::Foundation::{GetLastError, HANDLE};
+use windows_sys::Win32::System::IO::CancelIoEx;
+use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcessId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+};
+
+use crate::background_crawler::BackgroundVolumeCrawler;
+use crate::degraded_enumerator::{EnumerationStatus, enumerate_directory_degraded};
+use crate::directory_watcher::DirectoryWatcher;
+use crate::index_pipeline::{IndexPipeline, K_INITIAL_INDEXED_EXPORT_DIRECTORIES};
+use crate::snapshot_publisher::{SnapshotPublisher, StorageSnapshotPublisher};
+use crate::volume_identity::resolve_drive_letter_for_volume_key;
+use crate::volume_session_manager::VolumeSessionManager;
+use crate::win32_util::{create_guid_braced_string, normalize_path_u16};
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn ProcessIdToSessionId(dw_process_id: u32, p_session_id: *mut u32) -> i32;
+}
+
+type ActivityCallback = Arc<dyn Fn() + Send + Sync>;
+type ActiveClientCountCallback = Arc<dyn Fn(usize) + Send + Sync>;
+
+const K_DIRECTORY_WORKER_COUNT: usize = 4;
+const K_MAX_QUEUED_DIRECTORY_REQUESTS: usize = 32;
+const K_MAX_CONCURRENT_ACTIVE_SEARCHES: usize = 2;
+const K_MAX_QUEUED_SEARCHES: usize = 8;
+const K_MAX_INDEXED_WATCHED_DIRECTORIES: usize = 16_384;
+const K_MAX_DEGRADED_WATCHED_DIRECTORIES: usize = 1_024;
+const K_PIPE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const K_REBALANCE_BATCH_THRESHOLD: usize = 64;
+
+struct OutboundFrame {
+    msg_type: UiMessageType,
+    payload: Vec<u8>,
+}
+
+#[derive(Default)]
+struct ClientOutboundQueue {
+    closed: bool,
+    subscribed: bool,
+    pending_new_generation: Option<u64>,
+    pending_engine_status: Option<PrivilegedPathStatus>,
+    pending_volume_status: Option<Vec<u8>>,
+    discrete_frames: VecDeque<OutboundFrame>,
+}
+
+struct ClientSession {
+    id: u64,
+    pipe: Arc<OwnedHandle>,
+    outbound_mutex: Mutex<ClientOutboundQueue>,
+    outbound_cv: Condvar,
+    disconnect_requested: AtomicBool,
+    writer_thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl ClientSession {
+    fn enqueue_discrete(&self, msg_type: UiMessageType, payload: Vec<u8>) {
+        let mut guard = self.outbound_mutex.lock();
+        if guard.closed {
+            return;
+        }
+        guard
+            .discrete_frames
+            .push_back(OutboundFrame { msg_type, payload });
+        self.outbound_cv.notify_one();
+    }
+
+    fn enqueue_new_generation(&self, generation_id: u64) {
+        let mut guard = self.outbound_mutex.lock();
+        if guard.closed || !guard.subscribed {
+            return;
+        }
+        guard.pending_new_generation = Some(generation_id);
+        self.outbound_cv.notify_one();
+    }
+
+    fn enqueue_engine_status(&self, status: PrivilegedPathStatus) {
+        let mut guard = self.outbound_mutex.lock();
+        if guard.closed || !guard.subscribed {
+            return;
+        }
+        guard.pending_engine_status = Some(status);
+        self.outbound_cv.notify_one();
+    }
+
+    fn enqueue_volume_status(&self, payload: Vec<u8>) {
+        let mut guard = self.outbound_mutex.lock();
+        if guard.closed || !guard.subscribed {
+            return;
+        }
+        guard.pending_volume_status = Some(payload);
+        self.outbound_cv.notify_one();
+    }
+
+    fn request_close(&self) {
+        self.disconnect_requested.store(true, Ordering::Release);
+        {
+            let mut guard = self.outbound_mutex.lock();
+            guard.closed = true;
+            self.outbound_cv.notify_all();
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct QueuedDirectoryWork {
+    client_id: u64,
+    path_u16: Vec<u16>,
+    epoch_at_enqueue: u64,
+}
+
+struct DirectoryQueueState {
+    stopping: bool,
+    queue: VecDeque<QueuedDirectoryWork>,
+    in_queue_keys: HashSet<Vec<u16>>,
+}
+
+struct QueuedSearchJob {
+    job_seq: u64,
+    client_id: u64,
+    request_id: u64,
+    request: IndexedSearchRequest,
+}
+
+struct SearchCoordinatorState {
+    stopping: bool,
+    active_count: usize,
+    next_job_seq: u64,
+    queue: VecDeque<QueuedSearchJob>,
+    latest_job_by_client: HashMap<u64, (u64, u64)>,
+    active_jobs: HashSet<u64>,
+    cancelled_jobs: HashSet<u64>,
+}
+
+struct SearchCoordinator {
+    state: Mutex<SearchCoordinatorState>,
+    cv: Condvar,
+    drained_cv: Condvar,
+    workers: Mutex<Vec<JoinHandle<()>>>,
+}
+
+impl SearchCoordinator {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(SearchCoordinatorState {
+                stopping: false,
+                active_count: 0,
+                next_job_seq: 1,
+                queue: VecDeque::new(),
+                latest_job_by_client: HashMap::new(),
+                active_jobs: HashSet::new(),
+                cancelled_jobs: HashSet::new(),
+            }),
+            cv: Condvar::new(),
+            drained_cv: Condvar::new(),
+            workers: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn start(&self, server: &Arc<UiServer>) {
+        {
+            let mut guard = self.state.lock();
+            guard.stopping = false;
+            guard.queue.clear();
+            guard.active_jobs.clear();
+            guard.cancelled_jobs.clear();
+            guard.latest_job_by_client.clear();
+        }
+        let mut handles = self.workers.lock();
+        handles.clear();
+        for idx in 0..K_MAX_CONCURRENT_ACTIVE_SEARCHES {
+            let srv = Arc::clone(server);
+            if let Ok(h) = thread::Builder::new()
+                .name(format!("ff-ui-search-{idx}"))
+                .spawn(move || srv.search_worker_loop())
+            {
+                handles.push(h);
+            }
+        }
+    }
+
+    fn begin_shutdown(&self) {
+        let mut guard = self.state.lock();
+        guard.stopping = true;
+        guard.queue.clear();
+        self.cv.notify_all();
+    }
+
+    fn stop(&self) {
+        self.begin_shutdown();
+        let handles: Vec<JoinHandle<()>> = std::mem::take(&mut *self.workers.lock());
+        for h in handles {
+            let _ = h.join();
+        }
+        let mut guard = self.state.lock();
+        while guard.active_count > 0 {
+            self.drained_cv.wait(&mut guard);
+        }
+    }
+
+    fn enqueue(
+        &self,
+        client_id: u64,
+        request: IndexedSearchRequest,
+    ) -> Result<u64, (u64, IndexedSearchStatus)> {
+        let request_id = request.request_id;
+        let mut guard = self.state.lock();
+        if guard.stopping {
+            return Err((request_id, IndexedSearchStatus::Unavailable));
+        }
+
+        if let Some((_, prev_seq)) = guard.latest_job_by_client.get(&client_id).copied()
+            && guard.active_jobs.contains(&prev_seq)
+        {
+            guard.cancelled_jobs.insert(prev_seq);
+        }
+        guard.queue.retain(|j| j.client_id != client_id);
+
+        if guard.queue.len() >= K_MAX_QUEUED_SEARCHES {
+            return Err((request_id, IndexedSearchStatus::Unavailable));
+        }
+
+        let job_seq = guard.next_job_seq;
+        guard.next_job_seq = guard.next_job_seq.wrapping_add(1).max(1);
+        guard
+            .latest_job_by_client
+            .insert(client_id, (request_id, job_seq));
+
+        guard.queue.push_back(QueuedSearchJob {
+            job_seq,
+            client_id,
+            request_id,
+            request,
+        });
+        self.cv.notify_one();
+        Ok(job_seq)
+    }
+
+    fn cancel(&self, client_id: u64, request_id: u64) {
+        let mut guard = self.state.lock();
+        let before_len = guard.queue.len();
+        guard
+            .queue
+            .retain(|j| !(j.client_id == client_id && j.request_id == request_id));
+        let removed_from_queue = guard.queue.len() < before_len;
+
+        if let Some(&(latest_req, latest_seq)) = guard.latest_job_by_client.get(&client_id)
+            && latest_req == request_id
+        {
+            if removed_from_queue {
+                guard.latest_job_by_client.remove(&client_id);
+            } else if guard.active_jobs.contains(&latest_seq) {
+                guard.cancelled_jobs.insert(latest_seq);
+            }
+        }
+    }
+
+    fn remove_client(&self, client_id: u64) {
+        let mut guard = self.state.lock();
+        guard.queue.retain(|j| j.client_id != client_id);
+        if let Some((_, latest_seq)) = guard.latest_job_by_client.remove(&client_id)
+            && guard.active_jobs.contains(&latest_seq)
+        {
+            guard.cancelled_jobs.insert(latest_seq);
+        }
+    }
+
+    fn is_job_cancelled(&self, client_id: u64, job_seq: u64) -> bool {
+        let guard = self.state.lock();
+        guard.stopping
+            || guard.cancelled_jobs.contains(&job_seq)
+            || guard
+                .latest_job_by_client
+                .get(&client_id)
+                .is_none_or(|&(_, latest_seq)| latest_seq != job_seq)
+    }
+
+    fn finish_job(&self, job_seq: u64) {
+        let mut guard = self.state.lock();
+        guard.active_jobs.remove(&job_seq);
+        guard.cancelled_jobs.remove(&job_seq);
+        guard.active_count = guard.active_count.saturating_sub(1);
+        if guard.active_count == 0 {
+            self.drained_cv.notify_all();
+        }
+    }
+}
+
+struct WatchedEntry {
+    canonical_path: Vec<u16>,
+    directory: SnapshotDirectory,
+    indexed_backed: bool,
+    last_touch: u64,
+}
+
+#[derive(Default)]
+struct WorkingSetState {
+    touch_seq: u64,
+    revision: u64,
+    indexed_count: usize,
+    degraded_count: usize,
+    directories: HashMap<Vec<u16>, WatchedEntry>,
+    directory_watch_epoch: u64,
+}
+
+impl WorkingSetState {
+    fn touch_or_insert(
+        &mut self,
+        canonical_path: Vec<u16>,
+        directory: SnapshotDirectory,
+        indexed_backed: bool,
+        watcher: &DirectoryWatcher,
+    ) {
+        let key: Vec<u16> = normalize_path_u16(&canonical_path)
+            .into_iter()
+            .map(fold_ascii_char)
+            .collect();
+        self.touch_seq += 1;
+        self.revision = self.revision.wrapping_add(1);
+        let seq = self.touch_seq;
+
+        if let Some(prev) = self.directories.insert(
+            key,
+            WatchedEntry {
+                canonical_path,
+                directory,
+                indexed_backed,
+                last_touch: seq,
+            },
+        ) {
+            if prev.indexed_backed != indexed_backed {
+                if prev.indexed_backed {
+                    self.indexed_count = self.indexed_count.saturating_sub(1);
+                    self.degraded_count += 1;
+                } else {
+                    self.degraded_count = self.degraded_count.saturating_sub(1);
+                    self.indexed_count += 1;
+                }
+            }
+        } else if indexed_backed {
+            self.indexed_count += 1;
+        } else {
+            self.degraded_count += 1;
+        }
+        self.evict_if_needed(indexed_backed, watcher);
+    }
+
+    fn clear_all(&mut self) {
+        if !self.directories.is_empty() {
+            self.directories.clear();
+            self.indexed_count = 0;
+            self.degraded_count = 0;
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    fn evict_if_needed(&mut self, indexed_backed: bool, watcher: &DirectoryWatcher) {
+        let limit = if indexed_backed {
+            K_MAX_INDEXED_WATCHED_DIRECTORIES
+        } else {
+            K_MAX_DEGRADED_WATCHED_DIRECTORIES
+        };
+        while (if indexed_backed {
+            self.indexed_count
+        } else {
+            self.degraded_count
+        }) > limit
+        {
+            let oldest_key = self
+                .directories
+                .iter()
+                .filter(|(_, d)| d.indexed_backed == indexed_backed)
+                .min_by_key(|(_, d)| d.last_touch)
+                .map(|(k, d)| (k.clone(), d.canonical_path.clone()));
+            if let Some((key, canonical)) = oldest_key {
+                if let Some(removed) = self.directories.remove(&key) {
+                    if removed.indexed_backed {
+                        self.indexed_count = self.indexed_count.saturating_sub(1);
+                    } else {
+                        self.degraded_count = self.degraded_count.saturating_sub(1);
+                    }
+                    self.revision = self.revision.wrapping_add(1);
+                }
+                watcher.unwatch(&canonical);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+/// Hosts the Engine <-> UI pipe control plane, snapshot broadcast, working set,
+/// directory enumeration workers, and bounded `SearchCoordinator`.
+pub struct UiServer {
+    pipeline: Arc<IndexPipeline>,
+    snapshot_publisher: Arc<SnapshotPublisher>,
+    storage_snapshot_publisher: StorageSnapshotPublisher,
+    watcher: Arc<DirectoryWatcher>,
+    volume_manager: Arc<VolumeSessionManager>,
+    background_crawler: Arc<BackgroundVolumeCrawler>,
+    listener: PipeListener,
+    instance_id: String,
+    session_id: AtomicU64,
+    next_client_id: AtomicU64,
+    storage_snapshot_seq: AtomicU64,
+    clients: Mutex<HashMap<u64, Arc<ClientSession>>>,
+    client_reader_threads: Mutex<Vec<JoinHandle<()>>>,
+    dir_queue_state: Mutex<DirectoryQueueState>,
+    dir_queue_cv: Condvar,
+    dir_workers: Mutex<Vec<JoinHandle<()>>>,
+    search_coordinator: SearchCoordinator,
+    working_set: Mutex<WorkingSetState>,
+    last_published_signature: Mutex<Option<(u64, u64)>>,
+    volume_drive_cache: Mutex<HashMap<VolumeKey, u16>>,
+    last_privileged_status: Mutex<PrivilegedPathStatus>,
+    last_volume_status_payload: Mutex<Vec<u8>>,
+    activity_callback: Mutex<Option<ActivityCallback>>,
+    active_client_count_callback: Mutex<Option<ActiveClientCountCallback>>,
+    peer_session_verification_enabled: AtomicBool,
+    running: AtomicBool,
+    publishes_since_rebalance: AtomicUsize,
+}
+
+impl UiServer {
+    #[must_use]
+    pub fn new(
+        pipeline: Arc<IndexPipeline>,
+        snapshot_publisher: Arc<SnapshotPublisher>,
+        watcher: Arc<DirectoryWatcher>,
+        volume_manager: Arc<VolumeSessionManager>,
+        background_crawler: Arc<BackgroundVolumeCrawler>,
+    ) -> Self {
+        let instance_id =
+            create_guid_braced_string().unwrap_or_else(|| format!("pid{}", std::process::id()));
+        Self {
+            pipeline,
+            snapshot_publisher,
+            storage_snapshot_publisher: StorageSnapshotPublisher::new(),
+            watcher,
+            volume_manager,
+            background_crawler,
+            listener: PipeListener::new(),
+            instance_id,
+            session_id: AtomicU64::new(0),
+            next_client_id: AtomicU64::new(1),
+            storage_snapshot_seq: AtomicU64::new(1),
+            clients: Mutex::new(HashMap::new()),
+            client_reader_threads: Mutex::new(Vec::new()),
+            dir_queue_state: Mutex::new(DirectoryQueueState {
+                stopping: false,
+                queue: VecDeque::new(),
+                in_queue_keys: HashSet::new(),
+            }),
+            dir_queue_cv: Condvar::new(),
+            dir_workers: Mutex::new(Vec::new()),
+            search_coordinator: SearchCoordinator::new(),
+            working_set: Mutex::new(WorkingSetState::default()),
+            last_published_signature: Mutex::new(None),
+            volume_drive_cache: Mutex::new(HashMap::new()),
+            last_privileged_status: Mutex::new(PrivilegedPathStatus::Unavailable),
+            last_volume_status_payload: Mutex::new(Vec::new()),
+            activity_callback: Mutex::new(None),
+            active_client_count_callback: Mutex::new(None),
+            peer_session_verification_enabled: AtomicBool::new(true),
+            running: AtomicBool::new(false),
+            publishes_since_rebalance: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn set_activity_callback(&self, cb: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.activity_callback.lock() = cb;
+    }
+
+    pub fn set_active_client_count_callback(&self, cb: Option<Arc<dyn Fn(usize) + Send + Sync>>) {
+        *self.active_client_count_callback.lock() = cb;
+    }
+
+    pub fn set_peer_session_verification_for_testing(&self, enabled: bool) {
+        self.peer_session_verification_enabled
+            .store(enabled, Ordering::Release);
+    }
+
+    #[must_use]
+    pub fn active_client_count(&self) -> usize {
+        self.clients.lock().len()
+    }
+
+    pub fn start(self: &Arc<Self>, session_id: u32, pipe_name_override: Option<&str>) -> bool {
+        if self.running.swap(true, Ordering::AcqRel) {
+            return true;
+        }
+        self.session_id
+            .store(u64::from(session_id), Ordering::Release);
+
+        {
+            let mut dq = self.dir_queue_state.lock();
+            dq.stopping = false;
+            dq.queue.clear();
+            dq.in_queue_keys.clear();
+        }
+        {
+            let mut workers = self.dir_workers.lock();
+            workers.clear();
+            for idx in 0..K_DIRECTORY_WORKER_COUNT {
+                let srv = Arc::clone(self);
+                if let Ok(h) = thread::Builder::new()
+                    .name(format!("ff-ui-dir-{idx}"))
+                    .spawn(move || srv.directory_worker_loop())
+                {
+                    workers.push(h);
+                }
+            }
+        }
+
+        self.search_coordinator.start(self);
+
+        let pipe_name = match pipe_name_override {
+            Some(name) if !name.is_empty() => name.to_owned(),
+            _ => ui_ctrl_pipe_name(session_id),
+        };
+        let sd = build_current_user_pipe_security_descriptor();
+        let sa_ptr = sd.as_ref().map(|d| d.as_security_attributes());
+
+        let srv_for_conn = Arc::clone(self);
+        let started = self.listener.start_with_shutdown(
+            &pipe_name,
+            sa_ptr.as_ref(),
+            DEFAULT_MAX_CONCURRENT_CONNECTIONS,
+            move |pipe, shutdown_event| {
+                srv_for_conn.on_client_connected(pipe, shutdown_event);
+            },
+        );
+        if started.is_err() {
+            self.stop();
+            return false;
+        }
+        true
+    }
+
+    pub fn stop(&self) {
+        if !self.running.swap(false, Ordering::AcqRel) {
+            return;
+        }
+
+        self.listener.stop();
+        self.watcher.unwatch_all();
+
+        {
+            let mut dq = self.dir_queue_state.lock();
+            dq.stopping = true;
+            dq.queue.clear();
+            dq.in_queue_keys.clear();
+            self.dir_queue_cv.notify_all();
+        }
+        let dir_handles: Vec<JoinHandle<()>> = std::mem::take(&mut *self.dir_workers.lock());
+        for h in dir_handles {
+            let _ = h.join();
+        }
+
+        self.search_coordinator.stop();
+
+        let clients: Vec<Arc<ClientSession>> = {
+            let mut guard = self.clients.lock();
+            guard.drain().map(|(_, c)| c).collect()
+        };
+        for c in &clients {
+            c.request_close();
+            // SAFETY: Cancels blocking pipe I/O for this disconnected client handle.
+            unsafe {
+                let _ = CancelIoEx(c.pipe.as_raw(), ptr::null());
+            }
+        }
+        for c in clients {
+            if let Some(h) = c.writer_thread.lock().take() {
+                let _ = h.join();
+            }
+        }
+        let reader_handles: Vec<JoinHandle<()>> =
+            std::mem::take(&mut *self.client_reader_threads.lock());
+        for h in reader_handles {
+            let _ = h.join();
+        }
+
+        self.storage_snapshot_publisher.clear();
+        self.working_set.lock().clear_all();
+        *self.last_published_signature.lock() = None;
+        self.volume_drive_cache.lock().clear();
+    }
+
+    fn resolve_drive_letter_cached(&self, key: &VolumeKey) -> Option<u16> {
+        if let Some(&drive) = self.volume_drive_cache.lock().get(key) {
+            return Some(drive);
+        }
+        let drive = resolve_drive_letter_for_volume_key(key)?;
+        self.volume_drive_cache.lock().insert(*key, drive);
+        Some(drive)
+    }
+
+    /// Exports bounded top-of-tree snapshot merged with active working-set
+    /// directories, publishes a new kernel section, and broadcasts `NewGeneration`.
+    pub fn publish_snapshot(&self) {
+        let publish_sig = (
+            self.pipeline.query_visible_epoch(),
+            self.working_set.lock().revision,
+        );
+        if *self.last_published_signature.lock() == Some(publish_sig) {
+            return;
+        }
+
+        let mut pooled_map: BTreeMap<Vec<u16>, PooledSnapshotDirectory> = BTreeMap::new();
+
+        if self.pipeline.has_indexed_entries() {
+            let vols = self.pipeline.get_all_volumes();
+            let active_vols: Vec<_> = vols.into_iter().filter(|v| v.available).collect();
+            let per_vol_budget = if active_vols.is_empty() {
+                0
+            } else {
+                (K_INITIAL_INDEXED_EXPORT_DIRECTORIES / active_vols.len()).max(256)
+            };
+            for v in active_vols {
+                if let Some(drive) = self.resolve_drive_letter_cached(&v.key) {
+                    let prefix = [drive, b':' as u16];
+                    let vol_dirs = self.pipeline.export_directory_snapshot_bounded_pooled(
+                        v.row_id,
+                        &prefix,
+                        per_vol_budget,
+                    );
+                    for (path, dir) in vol_dirs {
+                        pooled_map.insert(normalize_path_u16(&path), dir);
+                    }
+                }
+            }
+        }
+
+        {
+            let ws = self.working_set.lock();
+            for entry in ws.directories.values() {
+                pooled_map.insert(
+                    entry.canonical_path.clone(),
+                    snapshot_dir_to_pooled(&entry.directory),
+                );
+            }
+        }
+
+        let refs: Vec<(&[u16], &PooledSnapshotDirectory)> =
+            pooled_map.iter().map(|(p, d)| (p.as_slice(), d)).collect();
+        let gen_id = self.snapshot_publisher.publish_pooled_slice(&refs, None);
+        if gen_id > 0 {
+            *self.last_published_signature.lock() = Some(publish_sig);
+            self.broadcast_new_generation(gen_id);
+        }
+
+        let count = self
+            .publishes_since_rebalance
+            .fetch_add(1, Ordering::Relaxed);
+        if count.is_multiple_of(K_REBALANCE_BATCH_THRESHOLD) {
+            self.pipeline.run_store_maintenance(false, 0, 0, None);
+        }
+    }
+
+    pub fn broadcast_new_generation(&self, generation_id: u64) {
+        let clients: Vec<Arc<ClientSession>> = self.clients.lock().values().cloned().collect();
+        for c in clients {
+            c.enqueue_new_generation(generation_id);
+        }
+    }
+
+    pub fn broadcast_engine_status(&self, status: PrivilegedPathStatus) {
+        {
+            let mut guard = self.last_privileged_status.lock();
+            if *guard == status {
+                return;
+            }
+            *guard = status;
+        }
+        let clients: Vec<Arc<ClientSession>> = self.clients.lock().values().cloned().collect();
+        for c in clients {
+            c.enqueue_engine_status(status);
+        }
+    }
+
+    pub fn broadcast_volume_status(&self, statuses: &[VolumeStatusRecord]) {
+        let Some(payload) = encode_volume_status(statuses) else {
+            return;
+        };
+        {
+            let mut guard = self.last_volume_status_payload.lock();
+            if *guard == payload {
+                return;
+            }
+            *guard = payload.clone();
+        }
+        let clients: Vec<Arc<ClientSession>> = self.clients.lock().values().cloned().collect();
+        for c in clients {
+            c.enqueue_volume_status(payload.clone());
+        }
+    }
+
+    fn on_client_connected(self: &Arc<Self>, pipe: OwnedHandle, shutdown_event: Arc<EventGuard>) {
+        if self
+            .peer_session_verification_enabled
+            .load(Ordering::Acquire)
+            && !verify_peer_session(
+                pipe.as_raw(),
+                self.session_id.load(Ordering::Acquire) as u32,
+            )
+        {
+            let _ = append_diagnostic(
+                &DiagnosticEvent {
+                    category: DiagnosticCategory::UiInteraction,
+                    code: DiagnosticCode::EngineSignatureRejected,
+                    state: "peer_session_mismatch".to_owned(),
+                    ..Default::default()
+                },
+                DiagnosticFormat::Text,
+            );
+            return;
+        }
+
+        let client_id = self.next_client_id.fetch_add(1, Ordering::AcqRel);
+        let pipe_arc = Arc::new(pipe);
+        let client = Arc::new(ClientSession {
+            id: client_id,
+            pipe: Arc::clone(&pipe_arc),
+            outbound_mutex: Mutex::new(ClientOutboundQueue::default()),
+            outbound_cv: Condvar::new(),
+            disconnect_requested: AtomicBool::new(false),
+            writer_thread: Mutex::new(None),
+        });
+
+        let c_write = Arc::clone(&client);
+        let shutdown_write = Arc::clone(&shutdown_event);
+        let writer = thread::Builder::new()
+            .name(format!("ff-ui-write-{client_id}"))
+            .spawn(move || client_writer_loop(c_write, shutdown_write))
+            .ok();
+        *client.writer_thread.lock() = writer;
+
+        let active_count = {
+            let mut guard = self.clients.lock();
+            guard.insert(client_id, Arc::clone(&client));
+            guard.len()
+        };
+        if let Some(cb) = self.active_client_count_callback.lock().clone() {
+            cb(active_count);
+        }
+
+        let srv = Arc::clone(self);
+        let reader_handle = thread::Builder::new()
+            .name(format!("ff-ui-read-{client_id}"))
+            .spawn(move || srv.client_reader_loop(client, shutdown_event))
+            .ok();
+        if let Some(h) = reader_handle {
+            self.client_reader_threads.lock().push(h);
+        }
+    }
+
+    fn client_reader_loop(
+        self: &Arc<Self>,
+        client: Arc<ClientSession>,
+        shutdown_event: Arc<EventGuard>,
+    ) {
+        while !client.disconnect_requested.load(Ordering::Acquire)
+            && self.running.load(Ordering::Acquire)
+        {
+            let (status, maybe_frame) = read_frame_overlapped_detailed_with_validator(
+                client.pipe.as_ref(),
+                Some(shutdown_event.as_ref()),
+                None,
+                validate_ui_frame,
+            );
+            match status {
+                FrameReadStatus::Ok => {
+                    let Some(frame) = maybe_frame else {
+                        break;
+                    };
+                    self.notify_activity();
+                    if let Some(msg_type) = UiMessageType::from_u16(frame.header.message_type) {
+                        self.dispatch_client_message(&client, msg_type, &frame.payload);
+                    }
+                }
+                FrameReadStatus::Timeout => continue,
+                FrameReadStatus::Disconnected
+                | FrameReadStatus::Cancelled
+                | FrameReadStatus::ResourceFailure
+                | FrameReadStatus::IoError(_)
+                | FrameReadStatus::InvalidFrame(_) => break,
+            }
+        }
+
+        client.request_close();
+        self.search_coordinator.remove_client(client.id);
+        let remaining = {
+            let mut guard = self.clients.lock();
+            guard.remove(&client.id);
+            guard.len()
+        };
+        if let Some(cb) = self.active_client_count_callback.lock().clone() {
+            cb(remaining);
+        }
+        if let Some(h) = client.writer_thread.lock().take() {
+            let _ = h.join();
+        }
+    }
+
+    fn dispatch_client_message(
+        self: &Arc<Self>,
+        client: &Arc<ClientSession>,
+        msg_type: UiMessageType,
+        payload: &[u8],
+    ) {
+        match msg_type {
+            UiMessageType::Subscribe => {
+                let (generation_id, section_prefix) = self
+                    .snapshot_publisher
+                    .current_generation_and_section_prefix();
+                if section_prefix.is_empty() || generation_id == 0 {
+                    return;
+                }
+                {
+                    let mut guard = client.outbound_mutex.lock();
+                    guard.subscribed = true;
+                }
+                let ack = SubscribeAckPayload {
+                    generation_id,
+                    section_name: section_prefix.encode_utf16().collect(),
+                };
+                if let Some(encoded) = ack.encode() {
+                    client.enqueue_discrete(UiMessageType::SubscribeAck, encoded);
+                }
+
+                let status = *self.last_privileged_status.lock();
+                client.enqueue_engine_status(status);
+                let statuses = self.volume_manager.get_volume_statuses();
+                if !statuses.is_empty()
+                    && let Some(encoded) = encode_volume_status(&statuses)
+                {
+                    client.enqueue_volume_status(encoded);
+                }
+            }
+            UiMessageType::RequestDirectory => {
+                let Some(req) = RequestDirectoryPayload::decode(payload) else {
+                    return;
+                };
+                self.enqueue_directory_request(client.id, req.path);
+            }
+            UiMessageType::ReloadIndexingConfig => {
+                self.volume_drive_cache.lock().clear();
+                self.volume_manager.reload_settings();
+                self.background_crawler.notify_settings_changed();
+            }
+            UiMessageType::RequestUnavailableVolumes => {
+                let vols = self.volume_manager.get_unavailable_volumes();
+                if let Some(encoded) = encode_unavailable_volumes(&vols) {
+                    client.enqueue_discrete(UiMessageType::UnavailableVolumes, encoded);
+                }
+            }
+            UiMessageType::ForgetUnavailableVolume => {
+                let Some(req) = ForgetUnavailableVolumePayload::decode(payload) else {
+                    return;
+                };
+                let status = self
+                    .volume_manager
+                    .forget_unavailable_volume(req.volume_row_id);
+                let resp = ForgetUnavailableVolumeResultPayload {
+                    volume_row_id: req.volume_row_id,
+                    status,
+                };
+                client.enqueue_discrete(
+                    UiMessageType::ForgetUnavailableVolumeResult,
+                    resp.to_le_bytes().to_vec(),
+                );
+            }
+            UiMessageType::RequestFolderAggregate => {
+                let Some(req) = RequestFolderAggregatePayload::decode(payload) else {
+                    return;
+                };
+                let result = self.compute_folder_aggregate(&req);
+                client.enqueue_discrete(
+                    UiMessageType::FolderAggregateResultV2,
+                    result.to_le_bytes().to_vec(),
+                );
+            }
+            UiMessageType::RequestVolumeStatus => {
+                let statuses = self.volume_manager.get_volume_statuses();
+                if let Some(encoded) = encode_volume_status(&statuses) {
+                    client.enqueue_discrete(UiMessageType::VolumeStatus, encoded);
+                }
+            }
+            UiMessageType::SetIndexingPaused => {
+                let Some(req) = SetIndexingPausedPayload::decode(payload) else {
+                    return;
+                };
+                if req.scope == 0 {
+                    self.volume_manager.set_paused(req.paused);
+                } else {
+                    self.volume_manager
+                        .set_volume_paused(u16::from(req.scope), req.paused);
+                    self.background_crawler
+                        .set_volume_paused(u16::from(req.scope), req.paused);
+                }
+            }
+            UiMessageType::RequestIndexedSearch => {
+                let Some(req) = parse_indexed_search_request(payload) else {
+                    return;
+                };
+                if let Err((request_id, status)) = self.search_coordinator.enqueue(client.id, req) {
+                    self.send_search_error_response(client, request_id, status);
+                }
+            }
+            UiMessageType::CancelIndexedSearch => {
+                let Some(req) = CancelIndexedSearchPayload::decode(payload) else {
+                    return;
+                };
+                self.search_coordinator.cancel(client.id, req.request_id);
+            }
+            UiMessageType::ReleaseDirectoryWatches => {
+                let Some(req) = parse_release_directory_watches_request(payload) else {
+                    return;
+                };
+                let released_count = self.release_directory_watches(&req.paths);
+                let ack = ReleaseDirectoryWatchesAckPayload {
+                    request_id: req.request_id,
+                    released_count,
+                };
+                client.enqueue_discrete(
+                    UiMessageType::ReleaseDirectoryWatchesAck,
+                    ack.to_le_bytes().to_vec(),
+                );
+            }
+            UiMessageType::RequestStorageSnapshot => {
+                let Some(req) = parse_request_storage_snapshot(payload) else {
+                    return;
+                };
+                self.handle_storage_snapshot_request(client, req.request_id, &req.scope_path);
+            }
+            _ => {}
+        }
+    }
+
+    fn enqueue_directory_request(&self, client_id: u64, path_u16: Vec<u16>) {
+        let canonical = normalize_path_u16(&path_u16);
+        let key: Vec<u16> = canonical.iter().map(|&c| fold_ascii_char(c)).collect();
+        let epoch = self.working_set.lock().directory_watch_epoch;
+
+        let mut guard = self.dir_queue_state.lock();
+        if guard.stopping {
+            return;
+        }
+        if guard.in_queue_keys.contains(&key) {
+            return;
+        }
+        if guard.queue.len() >= K_MAX_QUEUED_DIRECTORY_REQUESTS
+            && let Some(evicted) = guard.queue.pop_front()
+        {
+            let evicted_key: Vec<u16> = evicted
+                .path_u16
+                .iter()
+                .map(|&c| fold_ascii_char(c))
+                .collect();
+            guard.in_queue_keys.remove(&evicted_key);
+        }
+        guard.in_queue_keys.insert(key);
+        guard.queue.push_back(QueuedDirectoryWork {
+            client_id,
+            path_u16: canonical,
+            epoch_at_enqueue: epoch,
+        });
+        self.dir_queue_cv.notify_one();
+    }
+
+    fn directory_worker_loop(self: &Arc<Self>) {
+        loop {
+            let work = {
+                let mut guard = self.dir_queue_state.lock();
+                while guard.queue.is_empty() && !guard.stopping {
+                    self.dir_queue_cv.wait(&mut guard);
+                }
+                if guard.stopping {
+                    return;
+                }
+                let item = guard.queue.pop_front();
+                if let Some(ref w) = item {
+                    let key: Vec<u16> = w.path_u16.iter().map(|&c| fold_ascii_char(c)).collect();
+                    guard.in_queue_keys.remove(&key);
+                }
+                item
+            };
+
+            let Some(work) = work else {
+                continue;
+            };
+            self.process_directory_request(work);
+        }
+    }
+
+    fn process_directory_request(self: &Arc<Self>, work: QueuedDirectoryWork) {
+        let mut dir = SnapshotDirectory {
+            status: DirectoryEnumerationStatus::Success,
+            entries: Vec::new(),
+            ..Default::default()
+        };
+        let mut indexed_backed = false;
+
+        if self.pipeline.has_indexed_entries()
+            && let Some((vol_row_id, drive_prefix)) =
+                self.resolve_volume_and_prefix_for_path(&work.path_u16)
+            && let Some(matched_dir) = self.pipeline.export_single_directory_snapshot(
+                vol_row_id,
+                &drive_prefix,
+                &work.path_u16,
+            )
+        {
+            dir = matched_dir;
+            indexed_backed = true;
+        }
+
+        let mut error_reason: Option<DirectoryErrorReason> = None;
+        if !indexed_backed {
+            let degraded = enumerate_directory_degraded(&work.path_u16);
+            match degraded.status {
+                EnumerationStatus::Success => {
+                    dir.status = DirectoryEnumerationStatus::Success;
+                    dir.entries = degraded
+                        .entries
+                        .into_iter()
+                        .map(|e| SnapshotDirectoryEntry {
+                            name: e.name,
+                            is_directory: e.is_directory,
+                            size_bytes: e.size_bytes,
+                            allocated_size_bytes: e.allocated_size_bytes,
+                            allocated_size_known: e.allocated_size_known,
+                            attributes: e.attributes,
+                            creation_time: e.creation_time,
+                            last_modified_time: e.last_modified_time,
+                            ..Default::default()
+                        })
+                        .collect();
+                    dir.entries.sort_by(|a, b| {
+                        b.is_directory
+                            .cmp(&a.is_directory)
+                            .then_with(|| compare_windows_path_u16(&a.name, &b.name))
+                    });
+                }
+                EnumerationStatus::AccessDenied => {
+                    dir.status = DirectoryEnumerationStatus::AccessDenied;
+                    error_reason = Some(DirectoryErrorReason::AccessDenied);
+                }
+                EnumerationStatus::NotFound => {
+                    dir.status = DirectoryEnumerationStatus::NotFound;
+                    error_reason = Some(DirectoryErrorReason::NoLongerAvailable);
+                }
+                EnumerationStatus::IoError => {
+                    dir.status = DirectoryEnumerationStatus::IoError;
+                    error_reason = Some(DirectoryErrorReason::EnumerationFailed);
+                }
+            }
+        }
+
+        // Epoch check before updating working set or registering directory watcher so
+        // a concurrent `ReleaseDirectoryWatches` invalidation is not undone.
+        let current_epoch = self.working_set.lock().directory_watch_epoch;
+        if work.epoch_at_enqueue != current_epoch {
+            return;
+        }
+
+        {
+            let mut ws = self.working_set.lock();
+            if ws.directory_watch_epoch != work.epoch_at_enqueue {
+                return;
+            }
+            ws.touch_or_insert(work.path_u16.clone(), dir, indexed_backed, &self.watcher);
+        }
+
+        if let Some(reason) = error_reason {
+            self.publish_snapshot();
+            self.send_directory_error(work.client_id, reason, &work.path_u16);
+            return;
+        }
+
+        if !indexed_backed {
+            let srv = Arc::clone(self);
+            let watched_path = work.path_u16.clone();
+            let _ = self.watcher.watch(
+                &work.path_u16,
+                Arc::new(move |evt| {
+                    srv.on_watched_directory_changed(&watched_path, evt.overflow_or_rescan);
+                }),
+                true,
+            );
+        }
+
+        self.publish_snapshot();
+    }
+
+    fn resolve_volume_and_prefix_for_path(&self, path: &[u16]) -> Option<(VolumeRowId, Vec<u16>)> {
+        if path.len() < 2 || path[1] != b':' as u16 {
+            return None;
+        }
+        let target_drive = fold_ascii_char(path[0]);
+        for vol in self.pipeline.get_all_volumes() {
+            if !vol.available {
+                continue;
+            }
+            if let Some(drive) = self.resolve_drive_letter_cached(&vol.key)
+                && fold_ascii_char(drive) == target_drive
+            {
+                return Some((vol.row_id, vec![drive, b':' as u16]));
+            }
+        }
+        None
+    }
+
+    fn on_watched_directory_changed(&self, path_u16: &[u16], overflow: bool) {
+        let degraded = enumerate_directory_degraded(path_u16);
+        let key: Vec<u16> = normalize_path_u16(path_u16)
+            .into_iter()
+            .map(fold_ascii_char)
+            .collect();
+
+        let updated = {
+            let mut ws = self.working_set.lock();
+            let Some(entry) = ws.directories.get_mut(&key) else {
+                return;
+            };
+            if degraded.status == EnumerationStatus::Success {
+                entry.directory.status = DirectoryEnumerationStatus::Success;
+                entry.directory.entries = degraded
+                    .entries
+                    .into_iter()
+                    .map(|e| SnapshotDirectoryEntry {
+                        name: e.name,
+                        is_directory: e.is_directory,
+                        size_bytes: e.size_bytes,
+                        allocated_size_bytes: e.allocated_size_bytes,
+                        allocated_size_known: e.allocated_size_known,
+                        attributes: e.attributes,
+                        creation_time: e.creation_time,
+                        last_modified_time: e.last_modified_time,
+                        ..Default::default()
+                    })
+                    .collect();
+                entry.directory.entries.sort_by(|a, b| {
+                    b.is_directory
+                        .cmp(&a.is_directory)
+                        .then_with(|| compare_windows_path_u16(&a.name, &b.name))
+                });
+                true
+            } else if overflow {
+                false
+            } else {
+                entry.directory.status = match degraded.status {
+                    EnumerationStatus::AccessDenied => DirectoryEnumerationStatus::AccessDenied,
+                    EnumerationStatus::NotFound => DirectoryEnumerationStatus::NotFound,
+                    EnumerationStatus::IoError | EnumerationStatus::Success => {
+                        DirectoryEnumerationStatus::IoError
+                    }
+                };
+                true
+            }
+        };
+
+        if updated {
+            {
+                let mut ws = self.working_set.lock();
+                ws.revision = ws.revision.wrapping_add(1);
+            }
+            self.publish_snapshot();
+        }
+    }
+
+    fn release_directory_watches(&self, roots: &[Vec<u16>]) -> u32 {
+        let normalized_roots: Vec<Vec<u16>> = roots.iter().map(|r| normalize_path_u16(r)).collect();
+
+        let removed_count = {
+            let mut ws = self.working_set.lock();
+            ws.directory_watch_epoch = ws.directory_watch_epoch.wrapping_add(1);
+            let before = ws.directories.len();
+            let mut removed_indexed = 0usize;
+            let mut removed_degraded = 0usize;
+            ws.directories.retain(|_, entry| {
+                let drop_entry = normalized_roots.iter().any(|root| {
+                    is_same_or_descendant_windows_path_u16(&entry.canonical_path, root)
+                });
+                if drop_entry {
+                    if entry.indexed_backed {
+                        removed_indexed += 1;
+                    } else {
+                        removed_degraded += 1;
+                    }
+                }
+                !drop_entry
+            });
+            ws.indexed_count = ws.indexed_count.saturating_sub(removed_indexed);
+            ws.degraded_count = ws.degraded_count.saturating_sub(removed_degraded);
+            let removed = before.saturating_sub(ws.directories.len());
+            if removed > 0 {
+                ws.revision = ws.revision.wrapping_add(1);
+            }
+            removed
+        };
+
+        let mut unwatched_total = 0usize;
+        for root in &normalized_roots {
+            unwatched_total = unwatched_total.saturating_add(self.watcher.unwatch_subtree(root));
+        }
+        removed_count.max(unwatched_total).min(u32::MAX as usize) as u32
+    }
+
+    fn search_worker_loop(self: &Arc<Self>) {
+        loop {
+            let job = {
+                let mut guard = self.search_coordinator.state.lock();
+                while guard.queue.is_empty() && !guard.stopping {
+                    self.search_coordinator.cv.wait(&mut guard);
+                }
+                if guard.stopping {
+                    return;
+                }
+                let Some(job) = guard.queue.pop_front() else {
+                    continue;
+                };
+                guard.active_jobs.insert(job.job_seq);
+                guard.active_count += 1;
+                job
+            };
+
+            if !self
+                .search_coordinator
+                .is_job_cancelled(job.client_id, job.job_seq)
+            {
+                let client = self.clients.lock().get(&job.client_id).cloned();
+                if let Some(client) = client {
+                    let coordinator = &self.search_coordinator;
+                    let cancel_check = || coordinator.is_job_cancelled(job.client_id, job.job_seq);
+                    let resp =
+                        self.pipeline
+                            .search_indexed(&job.request, None, Some(&cancel_check));
+                    if !self
+                        .search_coordinator
+                        .is_job_cancelled(job.client_id, job.job_seq)
+                    {
+                        if let Some((v2_bytes, _truncated)) =
+                            serialize_indexed_search_response_v2(&resp)
+                        {
+                            client.enqueue_discrete(UiMessageType::IndexedSearchResultV2, v2_bytes);
+                        } else if let Some((v1_bytes, _)) = serialize_indexed_search_response(&resp)
+                        {
+                            client.enqueue_discrete(UiMessageType::IndexedSearchResult, v1_bytes);
+                        }
+                    }
+                }
+            }
+
+            self.search_coordinator.finish_job(job.job_seq);
+        }
+    }
+
+    fn send_search_error_response(
+        &self,
+        client: &Arc<ClientSession>,
+        request_id: u64,
+        status: IndexedSearchStatus,
+    ) {
+        let resp = IndexedSearchResponse {
+            request_id,
+            status,
+            truncated: false,
+            candidates: Vec::new(),
+        };
+        if let Some((v2_bytes, _)) = serialize_indexed_search_response_v2(&resp) {
+            client.enqueue_discrete(UiMessageType::IndexedSearchResultV2, v2_bytes);
+        } else if let Some((v1_bytes, _)) = serialize_indexed_search_response(&resp) {
+            client.enqueue_discrete(UiMessageType::IndexedSearchResult, v1_bytes);
+        }
+    }
+
+    fn send_directory_error(&self, client_id: u64, reason: DirectoryErrorReason, path_u16: &[u16]) {
+        let Some(client) = self.clients.lock().get(&client_id).cloned() else {
+            return;
+        };
+        let payload = DirectoryErrorPayload {
+            reason,
+            path: path_u16.to_vec(),
+        };
+        if let Some(encoded) = payload.encode() {
+            client.enqueue_discrete(UiMessageType::DirectoryError, encoded);
+        }
+    }
+
+    fn compute_folder_aggregate(
+        &self,
+        req: &RequestFolderAggregatePayload,
+    ) -> FolderAggregateResultV2Payload {
+        if req.volume_row_id <= 0 {
+            return FolderAggregateResultV2Payload {
+                request_id: req.request_id,
+                status: FolderAggregateStatus::NotFound,
+                item_count: 0,
+                total_size_bytes: 0,
+                total_allocated_size_bytes: 0,
+                allocated_bytes_known_count: 0,
+                allocated_bytes_total_count: 0,
+            };
+        }
+        let vol_id = VolumeRowId(req.volume_row_id);
+        let parent_frn = FileId::new(req.parent_frn_low, req.parent_frn_high);
+        if let Some(agg) = self.pipeline.get_folder_aggregate(vol_id, parent_frn) {
+            let status = if agg.truncated_or_overflowed || !agg.complete {
+                FolderAggregateStatus::Incomplete
+            } else {
+                FolderAggregateStatus::Resolved
+            };
+            FolderAggregateResultV2Payload {
+                request_id: req.request_id,
+                status,
+                item_count: agg.item_count,
+                total_size_bytes: agg.total_size_bytes,
+                total_allocated_size_bytes: agg.total_allocated_size_bytes,
+                allocated_bytes_known_count: agg.allocated_bytes_known_count,
+                allocated_bytes_total_count: agg.allocated_bytes_total_count,
+            }
+        } else {
+            FolderAggregateResultV2Payload {
+                request_id: req.request_id,
+                status: FolderAggregateStatus::NotFound,
+                item_count: 0,
+                total_size_bytes: 0,
+                total_allocated_size_bytes: 0,
+                allocated_bytes_known_count: 0,
+                allocated_bytes_total_count: 0,
+            }
+        }
+    }
+
+    fn handle_storage_snapshot_request(
+        &self,
+        client: &Arc<ClientSession>,
+        request_id: u64,
+        scope_path: &[u16],
+    ) {
+        let Some(payload): Option<StorageSnapshotPayload> =
+            self.pipeline.export_storage_snapshot(scope_path)
+        else {
+            let ready = StorageSnapshotReady {
+                request_id,
+                status: StorageSnapshotStatus::NotIndexed,
+                payload_bytes: 0,
+                section_name: Vec::new(),
+            };
+            if let Some(encoded) = serialize_storage_snapshot_ready(&ready) {
+                client.enqueue_discrete(UiMessageType::StorageSnapshotReady, encoded);
+            }
+            return;
+        };
+
+        let session_id = self.session_id.load(Ordering::Acquire) as u32;
+        let seq = self.storage_snapshot_seq.fetch_add(1, Ordering::Relaxed);
+        let section_name = format!(
+            r"Local\FastFiles.StorageSnapshot.{session_id}.{}.{seq}",
+            self.instance_id
+        );
+        let ready = if let Some(payload_bytes) = self
+            .storage_snapshot_publisher
+            .publish(&section_name, &payload)
+        {
+            StorageSnapshotReady {
+                request_id,
+                status: StorageSnapshotStatus::Ready,
+                payload_bytes,
+                section_name: section_name.encode_utf16().collect(),
+            }
+        } else {
+            StorageSnapshotReady {
+                request_id,
+                status: StorageSnapshotStatus::Failed,
+                payload_bytes: 0,
+                section_name: Vec::new(),
+            }
+        };
+
+        if let Some(encoded) = serialize_storage_snapshot_ready(&ready) {
+            client.enqueue_discrete(UiMessageType::StorageSnapshotReady, encoded);
+        }
+    }
+
+    fn notify_activity(&self) {
+        self.volume_manager.on_user_activity();
+        let cb = self.activity_callback.lock().clone();
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+}
+
+fn snapshot_dir_to_pooled(dir: &SnapshotDirectory) -> PooledSnapshotDirectory {
+    let mut builder = PooledSnapshotDirectoryBuilder::new();
+    builder.set_status(dir.status);
+    builder.set_identity(
+        dir.volume_row_id,
+        dir.directory_id_low,
+        dir.directory_id_high,
+        dir.parent_id_low,
+        dir.parent_id_high,
+    );
+    for e in &dir.entries {
+        let _ = builder.add_entry(
+            &e.name,
+            e.is_directory,
+            e.size_bytes,
+            e.allocated_size_bytes,
+            e.allocated_size_known,
+            e.attributes,
+            e.creation_time,
+            e.last_modified_time,
+            e.volume_row_id,
+            e.file_id_low,
+            e.file_id_high,
+            e.parent_id_low,
+            e.parent_id_high,
+        );
+    }
+    builder.build()
+}
+
+fn client_writer_loop(client: Arc<ClientSession>, shutdown_event: Arc<EventGuard>) {
+    loop {
+        let frame_to_send = {
+            let mut guard = client.outbound_mutex.lock();
+            loop {
+                if guard.closed {
+                    return;
+                }
+                if let Some(f) = guard.discrete_frames.pop_front() {
+                    break Some(f);
+                }
+                if let Some(status) = guard.pending_engine_status.take() {
+                    break Some(OutboundFrame {
+                        msg_type: UiMessageType::EngineStatus,
+                        payload: EngineStatusPayload { status }.to_le_bytes().to_vec(),
+                    });
+                }
+                if let Some(payload) = guard.pending_volume_status.take() {
+                    break Some(OutboundFrame {
+                        msg_type: UiMessageType::VolumeStatus,
+                        payload,
+                    });
+                }
+                if let Some(gen_id) = guard.pending_new_generation.take() {
+                    break Some(OutboundFrame {
+                        msg_type: UiMessageType::NewGeneration,
+                        payload: NewGenerationPayload {
+                            generation_id: gen_id,
+                        }
+                        .to_le_bytes()
+                        .to_vec(),
+                    });
+                }
+                client.outbound_cv.wait(&mut guard);
+            }
+        };
+
+        let Some(frame) = frame_to_send else {
+            continue;
+        };
+        let deadline = Some(Instant::now() + K_PIPE_WRITE_TIMEOUT);
+        if !write_frame_overlapped(
+            client.pipe.as_ref(),
+            frame.msg_type.to_u16(),
+            &frame.payload,
+            Some(shutdown_event.as_ref()),
+            deadline,
+        ) {
+            break;
+        }
+    }
+}
+
+fn verify_peer_session(pipe: HANDLE, expected_session_id: u32) -> bool {
+    let mut client_pid = 0u32;
+    // SAFETY: `pipe` is a valid connected named-pipe handle and `client_pid` points to stack storage.
+    if unsafe { GetNamedPipeClientProcessId(pipe, &mut client_pid) } == 0 || client_pid == 0 {
+        return false;
+    }
+
+    let mut client_session = 0u32;
+    // SAFETY: `ProcessIdToSessionId` checks `client_pid` and writes `client_session`.
+    if unsafe { ProcessIdToSessionId(client_pid, &mut client_session) } == 0 {
+        return false;
+    }
+
+    if client_session != expected_session_id {
+        return false;
+    }
+
+    // SAFETY: `GetCurrentProcessId` takes no parameters; `OpenProcess` checks client process existence.
+    let current_pid = unsafe { GetCurrentProcessId() };
+    if client_pid != current_pid {
+        // SAFETY: `PROCESS_QUERY_LIMITED_INFORMATION` verifies the process handle can be opened.
+        let raw_proc = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, client_pid) };
+        // SAFETY: `raw_proc` was returned by `OpenProcess` above and is wrapped once here.
+        let Some(_proc_guard) = (unsafe { OwnedHandle::from_raw(raw_proc) }) else {
+            // SAFETY: Reads thread-local error from `OpenProcess` failure.
+            let _err = unsafe { GetLastError() };
+            return false;
+        };
+    }
+
+    true
+}
+
+const fn fold_ascii_char(c: u16) -> u16 {
+    if c >= b'a' as u16 && c <= b'z' as u16 {
+        c - 32
+    } else {
+        c
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_coordinator_enforces_queue_limit_and_supersedes_client_requests() {
+        let coord = SearchCoordinator::new();
+        let make_req = |request_id: u64| IndexedSearchRequest {
+            request_id,
+            query: "foo".encode_utf16().collect(),
+            scope_path: Vec::new(),
+            scope: 0,
+            sort_field: 0,
+            descending: false,
+            max_results: 16,
+        };
+
+        let job10 = coord.enqueue(1, make_req(10)).unwrap();
+        let job11 = coord.enqueue(1, make_req(11)).unwrap();
+        assert!(coord.is_job_cancelled(1, job10));
+        assert!(!coord.is_job_cancelled(1, job11));
+
+        // Reusing request_id = 10 after cancellation allocates a fresh active job_seq.
+        coord.cancel(1, 11);
+        assert!(coord.is_job_cancelled(1, job11));
+        let reused10 = coord.enqueue(1, make_req(10)).unwrap();
+        assert!(!coord.is_job_cancelled(1, reused10));
+
+        for cid in 2..=8u64 {
+            assert!(coord.enqueue(cid, make_req(1)).is_ok());
+        }
+        // 9th distinct client hits K_MAX_QUEUED_SEARCHES = 8.
+        let overflow = coord.enqueue(99, make_req(1));
+        assert_eq!(overflow, Err((1, IndexedSearchStatus::Unavailable)));
+    }
+
+    #[test]
+    fn working_set_bounds_degraded_eviction_to_1024() {
+        let watcher = DirectoryWatcher::new();
+        let mut ws = WorkingSetState::default();
+        for i in 0..(K_MAX_DEGRADED_WATCHED_DIRECTORIES + 5) {
+            let p: Vec<u16> = format!(r"C:\Temp\Dir_{i}").encode_utf16().collect();
+            ws.touch_or_insert(p, SnapshotDirectory::default(), false, &watcher);
+        }
+        let degraded_count = ws
+            .directories
+            .values()
+            .filter(|d| !d.indexed_backed)
+            .count();
+        assert_eq!(degraded_count, K_MAX_DEGRADED_WATCHED_DIRECTORIES);
+        assert_eq!(ws.degraded_count, K_MAX_DEGRADED_WATCHED_DIRECTORIES);
+        assert_eq!(ws.indexed_count, 0);
+        watcher.unwatch_all();
+    }
+
+    #[test]
+    fn publish_snapshot_skips_noop_when_pipeline_and_working_set_unchanged() {
+        let pipeline = Arc::new(IndexPipeline::new());
+        let publisher = Arc::new(SnapshotPublisher::new());
+        let prefix = format!(r"Local\FastFiles.DirtyGateTest.{}", std::process::id());
+        assert!(publisher.start(99, Some(&prefix)));
+        let watcher = Arc::new(DirectoryWatcher::new());
+        let conn = Arc::new(crate::privileged_connection::PrivilegedConnection::new());
+        let volume_mgr = Arc::new(VolumeSessionManager::new(conn, Arc::clone(&pipeline)));
+        let crawler = Arc::new(BackgroundVolumeCrawler::new(
+            Arc::clone(&pipeline),
+            Arc::clone(&volume_mgr),
+        ));
+        let server = UiServer::new(
+            pipeline,
+            Arc::clone(&publisher),
+            watcher,
+            volume_mgr,
+            crawler,
+        );
+
+        let initial_gen = publisher.current_generation();
+        server.publish_snapshot();
+        let after_first = publisher.current_generation();
+        assert_eq!(after_first, initial_gen + 1);
+
+        // Second publish with identical (query_visible_epoch, working_set_revision) is a no-op.
+        server.publish_snapshot();
+        assert_eq!(publisher.current_generation(), after_first);
+
+        // Touching working set bumps revision and triggers a fresh generation publish.
+        {
+            let mut ws = server.working_set.lock();
+            ws.touch_or_insert(
+                r"C:\Temp".encode_utf16().collect(),
+                SnapshotDirectory::default(),
+                false,
+                &server.watcher,
+            );
+        }
+        server.publish_snapshot();
+        assert_eq!(publisher.current_generation(), after_first + 1);
+
+        publisher.stop();
+    }
+}

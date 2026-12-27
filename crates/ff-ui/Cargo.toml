@@ -1,0 +1,72 @@
+[package]
+name = "ff-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "ff_ui"
+path = "src/lib.rs"
+doctest = false
+
+[[bin]]
+name = "FastFiles"
+path = "src/main.rs"
+
+[dependencies]
+ff-protocol = { workspace = true }
+ff-ipc = { workspace = true }
+ff-setup = { workspace = true }
+ff-search = { workspace = true }
+ff-ui-core = { workspace = true }
+ff-ui-win32 = { workspace = true }
+crossbeam-deque = { workspace = true }
+zip = { workspace = true }
+tar = { workspace = true }
+flate2 = { workspace = true }
+parking_lot = { workspace = true }
+windows-core = { workspace = true }
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
+    "Win32_Security",
+    "Win32_Storage_CloudFilters",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_RestartManager",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_UI_Accessibility",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+winresource = { workspace = true }
+
+[dev-dependencies]
+crossbeam-channel = { workspace = true }
+tempfile = { workspace = true }
+ff-ipc = { workspace = true, features = ["ipc-testing"] }
+
+[lints]
+workspace = true

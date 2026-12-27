@@ -1,0 +1,21 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# Local workstation configuration & signing scratch
+/.local/
+/verify/.signing/
+/verify/runs/
+/verify/baselines/
+
+# IDE / OS noise
+.vs/
+*.suo
+*.user
+Thumbs.db
+Desktop.ini
+
+.local/
+*.pdb
+

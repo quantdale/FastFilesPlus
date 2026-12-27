@@ -1,0 +1,681 @@
+//! Repeatable Phase-1 performance campaign benchmarks for Track A (Search, Index, Cold Start)
+//! and Track B (Ingestion, Snapshot Export/Publish, Degraded Enumeration).
+//!
+//! Run with:
+//! `cargo test --profile release-test --features ff-setup/release-test,ff-ipc/ipc-testing -p ff-engine --test perf_campaign_bench -- --ignored --nocapture --test-threads=1`
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::time::Instant;
+
+use ff_engine::compact_search::search_compact_index;
+use ff_engine::degraded_enumerator::enumerate_directory_degraded;
+use ff_engine::index_pipeline::IndexPipeline;
+use ff_engine::snapshot_publisher::{PublishTimings, SnapshotPublisher};
+use ff_indexstore::compact_cache::{load_compact_cache, save_compact_cache};
+use ff_indexstore::compact_index::CompactSearchIndex;
+use ff_indexstore::entry_record::{EntryChange, EntryRecord};
+use ff_indexstore::identity::{FileId, VolumeKey, VolumeRowId};
+use ff_indexstore::projection::Projection;
+use ff_indexstore::store::Store;
+use ff_protocol::records::{MftRecordFixedV2, MftRecordV2};
+use ff_protocol::settings::{DirectoryRule, VolumeSetting};
+use ff_protocol::snapshot_format::{
+    DirectoryEnumerationStatus, PooledSnapshotDirectory, PooledSnapshotEntry,
+    serialize_pooled_snapshot_to, serialized_pooled_snapshot_size,
+};
+use ff_protocol::ui_protocol::{IndexedSearchRequest, IndexedSearchStatus};
+use ff_search::query::{Candidate, CandidateView, FilterRegistry, parse_query};
+use ff_search::search::{SearchAccumulator, SearchRequest, SearchScope, SortField};
+use tempfile::TempDir;
+
+const K_FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+const K_FILE_ATTRIBUTE_ARCHIVE: u32 = 0x0000_0020;
+
+fn median(samples: &mut [f64]) -> f64 {
+    samples.sort_by(f64::total_cmp);
+    let n = samples.len();
+    if n == 0 {
+        return 0.0;
+    }
+    if n % 2 == 1 {
+        samples[n / 2]
+    } else {
+        (samples[n / 2 - 1] + samples[n / 2]) * 0.5
+    }
+}
+
+fn percentile(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = ((sorted.len() - 1) as f64 * p).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+fn make_entry(
+    frn: u64,
+    parent: u64,
+    name: &str,
+    size: u64,
+    is_dir: bool,
+    mtime: u64,
+) -> EntryRecord {
+    EntryRecord {
+        id: FileId::from_ntfs(frn),
+        parent_id: FileId::from_ntfs(parent),
+        name: name.encode_utf16().collect(),
+        creation_time: mtime.saturating_sub(86_400 * 10_000_000),
+        last_modified_time: mtime,
+        last_access_time: mtime,
+        size_bytes: size,
+        allocated_size_bytes: (size + 4095) & !4095,
+        allocated_size_known: true,
+        attributes: if is_dir {
+            K_FILE_ATTRIBUTE_DIRECTORY
+        } else {
+            K_FILE_ATTRIBUTE_ARCHIVE
+        },
+    }
+}
+
+fn build_synthetic_projection(total_entries: usize) -> (Projection, VolumeRowId, VolumeKey) {
+    let mut proj = Projection::new();
+    let vol_id = VolumeRowId(1);
+    let vol_key = VolumeKey::new([0x5A; 16], 0x1234_5678);
+    let exts = [
+        "rs", "toml", "dll", "exe", "png", "jpg", "mp4", "pdf", "json", "log", "txt", "zip", "cpp",
+        "h", "py", "ts", "md", "yaml", "xml", "dat", "bin", "sys", "pdb", "lib",
+    ];
+    let prefixes = [
+        "main",
+        "config",
+        "shader",
+        "report",
+        "backup",
+        "module",
+        "render",
+        "index",
+        "cache",
+        "driver",
+        "engine",
+        "layout",
+        "dialog",
+        "widget",
+        "parser",
+        "server",
+        "client",
+        "worker",
+        "project",
+        "cargo",
+        "fastfiles",
+        "document",
+        "snapshot",
+        "archive",
+    ];
+
+    let mut next_frn = 10u64;
+    let base_mtime = 134_100_000_000_000_000u64;
+    proj.upsert(vol_id, &make_entry(5, 5, "C:", 0, true, base_mtime));
+
+    let top_dirs = [
+        "Windows",
+        "Program Files",
+        "Users",
+        "Projects",
+        "Data",
+        "Media",
+        "Games",
+        "Archives",
+    ];
+    let mut dir_frns: Vec<u64> = Vec::with_capacity(12_000);
+    let mut projects_frn = 0u64;
+
+    for &td in &top_dirs {
+        let f = next_frn;
+        next_frn += 1;
+        if td == "Projects" {
+            projects_frn = f;
+        }
+        proj.upsert(vol_id, &make_entry(f, 5, td, 0, true, base_mtime));
+        dir_frns.push(f);
+    }
+
+    let target_dirs = (total_entries / 60).clamp(200, 10_000);
+    let mut cursor = 0usize;
+    while dir_frns.len() < target_dirs {
+        let parent = dir_frns[cursor % dir_frns.len()];
+        cursor += 1;
+        for sub in 0..8 {
+            if dir_frns.len() >= target_dirs {
+                break;
+            }
+            let f = next_frn;
+            next_frn += 1;
+            let dname = if parent == projects_frn && sub == 0 {
+                "FastFiles-rs".to_owned()
+            } else {
+                format!("dir_{f:05}_{sub}")
+            };
+            proj.upsert(vol_id, &make_entry(f, parent, &dname, 0, true, base_mtime));
+            dir_frns.push(f);
+        }
+    }
+
+    let ff_dir = dir_frns
+        .iter()
+        .copied()
+        .find(|&f| f > projects_frn)
+        .unwrap_or(projects_frn);
+    for (name, sz) in [
+        ("Cargo.toml", 4096u64),
+        ("main.rs", 32_768),
+        ("FastFiles_project_main.rs", 65_536),
+        ("screenshot_4k.png", 12_500_000),
+        ("backup_release.zip", 85_000_000),
+    ] {
+        let f = next_frn;
+        next_frn += 1;
+        proj.upsert(vol_id, &make_entry(f, ff_dir, name, sz, false, base_mtime));
+    }
+
+    let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+    let remaining = total_entries.saturating_sub(proj.entry_count());
+    for i in 0..remaining {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        let parent = dir_frns[(state as usize) % dir_frns.len()];
+        let pref = prefixes[((state >> 16) as usize) % prefixes.len()];
+        let ext = exts[((state >> 24) as usize) % exts.len()];
+        let f = next_frn;
+        next_frn += 1;
+        let name = if i % 500 == 0 {
+            format!("{pref}_caf\u{00E9}_{i}.{ext}")
+        } else if i % 97 == 0 {
+            format!("file_{i}.rs")
+        } else {
+            format!("{pref}_{}_{i}.{ext}", (state >> 32) & 0x3FF)
+        };
+        let size = if i % 40 == 0 {
+            15_000_000 + ((state >> 40) & 0x0FFF_FFFF)
+        } else {
+            256 + ((state >> 40) & 0xFFFF)
+        };
+        let mtime = base_mtime.saturating_sub(((state >> 48) % 365) * 86_400 * 10_000_000);
+        proj.upsert(vol_id, &make_entry(f, parent, &name, size, false, mtime));
+    }
+
+    (proj, vol_id, vol_key)
+}
+
+fn make_mft_v2(frn: u64, parent: u64, name: &str, size: u64, is_dir: bool) -> MftRecordV2 {
+    let u16_name: Vec<u16> = name.encode_utf16().collect();
+    MftRecordV2 {
+        fixed: MftRecordFixedV2 {
+            file_reference_number: frn,
+            parent_file_reference_number: parent,
+            creation_time: 134_000_000_000_000_000,
+            last_modified_time: 134_100_000_000_000_000,
+            last_access_time: 134_100_000_000_000_000,
+            size_bytes: size,
+            allocated_size_bytes: (size + 4095) & !4095,
+            file_attributes: if is_dir {
+                K_FILE_ATTRIBUTE_DIRECTORY
+            } else {
+                K_FILE_ATTRIBUTE_ARCHIVE
+            },
+            file_name_length_chars: u16_name.len() as u16,
+        },
+        file_name: u16_name,
+    }
+}
+
+fn estimate_compact_bytes(idx: &CompactSearchIndex) -> usize {
+    idx.records.len() * std::mem::size_of_val(idx.records.first().unwrap())
+        + idx.names_utf8.len()
+        + idx.names_folded.len()
+        + idx.child_offsets.len() * 4
+        + idx.child_values.len() * 4
+        + idx.extensions.offsets.len() * 4
+        + idx.extensions.values.len() * 4
+        + idx.trigrams.keys.len() * 8
+        + idx.trigrams.offsets.len() * 4
+        + idx.trigrams.values.len() * 4
+}
+
+#[test]
+#[ignore]
+fn bench_track_a_search_and_cold_start() {
+    const N_ENTRIES: usize = 500_000;
+    let t_setup = Instant::now();
+    let (proj, vol_id, vol_key) = build_synthetic_projection(N_ENTRIES);
+    let vols = vec![(vol_id, vol_key, "C:".to_owned(), true)];
+    println!(
+        "[SETUP] synthetic projection {} entries built in {:.1} ms (proj_est={:.1} MiB)",
+        proj.entry_count(),
+        t_setup.elapsed().as_secs_f64() * 1000.0,
+        proj.estimated_memory_bytes() as f64 / (1024.0 * 1024.0)
+    );
+
+    // 1. CompactSearchIndex::build_from_projection (5 runs)
+    let mut build_ms = Vec::with_capacity(5);
+    let mut last_idx = None;
+    for _ in 0..5 {
+        let t = Instant::now();
+        let idx = CompactSearchIndex::build_from_projection(&proj, &vols, 128 * 1024 * 1024, 1);
+        build_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+        last_idx = Some(idx);
+    }
+    let idx = last_idx.expect("idx");
+    let compact_mb = estimate_compact_bytes(&idx) as f64 / (1024.0 * 1024.0);
+    println!(
+        "BENCH_METRIC track=A name=compact_build_from_projection_500k median_ms={:.2} mem_mib={:.2} records={}",
+        median(&mut build_ms),
+        compact_mb,
+        idx.record_count()
+    );
+
+    // 2. save_compact_cache & load_compact_cache (5 runs)
+    let tmp = TempDir::new().expect("tempdir");
+    let cache_path = tmp.path().join("bench_500k.ffidx");
+    let mut save_ms = Vec::with_capacity(5);
+    let mut load_ms = Vec::with_capacity(5);
+    for _ in 0..5 {
+        let t = Instant::now();
+        save_compact_cache(&cache_path, &idx).expect("save");
+        save_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+    }
+    let cache_mb = std::fs::metadata(&cache_path).map_or(0, |m| m.len()) as f64 / (1024.0 * 1024.0);
+    let mut loaded_idx = None;
+    for _ in 0..5 {
+        let t = Instant::now();
+        let l = load_compact_cache(&cache_path).expect("load");
+        load_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+        loaded_idx = Some(l);
+    }
+    let loaded = loaded_idx.expect("loaded");
+    println!(
+        "BENCH_METRIC track=A name=ffidx_save_500k median_ms={:.2} file_mib={:.2}",
+        median(&mut save_ms),
+        cache_mb
+    );
+    println!(
+        "BENCH_METRIC track=A name=ffidx_load_500k median_ms={:.2} records={}",
+        median(&mut load_ms),
+        loaded.record_count()
+    );
+
+    // 3. Query latency suite across 11 runs each (p50, p95, p99)
+    let queries: &[(&str, &str, u8, &str)] = &[
+        ("short_2char", "rs", 3, ""),
+        ("short_3char", "car", 3, ""),
+        ("literal_exact", "Cargo.toml", 3, ""),
+        ("high_match_1char", "a", 3, ""),
+        ("multi_token", "project main", 3, ""),
+        ("ext_filter", "ext:rs", 3, ""),
+        ("kind_code", "kind:code", 3, ""),
+        ("size_filter", "size:>10mb", 3, ""),
+        ("modified_filter", "dm:last7days", 3, ""),
+        ("is_folder", "is:folder", 3, ""),
+        ("regex_query", "regex:^file_[0-9]+\\.rs$", 3, ""),
+        ("folder_scoped", "main", 1, r"C:\Projects"),
+        ("miss_query", "zzzznonexistent999", 3, ""),
+    ];
+    for &(label, q, scope, sp) in queries {
+        let req = IndexedSearchRequest {
+            request_id: 1,
+            scope,
+            sort_field: 0,
+            descending: false,
+            max_results: 500,
+            query: q.encode_utf16().collect(),
+            scope_path: sp.encode_utf16().collect(),
+        };
+        let _ = search_compact_index(&loaded, &req, q, sp, &|| false);
+        let mut samples = Vec::with_capacity(11);
+        let mut last_hits = 0usize;
+        for _ in 0..11 {
+            let t = Instant::now();
+            let resp = search_compact_index(&loaded, &req, q, sp, &|| false);
+            samples.push(t.elapsed().as_secs_f64() * 1000.0);
+            last_hits = resp.as_ref().map_or(0, |r| r.candidates.len());
+        }
+        samples.sort_by(f64::total_cmp);
+        println!(
+            "BENCH_METRIC track=A name=query_{label} p50_ms={:.3} p95_ms={:.3} p99_ms={:.3} hits={last_hits}",
+            percentile(&samples, 0.50),
+            percentile(&samples, 0.95),
+            percentile(&samples, 0.99),
+        );
+    }
+
+    // 4. SQLite Store::open (first cold open includes host_fold_signature) + apply_batch + build_from_store
+    const SQLITE_N: usize = 50_000;
+    let mut batch_changes: Vec<EntryChange> = Vec::with_capacity(SQLITE_N);
+    batch_changes.push(EntryChange::upsert(make_entry(5, 5, "C:", 0, true, 200)));
+    for i in 1..SQLITE_N {
+        let name = format!("module_item_{i}.rs");
+        batch_changes.push(EntryChange::upsert(make_entry(
+            10 + i as u64,
+            5,
+            &name,
+            4096,
+            false,
+            200,
+        )));
+    }
+
+    let mut sqlite_open_cold_ms = 0.0f64;
+    let mut sqlite_write_ms = Vec::with_capacity(5);
+    let mut build_store_ms = Vec::with_capacity(5);
+    for run in 0..5 {
+        let db_path = tmp.path().join(format!("store_bench_{run}.db"));
+        let mut store = Store::new();
+        let t_o = Instant::now();
+        assert!(store.open(&db_path.to_string_lossy()).opened);
+        if run == 0 {
+            sqlite_open_cold_ms = t_o.elapsed().as_secs_f64() * 1000.0;
+        }
+        let (sv, _) = store.get_or_create_volume(&vol_key).expect("vol");
+        let t_w = Instant::now();
+        for chunk in batch_changes.chunks(1024) {
+            assert!(store.apply_batch(sv, chunk));
+        }
+        sqlite_write_ms.push(t_w.elapsed().as_secs_f64() * 1000.0);
+
+        let db_size = std::fs::metadata(&db_path).map_or(0, |m| m.len());
+        let svols = vec![(sv, vol_key, "C:".to_owned(), true)];
+        let t_b = Instant::now();
+        let sidx = CompactSearchIndex::build_from_store(&store, &svols, db_size, 1);
+        build_store_ms.push(t_b.elapsed().as_secs_f64() * 1000.0);
+        assert_eq!(sidx.record_count(), SQLITE_N);
+        store.close(false);
+    }
+    let write_med = median(&mut sqlite_write_ms);
+    println!("BENCH_METRIC track=A name=sqlite_first_open_cold cold_ms={sqlite_open_cold_ms:.2}");
+    println!(
+        "BENCH_METRIC track=A name=sqlite_apply_batch_50k median_ms={write_med:.2} entries_per_sec={:.0}",
+        SQLITE_N as f64 / (write_med / 1000.0)
+    );
+    println!(
+        "BENCH_METRIC track=A name=compact_build_from_store_50k median_ms={:.2}",
+        median(&mut build_store_ms)
+    );
+
+    // 5. ff-search SearchAccumulator::admit_view + sort fallback on 50k candidates (5 runs)
+    let parsed = parse_query("module", FilterRegistry::with_defaults());
+    let sreq = SearchRequest {
+        query: parsed,
+        scope: SearchScope::AllIndexedLocations,
+        scope_path: String::new(),
+        sort_field: SortField::Relevance,
+        descending: false,
+        chunk_size: 1024,
+        max_results: 500,
+        persistent_only: false,
+        candidate_filter: None,
+        candidate_filter_requires_folder: false,
+    };
+    let names_u16: Vec<Vec<u16>> = (0..50_000)
+        .map(|i| {
+            format!("src_module_item_{i:05}.rs")
+                .encode_utf16()
+                .collect()
+        })
+        .collect();
+    let mut admit_ms = Vec::with_capacity(5);
+    for _ in 0..5 {
+        let t = Instant::now();
+        let mut acc = SearchAccumulator::new(&sreq, None, None);
+        for (i, name_u16) in names_u16.iter().enumerate() {
+            let view = CandidateView {
+                name: name_u16,
+                folder: r"C:\Projects",
+                size_bytes: 4096,
+                modified_time: 200,
+                is_directory: false,
+                created_time: 100,
+                volume_id: 1,
+                id: i as u64,
+                parent_id: 5,
+                persistent_indexed: true,
+                name_ascii_lower: true,
+                allocated_size_bytes: 4096,
+                allocated_size_known: true,
+                name_is_ascii: true,
+            };
+            if acc.admit_view(&view) {
+                let cand = Candidate {
+                    name: String::from_utf16_lossy(name_u16),
+                    folder: r"C:\Projects".to_owned(),
+                    size_bytes: 4096,
+                    modified_time: 200,
+                    is_directory: false,
+                    created_time: 100,
+                    volume_id: 1,
+                    id: i as u64,
+                    parent_id: 5,
+                    persistent_indexed: true,
+                    allocated_size_bytes: 4096,
+                    allocated_size_known: true,
+                };
+                acc.add_view_matched(cand, None);
+            }
+        }
+        let res = acc.finish();
+        assert_eq!(res.results.len(), 500);
+        admit_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+    }
+    println!(
+        "BENCH_METRIC track=A name=ff_search_admit_view_50k median_ms={:.2}",
+        median(&mut admit_ms)
+    );
+}
+
+fn create_synthetic_dir_tree(
+    root: &Path,
+    dirs: usize,
+    files_per_dir: usize,
+) -> Vec<std::path::PathBuf> {
+    let mut all_dirs = Vec::with_capacity(dirs);
+    for d in 0..dirs {
+        let dir = root
+            .join(format!("group_{:02}", d % 10))
+            .join(format!("dir_{d:04}"));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        for f in 0..files_per_dir {
+            let p = dir.join(format!("file_{d:04}_{f:03}.txt"));
+            std::fs::write(&p, b"x").expect("write");
+        }
+        all_dirs.push(dir);
+    }
+    all_dirs
+}
+
+#[test]
+#[ignore]
+fn bench_track_b_engine_and_snapshot() {
+    let tmp = TempDir::new().expect("tempdir");
+
+    // 1. IndexPipeline::apply_mft_batch_v2 with default exclude rules (100k records, 5 runs)
+    const MFT_N: usize = 100_000;
+    let mut mft_records: Vec<MftRecordV2> = Vec::with_capacity(MFT_N);
+    mft_records.push(make_mft_v2(5, 5, "C:", 0, true));
+    for d in 0..500u64 {
+        mft_records.push(make_mft_v2(10 + d, 5, &format!("Folder_{d:03}"), 0, true));
+    }
+    for i in 0..(MFT_N - 501) {
+        let parent = 10 + (i as u64 % 500);
+        mft_records.push(make_mft_v2(
+            1000 + i as u64,
+            parent,
+            &format!("document_{i:06}.rs"),
+            4096 + (i as u64 % 65536),
+            false,
+        ));
+    }
+    let default_rules = VolumeSetting {
+        key: r"C:\".to_owned(),
+        enabled: true,
+        rules: vec![
+            DirectoryRule {
+                path: r"C:\$Recycle.Bin".to_owned(),
+                include: false,
+            },
+            DirectoryRule {
+                path: r"C:\System Volume Information".to_owned(),
+                include: false,
+            },
+        ],
+    };
+
+    let mut mft_ingest_ms = Vec::with_capacity(5);
+    let mut last_pipeline = None;
+    let mut last_vol = VolumeRowId(0);
+    for run in 0..5 {
+        let db_path = tmp.path().join(format!("pipeline_mft_{run}.db"));
+        let pipeline = IndexPipeline::new();
+        assert!(pipeline.open(&db_path.to_string_lossy(), None));
+        let vol_id = pipeline.resolve_volume(&VolumeKey::new([0x77; 16], 1));
+        assert!(pipeline.set_volume_available(vol_id, true, 1));
+        pipeline.set_volume_rules(vol_id, default_rules.clone());
+
+        let t = Instant::now();
+        for chunk in mft_records.chunks(4096) {
+            assert!(pipeline.apply_mft_batch_v2(vol_id, chunk));
+        }
+        mft_ingest_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+        if run == 4 {
+            last_vol = vol_id;
+            last_pipeline = Some(pipeline);
+        } else {
+            pipeline.close();
+        }
+    }
+    let mft_med = median(&mut mft_ingest_ms);
+    println!(
+        "BENCH_METRIC track=B name=pipeline_mft_ingest_100k_with_rules median_ms={mft_med:.2} entries_per_sec={:.0}",
+        MFT_N as f64 / (mft_med / 1000.0)
+    );
+
+    // 2. IndexPipeline::export_directory_snapshot_bounded_pooled on 100k-entry hot projection (5 runs)
+    let pipeline = last_pipeline.expect("pipeline");
+    let root_prefix: Vec<u16> = r"C:\".encode_utf16().collect();
+    let mut export_ms = Vec::with_capacity(5);
+    let mut exported_dirs = 0usize;
+    for _ in 0..5 {
+        let t = Instant::now();
+        let snap = pipeline.export_directory_snapshot_bounded_pooled(last_vol, &root_prefix, 4096);
+        export_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+        exported_dirs = snap.len();
+    }
+    pipeline.close();
+    println!(
+        "BENCH_METRIC track=B name=export_dir_snapshot_bounded_100k median_ms={:.2} dirs={exported_dirs}",
+        median(&mut export_ms)
+    );
+
+    // 3. Snapshot serialization + SnapshotPublisher::publish_pooled_slice on 4,096 dirs / ~102k entries (5 runs)
+    let mut pooled_snap: BTreeMap<Vec<u16>, PooledSnapshotDirectory> = BTreeMap::new();
+    for d in 0..4096u32 {
+        let dir_path: Vec<u16> = format!(r"C:\DirGroup_{:02}\Dir_{d:04}", d % 32)
+            .encode_utf16()
+            .collect();
+        let mut name_chars = Vec::with_capacity(25 * 18);
+        let mut entries = Vec::with_capacity(25);
+        for f in 0..25u32 {
+            let name = format!("entry_{d:04}_{f:02}.rs");
+            let off = name_chars.len() as u32;
+            name_chars.extend(name.encode_utf16());
+            let len = name_chars.len() as u32 - off;
+            entries.push(PooledSnapshotEntry {
+                name_offset: off,
+                name_len: len,
+                size_bytes: 4096,
+                allocated_size_bytes: 4096,
+                allocated_size_known: true,
+                creation_time: 100,
+                last_modified_time: 200,
+                attributes: K_FILE_ATTRIBUTE_ARCHIVE,
+                is_directory: false,
+                volume_row_id: 1,
+                file_id_low: u64::from(d) * 32 + u64::from(f),
+                parent_id_low: u64::from(d),
+                ..PooledSnapshotEntry::default()
+            });
+        }
+        pooled_snap.insert(
+            dir_path,
+            PooledSnapshotDirectory {
+                status: DirectoryEnumerationStatus::Success,
+                entries,
+                name_chars,
+                ..PooledSnapshotDirectory::default()
+            },
+        );
+    }
+    let snap_bytes = serialized_pooled_snapshot_size(&pooled_snap);
+    let mut buf = vec![0u8; snap_bytes];
+    let mut ser_ms = Vec::with_capacity(5);
+    for _ in 0..5 {
+        let t = Instant::now();
+        let sz = serialized_pooled_snapshot_size(&pooled_snap);
+        assert!(serialize_pooled_snapshot_to(&pooled_snap, &mut buf[..sz]));
+        ser_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+    }
+    let ser_med = median(&mut ser_ms);
+    println!(
+        "BENCH_METRIC track=B name=snapshot_serialize_4096d_102k median_ms={ser_med:.2} bytes={snap_bytes} mb_per_sec={:.1}",
+        (snap_bytes as f64 / (1024.0 * 1024.0)) / (ser_med / 1000.0)
+    );
+
+    let slice_refs: Vec<(&[u16], &PooledSnapshotDirectory)> =
+        pooled_snap.iter().map(|(k, v)| (k.as_slice(), v)).collect();
+    let publisher = SnapshotPublisher::new();
+    let prefix = format!("FastFilesPerfBench_{}", std::process::id());
+    assert!(publisher.start(1, Some(&prefix)));
+    let mut pub_ms = Vec::with_capacity(5);
+    for _ in 0..5 {
+        let t = Instant::now();
+        let mut timings = PublishTimings::default();
+        let generation = publisher.publish_pooled_slice(&slice_refs, Some(&mut timings));
+        assert!(generation > 0);
+        pub_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+    }
+    publisher.stop();
+    println!(
+        "BENCH_METRIC track=B name=snapshot_publish_4096d_102k median_ms={:.2} bytes={snap_bytes}",
+        median(&mut pub_ms)
+    );
+
+    // 4. Degraded directory enumeration on 150 dirs x 25 files = 3,750 files (5 runs)
+    let tree_root = tmp.path().join("enum_tree");
+    let dirs = create_synthetic_dir_tree(&tree_root, 150, 25);
+    let dir_wides: Vec<Vec<u16>> = dirs
+        .iter()
+        .map(|d| d.to_string_lossy().encode_utf16().collect())
+        .collect();
+    let mut enum_ms = Vec::with_capacity(5);
+    let mut total_seen = 0usize;
+    for _ in 0..5 {
+        let t = Instant::now();
+        let mut count = 0usize;
+        for dw in &dir_wides {
+            let res = enumerate_directory_degraded(dw);
+            count += res.entries.len();
+        }
+        enum_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+        total_seen = count;
+    }
+    let enum_med = median(&mut enum_ms);
+    println!(
+        "BENCH_METRIC track=B name=degraded_enumerate_150d_3750f median_ms={enum_med:.2} entries={total_seen} entries_per_sec={:.0}",
+        total_seen as f64 / (enum_med / 1000.0)
+    );
+
+    assert_eq!(
+        IndexedSearchStatus::Completed,
+        IndexedSearchStatus::Completed
+    );
+}

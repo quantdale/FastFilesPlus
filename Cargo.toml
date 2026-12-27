@@ -1,0 +1,119 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/ff-ntfs-parser",
+    "crates/ff-protocol",
+    "crates/ff-ipc",
+    "crates/ff-setup",
+    "crates/ff-indexstore",
+    "crates/ff-search",
+    "crates/ff-indexsvc",
+    "crates/ff-installer",
+    "crates/ff-probe",
+    "crates/ff-engine",
+    "crates/ff-ui-core",
+    "crates/ff-ui-win32",
+    "crates/ff-ui",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.98"
+license = "MIT"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+elided_lifetimes_in_paths = "warn"
+unreachable_pub = "warn"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+undocumented_unsafe_blocks = "warn"
+
+[workspace.dependencies]
+# Internal workspace crates
+ff-ntfs-parser = { path = "crates/ff-ntfs-parser" }
+ff-protocol = { path = "crates/ff-protocol" }
+ff-ipc = { path = "crates/ff-ipc" }
+ff-setup = { path = "crates/ff-setup" }
+ff-indexstore = { path = "crates/ff-indexstore" }
+ff-search = { path = "crates/ff-search" }
+ff-indexsvc = { path = "crates/ff-indexsvc" }
+ff-installer = { path = "crates/ff-installer" }
+ff-engine = { path = "crates/ff-engine" }
+ff-ui-core = { path = "crates/ff-ui-core" }
+ff-ui-win32 = { path = "crates/ff-ui-win32" }
+ff-ui = { path = "crates/ff-ui" }
+
+# External dependencies (verified versions)
+windows = "0.101.0"
+windows-core = "0.101.0"
+windows-sys = "0.101.0"
+rusqlite = { version = "0.44.0", default-features = false, features = ["bundled", "hooks"] }
+regex = "1.13.2"
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+tar = "0.4.47"
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs", "runtime_detection"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+winresource = "0.1.34"
+parking_lot = "0.13.0"
+crossbeam-channel = "0.5.17"
+crossbeam-deque = "0.8.8"
+bitflags = "2.13.2"
+thiserror = "2.0.24"
+tempfile = "3.27.0"
+
+[profile.dev.package.libsqlite3-sys]
+opt-level = 2
+
+[profile.dev.package.rusqlite]
+opt-level = 2
+
+[profile.dev.package.regex]
+opt-level = 2
+
+[profile.dev.package.regex-automata]
+opt-level = 2
+
+[profile.dev.package.regex-syntax]
+opt-level = 2
+
+[profile.dev.package.aho-corasick]
+opt-level = 2
+
+[profile.dev.package.memchr]
+opt-level = 2
+
+[profile.dev.package.flate2]
+opt-level = 2
+
+[profile.dev.package.zlib-rs]
+opt-level = 2
+
+[profile.dev.package.crc32fast]
+opt-level = 2
+
+[profile.dev.package.zip]
+opt-level = 2
+
+[profile.dev.package.tar]
+opt-level = 2
+
+[profile.dev.package.sha2]
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+panic = "unwind"
+
+[profile.release-test]
+inherits = "release"
+debug = true

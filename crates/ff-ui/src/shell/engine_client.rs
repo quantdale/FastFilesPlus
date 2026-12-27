@@ -1,0 +1,2259 @@
+//! Same-privilege UI control-plane client (`FastFiles.exe` <-> `FastFilesEngine.exe`)
+//! and read-only shared-memory snapshot consumer (`EngineClient.*`).
+
+use std::collections::{BTreeMap, VecDeque};
+use std::ffi::c_void;
+use std::mem::offset_of;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use ff_ipc::handle::{EventGuard, OwnedHandle as IpcOwnedHandle};
+use ff_ipc::pipe_framing::{
+    FrameReadStatus, read_frame_overlapped_detailed, write_frame_overlapped,
+};
+use ff_protocol::diagnostics::{
+    DiagnosticCategory, DiagnosticCode, DiagnosticEvent, DiagnosticFormat, append_diagnostic,
+};
+use ff_protocol::frame::{FRAME_HEADER_SIZE, K_MAX_FRAME_SIZE};
+use ff_protocol::snapshot_format::{
+    DirectoryEnumerationStatus, SnapshotDirectory, SnapshotDirectoryEntry,
+};
+use ff_protocol::storage_snapshot::{K_STORAGE_SNAPSHOT_MAX_BYTES, StorageSnapshotPayload};
+use ff_protocol::ui_protocol::{
+    CancelIndexedSearchPayload, DirectoryErrorPayload, DirectoryErrorReason, EngineStatusPayload,
+    FolderAggregateResultPayload, FolderAggregateResultV2Payload, FolderAggregateStatus,
+    ForgetUnavailableVolumePayload, ForgetUnavailableVolumeResultPayload,
+    ForgetUnavailableVolumeStatus, IndexedSearchRequest, IndexedSearchResponse,
+    IndexedSearchStatus, K_MAX_PATH_LENGTH_CHARS, K_MAX_RELEASE_WATCH_PATHS, NewGenerationPayload,
+    PrivilegedPathStatus, ReleaseDirectoryWatchesAckPayload, RequestDirectoryPayload,
+    RequestFolderAggregatePayload, RequestStorageSnapshot, SetIndexingPausedPayload,
+    StorageSnapshotStatus, SubscribeAckPayload, UiMessageType, decode_unavailable_volumes,
+    decode_volume_status, parse_indexed_search_response, parse_indexed_search_response_v2,
+    parse_storage_snapshot_ready, serialize_indexed_search_request,
+    serialize_release_directory_watches_request, serialize_request_storage_snapshot,
+};
+use ff_protocol::windows_path::windows_path_equal;
+use ff_setup::identifiers::{ENGINE_EXE_NAME, INDEX_SVC_EXE_NAME, ui_ctrl_pipe_name};
+use ff_setup::pinned_signatures::thumbprint_to_hex;
+use ff_ui_core::explorer_types::EngineConnectionState;
+use ff_ui_core::seams::snapshot_path_lookup::find_snapshot_directory_u16;
+use ff_ui_win32::extended_path::extended_length_path_wide;
+use ff_ui_win32::guards::OwnedHandle as Win32OwnedHandle;
+use ff_ui_win32::shared_snapshot_view::{SharedSnapshotView, read_storage_snapshot_section};
+use ff_ui_win32::util::{from_wide, to_wide_null};
+use parking_lot::{Condvar, Mutex};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_BAD_NET_NAME, ERROR_BAD_NETPATH,
+    ERROR_DEVICE_NOT_CONNECTED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_DATA, ERROR_INVALID_FUNCTION,
+    ERROR_INVALID_NAME, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, ERROR_NOT_SUPPORTED,
+    ERROR_OPERATION_ABORTED, ERROR_PATH_NOT_FOUND, ERROR_PIPE_BUSY, ERROR_PRIVILEGE_NOT_HELD,
+    ERROR_TIMEOUT, GetLastError, HANDLE, SetLastError,
+};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL,
+    FILE_FLAG_OVERLAPPED, FILE_FULL_DIR_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FIND_FIRST_EX_LARGE_FETCH,
+    FileFullDirectoryInfo, FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW,
+    FindNextFileW, GetFileInformationByHandleEx, OPEN_EXISTING, WIN32_FIND_DATAW,
+};
+use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
+use windows::Win32::System::Threading::{
+    CREATE_NO_WINDOW, CREATE_SUSPENDED, CreateProcessW, GetCurrentProcessId, PROCESS_INFORMATION,
+    ResumeThread, STARTUPINFOW,
+};
+use windows_core::{PCWSTR, PWSTR};
+
+const K_PIPE_READMODE_BYTE: u32 = 0x0000_0000;
+const K_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
+const K_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+#[repr(C)]
+#[derive(Default)]
+struct JobObjectBasicLimitInformation {
+    per_process_user_time_limit: i64,
+    per_job_user_time_limit: i64,
+    limit_flags: u32,
+    minimum_working_set_size: usize,
+    maximum_working_set_size: usize,
+    active_process_limit: u32,
+    affinity: usize,
+    priority_class: u32,
+    scheduling_class: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct IoCounters {
+    read_operation_count: u64,
+    write_operation_count: u64,
+    other_operation_count: u64,
+    read_transfer_count: u64,
+    write_transfer_count: u64,
+    other_transfer_count: u64,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct JobObjectExtendedLimitInformation {
+    basic_limit_information: JobObjectBasicLimitInformation,
+    io_info: IoCounters,
+    process_memory_limit: usize,
+    job_memory_limit: usize,
+    peak_process_memory_used: usize,
+    peak_job_memory_used: usize,
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn CancelIoEx(hfile: *mut c_void, lpoverlapped: *const c_void) -> i32;
+    fn CreateJobObjectW(lpattrs: *const c_void, lpname: *const u16) -> *mut c_void;
+    fn SetInformationJobObject(hjob: *mut c_void, class: i32, info: *const c_void, len: u32)
+    -> i32;
+    fn AssignProcessToJobObject(hjob: *mut c_void, hprocess: *mut c_void) -> i32;
+    fn SetNamedPipeHandleState(
+        hnamedpipe: *mut c_void,
+        lpmode: *const u32,
+        lpmaxcollectioncount: *const u32,
+        lpcollectdatatimeout: *const u32,
+    ) -> i32;
+    fn WaitNamedPipeW(lpnamedpipename: *const u16, ntimeout: u32) -> i32;
+    fn ProcessIdToSessionId(dwprocessid: u32, psessionid: *mut u32) -> i32;
+}
+
+struct SendJobHandle(isize);
+
+impl Drop for SendJobHandle {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            // SAFETY: `self.0` is an owned Win32 job handle created by `CreateJobObjectW`.
+            unsafe {
+                let _ = CloseHandle(HANDLE(self.0 as *mut c_void));
+            }
+        }
+    }
+}
+
+use crate::shell::engine_discovery::{
+    EngineExecutableValidationStatus, engine_discovery_candidates,
+    is_local_ui_or_sibling_candidate, is_valid_engine_executable,
+    validate_and_lock_engine_executable,
+};
+use crate::shell_bridge::{
+    BridgeConnectionState, BridgeForgetVolumeResult, BridgeUnavailableVolume,
+    BridgeVolumeStatusRecord, EngineControlBridge,
+};
+
+const K_RECONNECT_DELAY: Duration = Duration::from_millis(2000);
+const K_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(5000);
+const K_PIPE_WRITE_TIMEOUT: Duration = Duration::from_millis(5000);
+const K_MAX_CONNECT_ATTEMPTS: usize = 5;
+const K_MAX_INVALIDATION_QUEUE_SIZE: usize = 64;
+const K_LOCAL_FALLBACK_ENUM_BUFFER_SIZE: usize = 64 * 1024;
+
+/// Immutable parsed snapshot for one published generation.
+#[derive(Debug, Clone)]
+pub struct SnapshotReadResult {
+    pub generation: u64,
+    pub directories: BTreeMap<Vec<u16>, SnapshotDirectory>,
+}
+
+impl SnapshotReadResult {
+    #[must_use]
+    pub fn find_directory(&self, path: &str) -> Option<&SnapshotDirectory> {
+        let wide: Vec<u16> = path.encode_utf16().collect();
+        find_snapshot_directory_u16(&self.directories, &wide)
+    }
+}
+
+pub type GenerationCallback = Arc<dyn Fn(u64) + Send + Sync>;
+pub type StatusCallback = Arc<dyn Fn(EngineConnectionState, bool) + Send + Sync>;
+pub type DirectoryErrorCallback = Arc<dyn Fn(&str, DirectoryErrorReason) + Send + Sync>;
+pub type FolderAggregateCallback =
+    Box<dyn FnOnce(u64, FolderAggregateStatus, u64, u64, u64, u64, u64) + Send>;
+pub type IndexedSearchCallback = Box<dyn FnOnce(IndexedSearchResponse) + Send>;
+pub type StorageSnapshotCallback =
+    Box<dyn FnOnce(u64, StorageSnapshotStatus, Option<StorageSnapshotPayload>) + Send>;
+
+type UnavailableVolumesCallback = Box<dyn FnOnce(Vec<BridgeUnavailableVolume>) + Send>;
+type ForgetUnavailableVolumeCallback = Box<dyn FnOnce(BridgeForgetVolumeResult) + Send>;
+type VolumeStatusCallback = Box<dyn FnOnce(Vec<BridgeVolumeStatusRecord>) + Send>;
+
+struct PendingUnavailableVolumes {
+    token: u64,
+    callback: UnavailableVolumesCallback,
+}
+
+struct PendingForgetUnavailableVolume {
+    token: u64,
+    volume_row_id: i64,
+    callback: ForgetUnavailableVolumeCallback,
+}
+
+struct PendingVolumeStatus {
+    token: u64,
+    callback: VolumeStatusCallback,
+}
+
+struct PendingReleaseAck {
+    released_count: u32,
+    completed: bool,
+}
+
+#[derive(Default)]
+struct MappingState {
+    view: Option<SharedSnapshotView>,
+    section_prefix: String,
+    mapped_generation: u64,
+    cached_snapshot: Option<Arc<SnapshotReadResult>>,
+    cached_coverage_generation: u64,
+    cached_persistent_coverage: bool,
+}
+
+#[derive(Default)]
+struct PipeState {
+    pipe: Option<Arc<IpcOwnedHandle>>,
+    connecting_pipe: Option<Arc<IpcOwnedHandle>>,
+    retired_pipes: Vec<Arc<IpcOwnedHandle>>,
+}
+
+#[derive(Default)]
+struct ReplayConfig {
+    pending_reload: bool,
+    has_reloaded: bool,
+    desired_paused: BTreeMap<u8, bool>,
+}
+
+struct Inner {
+    running: AtomicBool,
+    connection_state: Mutex<BridgeConnectionState>,
+    privileged_active: AtomicBool,
+    retry_state: (Mutex<bool>, Condvar),
+    pipe_state: Mutex<PipeState>,
+    write_mutex: Mutex<()>,
+    mapping_state: Mutex<MappingState>,
+    invalidation_state: (Mutex<VecDeque<String>>, Condvar),
+    last_request_id: AtomicU64,
+    announced_generation: AtomicU64,
+    shutdown_event: Mutex<Option<EventGuard>>,
+    isolated_job: Mutex<Option<SendJobHandle>>,
+
+    unavailable_callbacks: Mutex<(u64, VecDeque<PendingUnavailableVolumes>)>,
+    forget_callbacks: Mutex<(u64, VecDeque<PendingForgetUnavailableVolume>)>,
+    volume_status_callbacks: Mutex<(u64, VecDeque<PendingVolumeStatus>)>,
+    aggregate_callbacks: Mutex<BTreeMap<u64, FolderAggregateCallback>>,
+    indexed_search_callbacks: Mutex<BTreeMap<u64, IndexedSearchCallback>>,
+    storage_snapshot_callbacks: Mutex<BTreeMap<u64, StorageSnapshotCallback>>,
+    #[allow(clippy::type_complexity)]
+    release_acks: (Mutex<BTreeMap<u64, Arc<Mutex<PendingReleaseAck>>>>, Condvar),
+    replay_config: Mutex<ReplayConfig>,
+
+    on_new_generation: Mutex<Option<GenerationCallback>>,
+    on_status: Mutex<Option<StatusCallback>>,
+    on_directory_error: Mutex<Option<DirectoryErrorCallback>>,
+    engine_pipe_name: Mutex<String>,
+    is_isolated_pipe: AtomicBool,
+}
+
+impl Inner {
+    fn new() -> Self {
+        Self {
+            running: AtomicBool::new(false),
+            connection_state: Mutex::new(BridgeConnectionState::Starting),
+            privileged_active: AtomicBool::new(false),
+            retry_state: (Mutex::new(false), Condvar::new()),
+            pipe_state: Mutex::new(PipeState::default()),
+            write_mutex: Mutex::new(()),
+            mapping_state: Mutex::new(MappingState::default()),
+            invalidation_state: (Mutex::new(VecDeque::new()), Condvar::new()),
+            last_request_id: AtomicU64::new(0),
+            announced_generation: AtomicU64::new(0),
+            shutdown_event: Mutex::new(None),
+            isolated_job: Mutex::new(None),
+            unavailable_callbacks: Mutex::new((1, VecDeque::new())),
+            forget_callbacks: Mutex::new((1, VecDeque::new())),
+            volume_status_callbacks: Mutex::new((1, VecDeque::new())),
+            aggregate_callbacks: Mutex::new(BTreeMap::new()),
+            indexed_search_callbacks: Mutex::new(BTreeMap::new()),
+            storage_snapshot_callbacks: Mutex::new(BTreeMap::new()),
+            release_acks: (Mutex::new(BTreeMap::new()), Condvar::new()),
+            replay_config: Mutex::new(ReplayConfig::default()),
+            on_new_generation: Mutex::new(None),
+            on_status: Mutex::new(None),
+            on_directory_error: Mutex::new(None),
+            engine_pipe_name: Mutex::new(String::new()),
+            is_isolated_pipe: AtomicBool::new(false),
+        }
+    }
+
+    fn set_connection_state(&self, state: EngineConnectionState, privileged: bool) {
+        let bridge_state = match state {
+            EngineConnectionState::Starting => BridgeConnectionState::Starting,
+            EngineConnectionState::Connected => BridgeConnectionState::Connected,
+            EngineConnectionState::Unavailable => BridgeConnectionState::Unavailable,
+        };
+        *self.connection_state.lock() = bridge_state;
+        self.privileged_active.store(privileged, Ordering::Release);
+        let cb = self.on_status.lock().clone();
+        if let Some(cb) = cb {
+            cb(state, privileged);
+        }
+    }
+
+    fn cancel_handle(handle: &IpcOwnedHandle) {
+        // SAFETY: `handle` is an open Win32 pipe handle; cancelling pending overlapped I/O.
+        unsafe {
+            let _ = CancelIoEx(handle.as_raw(), std::ptr::null());
+        }
+    }
+
+    fn close_pipe(&self) {
+        let current = self.pipe_state.lock().pipe.clone();
+        if let Some(ref p) = current {
+            Self::cancel_handle(p);
+        }
+        let _write_lock = self.write_mutex.lock();
+        let (pipe, retired) = {
+            let mut ps = self.pipe_state.lock();
+            (ps.pipe.take(), std::mem::take(&mut ps.retired_pipes))
+        };
+        if let Some(ref p) = pipe {
+            Self::cancel_handle(p);
+        }
+        for r in retired {
+            Self::cancel_handle(&r);
+        }
+    }
+
+    fn write_current_frame(&self, message_type: u16, payload: &[u8]) -> bool {
+        let _write_lock = self.write_mutex.lock();
+        let pipe = self.pipe_state.lock().pipe.clone();
+        let Some(pipe) = pipe else {
+            return false;
+        };
+        let shutdown_guard = self.shutdown_event.lock();
+        let ok = write_frame_overlapped(
+            &*pipe,
+            message_type,
+            payload,
+            shutdown_guard.as_ref(),
+            Some(Instant::now() + K_PIPE_WRITE_TIMEOUT),
+        );
+        drop(shutdown_guard);
+        if ok {
+            return true;
+        }
+        // SAFETY: `GetLastError` reads the calling thread's Win32 error code.
+        let err = unsafe { GetLastError() };
+        if err != ERROR_TIMEOUT {
+            let mut ps = self.pipe_state.lock();
+            if ps
+                .pipe
+                .as_ref()
+                .is_some_and(|p| p.as_raw() == pipe.as_raw())
+                && let Some(old) = ps.pipe.take()
+            {
+                ps.retired_pipes.push(old);
+            }
+        }
+        false
+    }
+
+    fn map_snapshot_generation(&self, section_prefix: &str, generation: u64) -> bool {
+        let Some(view) = SharedSnapshotView::open_generation(section_prefix, generation) else {
+            return false;
+        };
+        let mut ms = self.mapping_state.lock();
+        if ms.mapped_generation != generation {
+            ms.cached_snapshot = None;
+            ms.cached_coverage_generation = 0;
+            ms.cached_persistent_coverage = false;
+        }
+        ms.view = Some(view);
+        ms.section_prefix = section_prefix.to_owned();
+        ms.mapped_generation = generation;
+        true
+    }
+
+    fn unmap_snapshot_section(&self) {
+        let mut ms = self.mapping_state.lock();
+        ms.view = None;
+        ms.section_prefix.clear();
+        ms.mapped_generation = 0;
+        ms.cached_snapshot = None;
+        ms.cached_coverage_generation = 0;
+        ms.cached_persistent_coverage = false;
+    }
+
+    fn read_snapshot_cached(&self) -> Option<Arc<SnapshotReadResult>> {
+        let mut ms = self.mapping_state.lock();
+        let view = ms.view.as_ref()?;
+        let snapshot_gen = ms.mapped_generation;
+        if snapshot_gen == 0 {
+            return None;
+        }
+        if let Some(ref cached) = ms.cached_snapshot
+            && cached.generation == snapshot_gen
+        {
+            return Some(Arc::clone(cached));
+        }
+        let dirs = view.parse_snapshot()?;
+        let has_persistent = dirs.values().any(|d| d.volume_row_id != 0);
+        let snap = Arc::new(SnapshotReadResult {
+            generation: view.generation(),
+            directories: dirs,
+        });
+        ms.cached_snapshot = Some(Arc::clone(&snap));
+        ms.cached_coverage_generation = snapshot_gen;
+        ms.cached_persistent_coverage = has_persistent;
+        Some(snap)
+    }
+
+    fn has_persistent_coverage(&self) -> bool {
+        {
+            let ms = self.mapping_state.lock();
+            if ms.view.is_none() || ms.mapped_generation == 0 {
+                return false;
+            }
+            if ms.cached_coverage_generation == ms.mapped_generation {
+                return ms.cached_persistent_coverage;
+            }
+        }
+        if self.read_snapshot_cached().is_none() {
+            return false;
+        }
+        self.mapping_state.lock().cached_persistent_coverage
+    }
+
+    fn fail_indexed_search_callbacks(&self) {
+        let pending = std::mem::take(&mut *self.indexed_search_callbacks.lock());
+        for (request_id, cb) in pending {
+            cb(IndexedSearchResponse {
+                request_id,
+                status: IndexedSearchStatus::Unavailable,
+                truncated: false,
+                candidates: Vec::new(),
+            });
+        }
+    }
+
+    fn fail_storage_snapshot_callbacks(&self) {
+        let pending = std::mem::take(&mut *self.storage_snapshot_callbacks.lock());
+        for (request_id, cb) in pending {
+            cb(request_id, StorageSnapshotStatus::Failed, None);
+        }
+    }
+
+    fn fail_folder_aggregate_callbacks(&self) {
+        let pending = std::mem::take(&mut *self.aggregate_callbacks.lock());
+        for (request_id, cb) in pending {
+            cb(request_id, FolderAggregateStatus::NotFound, 0, 0, 0, 0, 0);
+        }
+    }
+
+    fn fail_volume_and_status_callbacks(&self) {
+        let unavail = std::mem::take(&mut self.unavailable_callbacks.lock().1);
+        for item in unavail {
+            (item.callback)(Vec::new());
+        }
+        let forget = std::mem::take(&mut self.forget_callbacks.lock().1);
+        for item in forget {
+            (item.callback)(BridgeForgetVolumeResult {
+                volume_row_id: item.volume_row_id,
+                succeeded: false,
+                error_code: ForgetUnavailableVolumeStatus::Failed as u32,
+            });
+        }
+        let vol_status = std::mem::take(&mut self.volume_status_callbacks.lock().1);
+        for item in vol_status {
+            (item.callback)(Vec::new());
+        }
+    }
+
+    fn fail_release_watch_acks(&self) {
+        let (lock, cv) = &self.release_acks;
+        let waiters = std::mem::take(&mut *lock.lock());
+        for (_, waiter) in waiters {
+            waiter.lock().completed = true;
+        }
+        cv.notify_all();
+    }
+
+    fn replay_pending_configuration(&self) {
+        let (replay_config, pause_states) = {
+            let mut rc = self.replay_config.lock();
+            let replay = rc.pending_reload || rc.has_reloaded;
+            rc.pending_reload = false;
+            (replay, rc.desired_paused.clone())
+        };
+        if replay_config
+            && !self.write_current_frame(UiMessageType::ReloadIndexingConfig.to_u16(), &[])
+        {
+            self.replay_config.lock().pending_reload = true;
+        }
+        for (scope, paused) in pause_states {
+            let payload = SetIndexingPausedPayload { scope, paused }.to_le_bytes();
+            let _ = self.write_current_frame(UiMessageType::SetIndexingPaused.to_u16(), &payload);
+        }
+    }
+
+    fn wait_for_retry_delay(&self) -> bool {
+        let (lock, cv) = &self.retry_state;
+        let mut requested = lock.lock();
+        if self.running.load(Ordering::Acquire) && !*requested {
+            let _ = cv.wait_for(&mut requested, K_RECONNECT_DELAY);
+        }
+        *requested = false;
+        self.running.load(Ordering::Acquire)
+    }
+
+    fn wait_for_named_pipe(&self, pipe_name: &str, timeout: Duration) -> bool {
+        let wide = to_wide_null(pipe_name);
+        let deadline = Instant::now() + timeout;
+        while self.running.load(Ordering::Acquire) {
+            // SAFETY: `wide` is NUL-terminated UTF-16.
+            if unsafe { WaitNamedPipeW(wide.as_ptr(), 200) } != 0 {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        false
+    }
+
+    fn launch_engine_if_not_running(&self, pipe_name: &str) {
+        if !self.running.load(Ordering::Acquire) {
+            return;
+        }
+        let pipe_wide = to_wide_null(pipe_name);
+        // SAFETY: `pipe_wide` is NUL-terminated UTF-16.
+        if unsafe { WaitNamedPipeW(pipe_wide.as_ptr(), 0) } != 0 {
+            return;
+        }
+        // SAFETY: `GetLastError` reads the calling thread's error slot.
+        if unsafe { GetLastError() } == ERROR_PIPE_BUSY {
+            return;
+        }
+
+        let mut path_buf = vec![0u16; 4096];
+        // SAFETY: `path_buf` has valid mutable capacity for `GetModuleFileNameW`.
+        let len = unsafe { GetModuleFileNameW(None, &mut path_buf) };
+        if len == 0 || !self.running.load(Ordering::Acquire) {
+            return;
+        }
+        let ui_exe_path = from_wide(&path_buf[..len as usize]);
+
+        let mut candidates = engine_discovery_candidates(&ui_exe_path);
+        if !cfg!(debug_assertions)
+            && !ff_setup::IS_RELEASE_TEST_BUILD
+            && let Ok(mut pf) = std::env::var("ProgramFiles")
+        {
+            while pf.len() > 3 && (pf.ends_with('\\') || pf.ends_with('/')) {
+                pf.pop();
+            }
+            if !pf.is_empty() {
+                let install_dir = format!(r"{pf}\FastFiles");
+                let svc_path = format!(r"{install_dir}\{INDEX_SVC_EXE_NAME}");
+                let eng_path = format!(r"{install_dir}\{ENGINE_EXE_NAME}");
+                if is_valid_engine_executable(&svc_path) && is_valid_engine_executable(&eng_path) {
+                    let mut prioritized = Vec::with_capacity(candidates.len() + 1);
+                    prioritized.push(eng_path.clone());
+                    for c in candidates {
+                        if !c.eq_ignore_ascii_case(&eng_path) {
+                            prioritized.push(c);
+                        }
+                    }
+                    candidates = prioritized;
+                }
+            }
+        }
+
+        let mut launched = false;
+        let mut last_error = ERROR_FILE_NOT_FOUND.0;
+
+        for candidate in candidates {
+            if !self.running.load(Ordering::Acquire) {
+                return;
+            }
+            let (validation, locked_handle) = validate_and_lock_engine_executable(&candidate);
+            if !self.running.load(Ordering::Acquire) {
+                return;
+            }
+
+            let mut permitted = validation.accepted();
+            let mut local_dev_override = false;
+            if (cfg!(debug_assertions) || ff_setup::IS_RELEASE_TEST_BUILD)
+                && !permitted
+                && matches!(
+                    validation.status,
+                    EngineExecutableValidationStatus::Unsigned
+                        | EngineExecutableValidationStatus::PinsUnconfigured
+                )
+                && is_local_ui_or_sibling_candidate(&ui_exe_path, &candidate)
+            {
+                permitted = true;
+                local_dev_override = true;
+            }
+
+            if !permitted {
+                if validation.status != EngineExecutableValidationStatus::NotRegularFile {
+                    let thumb = validation
+                        .signer_thumbprint
+                        .as_ref()
+                        .map_or_else(|| "<none>".to_owned(), thumbprint_to_hex);
+                    let ev = DiagnosticEvent {
+                        category: DiagnosticCategory::VolumeStateTransition,
+                        code: DiagnosticCode::EngineSignatureRejected,
+                        path: candidate,
+                        state: validation.status.as_str().to_owned(),
+                        error_code: ERROR_INVALID_DATA.0,
+                        signature_thumbprint: thumb,
+                        ..Default::default()
+                    };
+                    let _ = append_diagnostic(&ev, DiagnosticFormat::Text);
+                }
+                continue;
+            }
+
+            let launch_path = if validation.canonical_path.is_empty() {
+                candidate
+            } else {
+                validation.canonical_path.clone()
+            };
+            // SAFETY: `GetCurrentProcessId` takes no pointers.
+            let pid = unsafe { GetCurrentProcessId() };
+            let cmd = if self.is_isolated_pipe.load(Ordering::Acquire) && !pipe_name.is_empty() {
+                format!("\"{launch_path}\" --ui-owned {pid} --ui-pipe \"{pipe_name}\"")
+            } else {
+                format!("\"{launch_path}\" --ui-owned {pid}")
+            };
+
+            let mut job_guard: Option<SendJobHandle> = None;
+            if self.is_isolated_pipe.load(Ordering::Acquire) {
+                // SAFETY: Creating an unnamed kill-on-close job object for isolated test pipes.
+                let job_raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+                if !job_raw.is_null() {
+                    let job = SendJobHandle(job_raw as isize);
+                    let mut limits = JobObjectExtendedLimitInformation::default();
+                    limits.basic_limit_information.limit_flags =
+                        K_JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                    // SAFETY: Setting `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` on valid job handle.
+                    let ok = unsafe {
+                        SetInformationJobObject(
+                            job_raw,
+                            K_JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                            (&raw const limits).cast(),
+                            std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+                        ) != 0
+                    };
+                    if ok {
+                        job_guard = Some(job);
+                    }
+                }
+            }
+
+            let mut creation_flags = CREATE_NO_WINDOW;
+            if job_guard.is_some() {
+                creation_flags |= CREATE_SUSPENDED;
+            }
+
+            let launch_wide = to_wide_null(&launch_path);
+            let mut cmd_wide = to_wide_null(&cmd);
+            let si = STARTUPINFOW {
+                cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+                ..Default::default()
+            };
+            let mut pi = PROCESS_INFORMATION::default();
+
+            // SAFETY: Launching validated `FastFilesEngine.exe` while `locked_handle` holds `FILE_SHARE_READ`.
+            let created = unsafe {
+                CreateProcessW(
+                    PCWSTR(launch_wide.as_ptr()),
+                    Some(PWSTR(cmd_wide.as_mut_ptr())),
+                    None,
+                    None,
+                    false,
+                    creation_flags,
+                    None,
+                    None,
+                    &si,
+                    &mut pi,
+                )
+                .is_ok()
+            };
+            drop(locked_handle);
+
+            if created {
+                let proc_handle = Win32OwnedHandle::from_raw(pi.hProcess);
+                let thread_handle = Win32OwnedHandle::from_raw(pi.hThread);
+                if let Some(job) = job_guard
+                    && let Some(ref proc_h) = proc_handle
+                {
+                    // SAFETY: Assigning suspended engine process to kill-on-close job object.
+                    let assigned = unsafe {
+                        AssignProcessToJobObject(job.0 as *mut c_void, proc_h.as_raw().0) != 0
+                    };
+                    if assigned {
+                        *self.isolated_job.lock() = Some(job);
+                    }
+                    if let Some(ref th) = thread_handle {
+                        // SAFETY: Resuming suspended primary thread after job assignment.
+                        unsafe {
+                            let _ = ResumeThread(th.as_raw());
+                        }
+                    }
+                }
+                drop(thread_handle);
+                drop(proc_handle);
+
+                let sig_thumb = if local_dev_override {
+                    if ff_setup::IS_RELEASE_TEST_BUILD {
+                        "<release-test-local>".to_owned()
+                    } else {
+                        "<debug-local-sibling>".to_owned()
+                    }
+                } else if let Some(ref tp) = validation.signer_thumbprint {
+                    thumbprint_to_hex(tp)
+                } else {
+                    "<development-override>".to_owned()
+                };
+
+                let ev = DiagnosticEvent {
+                    category: DiagnosticCategory::VolumeStateTransition,
+                    code: DiagnosticCode::EngineLaunched,
+                    path: launch_path.clone(),
+                    state: "engine-launched".to_owned(),
+                    signature_thumbprint: sig_thumb.clone(),
+                    ..Default::default()
+                };
+                let _ = append_diagnostic(&ev, DiagnosticFormat::Text);
+
+                if !self.wait_for_named_pipe(pipe_name, Duration::from_secs(10)) {
+                    // SAFETY: Reads thread's last error.
+                    let err = unsafe { GetLastError().0 };
+                    let pipe_ev = DiagnosticEvent {
+                        category: DiagnosticCategory::VolumeStateTransition,
+                        code: DiagnosticCode::EnginePipeNotReady,
+                        path: launch_path,
+                        state: "engine-pipe-not-ready-after-launch".to_owned(),
+                        error_code: err,
+                        signature_thumbprint: sig_thumb,
+                        ..Default::default()
+                    };
+                    let _ = append_diagnostic(&pipe_ev, DiagnosticFormat::Text);
+                }
+                launched = true;
+                break;
+            }
+
+            // SAFETY: Reads thread's last error after `CreateProcessW` failure.
+            last_error = unsafe { GetLastError().0 };
+            let ev = DiagnosticEvent {
+                category: DiagnosticCategory::VolumeStateTransition,
+                code: DiagnosticCode::EngineLaunchFailed,
+                path: launch_path,
+                state: "engine-launch-failed".to_owned(),
+                error_code: last_error,
+                ..Default::default()
+            };
+            let _ = append_diagnostic(&ev, DiagnosticFormat::Text);
+        }
+
+        if !launched && self.running.load(Ordering::Acquire) {
+            let _ = append_diagnostic(
+                &DiagnosticEvent::new(
+                    DiagnosticCategory::VolumeStateTransition,
+                    DiagnosticCode::EngineNotFound,
+                    "",
+                    "",
+                    "engine-not-found",
+                    last_error,
+                    0,
+                ),
+                DiagnosticFormat::Text,
+            );
+        }
+    }
+
+    fn connect_and_subscribe(&self) -> bool {
+        let fail = |state: &str, err: u32| -> bool {
+            let _ = append_diagnostic(
+                &DiagnosticEvent::new(
+                    DiagnosticCategory::VolumeStateTransition,
+                    DiagnosticCode::EngineConnectFailed,
+                    "",
+                    "",
+                    state,
+                    err,
+                    0,
+                ),
+                DiagnosticFormat::Text,
+            );
+            // SAFETY: Restores error code for caller diagnostics.
+            unsafe {
+                SetLastError(windows::Win32::Foundation::WIN32_ERROR(err));
+            }
+            false
+        };
+
+        let pipe_name = self.engine_pipe_name.lock().clone();
+        let pipe_wide = to_wide_null(&pipe_name);
+        // SAFETY: Opening overlapped named-pipe client handle to `FastFilesEngine`.
+        let raw_pipe = unsafe {
+            CreateFileW(
+                PCWSTR(pipe_wide.as_ptr()),
+                windows::Win32::Foundation::GENERIC_READ.0
+                    | windows::Win32::Foundation::GENERIC_WRITE.0,
+                windows::Win32::Storage::FileSystem::FILE_SHARE_NONE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED,
+                None,
+            )
+        };
+        let Ok(raw_handle) = raw_pipe else {
+            // SAFETY: Reads Win32 error after `CreateFileW`.
+            let err = unsafe { GetLastError().0 };
+            return fail("engine-connect-open-failed", err);
+        };
+        // SAFETY: `raw_handle` was just created and is owned exclusively by `pipe`.
+        let Some(pipe_owned) = (unsafe { IpcOwnedHandle::from_raw(raw_handle.0) }) else {
+            return fail("engine-connect-open-failed", ERROR_INVALID_DATA.0);
+        };
+        let pipe = Arc::new(pipe_owned);
+
+        {
+            self.pipe_state.lock().connecting_pipe = Some(Arc::clone(&pipe));
+        }
+
+        let mode = K_PIPE_READMODE_BYTE;
+        // SAFETY: `pipe` is an open named-pipe client handle.
+        if unsafe {
+            SetNamedPipeHandleState(pipe.as_raw(), &mode, std::ptr::null(), std::ptr::null())
+        } == 0
+        {
+            // SAFETY: Reads Win32 error.
+            let err = unsafe { GetLastError().0 };
+            let mut ps = self.pipe_state.lock();
+            if ps
+                .connecting_pipe
+                .as_ref()
+                .is_some_and(|p| p.as_raw() == pipe.as_raw())
+            {
+                ps.connecting_pipe = None;
+            }
+            return fail("engine-connect-mode-failed", err);
+        }
+
+        let deadline = Some(Instant::now() + K_HANDSHAKE_TIMEOUT);
+        let write_ok = {
+            let shutdown = self.shutdown_event.lock();
+            write_frame_overlapped(
+                &*pipe,
+                UiMessageType::Subscribe.to_u16(),
+                &[],
+                shutdown.as_ref(),
+                deadline,
+            )
+        };
+        if !write_ok {
+            // SAFETY: Reads Win32 error.
+            let err = unsafe { GetLastError().0 };
+            let mut ps = self.pipe_state.lock();
+            if ps
+                .connecting_pipe
+                .as_ref()
+                .is_some_and(|p| p.as_raw() == pipe.as_raw())
+            {
+                ps.connecting_pipe = None;
+            }
+            return fail("engine-connect-subscribe-write-failed", err);
+        }
+
+        let (read_status, reply) = {
+            let shutdown = self.shutdown_event.lock();
+            read_frame_overlapped_detailed(&*pipe, shutdown.as_ref(), deadline)
+        };
+        let Some(frame) = reply else {
+            let _ = read_status;
+            // SAFETY: Reads Win32 error.
+            let err = unsafe { GetLastError().0 };
+            let mut ps = self.pipe_state.lock();
+            if ps
+                .connecting_pipe
+                .as_ref()
+                .is_some_and(|p| p.as_raw() == pipe.as_raw())
+            {
+                ps.connecting_pipe = None;
+            }
+            return fail("engine-connect-subscribe-read-failed", err);
+        };
+
+        if UiMessageType::from_u16(frame.header.message_type) != Some(UiMessageType::SubscribeAck) {
+            let mut ps = self.pipe_state.lock();
+            if ps
+                .connecting_pipe
+                .as_ref()
+                .is_some_and(|p| p.as_raw() == pipe.as_raw())
+            {
+                ps.connecting_pipe = None;
+            }
+            return fail("engine-connect-unexpected-reply", ERROR_INVALID_DATA.0);
+        }
+
+        let Some(ack) = SubscribeAckPayload::decode(&frame.payload) else {
+            let mut ps = self.pipe_state.lock();
+            if ps
+                .connecting_pipe
+                .as_ref()
+                .is_some_and(|p| p.as_raw() == pipe.as_raw())
+            {
+                ps.connecting_pipe = None;
+            }
+            return fail("engine-connect-malformed-ack", ERROR_INVALID_DATA.0);
+        };
+
+        let section_name = String::from_utf16_lossy(&ack.section_name);
+        let mut mapped_generation = ack.generation_id;
+        let mut mapped = self.map_snapshot_generation(&section_name, mapped_generation);
+        if !mapped && ack.generation_id != 0 && !section_name.is_empty() {
+            for _attempt in 0..3 {
+                if mapped || !self.running.load(Ordering::Acquire) {
+                    break;
+                }
+                if let Some(ref ev) = *self.shutdown_event.lock()
+                    && ev.wait(10) == 0
+                {
+                    break;
+                }
+                for offset in 0..=4u64 {
+                    let candidate_gen = ack.generation_id.saturating_add(offset);
+                    if self.map_snapshot_generation(&section_name, candidate_gen) {
+                        mapped_generation = candidate_gen;
+                        mapped = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if !mapped {
+            // SAFETY: Reads Win32 error.
+            let err = unsafe { GetLastError().0 };
+            let mut ps = self.pipe_state.lock();
+            if ps
+                .connecting_pipe
+                .as_ref()
+                .is_some_and(|p| p.as_raw() == pipe.as_raw())
+            {
+                ps.connecting_pipe = None;
+            }
+            return fail("engine-connect-snapshot-map-failed", err);
+        }
+
+        let (stopping, superseded) = {
+            let _write_lock = self.write_mutex.lock();
+            let mut ps = self.pipe_state.lock();
+            let stopping = !self.running.load(Ordering::Acquire);
+            let superseded = !stopping && ps.pipe.is_some();
+            if !stopping && !superseded {
+                ps.pipe = Some(Arc::clone(&pipe));
+            }
+            if ps
+                .connecting_pipe
+                .as_ref()
+                .is_some_and(|p| p.as_raw() == pipe.as_raw())
+            {
+                ps.connecting_pipe = None;
+            }
+            (stopping, superseded)
+        };
+
+        if stopping || superseded {
+            return fail(
+                if superseded {
+                    "engine-connect-superseded"
+                } else {
+                    "engine-connect-stopping"
+                },
+                ERROR_OPERATION_ABORTED.0,
+            );
+        }
+
+        self.announced_generation
+            .store(mapped_generation, Ordering::Release);
+        self.set_connection_state(EngineConnectionState::Connected, false);
+        {
+            let (lock, cv) = &self.invalidation_state;
+            let _guard = lock.lock();
+            cv.notify_all();
+        }
+        let _ = append_diagnostic(
+            &DiagnosticEvent::new(
+                DiagnosticCategory::VolumeStateTransition,
+                DiagnosticCode::EngineConnectSucceeded,
+                "",
+                "",
+                "engine-connect-succeeded",
+                0,
+                0,
+            ),
+            DiagnosticFormat::Text,
+        );
+
+        // Immediately announce initial SubscribeAck generation outside all locks.
+        if mapped_generation != 0 {
+            let cb = self.on_new_generation.lock().clone();
+            if let Some(cb) = cb {
+                cb(mapped_generation);
+            }
+        }
+        true
+    }
+
+    fn reader_loop(&self) {
+        let pipe = self.pipe_state.lock().pipe.clone();
+        let Some(pipe) = pipe else {
+            return;
+        };
+        let shutdown_raw = self.shutdown_event.lock().as_ref().and_then(|ev| {
+            let dup_raw = ev.as_raw();
+            let mut dup: HANDLE = HANDLE::default();
+            // SAFETY: Duplicating the shutdown event handle for lock-free blocking wait.
+            unsafe {
+                let cur = windows::Win32::System::Threading::GetCurrentProcess();
+                if windows::Win32::Foundation::DuplicateHandle(
+                    cur,
+                    HANDLE(dup_raw),
+                    cur,
+                    &raw mut dup,
+                    0,
+                    false,
+                    windows::Win32::Foundation::DUPLICATE_SAME_ACCESS,
+                )
+                .is_ok()
+                {
+                    EventGuard::from_raw(dup.0)
+                } else {
+                    None
+                }
+            }
+        });
+
+        loop {
+            if !self.running.load(Ordering::Acquire) {
+                break;
+            }
+            let (status, frame) =
+                read_frame_overlapped_detailed(&*pipe, shutdown_raw.as_ref(), None);
+            if status != FrameReadStatus::Ok {
+                break;
+            }
+            let Some(frame) = frame else {
+                break;
+            };
+            let Some(msg_type) = UiMessageType::from_u16(frame.header.message_type) else {
+                break;
+            };
+
+            match msg_type {
+                UiMessageType::NewGeneration => {
+                    if let Some(payload) = NewGenerationPayload::decode(&frame.payload)
+                        && payload.generation_id != 0
+                    {
+                        let announced = self.announced_generation.load(Ordering::Acquire);
+                        if payload.generation_id <= announced {
+                            let mut ev = DiagnosticEvent::new(
+                                DiagnosticCategory::VolumeStateTransition,
+                                DiagnosticCode::UiResultSuperseded,
+                                "",
+                                "",
+                                "snapshot-generation-suppressed",
+                                0,
+                                payload.generation_id,
+                            );
+                            ev.outcome = "stale-generation-suppressed".to_owned();
+                            let _ = append_diagnostic(&ev, DiagnosticFormat::Text);
+                            continue;
+                        }
+                        let prefix = self.mapping_state.lock().section_prefix.clone();
+                        if !self.map_snapshot_generation(&prefix, payload.generation_id) {
+                            // SAFETY: Reads Win32 error.
+                            let err = unsafe { GetLastError().0 };
+                            let mut ev = DiagnosticEvent::new(
+                                DiagnosticCategory::VolumeStateTransition,
+                                DiagnosticCode::UiSnapshotReadFailed,
+                                "",
+                                "",
+                                "snapshot-generation-remap-failed",
+                                err,
+                                payload.generation_id,
+                            );
+                            ev.outcome = "last-known-good-retained".to_owned();
+                            let _ = append_diagnostic(&ev, DiagnosticFormat::Text);
+                            continue;
+                        }
+                        self.announced_generation
+                            .store(payload.generation_id, Ordering::Release);
+                        let cb = self.on_new_generation.lock().clone();
+                        if let Some(cb) = cb {
+                            cb(payload.generation_id);
+                        }
+                    }
+                }
+                UiMessageType::EngineStatus => {
+                    if let Some(es) = EngineStatusPayload::decode(&frame.payload) {
+                        self.set_connection_state(
+                            EngineConnectionState::Connected,
+                            es.status == PrivilegedPathStatus::Active,
+                        );
+                    }
+                }
+                UiMessageType::DirectoryError => {
+                    if let Some(de) = DirectoryErrorPayload::decode(&frame.payload) {
+                        let path = String::from_utf16_lossy(&de.path);
+                        let cb = self.on_directory_error.lock().clone();
+                        if let Some(cb) = cb {
+                            cb(&path, de.reason);
+                        }
+                    }
+                }
+                UiMessageType::UnavailableVolumes => {
+                    if let Some(records) = decode_unavailable_volumes(&frame.payload) {
+                        let converted: Vec<BridgeUnavailableVolume> = records
+                            .into_iter()
+                            .map(|r| BridgeUnavailableVolume {
+                                volume_row_id: r.volume_row_id,
+                                volume_guid: format_guid(&r.volume_guid),
+                                mount_path: String::new(),
+                                label: String::new(),
+                                last_seen_unix_secs: 0,
+                            })
+                            .collect();
+                        let cb = self.unavailable_callbacks.lock().1.pop_front();
+                        if let Some(item) = cb {
+                            (item.callback)(converted);
+                        }
+                    }
+                }
+                UiMessageType::ForgetUnavailableVolumeResult => {
+                    if let Some(res) = ForgetUnavailableVolumeResultPayload::decode(&frame.payload)
+                    {
+                        let cb = {
+                            let mut guard = self.forget_callbacks.lock();
+                            if let Some(pos) = guard
+                                .1
+                                .iter()
+                                .position(|p| p.volume_row_id == res.volume_row_id)
+                            {
+                                guard.1.remove(pos)
+                            } else {
+                                guard.1.pop_front()
+                            }
+                        };
+                        if let Some(item) = cb {
+                            (item.callback)(BridgeForgetVolumeResult {
+                                volume_row_id: res.volume_row_id,
+                                succeeded: res.status == ForgetUnavailableVolumeStatus::Removed,
+                                error_code: res.status as u32,
+                            });
+                        }
+                    }
+                }
+                UiMessageType::FolderAggregateResult => {
+                    if let Some(res) = FolderAggregateResultPayload::decode(&frame.payload) {
+                        let cb = self.aggregate_callbacks.lock().remove(&res.request_id);
+                        if let Some(cb) = cb {
+                            cb(
+                                res.request_id,
+                                res.status,
+                                res.item_count,
+                                res.total_size_bytes,
+                                0,
+                                0,
+                                0,
+                            );
+                        }
+                    }
+                }
+                UiMessageType::FolderAggregateResultV2 => {
+                    if let Some(res) = FolderAggregateResultV2Payload::decode(&frame.payload) {
+                        let cb = self.aggregate_callbacks.lock().remove(&res.request_id);
+                        if let Some(cb) = cb {
+                            cb(
+                                res.request_id,
+                                res.status,
+                                res.item_count,
+                                res.total_size_bytes,
+                                res.total_allocated_size_bytes,
+                                res.allocated_bytes_known_count,
+                                res.allocated_bytes_total_count,
+                            );
+                        }
+                    }
+                }
+                UiMessageType::IndexedSearchResult => {
+                    if let Some(resp) = parse_indexed_search_response(&frame.payload) {
+                        let cb = self
+                            .indexed_search_callbacks
+                            .lock()
+                            .remove(&resp.request_id);
+                        if let Some(cb) = cb {
+                            cb(resp);
+                        }
+                    }
+                }
+                UiMessageType::IndexedSearchResultV2 => {
+                    if let Some(resp) = parse_indexed_search_response_v2(&frame.payload) {
+                        let cb = self
+                            .indexed_search_callbacks
+                            .lock()
+                            .remove(&resp.request_id);
+                        if let Some(cb) = cb {
+                            cb(resp);
+                        }
+                    }
+                }
+                UiMessageType::VolumeStatus => {
+                    if let Some(records) = decode_volume_status(&frame.payload) {
+                        let converted: Vec<BridgeVolumeStatusRecord> = records
+                            .into_iter()
+                            .map(|r| BridgeVolumeStatusRecord {
+                                drive_letter: r.drive_letter,
+                                condition_flags: r.flags,
+                                entry_count: 0,
+                                last_usn: 0,
+                                is_paused: (r.flags & 0x10) != 0,
+                                is_scanning: (r.flags & 0x02) != 0,
+                                last_error: 0,
+                            })
+                            .collect();
+                        let cb = self.volume_status_callbacks.lock().1.pop_front();
+                        if let Some(item) = cb {
+                            (item.callback)(converted);
+                        }
+                    }
+                }
+                UiMessageType::ReleaseDirectoryWatchesAck => {
+                    if let Some(ack) = ReleaseDirectoryWatchesAckPayload::decode(&frame.payload) {
+                        let (lock, cv) = &self.release_acks;
+                        let waiter = lock.lock().remove(&ack.request_id);
+                        if let Some(w) = waiter {
+                            let mut wg = w.lock();
+                            wg.released_count = ack.released_count;
+                            wg.completed = true;
+                        }
+                        cv.notify_all();
+                    }
+                }
+                UiMessageType::StorageSnapshotReady => {
+                    if let Some(ready) = parse_storage_snapshot_ready(&frame.payload) {
+                        let cb = self
+                            .storage_snapshot_callbacks
+                            .lock()
+                            .remove(&ready.request_id);
+                        if let Some(cb) = cb {
+                            let mut status = ready.status;
+                            let mut parsed_payload = None;
+                            if status == StorageSnapshotStatus::Ready {
+                                let sec_name = String::from_utf16_lossy(&ready.section_name);
+                                if !sec_name.is_empty()
+                                    && ready.payload_bytes > 0
+                                    && ready.payload_bytes <= K_STORAGE_SNAPSHOT_MAX_BYTES
+                                {
+                                    parsed_payload = read_storage_snapshot_section(
+                                        &sec_name,
+                                        ready.payload_bytes,
+                                    );
+                                }
+                                if parsed_payload.is_none() {
+                                    status = StorageSnapshotStatus::Failed;
+                                }
+                            }
+                            cb(ready.request_id, status, parsed_payload);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn management_loop(&self) {
+        let mut had_connection = false;
+        while self.running.load(Ordering::Acquire) {
+            let mut ev = DiagnosticEvent::new(
+                DiagnosticCategory::VolumeStateTransition,
+                DiagnosticCode::EngineStatusChanged,
+                "",
+                "",
+                if had_connection {
+                    "engine-reconnect-started"
+                } else {
+                    "engine-started"
+                },
+                0,
+                0,
+            );
+            ev.outcome = if had_connection {
+                "reconnect-start".to_owned()
+            } else {
+                "initial-start".to_owned()
+            };
+            let _ = append_diagnostic(&ev, DiagnosticFormat::Text);
+
+            self.set_connection_state(EngineConnectionState::Starting, false);
+            let pipe_name = self.engine_pipe_name.lock().clone();
+            self.launch_engine_if_not_running(&pipe_name);
+
+            let mut connected = false;
+            let mut attempts = 0usize;
+            while self.running.load(Ordering::Acquire) && attempts < K_MAX_CONNECT_ATTEMPTS {
+                attempts += 1;
+                if self.connect_and_subscribe() {
+                    connected = true;
+                    break;
+                }
+                // SAFETY: Reads Win32 error.
+                let err = unsafe { GetLastError().0 };
+                let _ = append_diagnostic(
+                    &DiagnosticEvent::new(
+                        DiagnosticCategory::VolumeStateTransition,
+                        DiagnosticCode::EngineConnectFailed,
+                        "",
+                        "",
+                        "engine-connect-failed",
+                        err,
+                        0,
+                    ),
+                    DiagnosticFormat::Text,
+                );
+                if !self.wait_for_retry_delay() {
+                    return;
+                }
+            }
+            if !self.running.load(Ordering::Acquire) {
+                break;
+            }
+            if !connected {
+                self.set_connection_state(EngineConnectionState::Unavailable, false);
+                let _ = append_diagnostic(
+                    &DiagnosticEvent::new(
+                        DiagnosticCategory::VolumeStateTransition,
+                        DiagnosticCode::EngineUnavailable,
+                        "",
+                        "",
+                        "engine-unavailable",
+                        0,
+                        0,
+                    ),
+                    DiagnosticFormat::Text,
+                );
+                let (lock, cv) = &self.retry_state;
+                let mut requested = lock.lock();
+                while self.running.load(Ordering::Acquire) && !*requested {
+                    cv.wait(&mut requested);
+                }
+                *requested = false;
+                continue;
+            }
+
+            self.set_connection_state(EngineConnectionState::Connected, false);
+            self.replay_pending_configuration();
+            had_connection = true;
+            self.reader_loop();
+
+            self.close_pipe();
+            self.fail_indexed_search_callbacks();
+            self.fail_storage_snapshot_callbacks();
+            self.fail_folder_aggregate_callbacks();
+            self.fail_volume_and_status_callbacks();
+            self.fail_release_watch_acks();
+            self.invalidation_state.1.notify_all();
+            self.unmap_snapshot_section();
+
+            if !self.running.load(Ordering::Acquire) {
+                break;
+            }
+            let _ = append_diagnostic(
+                &DiagnosticEvent::new(
+                    DiagnosticCategory::VolumeStateTransition,
+                    DiagnosticCode::EngineDisconnected,
+                    "",
+                    "",
+                    "engine-disconnected",
+                    0,
+                    0,
+                ),
+                DiagnosticFormat::Text,
+            );
+        }
+    }
+
+    fn invalidation_loop(&self) {
+        let (lock, cv) = &self.invalidation_state;
+        while self.running.load(Ordering::Acquire) {
+            let path = {
+                let mut queue = lock.lock();
+                loop {
+                    if !self.running.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let pipe_ready = self.pipe_state.lock().pipe.is_some();
+                    if !queue.is_empty() && pipe_ready {
+                        break;
+                    }
+                    cv.wait(&mut queue);
+                }
+                let Some(front) = queue.front().cloned() else {
+                    continue;
+                };
+                front
+            };
+
+            if self.send_directory_request(&path) {
+                let mut queue = lock.lock();
+                if queue.front().is_some_and(|p| p == &path) {
+                    queue.pop_front();
+                }
+            }
+        }
+    }
+
+    fn send_directory_request(&self, path: &str) -> bool {
+        let units: Vec<u16> = path.encode_utf16().collect();
+        let req = RequestDirectoryPayload { path: units };
+        let Some(payload) = req.encode() else {
+            return false;
+        };
+        if self.write_current_frame(UiMessageType::RequestDirectory.to_u16(), &payload) {
+            let _ = append_diagnostic(
+                &DiagnosticEvent::new(
+                    DiagnosticCategory::VolumeStateTransition,
+                    DiagnosticCode::UiDirectoryRequestSent,
+                    path,
+                    "",
+                    "ui-directory-request-sent",
+                    0,
+                    0,
+                ),
+                DiagnosticFormat::Text,
+            );
+            true
+        } else {
+            self.invalidation_state.1.notify_all();
+            false
+        }
+    }
+}
+
+fn format_guid(bytes: &[u8; 16]) -> String {
+    let d1 = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let d2 = u16::from_le_bytes([bytes[4], bytes[5]]);
+    let d3 = u16::from_le_bytes([bytes[6], bytes[7]]);
+    format!(
+        "{{{d1:08X}-{d2:04X}-{d3:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}}}",
+        bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+    )
+}
+
+/// Client connection to `FastFilesEngine`'s same-privilege control pipe and
+/// read-only shared-memory snapshot sections.
+pub struct EngineClient {
+    inner: Arc<Inner>,
+    threads: Mutex<Option<(JoinHandle<()>, JoinHandle<()>)>>,
+}
+
+impl Default for EngineClient {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EngineClient {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(Inner::new()),
+            threads: Mutex::new(None),
+        }
+    }
+
+    pub fn start(
+        &self,
+        on_new_generation: GenerationCallback,
+        on_status: StatusCallback,
+        on_directory_error: DirectoryErrorCallback,
+        pipe_name_override: Option<&str>,
+    ) {
+        self.stop();
+
+        *self.inner.on_new_generation.lock() = Some(on_new_generation);
+        *self.inner.on_status.lock() = Some(on_status);
+        *self.inner.on_directory_error.lock() = Some(on_directory_error);
+
+        let isolated = pipe_name_override.is_some_and(|p| !p.is_empty());
+        self.inner
+            .is_isolated_pipe
+            .store(isolated, Ordering::Release);
+        let pipe_name = if let Some(ov) = pipe_name_override.filter(|p| !p.is_empty()) {
+            ov.to_owned()
+        } else {
+            let mut session_id = 0u32;
+            // SAFETY: Querying current process session ID for pipe naming.
+            unsafe {
+                let _ = ProcessIdToSessionId(GetCurrentProcessId(), &raw mut session_id);
+            }
+            ui_ctrl_pipe_name(session_id)
+        };
+        *self.inner.engine_pipe_name.lock() = pipe_name;
+        *self.inner.shutdown_event.lock() = EventGuard::new_manual_reset(false).ok();
+        self.inner.running.store(true, Ordering::Release);
+
+        let m_inner = Arc::clone(&self.inner);
+        let mgmt = std::thread::Builder::new()
+            .name("ff-engine-mgmt".to_owned())
+            .spawn(move || m_inner.management_loop())
+            .expect("spawn engine management thread");
+
+        let i_inner = Arc::clone(&self.inner);
+        let inv = std::thread::Builder::new()
+            .name("ff-engine-inval".to_owned())
+            .spawn(move || i_inner.invalidation_loop())
+            .expect("spawn engine invalidation thread");
+
+        *self.threads.lock() = Some((mgmt, inv));
+    }
+
+    pub fn stop(&self) {
+        {
+            let _retry_lock = self.inner.retry_state.0.lock();
+            let _inv_lock = self.inner.invalidation_state.0.lock();
+            if !self.inner.running.swap(false, Ordering::AcqRel) {
+                return;
+            }
+        }
+        if let Some(ref ev) = *self.inner.shutdown_event.lock() {
+            let _ = ev.set();
+        }
+        self.inner.fail_release_watch_acks();
+        self.inner.retry_state.1.notify_all();
+        self.inner.invalidation_state.1.notify_all();
+
+        let (connecting, current) = {
+            let ps = self.inner.pipe_state.lock();
+            (ps.connecting_pipe.clone(), ps.pipe.clone())
+        };
+        if let Some(ref c) = connecting {
+            Inner::cancel_handle(c);
+        }
+        if let Some(ref p) = current {
+            Inner::cancel_handle(p);
+        }
+
+        self.inner.close_pipe();
+        if let Some((mgmt, inv)) = self.threads.lock().take() {
+            let _ = mgmt.join();
+            let _ = inv.join();
+        }
+
+        self.inner.fail_indexed_search_callbacks();
+        self.inner.fail_storage_snapshot_callbacks();
+        self.inner.fail_folder_aggregate_callbacks();
+        self.inner.fail_volume_and_status_callbacks();
+        self.inner.unmap_snapshot_section();
+        *self.inner.shutdown_event.lock() = None;
+        *self.inner.isolated_job.lock() = None;
+    }
+
+    #[must_use]
+    pub fn read_snapshot_cached(&self) -> Option<Arc<SnapshotReadResult>> {
+        self.inner.read_snapshot_cached()
+    }
+
+    #[must_use]
+    pub fn has_persistent_coverage(&self) -> bool {
+        self.inner.has_persistent_coverage()
+    }
+
+    pub fn retry_connect(&self) {
+        let (lock, cv) = &self.inner.retry_state;
+        *lock.lock() = true;
+        cv.notify_all();
+    }
+
+    pub fn request_folder_aggregate(
+        &self,
+        volume_row_id: i64,
+        parent_frn_low: u64,
+        parent_frn_high: u64,
+        callback: FolderAggregateCallback,
+    ) -> u64 {
+        let request_id = self.inner.last_request_id.fetch_add(1, Ordering::AcqRel) + 1;
+        let connected = self.inner.running.load(Ordering::Acquire)
+            && self.inner.pipe_state.lock().pipe.is_some();
+        if !connected {
+            callback(request_id, FolderAggregateStatus::NotFound, 0, 0, 0, 0, 0);
+            return request_id;
+        }
+        self.inner
+            .aggregate_callbacks
+            .lock()
+            .insert(request_id, callback);
+        let payload = RequestFolderAggregatePayload {
+            request_id,
+            volume_row_id,
+            parent_frn_low,
+            parent_frn_high,
+        }
+        .to_le_bytes();
+        if !self
+            .inner
+            .write_current_frame(UiMessageType::RequestFolderAggregate.to_u16(), &payload)
+            && let Some(cb) = self.inner.aggregate_callbacks.lock().remove(&request_id)
+        {
+            cb(request_id, FolderAggregateStatus::NotFound, 0, 0, 0, 0, 0);
+        }
+        request_id
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn request_indexed_search(
+        &self,
+        query: &str,
+        scope: u8,
+        scope_path: &str,
+        sort_field: u8,
+        descending: bool,
+        max_results: u32,
+        callback: IndexedSearchCallback,
+    ) -> u64 {
+        let request_id = self.inner.last_request_id.fetch_add(1, Ordering::AcqRel) + 1;
+        self.inner
+            .indexed_search_callbacks
+            .lock()
+            .insert(request_id, callback);
+
+        let req = IndexedSearchRequest {
+            request_id,
+            scope,
+            sort_field,
+            descending,
+            max_results,
+            query: query.encode_utf16().collect(),
+            scope_path: scope_path.encode_utf16().collect(),
+        };
+        let Some(payload) = serialize_indexed_search_request(&req) else {
+            if let Some(cb) = self
+                .inner
+                .indexed_search_callbacks
+                .lock()
+                .remove(&request_id)
+            {
+                cb(IndexedSearchResponse {
+                    request_id,
+                    status: IndexedSearchStatus::InvalidRequest,
+                    truncated: false,
+                    candidates: Vec::new(),
+                });
+            }
+            return request_id;
+        };
+
+        if !self
+            .inner
+            .write_current_frame(UiMessageType::RequestIndexedSearch.to_u16(), &payload)
+            && let Some(cb) = self
+                .inner
+                .indexed_search_callbacks
+                .lock()
+                .remove(&request_id)
+        {
+            cb(IndexedSearchResponse {
+                request_id,
+                status: IndexedSearchStatus::Unavailable,
+                truncated: false,
+                candidates: Vec::new(),
+            });
+        }
+        request_id
+    }
+
+    pub fn cancel_indexed_search(&self, request_id: u64) {
+        if request_id == 0 {
+            return;
+        }
+        self.inner
+            .indexed_search_callbacks
+            .lock()
+            .remove(&request_id);
+        let payload = CancelIndexedSearchPayload { request_id }.to_le_bytes();
+        let _ = self
+            .inner
+            .write_current_frame(UiMessageType::CancelIndexedSearch.to_u16(), &payload);
+    }
+
+    pub fn request_storage_snapshot(
+        &self,
+        scope_path: &str,
+        callback: StorageSnapshotCallback,
+    ) -> u64 {
+        if scope_path.is_empty() || !self.inner.running.load(Ordering::Acquire) {
+            return 0;
+        }
+        let request_id = self.inner.last_request_id.fetch_add(1, Ordering::AcqRel) + 1;
+        let req = RequestStorageSnapshot {
+            request_id,
+            scope_path: scope_path.encode_utf16().collect(),
+        };
+        let Some(payload) = serialize_request_storage_snapshot(&req) else {
+            return 0;
+        };
+        self.inner
+            .storage_snapshot_callbacks
+            .lock()
+            .insert(request_id, callback);
+        if !self
+            .inner
+            .write_current_frame(UiMessageType::RequestStorageSnapshot.to_u16(), &payload)
+        {
+            self.inner
+                .storage_snapshot_callbacks
+                .lock()
+                .remove(&request_id);
+            return 0;
+        }
+        request_id
+    }
+
+    /// Cloud-placeholder-safe local directory enumeration fallback (`FILE_FLAG_OPEN_NO_RECALL`
+    /// + `FileFullDirectoryInfo`, falling back to `FindFirstFileExW(FindExInfoBasic)`).
+    #[must_use]
+    pub fn enum_directory_local_fallback(path: &str) -> Option<SnapshotDirectory> {
+        if path.is_empty() {
+            return None;
+        }
+        let ext_wide = extended_length_path_wide(path);
+        let ext_str = from_wide(&ext_wide[..ext_wide.len().saturating_sub(1)]);
+        let entry_prefix = if ext_str.ends_with('\\') || ext_str.ends_with('/') {
+            ext_str
+        } else {
+            format!(r"{ext_str}\")
+        };
+
+        // SAFETY: Opens directory metadata handle with `FILE_FLAG_OPEN_NO_RECALL`.
+        let open_res = unsafe {
+            CreateFileW(
+                PCWSTR(ext_wide.as_ptr()),
+                FILE_LIST_DIRECTORY.0 | FILE_READ_ATTRIBUTES.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_NO_RECALL,
+                None,
+            )
+        };
+        let dir_handle = match open_res {
+            Ok(raw) => match Win32OwnedHandle::from_raw(raw) {
+                Some(h) => h,
+                None => {
+                    return Some(SnapshotDirectory {
+                        status: DirectoryEnumerationStatus::IoError,
+                        ..Default::default()
+                    });
+                }
+            },
+            Err(_) => {
+                // SAFETY: Reads Win32 error from failed `CreateFileW`.
+                let err = unsafe { GetLastError() };
+                if is_local_fallback_dir_info_error(err) {
+                    return Some(enumerate_local_fallback_find_first(&entry_prefix));
+                }
+                return Some(SnapshotDirectory {
+                    status: classify_local_fallback_error(err),
+                    ..Default::default()
+                });
+            }
+        };
+
+        #[repr(C, align(8))]
+        struct AlignedDirBuf {
+            bytes: [u8; K_LOCAL_FALLBACK_ENUM_BUFFER_SIZE],
+        }
+        let mut buffer = Box::new(AlignedDirBuf {
+            bytes: [0u8; K_LOCAL_FALLBACK_ENUM_BUFFER_SIZE],
+        });
+        let mut directory = SnapshotDirectory::default();
+        let min_record_bytes = offset_of!(FILE_FULL_DIR_INFO, FileName);
+        let record_align = std::mem::align_of::<FILE_FULL_DIR_INFO>();
+
+        loop {
+            // SAFETY: `dir_handle` is valid and `buffer.bytes` is 8-byte aligned 64 KiB storage.
+            let ok = unsafe {
+                GetFileInformationByHandleEx(
+                    dir_handle.as_raw(),
+                    FileFullDirectoryInfo,
+                    buffer.bytes.as_mut_ptr().cast(),
+                    K_LOCAL_FALLBACK_ENUM_BUFFER_SIZE as u32,
+                )
+            };
+            if ok.is_err() {
+                // SAFETY: Reads Win32 error from `GetFileInformationByHandleEx`.
+                let err = unsafe { GetLastError() };
+                if err == ERROR_NO_MORE_FILES {
+                    directory.status = DirectoryEnumerationStatus::Success;
+                    break;
+                }
+                if is_local_fallback_dir_info_error(err) {
+                    drop(dir_handle);
+                    return Some(enumerate_local_fallback_find_first(&entry_prefix));
+                }
+                directory.entries.clear();
+                directory.status = classify_local_fallback_error(err);
+                break;
+            }
+
+            let mut offset = 0usize;
+            loop {
+                if offset > K_LOCAL_FALLBACK_ENUM_BUFFER_SIZE
+                    || K_LOCAL_FALLBACK_ENUM_BUFFER_SIZE - offset < min_record_bytes
+                {
+                    directory.entries.clear();
+                    directory.status = DirectoryEnumerationStatus::IoError;
+                    return Some(directory);
+                }
+                // SAFETY: `offset` is aligned and `K_LOCAL_FALLBACK_ENUM_BUFFER_SIZE - offset >= min_record_bytes`.
+                let info: &FILE_FULL_DIR_INFO = unsafe {
+                    &*(buffer
+                        .bytes
+                        .as_ptr()
+                        .add(offset)
+                        .cast::<FILE_FULL_DIR_INFO>())
+                };
+                let remaining = K_LOCAL_FALLBACK_ENUM_BUFFER_SIZE - offset;
+                let record_limit = if info.NextEntryOffset != 0 {
+                    let next = info.NextEntryOffset as usize;
+                    if next < min_record_bytes
+                        || !next.is_multiple_of(record_align)
+                        || next > remaining
+                    {
+                        directory.entries.clear();
+                        directory.status = DirectoryEnumerationStatus::IoError;
+                        return Some(directory);
+                    }
+                    next
+                } else {
+                    remaining
+                };
+
+                let name_bytes = info.FileNameLength as usize;
+                if name_bytes == 0
+                    || !name_bytes.is_multiple_of(2)
+                    || name_bytes > record_limit - min_record_bytes
+                {
+                    directory.entries.clear();
+                    directory.status = DirectoryEnumerationStatus::IoError;
+                    return Some(directory);
+                }
+
+                let name_chars = name_bytes / 2;
+                // SAFETY: `FileName` begins at `offset + min_record_bytes` and has `name_chars` `u16` elements.
+                let name_slice = unsafe {
+                    std::slice::from_raw_parts(
+                        buffer
+                            .bytes
+                            .as_ptr()
+                            .add(offset + min_record_bytes)
+                            .cast::<u16>(),
+                        name_chars,
+                    )
+                };
+                if name_slice != [b'.' as u16] && name_slice != [b'.' as u16, b'.' as u16] {
+                    let is_directory = (info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+                    let (size_bytes, allocated_size_bytes, allocated_size_known) = if is_directory {
+                        (0, 0, false)
+                    } else {
+                        let eof = info.EndOfFile.max(0) as u64;
+                        let alloc_known = info.AllocationSize >= 0;
+                        let alloc = if alloc_known {
+                            info.AllocationSize as u64
+                        } else {
+                            0
+                        };
+                        (eof, alloc, alloc_known)
+                    };
+                    directory.entries.push(SnapshotDirectoryEntry {
+                        name: name_slice.to_vec(),
+                        is_directory,
+                        size_bytes,
+                        allocated_size_bytes,
+                        allocated_size_known,
+                        attributes: info.FileAttributes,
+                        creation_time: info.CreationTime.max(0) as u64,
+                        last_modified_time: info.LastWriteTime.max(0) as u64,
+                        ..Default::default()
+                    });
+                }
+
+                if info.NextEntryOffset == 0 {
+                    break;
+                }
+                offset += info.NextEntryOffset as usize;
+            }
+        }
+
+        Some(directory)
+    }
+}
+
+impl Drop for EngineClient {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+impl EngineControlBridge for EngineClient {
+    fn connection_state(&self) -> BridgeConnectionState {
+        *self.inner.connection_state.lock()
+    }
+
+    fn is_privileged_path_active(&self) -> bool {
+        self.inner.privileged_active.load(Ordering::Acquire)
+    }
+
+    fn reload_indexing_config(&self) {
+        {
+            let mut rc = self.inner.replay_config.lock();
+            rc.has_reloaded = true;
+            rc.pending_reload = false;
+        }
+        if !self
+            .inner
+            .write_current_frame(UiMessageType::ReloadIndexingConfig.to_u16(), &[])
+        {
+            self.inner.replay_config.lock().pending_reload = true;
+        }
+    }
+
+    fn set_indexing_paused(&self, scope: u8, paused: bool) {
+        self.inner
+            .replay_config
+            .lock()
+            .desired_paused
+            .insert(scope, paused);
+        let payload = SetIndexingPausedPayload { scope, paused }.to_le_bytes();
+        let _ = self
+            .inner
+            .write_current_frame(UiMessageType::SetIndexingPaused.to_u16(), &payload);
+    }
+
+    fn request_volume_status(
+        &self,
+        callback: Box<dyn FnOnce(Vec<BridgeVolumeStatusRecord>) + Send>,
+    ) {
+        let token = {
+            let mut guard = self.inner.volume_status_callbacks.lock();
+            let t = guard.0;
+            guard.0 += 1;
+            guard
+                .1
+                .push_back(PendingVolumeStatus { token: t, callback });
+            t
+        };
+        if !self
+            .inner
+            .write_current_frame(UiMessageType::RequestVolumeStatus.to_u16(), &[])
+        {
+            let removed = {
+                let mut guard = self.inner.volume_status_callbacks.lock();
+                guard
+                    .1
+                    .iter()
+                    .position(|p| p.token == token)
+                    .and_then(|pos| guard.1.remove(pos))
+            };
+            if let Some(item) = removed {
+                (item.callback)(Vec::new());
+            }
+        }
+    }
+
+    fn request_unavailable_volumes(
+        &self,
+        callback: Box<dyn FnOnce(Vec<BridgeUnavailableVolume>) + Send>,
+    ) {
+        let token = {
+            let mut guard = self.inner.unavailable_callbacks.lock();
+            let t = guard.0;
+            guard.0 += 1;
+            guard
+                .1
+                .push_back(PendingUnavailableVolumes { token: t, callback });
+            t
+        };
+        if !self
+            .inner
+            .write_current_frame(UiMessageType::RequestUnavailableVolumes.to_u16(), &[])
+        {
+            let removed = {
+                let mut guard = self.inner.unavailable_callbacks.lock();
+                guard
+                    .1
+                    .iter()
+                    .position(|p| p.token == token)
+                    .and_then(|pos| guard.1.remove(pos))
+            };
+            if let Some(item) = removed {
+                (item.callback)(Vec::new());
+            }
+        }
+    }
+
+    fn forget_unavailable_volume(
+        &self,
+        volume_row_id: i64,
+        callback: Box<dyn FnOnce(BridgeForgetVolumeResult) + Send>,
+    ) {
+        let token = {
+            let mut guard = self.inner.forget_callbacks.lock();
+            let t = guard.0;
+            guard.0 += 1;
+            guard.1.push_back(PendingForgetUnavailableVolume {
+                token: t,
+                volume_row_id,
+                callback,
+            });
+            t
+        };
+        let payload = ForgetUnavailableVolumePayload { volume_row_id }.to_le_bytes();
+        if !self
+            .inner
+            .write_current_frame(UiMessageType::ForgetUnavailableVolume.to_u16(), &payload)
+        {
+            let removed = {
+                let mut guard = self.inner.forget_callbacks.lock();
+                guard
+                    .1
+                    .iter()
+                    .position(|p| p.token == token)
+                    .and_then(|pos| guard.1.remove(pos))
+            };
+            if let Some(item) = removed {
+                (item.callback)(BridgeForgetVolumeResult {
+                    volume_row_id,
+                    succeeded: false,
+                    error_code: ForgetUnavailableVolumeStatus::Failed as u32,
+                });
+            }
+        }
+    }
+
+    fn request_directory(&self, path: &str) {
+        if path.is_empty()
+            || path.encode_utf16().count() > K_MAX_PATH_LENGTH_CHARS as usize
+            || !self.inner.running.load(Ordering::Acquire)
+        {
+            return;
+        }
+        {
+            let (lock, cv) = &self.inner.invalidation_state;
+            let mut queue = lock.lock();
+            if !queue.iter().any(|q| windows_path_equal(q, path)) {
+                if queue.len() >= K_MAX_INVALIDATION_QUEUE_SIZE {
+                    queue.pop_front();
+                }
+                queue.push_back(path.to_owned());
+            }
+            cv.notify_one();
+        }
+        let _ = append_diagnostic(
+            &DiagnosticEvent::new(
+                DiagnosticCategory::VolumeStateTransition,
+                DiagnosticCode::UiDirectoryRequestQueued,
+                path,
+                "",
+                "ui-directory-request-queued",
+                0,
+                0,
+            ),
+            DiagnosticFormat::Text,
+        );
+    }
+
+    fn release_directory_watches(&self, paths: &[String], timeout_ms: u32) -> u32 {
+        if paths.is_empty()
+            || !self.inner.running.load(Ordering::Acquire)
+            || self.inner.pipe_state.lock().pipe.is_none()
+        {
+            return 0;
+        }
+        let max_payload = (K_MAX_FRAME_SIZE as usize) - FRAME_HEADER_SIZE;
+        let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
+        let mut total_released = 0u32;
+        let mut index = 0usize;
+
+        while index < paths.len() && self.inner.running.load(Ordering::Acquire) {
+            if Instant::now() >= deadline {
+                break;
+            }
+            let mut chunk: Vec<Vec<u16>> = Vec::new();
+            let mut chunk_bytes = 12usize;
+            while index < paths.len() && chunk.len() < K_MAX_RELEASE_WATCH_PATHS as usize {
+                let units: Vec<u16> = paths[index].encode_utf16().collect();
+                if units.is_empty() || units.len() > K_MAX_PATH_LENGTH_CHARS as usize {
+                    index += 1;
+                    continue;
+                }
+                let entry_bytes = 2 + units.len() * 2;
+                if chunk_bytes + entry_bytes > max_payload {
+                    if chunk.is_empty() {
+                        index += 1;
+                    }
+                    break;
+                }
+                chunk_bytes += entry_bytes;
+                chunk.push(units);
+                index += 1;
+            }
+            if chunk.is_empty() {
+                continue;
+            }
+
+            let request_id = self.inner.last_request_id.fetch_add(1, Ordering::AcqRel) + 1;
+            let Some(payload) = serialize_release_directory_watches_request(request_id, &chunk)
+            else {
+                continue;
+            };
+            let waiter = Arc::new(Mutex::new(PendingReleaseAck {
+                released_count: 0,
+                completed: false,
+            }));
+            self.inner
+                .release_acks
+                .0
+                .lock()
+                .insert(request_id, Arc::clone(&waiter));
+
+            if !self
+                .inner
+                .write_current_frame(UiMessageType::ReleaseDirectoryWatches.to_u16(), &payload)
+            {
+                self.inner.release_acks.0.lock().remove(&request_id);
+                break;
+            }
+
+            let (lock, cv) = &self.inner.release_acks;
+            let mut guard = lock.lock();
+            while self.inner.running.load(Ordering::Acquire) && !waiter.lock().completed {
+                if cv.wait_until(&mut guard, deadline).timed_out() {
+                    break;
+                }
+            }
+            guard.remove(&request_id);
+            let w = waiter.lock();
+            if !w.completed {
+                break;
+            }
+            total_released = total_released.saturating_add(w.released_count);
+        }
+        total_released
+    }
+}
+
+fn is_local_fallback_dir_info_error(err: windows::Win32::Foundation::WIN32_ERROR) -> bool {
+    err == ERROR_INVALID_PARAMETER || err == ERROR_NOT_SUPPORTED || err == ERROR_INVALID_FUNCTION
+}
+
+fn classify_local_fallback_error(
+    err: windows::Win32::Foundation::WIN32_ERROR,
+) -> DirectoryEnumerationStatus {
+    if err == ERROR_ACCESS_DENIED || err == ERROR_PRIVILEGE_NOT_HELD {
+        DirectoryEnumerationStatus::AccessDenied
+    } else if err == ERROR_FILE_NOT_FOUND
+        || err == ERROR_PATH_NOT_FOUND
+        || err == ERROR_INVALID_NAME
+        || err == ERROR_BAD_NETPATH
+        || err == ERROR_BAD_NET_NAME
+        || err == ERROR_DEVICE_NOT_CONNECTED
+    {
+        DirectoryEnumerationStatus::NotFound
+    } else {
+        DirectoryEnumerationStatus::IoError
+    }
+}
+
+fn enumerate_local_fallback_find_first(entry_prefix: &str) -> SnapshotDirectory {
+    let mut directory = SnapshotDirectory::default();
+    let search_wide = to_wide_null(&format!("{entry_prefix}*"));
+    let mut find_data = WIN32_FIND_DATAW::default();
+
+    // SAFETY: Enumerating directory entries with `FindExInfoBasic` and `FIND_FIRST_EX_LARGE_FETCH`.
+    let Ok(handle) = (unsafe {
+        FindFirstFileExW(
+            PCWSTR(search_wide.as_ptr()),
+            FindExInfoBasic,
+            (&raw mut find_data).cast::<c_void>(),
+            FindExSearchNameMatch,
+            None,
+            FIND_FIRST_EX_LARGE_FETCH,
+        )
+    }) else {
+        // SAFETY: Reads Win32 error from `FindFirstFileExW`.
+        let err = unsafe { GetLastError() };
+        directory.status = classify_local_fallback_error(err);
+        return directory;
+    };
+
+    loop {
+        let len = find_data
+            .cFileName
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(find_data.cFileName.len());
+        let name_slice = &find_data.cFileName[..len];
+        if name_slice != [b'.' as u16] && name_slice != [b'.' as u16, b'.' as u16] {
+            let is_dir = (find_data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+            let size_bytes = if is_dir {
+                0
+            } else {
+                (u64::from(find_data.nFileSizeHigh) << 32) | u64::from(find_data.nFileSizeLow)
+            };
+            let created = (u64::from(find_data.ftCreationTime.dwHighDateTime) << 32)
+                | u64::from(find_data.ftCreationTime.dwLowDateTime);
+            let modified = (u64::from(find_data.ftLastWriteTime.dwHighDateTime) << 32)
+                | u64::from(find_data.ftLastWriteTime.dwLowDateTime);
+            directory.entries.push(SnapshotDirectoryEntry {
+                name: name_slice.to_vec(),
+                is_directory: is_dir,
+                size_bytes,
+                allocated_size_bytes: 0,
+                allocated_size_known: false,
+                attributes: find_data.dwFileAttributes,
+                creation_time: created,
+                last_modified_time: modified,
+                ..Default::default()
+            });
+        }
+        // SAFETY: `handle` is valid and `find_data` is valid stack storage.
+        if unsafe { FindNextFileW(handle, &mut find_data).is_err() } {
+            break;
+        }
+    }
+
+    // SAFETY: Reads Win32 error after `FindNextFileW` loop termination.
+    let final_err = unsafe { GetLastError() };
+    // SAFETY: Closing `handle` returned by `FindFirstFileExW`.
+    unsafe {
+        let _ = FindClose(handle);
+    }
+    if final_err == ERROR_NO_MORE_FILES {
+        directory.status = DirectoryEnumerationStatus::Success;
+    } else {
+        directory.entries.clear();
+        directory.status = classify_local_fallback_error(final_err);
+    }
+    directory
+}

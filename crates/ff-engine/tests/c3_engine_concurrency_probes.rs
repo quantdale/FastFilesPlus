@@ -1,0 +1,1498 @@
+//! Gate 2 C3 empirical concurrency, persistence, crawler & UI-server probes for `ff-engine`.
+
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::process::{Command, Stdio};
+use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::{Arc, Barrier};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use ff_engine::background_crawler::BackgroundVolumeCrawler;
+use ff_engine::degraded_enumerator::{EnumerationStatus, enumerate_directory_degraded_str};
+use ff_engine::directory_watcher::DirectoryWatcher;
+use ff_engine::index_pipeline::{IndexPipeline, SearchPhase, SearchTestHooks};
+use ff_engine::privileged_connection::PrivilegedConnection;
+use ff_engine::snapshot_publisher::SnapshotPublisher;
+use ff_engine::ui_server::UiServer;
+use ff_engine::volume_identity::resolve_volume_key_for_drive_letter;
+use ff_engine::volume_session_manager::VolumeSessionManager;
+use ff_indexstore::identity::{FileId, VolumeKey, VolumeRowId};
+use ff_ipc::handle::OwnedHandle;
+use ff_ipc::pipe_framing::{FrameReadStatus, PipeFraming, ReceivedFrame};
+use ff_protocol::records::{
+    K_USN_FIELD_ALLOCATED_SIZE_BYTES, K_USN_FIELD_MASK_ALL, K_USN_FIELD_MASK_V2, MftRecordFixedV2,
+    MftRecordV2, UsnDeltaFixedV2, UsnDeltaFixedV3, UsnDeltaV2, UsnDeltaV3,
+};
+use ff_protocol::settings::VolumeSetting;
+use ff_protocol::snapshot_format::{
+    SnapshotDirectory, SnapshotSharedHeader, is_snapshot_format_compatible, parse_snapshot,
+};
+use ff_protocol::ui_protocol::{
+    CancelIndexedSearchPayload, FolderAggregateResultV2Payload, FolderAggregateStatus,
+    IndexedSearchRequest, IndexedSearchResponse, IndexedSearchStatus, RequestDirectoryPayload,
+    RequestFolderAggregatePayload, RequestStorageSnapshot, SetIndexingPausedPayload,
+    StorageSnapshotReady, StorageSnapshotStatus, SubscribeAckPayload, UiMessageType,
+    parse_indexed_search_response_v2, parse_storage_snapshot_ready,
+    serialize_indexed_search_request, serialize_request_storage_snapshot,
+};
+use tempfile::TempDir;
+use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE};
+use windows_sys::Win32::Storage::FileSystem::{
+    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL,
+    FILE_FLAG_OVERLAPPED, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    GetFileInformationByHandle, OPEN_EXISTING,
+};
+use windows_sys::Win32::System::Memory::{
+    FILE_MAP_READ, MEMORY_BASIC_INFORMATION, MapViewOfFile, OpenFileMappingW, UnmapViewOfFile,
+    VirtualQuery,
+};
+use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn ProcessIdToSessionId(dw_process_id: u32, p_session_id: *mut u32) -> i32;
+}
+
+const K_FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+const K_FILE_ATTRIBUTE_ARCHIVE: u32 = 0x0000_0020;
+const K_USN_REASON_FILE_CREATE: u32 = 0x0000_0100;
+const K_USN_REASON_DATA_EXTEND: u32 = 0x0000_0002;
+const K_USN_REASON_FILE_DELETE: u32 = 0x0000_0200;
+
+static SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn unique_token(tag: &str) -> String {
+    format!(
+        "{tag}_{}_{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+fn current_session_id() -> u32 {
+    let mut sid = 0u32;
+    // SAFETY: `GetCurrentProcessId` takes no parameters and `sid` is stack storage.
+    let ok = unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &mut sid) };
+    assert_ne!(ok, 0);
+    sid
+}
+
+fn to_u16(s: &str) -> Vec<u16> {
+    s.encode_utf16().collect()
+}
+
+fn to_wide_nul(s: &str) -> Vec<u16> {
+    let mut v = to_u16(s);
+    v.push(0);
+    v
+}
+
+fn make_mft_v2(
+    frn: u64,
+    parent_frn: u64,
+    name: &str,
+    size_bytes: u64,
+    alloc_bytes: u64,
+    attrs: u32,
+) -> MftRecordV2 {
+    let u16_name = to_u16(name);
+    MftRecordV2 {
+        fixed: MftRecordFixedV2 {
+            file_reference_number: frn,
+            parent_file_reference_number: parent_frn,
+            creation_time: 100,
+            last_modified_time: 200,
+            last_access_time: 300,
+            size_bytes,
+            allocated_size_bytes: alloc_bytes,
+            file_attributes: attrs,
+            file_name_length_chars: u16_name.len() as u16,
+        },
+        file_name: u16_name,
+    }
+}
+
+fn connect_pipe_client(pipe_name: &str) -> OwnedHandle {
+    let wide = to_wide_nul(pipe_name);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        // SAFETY: `wide` is NUL-terminated UTF-16.
+        let raw = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                0,
+                ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED,
+                ptr::null_mut(),
+            )
+        };
+        // SAFETY: `CreateFileW` returns a newly opened handle or `INVALID_HANDLE_VALUE`.
+        if let Some(h) = unsafe { OwnedHandle::from_raw(raw) } {
+            return h;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out connecting to pipe {pipe_name}"
+        );
+        thread::sleep(Duration::from_millis(15));
+    }
+}
+
+fn read_ui_frame_timeout(client: &OwnedHandle, timeout: Duration) -> Option<ReceivedFrame> {
+    let deadline = Instant::now() + timeout;
+    let (status, frame) = PipeFraming::read_frame_overlapped_detailed_with_validator(
+        client,
+        None,
+        Some(deadline),
+        ff_protocol::frame::validate_ui_frame,
+    );
+    match status {
+        FrameReadStatus::Ok => frame,
+        _ => None,
+    }
+}
+
+fn read_mapped_snapshot_section(
+    section_name: &str,
+    expected_generation: u64,
+) -> Option<BTreeMap<Vec<u16>, SnapshotDirectory>> {
+    if expected_generation == 0 {
+        return None;
+    }
+    let wide = to_wide_nul(section_name);
+    // SAFETY: `wide` is NUL-terminated UTF-16.
+    let mapping = unsafe { OpenFileMappingW(FILE_MAP_READ, 0, wide.as_ptr()) };
+    if mapping.is_null() {
+        return None;
+    }
+    // SAFETY: `mapping` is a valid file mapping handle.
+    let view = unsafe { MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0) };
+    if view.Value.is_null() {
+        // SAFETY: `mapping` is owned by this function.
+        unsafe {
+            let _ = CloseHandle(mapping);
+        }
+        return None;
+    }
+    let mut mbi = MEMORY_BASIC_INFORMATION::default();
+    // SAFETY: `view.Value` is valid and `mbi` is stack-allocated.
+    let queried = unsafe {
+        VirtualQuery(
+            view.Value,
+            &raw mut mbi,
+            size_of::<MEMORY_BASIC_INFORMATION>(),
+        )
+    } == size_of::<MEMORY_BASIC_INFORMATION>();
+
+    let mut parsed = None;
+    if queried && mbi.RegionSize >= SnapshotSharedHeader::WIRE_SIZE {
+        // SAFETY: `view.Value` is mapped read-only for `mbi.RegionSize` bytes.
+        let base_slice =
+            unsafe { std::slice::from_raw_parts(view.Value.cast::<u8>(), mbi.RegionSize) };
+        let header_arr: [u8; SnapshotSharedHeader::WIRE_SIZE] = base_slice
+            [..SnapshotSharedHeader::WIRE_SIZE]
+            .try_into()
+            .ok()?;
+        let header = SnapshotSharedHeader::from_le_bytes(header_arr);
+        fence(Ordering::Acquire);
+        if is_snapshot_format_compatible(header.format_version)
+            && header.generation != 0
+            && header.generation == expected_generation
+            && header.payload_size_bytes <= u64::MAX - SnapshotSharedHeader::WIRE_SIZE as u64
+        {
+            let total = (SnapshotSharedHeader::WIRE_SIZE as u64) + header.payload_size_bytes;
+            if total <= mbi.RegionSize as u64 {
+                let end = usize::try_from(total).ok()?;
+                parsed = parse_snapshot(&base_slice[SnapshotSharedHeader::WIRE_SIZE..end]);
+            }
+        }
+    }
+
+    // SAFETY: `view` and `mapping` are owned here.
+    unsafe {
+        let _ = UnmapViewOfFile(view);
+        let _ = CloseHandle(mapping);
+    }
+    parsed
+}
+
+struct UiHarness {
+    pipeline: Arc<IndexPipeline>,
+    snapshot_publisher: Arc<SnapshotPublisher>,
+    watcher: Arc<DirectoryWatcher>,
+    _conn: Arc<PrivilegedConnection>,
+    _vm: Arc<VolumeSessionManager>,
+    _crawler: Arc<BackgroundVolumeCrawler>,
+    server: Arc<UiServer>,
+    pipe_name: String,
+}
+
+impl UiHarness {
+    fn start(tag: &str, pipeline: Arc<IndexPipeline>) -> Self {
+        let sid = current_session_id();
+        let tok = unique_token(tag);
+        let pipe_name = format!(r"\\.\pipe\FastFiles.C3.{tok}");
+        let snap_prefix = format!(r"Local\FastFiles.C3Snap.{tok}");
+
+        let snapshot_publisher = Arc::new(SnapshotPublisher::new());
+        assert!(snapshot_publisher.start(sid, Some(&snap_prefix)));
+        let watcher = Arc::new(DirectoryWatcher::new());
+        let conn = Arc::new(PrivilegedConnection::new());
+        let vm = Arc::new(VolumeSessionManager::new(
+            Arc::clone(&conn),
+            Arc::clone(&pipeline),
+        ));
+        let crawler = Arc::new(BackgroundVolumeCrawler::new(
+            Arc::clone(&pipeline),
+            Arc::clone(&vm),
+        ));
+        let server = Arc::new(UiServer::new(
+            Arc::clone(&pipeline),
+            Arc::clone(&snapshot_publisher),
+            Arc::clone(&watcher),
+            Arc::clone(&vm),
+            Arc::clone(&crawler),
+        ));
+        assert!(server.start(sid, Some(&pipe_name)));
+        Self {
+            pipeline,
+            snapshot_publisher,
+            watcher,
+            _conn: conn,
+            _vm: vm,
+            _crawler: crawler,
+            server,
+            pipe_name,
+        }
+    }
+}
+
+impl Drop for UiHarness {
+    fn drop(&mut self) {
+        self.server.stop();
+        self.watcher.unwatch_all();
+        self.snapshot_publisher.stop();
+        self.pipeline.close();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Multi-threaded stress on IndexPipeline
+// ---------------------------------------------------------------------------
+
+#[test]
+fn c3_index_pipeline_multithreaded_stress_zero_deadlocks_no_stale_results_monotonic_diagnostics() {
+    let tmp = TempDir::new().expect("tempdir");
+    let db_utf8 = tmp.path().join("stress.db").to_string_lossy().into_owned();
+    let pipeline = Arc::new(IndexPipeline::new());
+    assert!(pipeline.open(&db_utf8, None));
+
+    let v1 = pipeline.resolve_volume(&VolumeKey::new([0xA1; 16], 0x1111_2222));
+    let v2 = pipeline.resolve_volume(&VolumeKey::new([0xA2; 16], 0x3333_4444));
+    assert!(v1.0 > 0 && v2.0 > 0);
+    assert!(pipeline.set_volume_available(v1, true, 1));
+    assert!(pipeline.set_volume_available(v2, true, 1));
+    pipeline.set_volume_rules(
+        v1,
+        VolumeSetting {
+            key: r"Y:\".to_owned(),
+            enabled: true,
+            rules: Vec::new(),
+        },
+    );
+    pipeline.set_volume_rules(
+        v2,
+        VolumeSetting {
+            key: r"Z:\".to_owned(),
+            enabled: true,
+            rules: Vec::new(),
+        },
+    );
+
+    let mut b1 = vec![
+        make_mft_v2(5, 5, "Y:", 0, 0, K_FILE_ATTRIBUTE_DIRECTORY),
+        make_mft_v2(10, 5, "StableDir", 0, 0, K_FILE_ATTRIBUTE_DIRECTORY),
+        make_mft_v2(20, 5, "ChurnDir", 0, 0, K_FILE_ATTRIBUTE_DIRECTORY),
+    ];
+    for i in 100..300u64 {
+        b1.push(make_mft_v2(
+            i,
+            10,
+            &format!("stress_anchor_{i:04}.dat"),
+            1000 + i,
+            4096,
+            K_FILE_ATTRIBUTE_ARCHIVE,
+        ));
+    }
+    assert!(pipeline.apply_mft_batch_v2(v1, &b1));
+    assert!(pipeline.mark_scan_complete(v1));
+
+    let mut b2 = vec![
+        make_mft_v2(5, 5, "Z:", 0, 0, K_FILE_ATTRIBUTE_DIRECTORY),
+        make_mft_v2(10, 5, "OtherDir", 0, 0, K_FILE_ATTRIBUTE_DIRECTORY),
+    ];
+    for i in 100..200u64 {
+        b2.push(make_mft_v2(
+            i,
+            10,
+            &format!("stress_anchor_v2_{i:04}.dat"),
+            2000 + i,
+            8192,
+            K_FILE_ATTRIBUTE_ARCHIVE,
+        ));
+    }
+    assert!(pipeline.apply_mft_batch_v2(v2, &b2));
+    assert!(pipeline.mark_scan_complete(v2));
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let barrier = Arc::new(Barrier::new(8));
+    let total_reader_calls = Arc::new(AtomicU64::new(0));
+
+    // Track strict create/delete barrier: deleted FRNs in `tombstoned_before`
+    // are committed BEFORE we record them, so any search started AFTER cannot return them.
+    let last_committed_deleted_frn = Arc::new(AtomicU64::new(0));
+    let last_committed_created_frn = Arc::new(AtomicU64::new(0));
+
+    let mut handles = Vec::new();
+
+    // 4 search + aggregate reader threads.
+    for tid in 0..4u64 {
+        let p = Arc::clone(&pipeline);
+        let stop_f = Arc::clone(&stop);
+        let bar = Arc::clone(&barrier);
+        let calls = Arc::clone(&total_reader_calls);
+        let del_high = Arc::clone(&last_committed_deleted_frn);
+        handles.push(thread::spawn(move || {
+            bar.wait();
+            let mut seq = 1u64;
+            while !stop_f.load(Ordering::Acquire) {
+                let del_snapshot = del_high.load(Ordering::Acquire);
+                let (scope, scope_path, query, sort_field) = match seq % 4 {
+                    0 => (3u8, "", "stress_anchor_", 0u8),
+                    1 => (1u8, r"Y:\StableDir", "stress_anchor_", 6u8), // SortField::AllocatedSize
+                    2 => (0u8, r"Y:\StableDir", "ondisk:>=4096", 6u8),
+                    _ => (3u8, "", r#"regex:"^stress_anchor_\d+\.dat$""#, 0u8),
+                };
+                let req = IndexedSearchRequest {
+                    request_id: (tid + 1) * 1_000_000 + seq,
+                    scope,
+                    sort_field,
+                    descending: seq % 2 == 1,
+                    max_results: 64,
+                    query: to_u16(query),
+                    scope_path: to_u16(scope_path),
+                };
+                let resp = p.search_indexed(&req, None, None);
+                calls.fetch_add(1, Ordering::Relaxed);
+                if resp.status != IndexedSearchStatus::Completed {
+                    let diag = p.get_read_plane_diagnostics();
+                    panic!(
+                        "reader {tid} seq {seq} got {:?} (query={query}, scope={scope}); diag={diag:?}",
+                        resp.status
+                    );
+                }
+                assert!(
+                    !resp.candidates.is_empty(),
+                    "reader {tid} seq {seq} returned empty for anchors"
+                );
+
+                // Search for churn items: anything <= del_snapshot MUST NOT appear.
+                let churn_req = IndexedSearchRequest {
+                    request_id: (tid + 1) * 1_000_000 + seq + 500_000,
+                    scope: 3,
+                    sort_field: 0,
+                    descending: false,
+                    max_results: 256,
+                    query: to_u16("churn_tok_"),
+                    scope_path: Vec::new(),
+                };
+                let churn_resp = p.search_indexed(&churn_req, None, None);
+                calls.fetch_add(1, Ordering::Relaxed);
+                if churn_resp.status != IndexedSearchStatus::Completed {
+                    let diag = p.get_read_plane_diagnostics();
+                    panic!(
+                        "churn_resp reader {tid} seq {seq} got {:?}; diag={diag:?}",
+                        churn_resp.status
+                    );
+                }
+                for cand in &churn_resp.candidates {
+                    assert!(
+                        cand.id > del_snapshot,
+                        "STALE RESULT: returned deleted FRN {} <= committed delete watermark {}",
+                        cand.id,
+                        del_snapshot
+                    );
+                }
+
+                // Folder aggregate on StableDir must always remain >= 200 items.
+                let agg = p
+                    .get_folder_aggregate(v1, FileId::from_ntfs(10))
+                    .expect("StableDir aggregate must stay available");
+                assert_eq!(agg.item_count, 200);
+                assert_eq!(agg.total_allocated_size_bytes, 200 * 4096);
+
+                seq += 1;
+            }
+        }));
+    }
+
+    // 2 USN writer threads: thread A creates & updates & deletes in ChurnDir (FRNs 10_000..),
+    // thread B updates metadata on v2 (FRNs 100..199).
+    {
+        let p = Arc::clone(&pipeline);
+        let stop_f = Arc::clone(&stop);
+        let bar = Arc::clone(&barrier);
+        let del_high = Arc::clone(&last_committed_deleted_frn);
+        let cre_high = Arc::clone(&last_committed_created_frn);
+        handles.push(thread::spawn(move || {
+            bar.wait();
+            let mut next_frn = 10_000u64;
+            let mut next_del = 10_000u64;
+            while !stop_f.load(Ordering::Acquire) {
+                let mut batch = Vec::with_capacity(4);
+                for _ in 0..3 {
+                    let frn = next_frn;
+                    next_frn += 1;
+                    let name = to_u16(&format!("churn_tok_{frn}.tmp"));
+                    batch.push(UsnDeltaV3 {
+                        fixed: UsnDeltaFixedV3 {
+                            usn: frn,
+                            file_reference_number: frn,
+                            parent_file_reference_number: 20,
+                            reason: K_USN_REASON_FILE_CREATE,
+                            timestamp: frn,
+                            creation_time: 100,
+                            last_modified_time: 200,
+                            last_access_time: 300,
+                            size_bytes: 512,
+                            allocated_size_bytes: 4096,
+                            file_attributes: K_FILE_ATTRIBUTE_ARCHIVE,
+                            field_mask: K_USN_FIELD_MASK_ALL,
+                            file_name_length_chars: name.len() as u16,
+                        },
+                        file_name: name,
+                    });
+                }
+                assert!(p.apply_usn_batch_v3(v1, &batch));
+                cre_high.store(next_frn - 1, Ordering::Release);
+
+                if next_del + 1 < next_frn {
+                    let del_frn = next_del;
+                    next_del += 1;
+                    let del = UsnDeltaV3 {
+                        fixed: UsnDeltaFixedV3 {
+                            usn: next_frn + 100_000,
+                            file_reference_number: del_frn,
+                            parent_file_reference_number: 20,
+                            reason: K_USN_REASON_FILE_DELETE,
+                            timestamp: del_frn,
+                            creation_time: 0,
+                            last_modified_time: 0,
+                            last_access_time: 0,
+                            size_bytes: 0,
+                            allocated_size_bytes: 0,
+                            file_attributes: K_FILE_ATTRIBUTE_ARCHIVE,
+                            field_mask: 0,
+                            file_name_length_chars: 0,
+                        },
+                        file_name: Vec::new(),
+                    };
+                    assert!(p.apply_usn_batch_v3(v1, &[del]));
+                    del_high.store(del_frn, Ordering::Release);
+                }
+                thread::sleep(Duration::from_millis(1));
+            }
+        }));
+    }
+
+    {
+        let p = Arc::clone(&pipeline);
+        let stop_f = Arc::clone(&stop);
+        let bar = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            bar.wait();
+            let mut step = 1u64;
+            while !stop_f.load(Ordering::Acquire) {
+                let target_frn = 100 + (step % 100);
+                let u = UsnDeltaV2 {
+                    fixed: UsnDeltaFixedV2 {
+                        usn: 200_000 + step,
+                        file_reference_number: target_frn,
+                        parent_file_reference_number: 10,
+                        reason: K_USN_REASON_DATA_EXTEND,
+                        timestamp: 300 + step,
+                        creation_time: 100,
+                        last_modified_time: 200 + step,
+                        last_access_time: 300,
+                        size_bytes: 2000 + target_frn,
+                        file_attributes: K_FILE_ATTRIBUTE_ARCHIVE,
+                        field_mask: K_USN_FIELD_MASK_V2 & !K_USN_FIELD_ALLOCATED_SIZE_BYTES,
+                        file_name_length_chars: 0,
+                    },
+                    file_name: Vec::new(),
+                };
+                assert!(p.apply_usn_batch_v2(v2, &[u]));
+                step += 1;
+                thread::sleep(Duration::from_millis(1));
+            }
+        }));
+    }
+
+    // 1 residency/rebuild thread cycling evict_volume + rebuild_all + memory diagnostics check.
+    {
+        let p = Arc::clone(&pipeline);
+        let stop_f = Arc::clone(&stop);
+        let bar = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            bar.wait();
+            let mut prev_diag = p.get_read_plane_diagnostics();
+            let mut prev_mem = p.get_projection_memory_diagnostics();
+            let mut iter = 0u64;
+            while !stop_f.load(Ordering::Acquire) {
+                match iter % 3 {
+                    0 => p.unload_volume_from_projection(v1),
+                    1 => p.unload_volume_from_projection(v2),
+                    _ => p.rebuild_all(|_| {}),
+                }
+                let diag = p.get_read_plane_diagnostics();
+                assert!(diag.query_visible_epoch >= prev_diag.query_visible_epoch);
+                assert!(diag.dependency_set_epoch >= prev_diag.dependency_set_epoch);
+                assert!(diag.completed_searches >= prev_diag.completed_searches);
+                assert!(diag.generation_restarts >= prev_diag.generation_restarts);
+                assert!(diag.durable_fallbacks >= prev_diag.durable_fallbacks);
+                assert!(diag.peak_searches >= prev_diag.peak_searches);
+                assert!(diag.peak_durable_readers >= prev_diag.peak_durable_readers);
+                prev_diag = diag;
+
+                let mem = p.get_projection_memory_diagnostics();
+                assert!(mem.subtree_eviction_count >= prev_mem.subtree_eviction_count);
+                prev_mem = mem;
+
+                iter += 1;
+                thread::sleep(Duration::from_millis(8));
+            }
+        }));
+    }
+
+    barrier.wait();
+    thread::sleep(Duration::from_millis(900));
+    stop.store(true, Ordering::Release);
+    for h in handles {
+        h.join().expect("stress worker joined without panic");
+    }
+
+    let final_diag = pipeline.get_read_plane_diagnostics();
+    assert_eq!(final_diag.active_searches, 0);
+    assert_eq!(final_diag.active_durable_readers, 0);
+    assert_eq!(final_diag.unavailable_searches, 0);
+    assert_eq!(
+        final_diag.completed_searches,
+        total_reader_calls.load(Ordering::Relaxed)
+    );
+    assert!(final_diag.peak_searches >= 1);
+
+    // Final parity check after rebuild_all.
+    pipeline.rebuild_all(|_| {});
+    let del_wm = last_committed_deleted_frn.load(Ordering::Acquire);
+    let cre_wm = last_committed_created_frn.load(Ordering::Acquire);
+    let expected_surviving = cre_wm.saturating_sub(del_wm);
+    let churn_agg = pipeline
+        .get_folder_aggregate(v1, FileId::from_ntfs(20))
+        .expect("ChurnDir aggregate");
+    assert_eq!(churn_agg.item_count, expected_surviving);
+
+    pipeline.close();
+}
+
+// ---------------------------------------------------------------------------
+// 2. SnapshotPublisher concurrent reader vs writer torn-read check
+// ---------------------------------------------------------------------------
+
+#[test]
+fn c3_snapshot_publisher_concurrent_readers_vs_writer_zero_torn_reads() {
+    let sid = current_session_id();
+    let prefix = format!(r"Local\FastFiles.C3Torn.{}", unique_token("torn"));
+    let publisher = Arc::new(SnapshotPublisher::new());
+    assert!(publisher.start(sid, Some(&prefix)));
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let successful_parses = Arc::new(AtomicU64::new(0));
+    let barrier = Arc::new(Barrier::new(5));
+
+    let mut readers = Vec::new();
+    for _ in 0..4 {
+        let p = Arc::clone(&publisher);
+        let stop_f = Arc::clone(&stop);
+        let ok_cnt = Arc::clone(&successful_parses);
+        let bar = Arc::clone(&barrier);
+        readers.push(thread::spawn(move || {
+            bar.wait();
+            while !stop_f.load(Ordering::Acquire) {
+                let sec = p.current_section_name();
+                if sec.is_empty() {
+                    continue;
+                }
+                let gen_from_name = sec
+                    .rsplit_once('.')
+                    .and_then(|(_, g)| g.parse::<u64>().ok())
+                    .unwrap_or(0);
+                if gen_from_name <= 1 {
+                    continue;
+                }
+                if let Some(snap) = read_mapped_snapshot_section(&sec, gen_from_name) {
+                    let dir = snap
+                        .get(&to_u16(r"C:\Torn"))
+                        .expect("C:\\Torn present in mapped snapshot");
+                    let expected_len = ((gen_from_name % 17) + 1) as usize;
+                    assert_eq!(
+                        dir.entries.len(),
+                        expected_len,
+                        "torn entry count for gen {gen_from_name}"
+                    );
+                    for (idx, e) in dir.entries.iter().enumerate() {
+                        assert_eq!(
+                            e.name,
+                            to_u16(&format!("item_{gen_from_name}_{idx:02}.dat")),
+                            "torn entry name in gen {gen_from_name}"
+                        );
+                        assert_eq!(
+                            e.size_bytes,
+                            gen_from_name * 1000 + idx as u64,
+                            "torn size in gen {gen_from_name}"
+                        );
+                    }
+                    ok_cnt.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }));
+    }
+
+    barrier.wait();
+    for step in 2..=200u64 {
+        let mut map = BTreeMap::new();
+        let count = (step % 17) + 1;
+        let mut entries = Vec::with_capacity(count as usize);
+        for idx in 0..count {
+            entries.push(ff_protocol::snapshot_format::SnapshotDirectoryEntry {
+                name: to_u16(&format!("item_{step}_{idx:02}.dat")),
+                is_directory: false,
+                size_bytes: step * 1000 + idx,
+                allocated_size_bytes: 4096,
+                allocated_size_known: true,
+                attributes: K_FILE_ATTRIBUTE_ARCHIVE,
+                ..Default::default()
+            });
+        }
+        map.insert(
+            to_u16(r"C:\Torn"),
+            SnapshotDirectory {
+                status: ff_protocol::snapshot_format::DirectoryEnumerationStatus::Success,
+                entries,
+                ..Default::default()
+            },
+        );
+        let gen_id = publisher.publish(&map, None);
+        assert_eq!(gen_id, step);
+    }
+
+    stop.store(true, Ordering::Release);
+    for h in readers {
+        h.join().expect("reader thread joined");
+    }
+    assert!(successful_parses.load(Ordering::Relaxed) >= 4);
+    publisher.stop();
+}
+
+// ---------------------------------------------------------------------------
+// 3. DirectoryWatcher rapid create/modify/delete burst coalescing
+// ---------------------------------------------------------------------------
+
+#[test]
+fn c3_directory_watcher_burst_coalescing_and_final_state_convergence() {
+    let tmp = TempDir::new().expect("tempdir");
+    let dir = tmp.path().join("burst");
+    fs::create_dir_all(&dir).unwrap();
+    let dir_str = dir.to_string_lossy().into_owned();
+    let dir_u16 = to_u16(&dir_str);
+
+    let watcher = DirectoryWatcher::new();
+    let callbacks = Arc::new(AtomicUsize::new(0));
+    let cb_clone = Arc::clone(&callbacks);
+    assert!(watcher.watch(
+        &dir_u16,
+        Arc::new(move |_| {
+            cb_clone.fetch_add(1, Ordering::Release);
+        }),
+        false,
+    ));
+
+    // Anchor the 75ms coalesce window with one event, then let it settle.
+    fs::write(dir.join("anchor.txt"), b"0").unwrap();
+    let settle_deadline = Instant::now() + Duration::from_secs(2);
+    while callbacks.load(Ordering::Acquire) == 0 && Instant::now() < settle_deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(callbacks.load(Ordering::Acquire) >= 1);
+    thread::sleep(Duration::from_millis(120));
+    callbacks.store(0, Ordering::Release);
+
+    // Burst: 40 creates + 40 modifies + 39 deletes (< 75ms).
+    for i in 0..40u32 {
+        let p = dir.join(format!("burst_{i:02}.txt"));
+        fs::write(&p, b"init").unwrap();
+        fs::write(&p, b"modified_payload").unwrap();
+        if i < 39 {
+            fs::remove_file(&p).unwrap();
+        }
+    }
+
+    // Wait past 75ms coalesce window so trailing notification dispatches.
+    thread::sleep(Duration::from_millis(250));
+    let fired = callbacks.load(Ordering::Acquire);
+    assert!(fired >= 1, "expected at least 1 coalesced callback");
+    assert!(
+        fired <= 15,
+        "expected heavy coalescing for 119 filesystem ops, got {fired} callbacks"
+    );
+
+    let listed = enumerate_directory_degraded_str(&dir_str);
+    assert_eq!(listed.status, EnumerationStatus::Success);
+    let names: HashSet<String> = listed
+        .entries
+        .iter()
+        .map(|e| String::from_utf16_lossy(&e.name))
+        .collect();
+    assert_eq!(names.len(), 2);
+    assert!(names.contains("anchor.txt"));
+    assert!(names.contains("burst_39.txt"));
+
+    watcher.unwatch_all();
+}
+
+// ---------------------------------------------------------------------------
+// 4. UiServer multi-client concurrency (with distinct request_ids)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn c3_uiserver_multi_client_concurrent_requests_unique_ids() {
+    let tmp = TempDir::new().expect("tempdir");
+    let db_utf8 = tmp
+        .path()
+        .join("ui_multi.db")
+        .to_string_lossy()
+        .into_owned();
+    let browse_dir = tmp.path().join("browse");
+    fs::create_dir_all(&browse_dir).unwrap();
+    fs::write(browse_dir.join("hello.txt"), b"hi").unwrap();
+    let browse_u16 = to_u16(&browse_dir.to_string_lossy());
+
+    let pipeline = Arc::new(IndexPipeline::new());
+    assert!(pipeline.open(&db_utf8, None));
+    let vol_id = pipeline.resolve_volume(&VolumeKey::new([0xB1; 16], 0x5555_6666));
+    pipeline.set_volume_rules(
+        vol_id,
+        VolumeSetting {
+            key: r"Z:\".to_owned(),
+            enabled: true,
+            rules: Vec::new(),
+        },
+    );
+    assert!(pipeline.apply_mft_batch_v2(
+        vol_id,
+        &[
+            make_mft_v2(5, 5, "Z:", 0, 0, K_FILE_ATTRIBUTE_DIRECTORY),
+            make_mft_v2(10, 5, "Docs", 0, 0, K_FILE_ATTRIBUTE_DIRECTORY),
+            make_mft_v2(
+                11,
+                10,
+                "multi_client_doc.pdf",
+                2048,
+                4096,
+                K_FILE_ATTRIBUTE_ARCHIVE
+            ),
+        ],
+    ));
+    assert!(pipeline.mark_scan_complete(vol_id));
+
+    let harness = UiHarness::start("multi", Arc::clone(&pipeline));
+    let barrier = Arc::new(Barrier::new(4));
+    let mut client_threads = Vec::new();
+
+    for cid in 0..4u64 {
+        let pipe = harness.pipe_name.clone();
+        let b_u16 = browse_u16.clone();
+        let bar = Arc::clone(&barrier);
+        client_threads.push(thread::spawn(move || {
+            let client = connect_pipe_client(&pipe);
+            let deadline = Instant::now() + Duration::from_secs(8);
+            assert!(PipeFraming::write_frame_overlapped(
+                &client,
+                UiMessageType::Subscribe.to_u16(),
+                &[],
+                None,
+                Some(deadline),
+            ));
+
+            // Wait for SubscribeAck
+            let mut got_ack = false;
+            for _ in 0..8 {
+                let msg = read_ui_frame_timeout(&client, Duration::from_secs(3))
+                    .expect("expected frame after Subscribe");
+                if msg.header.message_type == UiMessageType::SubscribeAck.to_u16() {
+                    let _ = SubscribeAckPayload::decode(&msg.payload).unwrap();
+                    got_ack = true;
+                    break;
+                }
+            }
+            assert!(got_ack);
+            bar.wait();
+
+            let base_id = (cid + 1) * 1000;
+            // Send RequestDirectory + RequestIndexedSearch + RequestStorageSnapshot
+            let req_dir = RequestDirectoryPayload { path: b_u16 };
+            assert!(PipeFraming::write_frame_overlapped(
+                &client,
+                UiMessageType::RequestDirectory.to_u16(),
+                &req_dir.encode().unwrap(),
+                None,
+                Some(deadline),
+            ));
+            let sreq = IndexedSearchRequest {
+                request_id: base_id + 1,
+                scope: 3,
+                sort_field: 0,
+                descending: false,
+                max_results: 16,
+                query: to_u16("multi_client_doc"),
+                scope_path: Vec::new(),
+            };
+            assert!(PipeFraming::write_frame_overlapped(
+                &client,
+                UiMessageType::RequestIndexedSearch.to_u16(),
+                &serialize_indexed_search_request(&sreq).unwrap(),
+                None,
+                Some(deadline),
+            ));
+            let ss_req = RequestStorageSnapshot {
+                request_id: base_id + 2,
+                scope_path: to_u16(r"Z:\"),
+            };
+            assert!(PipeFraming::write_frame_overlapped(
+                &client,
+                UiMessageType::RequestStorageSnapshot.to_u16(),
+                &serialize_request_storage_snapshot(&ss_req).unwrap(),
+                None,
+                Some(deadline),
+            ));
+
+            let mut got_search = false;
+            let mut got_storage = false;
+            let wait_until = Instant::now() + Duration::from_secs(5);
+            while !(got_search && got_storage) && Instant::now() < wait_until {
+                if let Some(msg) = read_ui_frame_timeout(&client, Duration::from_secs(2)) {
+                    if msg.header.message_type == UiMessageType::IndexedSearchResultV2.to_u16() {
+                        let r = parse_indexed_search_response_v2(&msg.payload).unwrap();
+                        if r.request_id == base_id + 1 {
+                            assert_eq!(r.status, IndexedSearchStatus::Completed);
+                            assert_eq!(r.candidates.len(), 1);
+                            got_search = true;
+                        }
+                    } else if msg.header.message_type
+                        == UiMessageType::StorageSnapshotReady.to_u16()
+                    {
+                        let r = parse_storage_snapshot_ready(&msg.payload).unwrap();
+                        if r.request_id == base_id + 2 {
+                            assert_eq!(r.status, StorageSnapshotStatus::Ready);
+                            got_storage = true;
+                        }
+                    }
+                }
+            }
+            assert!(got_search, "client {cid} missing search result");
+            assert!(got_storage, "client {cid} missing storage snapshot");
+        }));
+    }
+
+    for h in client_threads {
+        h.join().expect("client thread succeeded");
+    }
+    drop(harness);
+}
+
+// ---------------------------------------------------------------------------
+// 5. REPRODUCIBLE BUG PROBES (run explicitly or via cargo test -- --ignored)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn c3_probe_uiserver_reused_request_id_1_after_cancel_and_storage_snapshot() {
+    let tmp = TempDir::new().expect("tempdir");
+    let db_utf8 = tmp
+        .path()
+        .join("reused_id.db")
+        .to_string_lossy()
+        .into_owned();
+    let pipeline = Arc::new(IndexPipeline::new());
+    assert!(pipeline.open(&db_utf8, None));
+    let vol_id = pipeline.resolve_volume(&VolumeKey::new([0xC1; 16], 0x7777_8888));
+    pipeline.set_volume_rules(
+        vol_id,
+        VolumeSetting {
+            key: r"Z:\".to_owned(),
+            enabled: true,
+            rules: Vec::new(),
+        },
+    );
+    assert!(pipeline.apply_mft_batch_v2(
+        vol_id,
+        &[
+            make_mft_v2(5, 5, "Z:", 0, 0, K_FILE_ATTRIBUTE_DIRECTORY),
+            make_mft_v2(10, 5, "Docs", 0, 0, K_FILE_ATTRIBUTE_DIRECTORY),
+            make_mft_v2(
+                11,
+                10,
+                "reused_id_target.txt",
+                1024,
+                4096,
+                K_FILE_ATTRIBUTE_ARCHIVE
+            ),
+        ],
+    ));
+    assert!(pipeline.mark_scan_complete(vol_id));
+
+    let harness = UiHarness::start("reused_id", Arc::clone(&pipeline));
+    let client = connect_pipe_client(&harness.pipe_name);
+    let deadline = Instant::now() + Duration::from_secs(6);
+    assert!(PipeFraming::write_frame_overlapped(
+        &client,
+        UiMessageType::Subscribe.to_u16(),
+        &[],
+        None,
+        Some(deadline),
+    ));
+    let _ = read_ui_frame_timeout(&client, Duration::from_secs(2)).expect("SubscribeAck");
+
+    // Probe A: CancelIndexedSearch(request_id = 1) then RequestIndexedSearch(request_id = 1).
+    let work_entered = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(AtomicBool::new(false));
+    {
+        let entered = Arc::clone(&work_entered);
+        let rel = Arc::clone(&release);
+        pipeline.set_search_test_hooks(SearchTestHooks {
+            on_phase: Some(Arc::new(move |phase| {
+                if phase == SearchPhase::WorkStarted {
+                    entered.store(true, Ordering::Release);
+                    let until = Instant::now() + Duration::from_secs(2);
+                    while !rel.load(Ordering::Acquire) && Instant::now() < until {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                }
+            })),
+            ..Default::default()
+        });
+    }
+
+    let req1 = IndexedSearchRequest {
+        request_id: 1,
+        scope: 3,
+        sort_field: 0,
+        descending: false,
+        max_results: 16,
+        query: to_u16("reused_id_target"),
+        scope_path: Vec::new(),
+    };
+    assert!(PipeFraming::write_frame_overlapped(
+        &client,
+        UiMessageType::RequestIndexedSearch.to_u16(),
+        &serialize_indexed_search_request(&req1).unwrap(),
+        None,
+        Some(deadline),
+    ));
+    let hook_wait = Instant::now() + Duration::from_secs(2);
+    while !work_entered.load(Ordering::Acquire) && Instant::now() < hook_wait {
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(work_entered.load(Ordering::Acquire));
+
+    assert!(PipeFraming::write_frame_overlapped(
+        &client,
+        UiMessageType::CancelIndexedSearch.to_u16(),
+        &CancelIndexedSearchPayload { request_id: 1 }.to_le_bytes(),
+        None,
+        Some(deadline),
+    ));
+    thread::sleep(Duration::from_millis(30));
+    pipeline.set_search_test_hooks(SearchTestHooks::default());
+    release.store(true, Ordering::Release);
+    thread::sleep(Duration::from_millis(30));
+
+    // Re-send RequestIndexedSearch with reused request_id = 1.
+    assert!(PipeFraming::write_frame_overlapped(
+        &client,
+        UiMessageType::RequestIndexedSearch.to_u16(),
+        &serialize_indexed_search_request(&req1).unwrap(),
+        None,
+        Some(deadline),
+    ));
+    let mut reused_search_reply: Option<IndexedSearchResponse> = None;
+    let wait_until = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < wait_until {
+        if let Some(msg) = read_ui_frame_timeout(&client, Duration::from_millis(200))
+            && msg.header.message_type == UiMessageType::IndexedSearchResultV2.to_u16()
+        {
+            reused_search_reply = parse_indexed_search_response_v2(&msg.payload);
+            break;
+        }
+    }
+    eprintln!(
+        "[PROBE A] reused RequestIndexedSearch(request_id=1) after CancelIndexedSearch(1) -> reply={reused_search_reply:?}"
+    );
+
+    // Probe B: RequestStorageSnapshot(request_id = 1) twice on same client.
+    let ss1 = RequestStorageSnapshot {
+        request_id: 1,
+        scope_path: to_u16(r"Z:\"),
+    };
+    assert!(PipeFraming::write_frame_overlapped(
+        &client,
+        UiMessageType::RequestStorageSnapshot.to_u16(),
+        &serialize_request_storage_snapshot(&ss1).unwrap(),
+        None,
+        Some(deadline),
+    ));
+    let mut first_ss: Option<StorageSnapshotReady> = None;
+    for _ in 0..8 {
+        if let Some(msg) = read_ui_frame_timeout(&client, Duration::from_secs(2))
+            && msg.header.message_type == UiMessageType::StorageSnapshotReady.to_u16()
+        {
+            first_ss = parse_storage_snapshot_ready(&msg.payload);
+            break;
+        }
+    }
+    assert!(PipeFraming::write_frame_overlapped(
+        &client,
+        UiMessageType::RequestStorageSnapshot.to_u16(),
+        &serialize_request_storage_snapshot(&ss1).unwrap(),
+        None,
+        Some(deadline),
+    ));
+    let mut second_ss: Option<StorageSnapshotReady> = None;
+    for _ in 0..8 {
+        if let Some(msg) = read_ui_frame_timeout(&client, Duration::from_secs(2))
+            && msg.header.message_type == UiMessageType::StorageSnapshotReady.to_u16()
+        {
+            second_ss = parse_storage_snapshot_ready(&msg.payload);
+            break;
+        }
+    }
+    eprintln!(
+        "[PROBE B] RequestStorageSnapshot(request_id=1) #1={:?} #2={:?}",
+        first_ss.as_ref().map(|r| r.status),
+        second_ss.as_ref().map(|r| r.status)
+    );
+
+    // Assert the observed bug conditions so we get exact empirical confirmation.
+    assert!(
+        reused_search_reply.is_some(),
+        "BUG REPRODUCED: SearchCoordinator permanently ignores reused request_id=1 after CancelIndexedSearch(1)"
+    );
+    assert_eq!(
+        second_ss.as_ref().map(|r| r.status),
+        Some(StorageSnapshotStatus::Ready),
+        "BUG REPRODUCED: StorageSnapshotPublisher fails reused request_id=1 with Failed due to ERROR_ALREADY_EXISTS"
+    );
+}
+
+#[test]
+fn c3_probe_engine_restart_persistence_without_rebuild_all_and_real_exe() {
+    let tmp = TempDir::new().expect("tempdir");
+    let db_path = tmp.path().join("fastfiles.db");
+    let db_utf8 = db_path.to_string_lossy().into_owned();
+
+    let vol_key = VolumeKey::new([0xD1; 16], 0x9988_7766);
+    let vol_id: VolumeRowId;
+    {
+        let pipeline = IndexPipeline::new();
+        assert!(pipeline.open(&db_utf8, None));
+        vol_id = pipeline.resolve_volume(&vol_key);
+        assert!(pipeline.set_volume_available(vol_id, true, 1));
+        pipeline.set_volume_rules(
+            vol_id,
+            VolumeSetting {
+                key: r"Z:\".to_owned(),
+                enabled: true,
+                rules: Vec::new(),
+            },
+        );
+        assert!(pipeline.apply_mft_batch_v2(
+            vol_id,
+            &[
+                make_mft_v2(5, 5, "Z:", 0, 0, K_FILE_ATTRIBUTE_DIRECTORY),
+                make_mft_v2(10, 5, "PersistedDir", 0, 0, K_FILE_ATTRIBUTE_DIRECTORY),
+                make_mft_v2(
+                    11,
+                    10,
+                    "persisted_restart_file.txt",
+                    4096,
+                    4096,
+                    K_FILE_ATTRIBUTE_ARCHIVE
+                ),
+            ],
+        ));
+        assert!(pipeline.mark_scan_complete(vol_id));
+        pipeline.close();
+    }
+
+    // Sub-probe 1: Reopen IndexPipeline WITHOUT calling rebuild_all.
+    {
+        let reopened = IndexPipeline::new();
+        assert!(reopened.open(&db_utf8, None));
+        reopened.set_volume_rules(
+            vol_id,
+            VolumeSetting {
+                key: r"Z:\".to_owned(),
+                enabled: true,
+                rules: Vec::new(),
+            },
+        );
+        let has_entries = reopened.has_indexed_entries();
+        let is_evicted = reopened.is_volume_evicted(vol_id);
+        let agg_before_rebuild = reopened.get_folder_aggregate(vol_id, FileId::from_ntfs(10));
+        let search_before_rebuild = reopened.search_indexed(
+            &IndexedSearchRequest {
+                request_id: 1,
+                scope: 3,
+                sort_field: 0,
+                descending: false,
+                max_results: 16,
+                query: to_u16("persisted_restart_file"),
+                scope_path: Vec::new(),
+            },
+            None,
+            None,
+        );
+        eprintln!(
+            "[PROBE RESTART-LIB] has_indexed_entries={has_entries}, is_volume_evicted={is_evicted}, \
+             agg_before_rebuild={agg_before_rebuild:?}, search_before_rebuild_len={}",
+            search_before_rebuild.candidates.len()
+        );
+        reopened.close();
+    }
+
+    // Sub-probe 2: Spawn the compiled FastFilesEngine.exe against pre-populated fastfiles.db.
+    let exe_path = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("FastFilesEngine.exe");
+    assert!(
+        exe_path.exists(),
+        "FastFilesEngine.exe missing at {exe_path:?}"
+    );
+
+    let tok = unique_token("exe_restart");
+    let pipe_name = format!(r"\\.\pipe\FastFiles.C3Exe.{tok}");
+    let snap_prefix = format!(r"Local\FastFiles.C3ExeSnap.{tok}");
+    let pid = std::process::id().to_string();
+
+    let mut child = Command::new(&exe_path)
+        .args([
+            "--ui-owned",
+            &pid,
+            "--data-dir",
+            &tmp.path().to_string_lossy(),
+            "--ui-pipe",
+            &pipe_name,
+            "--snapshot-prefix",
+            &snap_prefix,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn FastFilesEngine.exe");
+
+    let client = connect_pipe_client(&pipe_name);
+    let deadline = Instant::now() + Duration::from_secs(6);
+    assert!(PipeFraming::write_frame_overlapped(
+        &client,
+        UiMessageType::Subscribe.to_u16(),
+        &[],
+        None,
+        Some(deadline),
+    ));
+    let _ = read_ui_frame_timeout(&client, Duration::from_secs(3)).expect("SubscribeAck");
+
+    // Pause crawling immediately so background crawler doesn't interfere.
+    assert!(PipeFraming::write_frame_overlapped(
+        &client,
+        UiMessageType::SetIndexingPaused.to_u16(),
+        &SetIndexingPausedPayload {
+            scope: 0,
+            paused: true,
+        }
+        .to_le_bytes(),
+        None,
+        Some(deadline),
+    ));
+
+    // Query RequestFolderAggregate for persisted (vol_id, frn=10).
+    let agg_req = RequestFolderAggregatePayload {
+        request_id: 77,
+        volume_row_id: vol_id.0,
+        parent_frn_low: 10,
+        parent_frn_high: 0,
+    };
+    assert!(PipeFraming::write_frame_overlapped(
+        &client,
+        UiMessageType::RequestFolderAggregate.to_u16(),
+        &agg_req.to_le_bytes(),
+        None,
+        Some(deadline),
+    ));
+    let mut agg_res: Option<FolderAggregateResultV2Payload> = None;
+    for _ in 0..16 {
+        if let Some(msg) = read_ui_frame_timeout(&client, Duration::from_secs(2))
+            && msg.header.message_type == UiMessageType::FolderAggregateResultV2.to_u16()
+        {
+            agg_res = FolderAggregateResultV2Payload::decode(&msg.payload);
+            break;
+        }
+    }
+    eprintln!("[PROBE RESTART-EXE] RequestFolderAggregate on persisted DB -> {agg_res:?}");
+
+    drop(client);
+    let _ = child.kill();
+    let _ = child.wait();
+
+    let agg_res = agg_res.expect("received FolderAggregateResultV2");
+    assert_eq!(
+        agg_res.status,
+        FolderAggregateStatus::Resolved,
+        "BUG REPRODUCED (R5): FastFilesEngine.exe startup never calls IndexPipeline::rebuild_all(), returning {agg_res:?}"
+    );
+}
+
+fn query_win32_file_id(path: &std::path::Path, is_dir: bool) -> u64 {
+    let wide = to_wide_nul(&path.to_string_lossy());
+    let flags = FILE_FLAG_OPEN_NO_RECALL
+        | if is_dir {
+            FILE_FLAG_BACKUP_SEMANTICS
+        } else {
+            0
+        };
+    // SAFETY: `wide` is NUL-terminated UTF-16; opens metadata-only handle without recalling cloud files.
+    let raw = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            ptr::null(),
+            OPEN_EXISTING,
+            flags,
+            ptr::null_mut(),
+        )
+    };
+    // SAFETY: `CreateFileW` returned a newly opened handle or `INVALID_HANDLE_VALUE`.
+    let guard = unsafe { OwnedHandle::from_raw(raw) }.expect("open path for FileId query");
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `guard` is an open handle and `info` is stack-allocated.
+    let ok = unsafe { GetFileInformationByHandle(guard.as_raw(), &raw mut info) };
+    assert_ne!(ok, 0, "GetFileInformationByHandle failed for {path:?}");
+    let frn = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    assert_ne!(frn, 0, "non-zero FileId expected for {path:?}");
+    frn
+}
+
+#[test]
+fn c3_probe_background_volume_crawler_frn_root_chain_deterministic() {
+    let tmp = TempDir::new().expect("tempdir");
+    let sub_dir = tmp.path().join("sub");
+    fs::create_dir_all(&sub_dir).expect("create sub dir");
+    let probe_file = sub_dir.join("crawler_det_probe.txt");
+    fs::write(&probe_file, b"crawler deterministic payload").expect("write probe file");
+
+    let db_utf8 = tmp
+        .path()
+        .join("crawler_det.db")
+        .to_string_lossy()
+        .into_owned();
+    let pipeline = Arc::new(IndexPipeline::new());
+    assert!(pipeline.open(&db_utf8, None));
+
+    // Resolve the real drive letter, VolumeKey, root FRN, and ancestor chain of `sub_dir`.
+    let sub_str = sub_dir.to_string_lossy().into_owned();
+    let drive_char = sub_str
+        .chars()
+        .next()
+        .expect("drive letter")
+        .to_ascii_uppercase();
+    let drive_u16 = drive_char as u16;
+    let drive_prefix = format!("{drive_char}:");
+    let drive_root = format!(r"{drive_char}:\");
+
+    let vol_key = resolve_volume_key_for_drive_letter(drive_u16)
+        .unwrap_or_else(|| VolumeKey::new([0xE1; 16], 0x2468_1357));
+    let vol_id = pipeline.resolve_volume(&vol_key);
+    assert!(pipeline.set_volume_available(vol_id, true, 1));
+    pipeline.set_volume_rules(
+        vol_id,
+        VolumeSetting {
+            key: drive_root.clone(),
+            enabled: true,
+            rules: Vec::new(),
+        },
+    );
+
+    let root_frn = query_win32_file_id(std::path::Path::new(&drive_root), true);
+    let mut records = vec![make_mft_v2(
+        root_frn,
+        root_frn,
+        &drive_prefix,
+        0,
+        0,
+        K_FILE_ATTRIBUTE_DIRECTORY,
+    )];
+
+    let mut parent_frn = root_frn;
+    let mut cur_path = std::path::PathBuf::from(&drive_root);
+    let tail = sub_str
+        .strip_prefix(&drive_root)
+        .expect("TempDir resides on drive root");
+    for seg in tail.split('\\').filter(|s| !s.is_empty()) {
+        cur_path.push(seg);
+        let frn = query_win32_file_id(&cur_path, true);
+        records.push(make_mft_v2(
+            frn,
+            parent_frn,
+            seg,
+            0,
+            0,
+            K_FILE_ATTRIBUTE_DIRECTORY,
+        ));
+        parent_frn = frn;
+    }
+
+    let file_frn = query_win32_file_id(&probe_file, false);
+    records.push(make_mft_v2(
+        file_frn,
+        parent_frn,
+        "crawler_det_probe.txt",
+        27,
+        4096,
+        K_FILE_ATTRIBUTE_ARCHIVE,
+    ));
+    assert!(pipeline.apply_mft_batch_v2(vol_id, &records));
+
+    let snap = pipeline.export_directory_snapshot_bounded(vol_id, &to_u16(&drive_prefix), 64);
+    assert!(!snap.is_empty(), "snapshot must include root and ancestors");
+    let storage_snap = pipeline.export_storage_snapshot(&to_u16(&drive_root));
+    assert!(
+        storage_snap.is_some(),
+        "export_storage_snapshot must succeed with root FRN chain"
+    );
+
+    let search_resp = pipeline.search_indexed(
+        &IndexedSearchRequest {
+            request_id: 1,
+            scope: 3,
+            sort_field: 0,
+            descending: false,
+            max_results: 32,
+            query: to_u16("crawler_det_probe.txt"),
+            scope_path: Vec::new(),
+        },
+        None,
+        None,
+    );
+    assert_eq!(search_resp.status, IndexedSearchStatus::Completed);
+    assert_eq!(search_resp.candidates.len(), 1);
+    assert_eq!(
+        String::from_utf16_lossy(&search_resp.candidates[0].folder),
+        sub_str
+    );
+
+    pipeline.close();
+}
+
+#[test]
+fn c3_probe_background_volume_crawler_frn_root_chain_and_path_reconstruction() {
+    let tmp = TempDir::new().expect("tempdir");
+    let db_utf8 = tmp.path().join("crawler.db").to_string_lossy().into_owned();
+    let pipeline = Arc::new(IndexPipeline::new());
+    assert!(pipeline.open(&db_utf8, None));
+
+    let conn = Arc::new(PrivilegedConnection::new());
+    let vm = Arc::new(VolumeSessionManager::new(
+        Arc::clone(&conn),
+        Arc::clone(&pipeline),
+    ));
+    let crawler = Arc::new(BackgroundVolumeCrawler::new(
+        Arc::clone(&pipeline),
+        Arc::clone(&vm),
+    ));
+    crawler.start();
+
+    let wait_until = Instant::now() + Duration::from_secs(4);
+    let mut search_all = IndexedSearchResponse::default();
+    while Instant::now() < wait_until {
+        if pipeline.has_indexed_entries() {
+            let resp = pipeline.search_indexed(
+                &IndexedSearchRequest {
+                    request_id: 1,
+                    scope: 3,
+                    sort_field: 0,
+                    descending: false,
+                    max_results: 32,
+                    query: to_u16("*"),
+                    scope_path: Vec::new(),
+                },
+                None,
+                None,
+            );
+            if resp.status == IndexedSearchStatus::Completed && !resp.candidates.is_empty() {
+                search_all = resp;
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    crawler.stop();
+    assert!(
+        pipeline.has_indexed_entries(),
+        "crawler should index root/ancestor seed + initial batch within 4s"
+    );
+
+    let vols = pipeline.get_all_volumes();
+    assert!(!vols.is_empty());
+    let c_key = resolve_volume_key_for_drive_letter(b'C' as u16);
+    let target_vol = c_key
+        .and_then(|k| vols.iter().find(|v| v.key == k).map(|v| v.row_id))
+        .unwrap_or(vols[0].row_id);
+
+    let snap = pipeline.export_directory_snapshot_bounded(target_vol, &to_u16("C:"), 16);
+    assert!(!snap.is_empty(), "snapshot export must succeed");
+    let storage_snap = pipeline.export_storage_snapshot(&to_u16(r"C:\"));
+    assert!(
+        storage_snap.is_some(),
+        "storage snapshot export must succeed"
+    );
+    assert_eq!(search_all.status, IndexedSearchStatus::Completed);
+    assert!(
+        !search_all.candidates.is_empty(),
+        "search_indexed('*') must return reconstructed entries"
+    );
+    assert!(
+        search_all
+            .candidates
+            .iter()
+            .any(|c| !c.folder.is_empty() || !c.name.is_empty())
+    );
+
+    pipeline.close();
+}

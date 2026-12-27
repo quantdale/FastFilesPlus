@@ -1,0 +1,30 @@
+[package]
+name = "ff-ipc"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "ff_ipc"
+path = "src/lib.rs"
+doctest = false
+
+[features]
+ipc-testing = []
+
+[dependencies]
+ff-protocol = { workspace = true }
+parking_lot = { workspace = true }
+thiserror = { workspace = true }
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
+
+[lints]
+workspace = true

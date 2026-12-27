@@ -1,0 +1,2453 @@
+//! Synchronized Folder Tree + File Types Legend + 120 FPS Cushion Squarified
+//! Treemap (`DiskMapView.*`), implementing [`DiskMapHost`].
+
+use std::collections::HashSet;
+use std::ffi::c_void;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use ff_protocol::windows_path::windows_path_equal;
+use ff_ui_core::seams::storage_percentage::compute_storage_percentage;
+use ff_ui_core::seams::treemap_semantics::treemap_format_size;
+use ff_ui_core::storage::{
+    CushionTreemap, ExtensionSummary, StorageTree, TreemapHitResult, TreemapLayoutOptions,
+};
+use ff_ui_core::ui_theme::{ColorF, RectF, UiTheme};
+use ff_ui_win32::d2d_renderer::{D2DRenderer, TextStyle};
+use ff_ui_win32::drive_info::{
+    DriveMetadata, find_drive_metadata_for_path, query_all_drive_metadata,
+};
+use ff_ui_win32::ui_style::{
+    draw_rounded_rect, draw_text_at, draw_text_centered, fill_rounded_rect, to_d2d_color,
+    to_d2d_rect,
+};
+use parking_lot::{Condvar, Mutex};
+use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Graphics::Direct2D::{
+    D2D1_CAP_STYLE_FLAT, D2D1_DASH_STYLE_DASH, D2D1_INTERPOLATION_MODE_LINEAR,
+    D2D1_STROKE_STYLE_PROPERTIES, ID2D1Bitmap1, ID2D1Brush, ID2D1DeviceContext, ID2D1Factory,
+    ID2D1Factory1, ID2D1StrokeStyle,
+};
+use windows::Win32::Graphics::Gdi::{ClientToScreen, InvalidateRect};
+use windows_core::Interface;
+
+use crate::shell_bridge::{
+    BridgeFileItem, BridgeHwnd, BridgePoint, BridgeRectF, DiskMapCallbacks, DiskMapHost,
+};
+
+const K_HEADER_HEIGHT: f32 = 44.0;
+const K_BREADCRUMB_HEIGHT: f32 = 28.0;
+const K_SPLITTER_HEIGHT: f32 = 6.0;
+const K_TREE_HEADER_HEIGHT: f32 = 26.0;
+const K_TREE_ROW_HEIGHT: f32 = 28.0;
+const K_LEGEND_WIDTH: f32 = 240.0;
+const K_MAX_VISIBLE_TREE_ROWS: usize = 250_000;
+const K_RESIZE_DEBOUNCE_MS: u128 = 100;
+
+#[repr(u8)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TreeSortColumn {
+    Name = 0,
+    PercentOfParent = 1,
+    Size = 2,
+    OnDisk = 3,
+    Items = 4,
+    Files = 5,
+    Folders = 6,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeaderBtnId {
+    DrivePicker,
+    ScanOrCancel,
+    MetricLogical,
+    MetricAllocated,
+    ColorCategory,
+    ColorExtension,
+    ToggleLegend,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    ClearExtFilter,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct HeaderButton {
+    id: HeaderBtnId,
+    rect: RectF,
+    enabled: bool,
+    active: bool,
+}
+
+#[derive(Debug, Clone)]
+struct BreadcrumbSegment {
+    node_idx: u32,
+    label: String,
+    rect: RectF,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct VisibleTreeRow {
+    node_idx: u32,
+    depth: u16,
+    percent_of_parent: f32,
+    is_dir: bool,
+    has_children: bool,
+    is_expanded: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct TreemapBakeKey {
+    tree_generation: u64,
+    zoom_root_idx: u32,
+    pixel_width: u32,
+    pixel_height: u32,
+    use_allocated: bool,
+    color_by_extension: bool,
+    colorblind_safe: bool,
+    highlight_ext_id: u16,
+    dark_theme: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ScrollbarState {
+    viewport: RectF,
+    content_height: f32,
+    scroll_y: f32,
+    max_scroll_y: f32,
+    hovered: bool,
+    dragging: bool,
+    drag_grab_offset_y: f32,
+}
+
+impl ScrollbarState {
+    const TRACK_HIT_WIDTH: f32 = 14.0;
+
+    fn set_metrics(&mut self, vp: RectF, total_height: f32) {
+        self.viewport = vp;
+        self.content_height = total_height.max(0.0);
+        let vp_h = (vp.bottom - vp.top).max(0.0);
+        self.max_scroll_y = (self.content_height - vp_h).max(0.0);
+        self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
+    }
+
+    fn scroll_by_wheel(&mut self, wheel_delta: i32, step_dip: f32) -> bool {
+        if self.max_scroll_y <= 0.5 {
+            return false;
+        }
+        let notches = -(wheel_delta as f32 / 120.0);
+        let next = (self.scroll_y + notches * step_dip).clamp(0.0, self.max_scroll_y);
+        if (next - self.scroll_y).abs() > 0.1 {
+            self.scroll_y = next;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn ensure_visible(&mut self, top_dip: f32, bottom_dip: f32, pad_dip: f32) {
+        let vp_h = (self.viewport.bottom - self.viewport.top).max(0.0);
+        if top_dip - pad_dip < self.scroll_y {
+            self.scroll_y = (top_dip - pad_dip).clamp(0.0, self.max_scroll_y);
+        } else if bottom_dip + pad_dip > self.scroll_y + vp_h {
+            self.scroll_y = (bottom_dip + pad_dip - vp_h).clamp(0.0, self.max_scroll_y);
+        }
+    }
+
+    fn visible(&self) -> bool {
+        self.max_scroll_y > 0.5
+    }
+
+    fn track_rect(&self) -> RectF {
+        RectF::new(
+            (self.viewport.right - Self::TRACK_HIT_WIDTH).max(self.viewport.left),
+            self.viewport.top,
+            self.viewport.right,
+            self.viewport.bottom,
+        )
+    }
+
+    fn thumb_rect(&self) -> RectF {
+        let tr = self.track_rect();
+        let tr_h = (tr.bottom - tr.top).max(1.0);
+        let vp_h = (self.viewport.bottom - self.viewport.top).max(1.0);
+        let thumb_h = ((vp_h / self.content_height.max(1.0)) * tr_h).clamp(24.0, tr_h);
+        let ratio = if self.max_scroll_y > 0.0 {
+            self.scroll_y / self.max_scroll_y
+        } else {
+            0.0
+        };
+        let top = tr.top + ratio * (tr_h - thumb_h);
+        let w = if self.hovered || self.dragging {
+            6.0
+        } else {
+            4.0
+        };
+        RectF::new(tr.right - 3.0 - w, top, tr.right - 3.0, top + thumb_h)
+    }
+
+    fn hit_test_track(&self, x: f32, y: f32) -> bool {
+        self.visible() && self.track_rect().contains(x, y)
+    }
+
+    fn on_lbutton_down(&mut self, x: f32, y: f32) -> bool {
+        if !self.hit_test_track(x, y) {
+            return false;
+        }
+        let thumb = self.thumb_rect();
+        if thumb.contains(x, y) {
+            self.dragging = true;
+            self.drag_grab_offset_y = y - thumb.top;
+        } else {
+            let tr = self.track_rect();
+            let tr_h = (tr.bottom - tr.top).max(1.0);
+            let thumb_h = thumb.bottom - thumb.top;
+            let ratio = ((y - tr.top - thumb_h * 0.5) / (tr_h - thumb_h).max(1.0)).clamp(0.0, 1.0);
+            self.scroll_y = ratio * self.max_scroll_y;
+            self.dragging = true;
+            self.drag_grab_offset_y = thumb_h * 0.5;
+        }
+        true
+    }
+
+    fn on_mouse_move(&mut self, x: f32, y: f32) -> bool {
+        if self.dragging {
+            let tr = self.track_rect();
+            let thumb = self.thumb_rect();
+            let tr_h = (tr.bottom - tr.top).max(1.0);
+            let thumb_h = thumb.bottom - thumb.top;
+            let ratio = ((y - self.drag_grab_offset_y - tr.top) / (tr_h - thumb_h).max(1.0))
+                .clamp(0.0, 1.0);
+            self.scroll_y = ratio * self.max_scroll_y;
+            return true;
+        }
+        let h = self.hit_test_track(x, y);
+        if h != self.hovered {
+            self.hovered = h;
+            return true;
+        }
+        false
+    }
+
+    fn on_lbutton_up(&mut self) -> bool {
+        if self.dragging {
+            self.dragging = false;
+            return true;
+        }
+        false
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TreeColLayout {
+    show_on_disk: bool,
+    name: RectF,
+    percent: RectF,
+    size: RectF,
+    on_disk: RectF,
+}
+
+struct DebounceState {
+    deadline: Option<Instant>,
+    stop: bool,
+    callbacks: Option<Arc<DiskMapCallbacks>>,
+}
+
+/// Direct2D Cushion Treemap + synchronized Folder Tree + File Types Legend view.
+pub struct DiskMapView {
+    callbacks: Option<Arc<DiskMapCallbacks>>,
+    owner_hwnd: BridgeHwnd,
+    owner_hwnd_raw: Arc<AtomicIsize>,
+    debounce_sync: Arc<(Mutex<DebounceState>, Condvar)>,
+    debounce_worker: Option<JoinHandle<()>>,
+    last_dpi_scale: f32,
+    last_dark_theme: bool,
+
+    scope_path: String,
+    cached_drives: Vec<DriveMetadata>,
+    tree: Option<Arc<StorageTree>>,
+    tree_generation: u64,
+    scanning: bool,
+    scan_files: u64,
+    scan_folders: u64,
+    scan_bytes: u64,
+
+    use_allocated: bool,
+    color_by_extension: bool,
+    colorblind_safe: bool,
+    show_legend: bool,
+    highlight_ext_id: u16,
+    zoom_root_idx: u32,
+    zoom_stack: Vec<u32>,
+    selected_node_idx: u32,
+
+    sort_col: TreeSortColumn,
+    sort_asc: bool,
+    expanded_nodes: HashSet<u32>,
+    visible_rows: Vec<VisibleTreeRow>,
+    tree_rows_dirty: bool,
+    tree_scrollbar: ScrollbarState,
+    hovered_tree_row: Option<usize>,
+
+    sorted_extensions: Vec<ExtensionSummary>,
+    ext_rows_dirty: bool,
+    ext_scrollbar: ScrollbarState,
+    hovered_ext_row: Option<usize>,
+
+    bounds: RectF,
+    header_rect: RectF,
+    breadcrumb_rect: RectF,
+    top_pane_rect: RectF,
+    tree_pane_rect: RectF,
+    tree_header_rect: RectF,
+    tree_viewport_rect: RectF,
+    legend_pane_rect: RectF,
+    legend_header_rect: RectF,
+    legend_viewport_rect: RectF,
+    splitter_rect: RectF,
+    treemap_rect: RectF,
+
+    split_ratio: f32,
+    splitter_hovered: bool,
+    splitter_dragging: bool,
+
+    header_buttons: Vec<HeaderButton>,
+    hovered_header_btn: Option<HeaderBtnId>,
+    pressed_header_btn: Option<HeaderBtnId>,
+
+    breadcrumbs: Vec<BreadcrumbSegment>,
+    hovered_breadcrumb: Option<usize>,
+
+    treemap: CushionTreemap,
+    treemap_bitmap: Option<ID2D1Bitmap1>,
+    pixel_scratch: Vec<u8>,
+    baked_key: TreemapBakeKey,
+    selected_tile_rect: Option<RectF>,
+    pending_resize_dim: Option<(u32, u32)>,
+    last_resize_at: Option<Instant>,
+
+    hovered_hit: TreemapHitResult,
+    hover_mouse_x: f32,
+    hover_mouse_y: f32,
+    pointer_in_treemap: bool,
+
+    dashed_stroke: Option<ID2D1StrokeStyle>,
+}
+
+impl Default for DiskMapView {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DiskMapView {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            callbacks: None,
+            owner_hwnd: BridgeHwnd(0),
+            owner_hwnd_raw: Arc::new(AtomicIsize::new(0)),
+            debounce_sync: Arc::new((
+                Mutex::new(DebounceState {
+                    deadline: None,
+                    stop: false,
+                    callbacks: None,
+                }),
+                Condvar::new(),
+            )),
+            debounce_worker: None,
+            last_dpi_scale: 1.0,
+            last_dark_theme: true,
+            scope_path: String::new(),
+            cached_drives: Vec::new(),
+            tree: None,
+            tree_generation: 0,
+            scanning: false,
+            scan_files: 0,
+            scan_folders: 0,
+            scan_bytes: 0,
+            use_allocated: false,
+            color_by_extension: false,
+            colorblind_safe: false,
+            show_legend: true,
+            highlight_ext_id: 0,
+            zoom_root_idx: 0,
+            zoom_stack: Vec::new(),
+            selected_node_idx: u32::MAX,
+            sort_col: TreeSortColumn::Size,
+            sort_asc: false,
+            expanded_nodes: HashSet::new(),
+            visible_rows: Vec::new(),
+            tree_rows_dirty: true,
+            tree_scrollbar: ScrollbarState::default(),
+            hovered_tree_row: None,
+            sorted_extensions: Vec::new(),
+            ext_rows_dirty: true,
+            ext_scrollbar: ScrollbarState::default(),
+            hovered_ext_row: None,
+            bounds: RectF::default(),
+            header_rect: RectF::default(),
+            breadcrumb_rect: RectF::default(),
+            top_pane_rect: RectF::default(),
+            tree_pane_rect: RectF::default(),
+            tree_header_rect: RectF::default(),
+            tree_viewport_rect: RectF::default(),
+            legend_pane_rect: RectF::default(),
+            legend_header_rect: RectF::default(),
+            legend_viewport_rect: RectF::default(),
+            splitter_rect: RectF::default(),
+            treemap_rect: RectF::default(),
+            split_ratio: 0.50,
+            splitter_hovered: false,
+            splitter_dragging: false,
+            header_buttons: Vec::new(),
+            hovered_header_btn: None,
+            pressed_header_btn: None,
+            breadcrumbs: Vec::new(),
+            hovered_breadcrumb: None,
+            treemap: CushionTreemap::new(),
+            treemap_bitmap: None,
+            pixel_scratch: Vec::new(),
+            baked_key: TreemapBakeKey::default(),
+            selected_tile_rect: None,
+            pending_resize_dim: None,
+            last_resize_at: None,
+            hovered_hit: TreemapHitResult::default(),
+            hover_mouse_x: 0.0,
+            hover_mouse_y: 0.0,
+            pointer_in_treemap: false,
+            dashed_stroke: None,
+        }
+    }
+
+    pub fn set_tree(&mut self, tree: Option<Arc<StorageTree>>) {
+        self.tree = tree;
+        self.tree_generation = self.tree_generation.wrapping_add(1).max(1);
+        self.zoom_root_idx = 0;
+        self.zoom_stack.clear();
+        self.selected_node_idx = if self.tree.as_ref().is_some_and(|t| !t.nodes.is_empty()) {
+            0
+        } else {
+            u32::MAX
+        };
+        self.expanded_nodes.clear();
+        self.expanded_nodes.insert(0);
+        self.tree_rows_dirty = true;
+        self.ext_rows_dirty = true;
+        self.hovered_hit = TreemapHitResult::default();
+        self.selected_tile_rect = None;
+        self.rebuild_breadcrumb_layout();
+        self.rebuild_header_layout();
+        self.notify_repaint();
+    }
+
+    #[must_use]
+    pub fn tree(&self) -> Option<&Arc<StorageTree>> {
+        self.tree.as_ref()
+    }
+
+    /// Re-bakes the BGRA8 `CushionTreemap` GPU bitmap when needed, honoring the
+    /// 100 ms resize debounce while scaling the existing bitmap smoothly in the interim.
+    pub fn rebake_if_needed(
+        &mut self,
+        renderer: &D2DRenderer,
+        dpi_scale: f32,
+        dark_theme: bool,
+    ) -> bool {
+        self.last_dpi_scale = dpi_scale.max(0.5);
+        self.last_dark_theme = dark_theme;
+
+        let Some(tree) = self.tree.as_ref() else {
+            return false;
+        };
+        if tree.nodes.is_empty() {
+            return false;
+        }
+        let tm_w = (self.treemap_rect.right - self.treemap_rect.left).max(0.0);
+        let tm_h = (self.treemap_rect.bottom - self.treemap_rect.top).max(0.0);
+        if tm_w < 2.0 || tm_h < 2.0 {
+            return false;
+        }
+        let px_w = ((tm_w * self.last_dpi_scale + 0.5) as u32).clamp(2, 16384);
+        let px_h = ((tm_h * self.last_dpi_scale + 0.5) as u32).clamp(2, 16384);
+
+        let desired = TreemapBakeKey {
+            tree_generation: self.tree_generation,
+            zoom_root_idx: self.zoom_root_idx,
+            pixel_width: px_w,
+            pixel_height: px_h,
+            use_allocated: self.use_allocated,
+            color_by_extension: self.color_by_extension,
+            colorblind_safe: self.colorblind_safe,
+            highlight_ext_id: self.highlight_ext_id,
+            dark_theme,
+        };
+
+        if self.treemap_bitmap.is_some() && desired == self.baked_key {
+            return false;
+        }
+
+        // 100 ms resize debounce when ONLY dimensions changed while an existing bitmap is available.
+        if self.treemap_bitmap.is_some()
+            && desired.tree_generation == self.baked_key.tree_generation
+            && desired.zoom_root_idx == self.baked_key.zoom_root_idx
+            && desired.use_allocated == self.baked_key.use_allocated
+            && desired.color_by_extension == self.baked_key.color_by_extension
+            && desired.colorblind_safe == self.baked_key.colorblind_safe
+            && desired.highlight_ext_id == self.baked_key.highlight_ext_id
+            && desired.dark_theme == self.baked_key.dark_theme
+            && (desired.pixel_width != self.baked_key.pixel_width
+                || desired.pixel_height != self.baked_key.pixel_height)
+        {
+            if self.pending_resize_dim != Some((px_w, px_h)) {
+                self.pending_resize_dim = Some((px_w, px_h));
+                self.last_resize_at = Some(Instant::now());
+                self.arm_resize_debounce_wake();
+                return false;
+            }
+            if let Some(t) = self.last_resize_at
+                && t.elapsed().as_millis() < K_RESIZE_DEBOUNCE_MS
+            {
+                self.arm_resize_debounce_wake();
+                return false;
+            }
+        }
+
+        self.pending_resize_dim = None;
+        self.clear_resize_debounce_wake();
+        let opts = TreemapLayoutOptions {
+            width: px_w as f32,
+            height: px_h as f32,
+            root_node_idx: self.zoom_root_idx,
+            use_allocated_bytes: self.use_allocated,
+            dark_theme,
+            colorblind_safe: self.colorblind_safe,
+            color_by_extension: self.color_by_extension,
+            highlight_ext_id: self.highlight_ext_id,
+            selected_node_idx: self.selected_node_idx,
+            ..Default::default()
+        };
+        self.treemap.build_layout(tree, &opts);
+        let (bw, bh) = self
+            .treemap
+            .render_into_bgra_bytes(tree, &opts, &mut self.pixel_scratch);
+        self.treemap_bitmap = renderer.create_bitmap_from_bgra(bw, bh, &self.pixel_scratch);
+        self.baked_key = desired;
+        self.refresh_selected_tile_rect();
+        true
+    }
+
+    /// Renders the synchronized Disk Map view into `renderer`'s active D2D frame.
+    pub fn render(&mut self, renderer: &mut D2DRenderer, theme: &UiTheme, dark_theme: bool) {
+        let dpi = renderer.dpi_scale();
+        let _ = self.rebake_if_needed(renderer, dpi, dark_theme);
+        if self.tree_rows_dirty {
+            self.rebuild_visible_tree_rows();
+        }
+        if self.ext_rows_dirty {
+            self.rebuild_extension_list();
+        }
+        self.ensure_dashed_stroke(renderer.d2d_factory());
+
+        let Some(ctx) = renderer.device_context().cloned() else {
+            return;
+        };
+        self.render_header(&ctx, renderer, theme);
+        self.render_breadcrumb_bar(&ctx, renderer, theme);
+        self.render_folder_tree(&ctx, renderer, theme);
+        if self.legend_pane_rect.width() > 0.0 && self.legend_pane_rect.height() > 0.0 {
+            self.render_extension_legend(&ctx, renderer, theme, dark_theme);
+        }
+        self.render_splitter(&ctx, renderer, theme);
+        self.render_treemap_pane(&ctx, renderer, theme, dark_theme);
+    }
+
+    fn ensure_dashed_stroke(&mut self, factory: Option<&ID2D1Factory1>) {
+        if self.dashed_stroke.is_some() {
+            return;
+        }
+        let Some(f) = factory else {
+            return;
+        };
+        let props = D2D1_STROKE_STYLE_PROPERTIES {
+            startCap: D2D1_CAP_STYLE_FLAT,
+            endCap: D2D1_CAP_STYLE_FLAT,
+            dashCap: D2D1_CAP_STYLE_FLAT,
+            dashStyle: D2D1_DASH_STYLE_DASH,
+            miterLimit: 1.0,
+            ..Default::default()
+        };
+        if let Ok(base_factory) = f.cast::<ID2D1Factory>() {
+            // SAFETY: Creating device-independent dashed stroke style on `ID2D1Factory`.
+            self.dashed_stroke = unsafe { base_factory.CreateStrokeStyle(&props, None).ok() };
+        }
+    }
+
+    fn arm_resize_debounce_wake(&mut self) {
+        if self.debounce_worker.is_none() {
+            let sync = Arc::clone(&self.debounce_sync);
+            let hwnd_raw = Arc::clone(&self.owner_hwnd_raw);
+            self.debounce_worker = Some(thread::spawn(move || {
+                let (lock, cv) = &*sync;
+                loop {
+                    let mut st = lock.lock();
+                    if st.stop {
+                        break;
+                    }
+                    let Some(deadline) = st.deadline else {
+                        cv.wait(&mut st);
+                        continue;
+                    };
+                    let now = Instant::now();
+                    if now < deadline {
+                        let _ = cv.wait_until(&mut st, deadline);
+                        continue;
+                    }
+                    st.deadline = None;
+                    let cb = st.callbacks.clone();
+                    drop(st);
+                    if let Some(cb) = cb {
+                        (cb.on_request_repaint)();
+                    } else {
+                        let raw = hwnd_raw.load(Ordering::Acquire);
+                        if raw != 0 {
+                            let hwnd = HWND(raw as *mut c_void);
+                            // SAFETY: `InvalidateRect` safely posts repaint request to `owner_hwnd`.
+                            unsafe {
+                                let _ = InvalidateRect(Some(hwnd), None, false);
+                            }
+                        }
+                    }
+                }
+            }));
+        }
+        let (lock, cv) = &*self.debounce_sync;
+        let mut st = lock.lock();
+        st.deadline = Some(Instant::now() + Duration::from_millis(105));
+        st.callbacks = self.callbacks.clone();
+        cv.notify_one();
+    }
+
+    fn clear_resize_debounce_wake(&self) {
+        let (lock, _) = &*self.debounce_sync;
+        lock.lock().deadline = None;
+    }
+
+    fn notify_repaint(&self) {
+        if let Some(cb) = self.callbacks.as_ref() {
+            (cb.on_request_repaint)();
+        }
+    }
+
+    fn update_sub_rects(&mut self) {
+        let b = self.bounds;
+        let w = (b.right - b.left).max(0.0);
+        let h = (b.bottom - b.top).max(0.0);
+
+        self.header_rect = RectF::new(
+            b.left,
+            b.top,
+            b.right,
+            (b.top + K_HEADER_HEIGHT).min(b.bottom),
+        );
+        self.breadcrumb_rect = RectF::new(
+            b.left,
+            self.header_rect.bottom,
+            b.right,
+            (self.header_rect.bottom + K_BREADCRUMB_HEIGHT).min(b.bottom),
+        );
+
+        let body_top = self.breadcrumb_rect.bottom;
+        let body_h = (b.bottom - body_top).max(0.0);
+        let split_y = body_top + ((body_h - K_SPLITTER_HEIGHT).max(0.0) * self.split_ratio);
+
+        self.top_pane_rect = RectF::new(b.left, body_top, b.right, split_y);
+        self.splitter_rect = RectF::new(
+            b.left,
+            split_y,
+            b.right,
+            (split_y + K_SPLITTER_HEIGHT).min(b.bottom),
+        );
+        self.treemap_rect = RectF::new(b.left, self.splitter_rect.bottom, b.right, b.bottom);
+
+        let show_legend_now = self.show_legend && w >= 540.0;
+        if show_legend_now {
+            let legend_left = (b.right - K_LEGEND_WIDTH).max(b.left + 120.0);
+            self.tree_pane_rect = RectF::new(
+                self.top_pane_rect.left,
+                self.top_pane_rect.top,
+                legend_left,
+                self.top_pane_rect.bottom,
+            );
+            self.legend_pane_rect = RectF::new(
+                legend_left,
+                self.top_pane_rect.top,
+                self.top_pane_rect.right,
+                self.top_pane_rect.bottom,
+            );
+            self.legend_header_rect = RectF::new(
+                legend_left,
+                self.top_pane_rect.top,
+                self.top_pane_rect.right,
+                (self.top_pane_rect.top + K_TREE_HEADER_HEIGHT).min(self.top_pane_rect.bottom),
+            );
+            self.legend_viewport_rect = RectF::new(
+                legend_left,
+                self.legend_header_rect.bottom,
+                self.top_pane_rect.right,
+                self.top_pane_rect.bottom,
+            );
+        } else {
+            self.tree_pane_rect = self.top_pane_rect;
+            self.legend_pane_rect = RectF::default();
+            self.legend_header_rect = RectF::default();
+            self.legend_viewport_rect = RectF::default();
+        }
+
+        self.tree_header_rect = RectF::new(
+            self.tree_pane_rect.left,
+            self.tree_pane_rect.top,
+            self.tree_pane_rect.right,
+            (self.tree_pane_rect.top + K_TREE_HEADER_HEIGHT).min(self.tree_pane_rect.bottom),
+        );
+        self.tree_viewport_rect = RectF::new(
+            self.tree_pane_rect.left,
+            self.tree_header_rect.bottom,
+            self.tree_pane_rect.right,
+            self.tree_pane_rect.bottom,
+        );
+
+        let total_tree_h = self.visible_rows.len() as f32 * K_TREE_ROW_HEIGHT;
+        self.tree_scrollbar
+            .set_metrics(self.tree_viewport_rect, total_tree_h);
+
+        let total_ext_h = self.sorted_extensions.len() as f32 * 26.0;
+        self.ext_scrollbar
+            .set_metrics(self.legend_viewport_rect, total_ext_h);
+
+        self.rebuild_header_layout();
+        self.rebuild_breadcrumb_layout();
+        let _ = h;
+    }
+
+    fn rebuild_header_layout(&mut self) {
+        self.header_buttons.clear();
+        let r = self.header_rect;
+        if r.width() <= 0.0 || r.height() <= 0.0 {
+            return;
+        }
+        let y0 = r.top + 8.0;
+        let y1 = r.bottom - 8.0;
+        let mut x = r.left + 12.0;
+        let mut buttons = Vec::new();
+
+        let mut push_btn = |id: HeaderBtnId, w: f32, enabled: bool, active: bool, x: &mut f32| {
+            let rect = RectF::new(*x, y0, (*x + w).min(r.right - 8.0), y1);
+            buttons.push(HeaderButton {
+                id,
+                rect,
+                enabled,
+                active,
+            });
+            *x += w + 6.0;
+        };
+
+        push_btn(HeaderBtnId::DrivePicker, 170.0, true, false, &mut x);
+        push_btn(
+            HeaderBtnId::ScanOrCancel,
+            88.0,
+            !self.scope_path.is_empty() || self.scanning,
+            self.scanning,
+            &mut x,
+        );
+        x += 6.0;
+        push_btn(
+            HeaderBtnId::MetricLogical,
+            64.0,
+            true,
+            !self.use_allocated,
+            &mut x,
+        );
+        push_btn(
+            HeaderBtnId::MetricAllocated,
+            74.0,
+            true,
+            self.use_allocated,
+            &mut x,
+        );
+        x += 6.0;
+        push_btn(
+            HeaderBtnId::ColorCategory,
+            96.0,
+            true,
+            !self.color_by_extension,
+            &mut x,
+        );
+        push_btn(
+            HeaderBtnId::ColorExtension,
+            98.0,
+            true,
+            self.color_by_extension,
+            &mut x,
+        );
+        x += 6.0;
+        push_btn(
+            HeaderBtnId::ToggleLegend,
+            72.0,
+            true,
+            self.show_legend,
+            &mut x,
+        );
+        push_btn(
+            HeaderBtnId::ZoomIn,
+            32.0,
+            self.selected_node_idx != u32::MAX,
+            false,
+            &mut x,
+        );
+        push_btn(
+            HeaderBtnId::ZoomOut,
+            32.0,
+            !self.zoom_stack.is_empty(),
+            false,
+            &mut x,
+        );
+        push_btn(
+            HeaderBtnId::ZoomReset,
+            52.0,
+            self.zoom_root_idx != 0,
+            false,
+            &mut x,
+        );
+        if self.highlight_ext_id != 0 {
+            push_btn(HeaderBtnId::ClearExtFilter, 92.0, true, true, &mut x);
+        }
+        self.header_buttons = buttons;
+    }
+
+    fn rebuild_breadcrumb_layout(&mut self) {
+        self.breadcrumbs.clear();
+        let Some(tree) = self.tree.as_ref() else {
+            return;
+        };
+        if tree.nodes.is_empty() {
+            return;
+        }
+
+        let mut chain = Vec::new();
+        let mut cur = self.zoom_root_idx;
+        let mut guard = 0usize;
+        while (cur as usize) < tree.nodes.len() && guard < 256 {
+            chain.push(cur);
+            let p = tree.nodes[cur as usize].parent_idx;
+            if p == u32::MAX {
+                break;
+            }
+            cur = p;
+            guard += 1;
+        }
+        chain.reverse();
+
+        let mut x = self.breadcrumb_rect.left + 12.0;
+        let y0 = self.breadcrumb_rect.top + 3.0;
+        let y1 = self.breadcrumb_rect.bottom - 3.0;
+        for idx in chain {
+            let label = tree.name_of(idx).to_owned();
+            let w = (label.len() as f32 * 7.2 + 16.0).clamp(36.0, 200.0);
+            let rect = RectF::new(x, y0, (x + w).min(self.breadcrumb_rect.right - 12.0), y1);
+            self.breadcrumbs.push(BreadcrumbSegment {
+                node_idx: idx,
+                label,
+                rect,
+            });
+            x += w + 14.0;
+        }
+    }
+
+    fn rebuild_visible_tree_rows(&mut self) {
+        self.tree_rows_dirty = false;
+        self.visible_rows.clear();
+        let Some(tree) = self.tree.as_ref() else {
+            return;
+        };
+        if (self.zoom_root_idx as usize) >= tree.nodes.len() {
+            return;
+        }
+        let tree_arc = Arc::clone(tree);
+        let root_idx = self.zoom_root_idx;
+        let root_metric = tree_arc.metric_bytes(root_idx, self.use_allocated);
+        self.append_tree_subtree(&tree_arc, root_idx, 0, root_metric);
+        let total_h = self.visible_rows.len() as f32 * K_TREE_ROW_HEIGHT;
+        self.tree_scrollbar
+            .set_metrics(self.tree_viewport_rect, total_h);
+    }
+
+    fn append_tree_subtree(
+        &mut self,
+        tree: &StorageTree,
+        node_idx: u32,
+        depth: u16,
+        parent_metric_bytes: u64,
+    ) {
+        if self.visible_rows.len() >= K_MAX_VISIBLE_TREE_ROWS
+            || (node_idx as usize) >= tree.nodes.len()
+        {
+            return;
+        }
+        let node = &tree.nodes[node_idx as usize];
+        let is_dir = node.is_dir();
+        let has_children = is_dir && node.child_count > 0;
+        let is_expanded = is_dir && self.expanded_nodes.contains(&node_idx);
+        let my_bytes = tree.metric_bytes(node_idx, self.use_allocated);
+        let pct = compute_storage_percentage(my_bytes, parent_metric_bytes, true).sort_key as f32;
+
+        self.visible_rows.push(VisibleTreeRow {
+            node_idx,
+            depth,
+            percent_of_parent: pct,
+            is_dir,
+            has_children,
+            is_expanded,
+        });
+
+        if is_expanded && node.child_count > 0 {
+            let start = node.first_child_idx as usize;
+            let end = start
+                .saturating_add(node.child_count as usize)
+                .min(tree.nodes.len());
+            let sort_col = self.sort_col;
+            let sort_asc = self.sort_asc;
+            let use_alloc = self.use_allocated;
+
+            // Fast path: StorageTree::finalize_rollups already sorts children descending by metric bytes.
+            let default_size_desc = !sort_asc
+                && matches!(
+                    sort_col,
+                    TreeSortColumn::Size | TreeSortColumn::PercentOfParent
+                );
+            let already_ordered = default_size_desc
+                && tree.nodes[start..end]
+                    .windows(2)
+                    .all(|w| w[0].logical_bytes >= w[1].logical_bytes);
+
+            if already_ordered {
+                for c_idx in start as u32..end as u32 {
+                    if self.visible_rows.len() >= K_MAX_VISIBLE_TREE_ROWS {
+                        break;
+                    }
+                    self.append_tree_subtree(tree, c_idx, depth + 1, my_bytes);
+                }
+            } else {
+                let mut children: Vec<u32> = (start as u32..end as u32).collect();
+                children.sort_by(|&a, &b| {
+                    let na = &tree.nodes[a as usize];
+                    let nb = &tree.nodes[b as usize];
+                    let ord = match sort_col {
+                        TreeSortColumn::Name => compare_tree_names_ci(tree, a, b),
+                        TreeSortColumn::PercentOfParent | TreeSortColumn::Size => {
+                            na.logical_bytes.cmp(&nb.logical_bytes)
+                        }
+                        TreeSortColumn::OnDisk => tree
+                            .metric_bytes(a, use_alloc)
+                            .cmp(&tree.metric_bytes(b, use_alloc)),
+                        TreeSortColumn::Items => (na.file_count + na.folder_count)
+                            .cmp(&(nb.file_count + nb.folder_count)),
+                        TreeSortColumn::Files => na.file_count.cmp(&nb.file_count),
+                        TreeSortColumn::Folders => na.folder_count.cmp(&nb.folder_count),
+                    };
+                    if sort_asc { ord } else { ord.reverse() }
+                });
+                for c_idx in children {
+                    if self.visible_rows.len() >= K_MAX_VISIBLE_TREE_ROWS {
+                        break;
+                    }
+                    self.append_tree_subtree(tree, c_idx, depth + 1, my_bytes);
+                }
+            }
+        }
+    }
+
+    fn rebuild_extension_list(&mut self) {
+        self.ext_rows_dirty = false;
+        self.sorted_extensions.clear();
+        let Some(tree) = self.tree.as_ref() else {
+            return;
+        };
+        self.sorted_extensions = tree.extension_breakdown.clone();
+        if self.use_allocated {
+            self.sorted_extensions
+                .sort_by_key(|e| std::cmp::Reverse(e.allocated_bytes));
+        }
+        let total_h = self.sorted_extensions.len() as f32 * 26.0;
+        self.ext_scrollbar
+            .set_metrics(self.legend_viewport_rect, total_h);
+    }
+
+    fn compute_tree_columns(&self) -> TreeColLayout {
+        let r = self.tree_header_rect;
+        let w = (r.right - r.left).max(0.0);
+        let show_on_disk = w >= 420.0;
+        let show_items = w >= 560.0;
+        let show_files = w >= 660.0;
+        let show_folders = w >= 760.0;
+
+        let mut right = r.right - 14.0;
+        let mut take_col = |col_w: f32, active: bool| -> RectF {
+            if !active {
+                return RectF::default();
+            }
+            let rect = RectF::new((right - col_w).max(r.left), r.top, right, r.bottom);
+            right -= col_w;
+            rect
+        };
+
+        let _folders = take_col(72.0, show_folders);
+        let _files = take_col(72.0, show_files);
+        let _items = take_col(76.0, show_items);
+        let on_disk = take_col(90.0, show_on_disk);
+        let size = take_col(90.0, true);
+        let percent = take_col(84.0, true);
+        let name = RectF::new(r.left, r.top, right.max(r.left), r.bottom);
+
+        TreeColLayout {
+            show_on_disk,
+            name,
+            percent,
+            size,
+            on_disk,
+        }
+    }
+
+    fn refresh_selected_tile_rect(&mut self) {
+        if self.selected_node_idx == u32::MAX {
+            self.selected_tile_rect = None;
+            return;
+        }
+        self.selected_tile_rect = self
+            .treemap
+            .leaf_tiles()
+            .iter()
+            .find(|t| t.node_idx == self.selected_node_idx)
+            .map(|t| t.rect)
+            .or_else(|| {
+                self.treemap
+                    .folder_regions()
+                    .iter()
+                    .find(|f| f.node_idx == self.selected_node_idx)
+                    .map(|f| f.rect)
+            });
+    }
+
+    fn select_node(&mut self, node_idx: u32, expand_and_scroll: bool, notify: bool) {
+        self.selected_node_idx = node_idx;
+        self.refresh_selected_tile_rect();
+        if expand_and_scroll && node_idx != u32::MAX {
+            self.expand_ancestors_and_scroll_to(node_idx);
+        }
+        self.rebuild_header_layout();
+        if notify && let Some(cb) = self.callbacks.as_ref() {
+            let item = self.build_file_item(node_idx);
+            (cb.on_selection_changed)(item.as_ref());
+        }
+        self.notify_repaint();
+    }
+
+    fn expand_ancestors_and_scroll_to(&mut self, node_idx: u32) {
+        let Some(tree) = self.tree.as_ref() else {
+            return;
+        };
+        let mut cur = node_idx;
+        let mut guard = 0usize;
+        while (cur as usize) < tree.nodes.len() && guard < 256 {
+            let parent = tree.nodes[cur as usize].parent_idx;
+            if parent == u32::MAX {
+                break;
+            }
+            self.expanded_nodes.insert(parent);
+            if parent == self.zoom_root_idx {
+                break;
+            }
+            cur = parent;
+            guard += 1;
+        }
+        self.rebuild_visible_tree_rows();
+        if let Some(row_idx) = self
+            .visible_rows
+            .iter()
+            .position(|r| r.node_idx == node_idx)
+        {
+            let top = row_idx as f32 * K_TREE_ROW_HEIGHT;
+            self.tree_scrollbar
+                .ensure_visible(top, top + K_TREE_ROW_HEIGHT, 12.0);
+        }
+    }
+
+    fn build_file_item(&self, node_idx: u32) -> Option<BridgeFileItem> {
+        let tree = self.tree.as_ref()?;
+        let node = tree.nodes.get(node_idx as usize)?;
+        let name = tree.name_of(node_idx).to_owned();
+        let full_path = tree.full_path_of(node_idx);
+        let parent_path = if node.parent_idx != u32::MAX {
+            tree.full_path_of(node.parent_idx)
+        } else {
+            String::new()
+        };
+        let extension = if node.ext_id != 0 {
+            tree.extension_of(node.ext_id).to_owned()
+        } else {
+            String::new()
+        };
+        Some(BridgeFileItem {
+            name,
+            full_path,
+            parent_path,
+            extension,
+            type_label: if node.is_dir() {
+                "File folder".to_owned()
+            } else {
+                "File".to_owned()
+            },
+            size_bytes: node.logical_bytes,
+            allocated_size_bytes: node.allocated_bytes,
+            allocated_size_known: node.is_allocated_known(),
+            modified_time: node.modified_time,
+            created_time: 0,
+            attributes: 0,
+            is_directory: node.is_dir(),
+            is_cloud_placeholder: node.is_cloud_placeholder(),
+            is_hidden: false,
+            persistent_indexed: false,
+            volume_row_id: 0,
+            frn: 0,
+            parent_frn: 0,
+        })
+    }
+
+    fn zoom_to_node(&mut self, node_idx: u32) -> bool {
+        let Some(tree) = self.tree.as_ref() else {
+            return false;
+        };
+        let Some(node) = tree.nodes.get(node_idx as usize) else {
+            return false;
+        };
+        if !node.is_dir() || node_idx == self.zoom_root_idx {
+            return false;
+        }
+        self.zoom_stack.push(self.zoom_root_idx);
+        self.zoom_root_idx = node_idx;
+        self.expanded_nodes.insert(node_idx);
+        self.tree_rows_dirty = true;
+        self.hovered_hit = TreemapHitResult::default();
+        self.rebuild_breadcrumb_layout();
+        self.rebuild_header_layout();
+        self.notify_repaint();
+        true
+    }
+
+    fn map_treemap_rect_to_dip(&self, raw: RectF) -> RectF {
+        let scale = if self.last_dpi_scale > 0.0 {
+            self.last_dpi_scale
+        } else {
+            1.0
+        };
+        RectF::new(
+            self.treemap_rect.left + raw.left / scale,
+            self.treemap_rect.top + raw.top / scale,
+            self.treemap_rect.left + raw.right / scale,
+            self.treemap_rect.top + raw.bottom / scale,
+        )
+    }
+
+    fn map_dip_to_treemap_coords(&self, x_dip: f32, y_dip: f32) -> Option<(f32, f32)> {
+        if !self.treemap_rect.contains(x_dip, y_dip) {
+            return None;
+        }
+        let scale = if self.last_dpi_scale > 0.0 {
+            self.last_dpi_scale
+        } else {
+            1.0
+        };
+        Some((
+            (x_dip - self.treemap_rect.left) * scale,
+            (y_dip - self.treemap_rect.top) * scale,
+        ))
+    }
+
+    fn dip_point_to_screen(&self, x_dip: f32, y_dip: f32) -> BridgePoint {
+        let scale = if self.last_dpi_scale > 0.0 {
+            self.last_dpi_scale
+        } else {
+            1.0
+        };
+        let mut pt = POINT {
+            x: (x_dip * scale + 0.5) as i32,
+            y: (y_dip * scale + 0.5) as i32,
+        };
+        if self.owner_hwnd.0 != 0 {
+            // SAFETY: Converting client pixel coordinates to screen coordinates for `owner_hwnd`.
+            unsafe {
+                let _ = ClientToScreen(HWND(self.owner_hwnd.0 as *mut c_void), &raw mut pt);
+            }
+        }
+        BridgePoint { x: pt.x, y: pt.y }
+    }
+
+    fn display_scope_label(&self) -> String {
+        if self.scope_path.is_empty() {
+            return "Select drive or folder".to_owned();
+        }
+        if let Some(drive) = find_drive_metadata_for_path(&self.cached_drives, &self.scope_path)
+            && self.scope_path.len() <= 3
+        {
+            return drive.display_name();
+        }
+        self.scope_path.clone()
+    }
+
+    fn activate_header_button(&mut self, id: HeaderBtnId, btn_rect: RectF) {
+        match id {
+            HeaderBtnId::DrivePicker => {
+                let pt = self.dip_point_to_screen(btn_rect.left, btn_rect.bottom);
+                if let Some(cb) = self.callbacks.as_ref() {
+                    (cb.on_pick_drive)(pt);
+                }
+            }
+            HeaderBtnId::ScanOrCancel => {
+                if let Some(cb) = self.callbacks.as_ref() {
+                    if self.scanning {
+                        (cb.on_cancel_scan)();
+                    } else {
+                        let scope = self.scope_path.clone();
+                        (cb.on_request_scan)(&scope);
+                    }
+                }
+            }
+            HeaderBtnId::MetricLogical => {
+                self.set_use_allocated(false);
+                if let Some(cb) = self.callbacks.as_ref() {
+                    (cb.on_metric_mode_changed)(false);
+                }
+            }
+            HeaderBtnId::MetricAllocated => {
+                self.set_use_allocated(true);
+                if let Some(cb) = self.callbacks.as_ref() {
+                    (cb.on_metric_mode_changed)(true);
+                }
+            }
+            HeaderBtnId::ColorCategory => self.set_color_by_extension(false),
+            HeaderBtnId::ColorExtension => self.set_color_by_extension(true),
+            HeaderBtnId::ToggleLegend => self.set_show_legend(!self.show_legend),
+            HeaderBtnId::ZoomIn => {
+                let _ = self.zoom_in();
+            }
+            HeaderBtnId::ZoomOut => {
+                let _ = self.zoom_out();
+            }
+            HeaderBtnId::ZoomReset => self.reset_zoom(),
+            HeaderBtnId::ClearExtFilter => self.set_highlight_extension(0),
+        }
+    }
+
+    fn render_header(&self, ctx: &ID2D1DeviceContext, renderer: &mut D2DRenderer, theme: &UiTheme) {
+        let Some(text_fmt) = renderer.get_text_format(TextStyle::Caption).cloned() else {
+            return;
+        };
+        if let Some(bg_brush) = renderer
+            .solid_brush(to_d2d_color(theme.surface_subtle))
+            .and_then(|b| b.cast::<ID2D1Brush>().ok())
+        {
+            // SAFETY: Filling Disk Map header strip.
+            unsafe {
+                ctx.FillRectangle(&to_d2d_rect(self.header_rect), &bg_brush);
+            }
+        }
+        for btn in &self.header_buttons {
+            let is_hov = self.hovered_header_btn == Some(btn.id);
+            let fill = if btn.active {
+                theme.selection_soft
+            } else if is_hov {
+                theme.hover_overlay
+            } else {
+                theme.surface_elevated
+            };
+            if let Some(fill_b) = renderer
+                .solid_brush(to_d2d_color(fill))
+                .and_then(|b| b.cast::<ID2D1Brush>().ok())
+            {
+                fill_rounded_rect(ctx, to_d2d_rect(btn.rect), &fill_b, 4.0);
+            }
+            let stroke = if btn.active {
+                theme.accent
+            } else {
+                theme.border
+            };
+            if let Some(st_b) = renderer
+                .solid_brush(to_d2d_color(stroke))
+                .and_then(|b| b.cast::<ID2D1Brush>().ok())
+            {
+                draw_rounded_rect(ctx, to_d2d_rect(btn.rect), &st_b, 4.0, 1.0);
+            }
+            let label = match btn.id {
+                HeaderBtnId::DrivePicker => self.display_scope_label(),
+                HeaderBtnId::ScanOrCancel => {
+                    if self.scanning { "Cancel" } else { "Scan" }.to_owned()
+                }
+                HeaderBtnId::MetricLogical => "Size".to_owned(),
+                HeaderBtnId::MetricAllocated => "On Disk".to_owned(),
+                HeaderBtnId::ColorCategory => "By Category".to_owned(),
+                HeaderBtnId::ColorExtension => "By Extension".to_owned(),
+                HeaderBtnId::ToggleLegend => "Legend".to_owned(),
+                HeaderBtnId::ZoomIn => "+".to_owned(),
+                HeaderBtnId::ZoomOut => "-".to_owned(),
+                HeaderBtnId::ZoomReset => "Reset".to_owned(),
+                HeaderBtnId::ClearExtFilter => "Clear filter".to_owned(),
+            };
+            let txt_col = if !btn.enabled {
+                theme.text_tertiary
+            } else if btn.active {
+                theme.accent
+            } else {
+                theme.text
+            };
+            if let Some(tb) = renderer
+                .solid_brush(to_d2d_color(txt_col))
+                .and_then(|b| b.cast::<ID2D1Brush>().ok())
+            {
+                draw_text_centered(ctx, &text_fmt, &label, to_d2d_rect(btn.rect), &tb);
+            }
+        }
+    }
+
+    fn render_breadcrumb_bar(
+        &self,
+        ctx: &ID2D1DeviceContext,
+        renderer: &mut D2DRenderer,
+        theme: &UiTheme,
+    ) {
+        let Some(text_fmt) = renderer.get_text_format(TextStyle::Caption).cloned() else {
+            return;
+        };
+        if let Some(bg) = renderer
+            .solid_brush(to_d2d_color(theme.surface))
+            .and_then(|b| b.cast::<ID2D1Brush>().ok())
+        {
+            // SAFETY: Drawing breadcrumb bar background.
+            unsafe {
+                ctx.FillRectangle(&to_d2d_rect(self.breadcrumb_rect), &bg);
+            }
+        }
+        for (idx, seg) in self.breadcrumbs.iter().enumerate() {
+            if self.hovered_breadcrumb == Some(idx)
+                && let Some(hb) = renderer
+                    .solid_brush(to_d2d_color(theme.hover_overlay))
+                    .and_then(|b| b.cast::<ID2D1Brush>().ok())
+            {
+                fill_rounded_rect(ctx, to_d2d_rect(seg.rect), &hb, 3.0);
+            }
+            if let Some(tb) = renderer
+                .solid_brush(to_d2d_color(theme.text))
+                .and_then(|b| b.cast::<ID2D1Brush>().ok())
+            {
+                draw_text_centered(ctx, &text_fmt, &seg.label, to_d2d_rect(seg.rect), &tb);
+            }
+        }
+    }
+
+    fn render_folder_tree(
+        &self,
+        ctx: &ID2D1DeviceContext,
+        renderer: &mut D2DRenderer,
+        theme: &UiTheme,
+    ) {
+        let Some(caption_fmt) = renderer.get_text_format(TextStyle::Caption).cloned() else {
+            return;
+        };
+        let Some(body_fmt) = renderer.get_text_format(TextStyle::Body).cloned() else {
+            return;
+        };
+        let cols = self.compute_tree_columns();
+        if let Some(hdr_bg) = renderer
+            .solid_brush(to_d2d_color(theme.surface_subtle))
+            .and_then(|b| b.cast::<ID2D1Brush>().ok())
+        {
+            // SAFETY: Filling Folder Tree header background.
+            unsafe {
+                ctx.FillRectangle(&to_d2d_rect(self.tree_header_rect), &hdr_bg);
+            }
+        }
+        if let Some(tb) = renderer
+            .solid_brush(to_d2d_color(theme.text_secondary))
+            .and_then(|b| b.cast::<ID2D1Brush>().ok())
+        {
+            let sort_arrow = if self.sort_asc {
+                " \u{25B2}"
+            } else {
+                " \u{25BC}"
+            };
+            let hdr_label = |base: &str, col: TreeSortColumn| -> String {
+                if self.sort_col == col {
+                    format!("{base}{sort_arrow}")
+                } else {
+                    base.to_owned()
+                }
+            };
+            draw_text_at(
+                ctx,
+                &caption_fmt,
+                &hdr_label("Name", TreeSortColumn::Name),
+                cols.name.left + 8.0,
+                cols.name.top,
+                cols.name.bottom,
+                &tb,
+            );
+            draw_text_at(
+                ctx,
+                &caption_fmt,
+                &hdr_label("% Parent", TreeSortColumn::PercentOfParent),
+                cols.percent.left + 4.0,
+                cols.percent.top,
+                cols.percent.bottom,
+                &tb,
+            );
+            draw_text_at(
+                ctx,
+                &caption_fmt,
+                &hdr_label("Size", TreeSortColumn::Size),
+                cols.size.left + 4.0,
+                cols.size.top,
+                cols.size.bottom,
+                &tb,
+            );
+            if cols.show_on_disk {
+                draw_text_at(
+                    ctx,
+                    &caption_fmt,
+                    &hdr_label("On Disk", TreeSortColumn::OnDisk),
+                    cols.on_disk.left + 4.0,
+                    cols.on_disk.top,
+                    cols.on_disk.bottom,
+                    &tb,
+                );
+            }
+        }
+
+        let Some(tree) = self.tree.as_ref() else {
+            return;
+        };
+        let vp = self.tree_viewport_rect;
+        // SAFETY: Clipping virtualized tree rows to `tree_viewport_rect`.
+        unsafe {
+            ctx.PushAxisAlignedClip(
+                &to_d2d_rect(vp),
+                windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_ALIASED,
+            );
+        }
+        let first_row = (self.tree_scrollbar.scroll_y / K_TREE_ROW_HEIGHT)
+            .floor()
+            .max(0.0) as usize;
+        let max_rows = ((vp.bottom - vp.top) / K_TREE_ROW_HEIGHT).ceil().max(0.0) as usize + 2;
+        let end_row = (first_row + max_rows).min(self.visible_rows.len());
+
+        for (offset, row) in self.visible_rows[first_row..end_row].iter().enumerate() {
+            let row_idx = first_row + offset;
+            let y0 = vp.top + (row_idx as f32 * K_TREE_ROW_HEIGHT) - self.tree_scrollbar.scroll_y;
+            let y1 = y0 + K_TREE_ROW_HEIGHT;
+            let row_rect = RectF::new(vp.left, y0, vp.right - 12.0, y1);
+            let is_sel = row.node_idx == self.selected_node_idx;
+            let is_hov = self.hovered_tree_row == Some(row_idx);
+
+            if (is_sel || is_hov)
+                && let Some(rb) = renderer
+                    .solid_brush(to_d2d_color(if is_sel {
+                        theme.selection_fill
+                    } else {
+                        theme.hover_overlay
+                    }))
+                    .and_then(|b| b.cast::<ID2D1Brush>().ok())
+            {
+                fill_rounded_rect(ctx, to_d2d_rect(row_rect), &rb, 4.0);
+            }
+
+            let indent = row.depth as f32 * 14.0 + 10.0;
+            let prefix = if row.has_children {
+                if row.is_expanded {
+                    "\u{25BE} "
+                } else {
+                    "\u{25B8} "
+                }
+            } else {
+                "  "
+            };
+            let label = format!("{prefix}{}", tree.name_of(row.node_idx));
+            if let Some(tb) = renderer
+                .solid_brush(to_d2d_color(theme.text))
+                .and_then(|b| b.cast::<ID2D1Brush>().ok())
+            {
+                draw_text_at(ctx, &body_fmt, &label, vp.left + indent, y0, y1, &tb);
+                let pct_str = format!("{:.1}%", row.percent_of_parent * 100.0);
+                draw_text_at(
+                    ctx,
+                    &caption_fmt,
+                    &pct_str,
+                    cols.percent.left + 4.0,
+                    y0,
+                    y1,
+                    &tb,
+                );
+                let node = &tree.nodes[row.node_idx as usize];
+                let sz_str = treemap_format_size(node.logical_bytes);
+                draw_text_at(
+                    ctx,
+                    &caption_fmt,
+                    &sz_str,
+                    cols.size.left + 4.0,
+                    y0,
+                    y1,
+                    &tb,
+                );
+                if cols.show_on_disk {
+                    let disk_str = if node.is_allocated_known() {
+                        treemap_format_size(node.allocated_bytes)
+                    } else {
+                        "\u{2014}".to_owned()
+                    };
+                    draw_text_at(
+                        ctx,
+                        &caption_fmt,
+                        &disk_str,
+                        cols.on_disk.left + 4.0,
+                        y0,
+                        y1,
+                        &tb,
+                    );
+                }
+            }
+        }
+        // SAFETY: Matching `PushAxisAlignedClip` above.
+        unsafe {
+            ctx.PopAxisAlignedClip();
+        }
+        self.render_scrollbar(ctx, renderer, theme, &self.tree_scrollbar);
+    }
+
+    fn render_extension_legend(
+        &self,
+        ctx: &ID2D1DeviceContext,
+        renderer: &mut D2DRenderer,
+        theme: &UiTheme,
+        dark_theme: bool,
+    ) {
+        let Some(caption_fmt) = renderer.get_text_format(TextStyle::Caption).cloned() else {
+            return;
+        };
+        if let Some(bg) = renderer
+            .solid_brush(to_d2d_color(theme.surface_subtle))
+            .and_then(|b| b.cast::<ID2D1Brush>().ok())
+        {
+            // SAFETY: Drawing legend header strip.
+            unsafe {
+                ctx.FillRectangle(&to_d2d_rect(self.legend_header_rect), &bg);
+            }
+        }
+        if let Some(tb) = renderer
+            .solid_brush(to_d2d_color(theme.text_secondary))
+            .and_then(|b| b.cast::<ID2D1Brush>().ok())
+        {
+            draw_text_at(
+                ctx,
+                &caption_fmt,
+                "File Types",
+                self.legend_header_rect.left + 8.0,
+                self.legend_header_rect.top,
+                self.legend_header_rect.bottom,
+                &tb,
+            );
+        }
+
+        let Some(tree) = self.tree.as_ref() else {
+            return;
+        };
+        let vp = self.legend_viewport_rect;
+        // SAFETY: Clipping legend list to `legend_viewport_rect`.
+        unsafe {
+            ctx.PushAxisAlignedClip(
+                &to_d2d_rect(vp),
+                windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_ALIASED,
+            );
+        }
+        let first_row = (self.ext_scrollbar.scroll_y / 26.0).floor().max(0.0) as usize;
+        let max_rows = ((vp.bottom - vp.top) / 26.0).ceil().max(0.0) as usize + 2;
+        let end_row = (first_row + max_rows).min(self.sorted_extensions.len());
+
+        for (offset, ext) in self.sorted_extensions[first_row..end_row]
+            .iter()
+            .enumerate()
+        {
+            let row_idx = first_row + offset;
+            let y0 = vp.top + (row_idx as f32 * 26.0) - self.ext_scrollbar.scroll_y;
+            let y1 = y0 + 26.0;
+            let active = self.highlight_ext_id == ext.ext_id;
+            if (active || self.hovered_ext_row == Some(row_idx))
+                && let Some(rb) = renderer
+                    .solid_brush(to_d2d_color(if active {
+                        theme.selection_fill
+                    } else {
+                        theme.hover_overlay
+                    }))
+                    .and_then(|b| b.cast::<ID2D1Brush>().ok())
+            {
+                fill_rounded_rect(
+                    ctx,
+                    to_d2d_rect(RectF::new(
+                        vp.left + 4.0,
+                        y0 + 1.0,
+                        vp.right - 14.0,
+                        y1 - 1.0,
+                    )),
+                    &rb,
+                    3.0,
+                );
+            }
+
+            let swatch_col = CushionTreemap::extension_color(
+                tree.extension_of(ext.ext_id),
+                ext.category_index,
+                dark_theme,
+                self.color_by_extension,
+                self.colorblind_safe,
+            );
+            if let Some(swb) = renderer
+                .solid_brush(to_d2d_color(swatch_col))
+                .and_then(|b| b.cast::<ID2D1Brush>().ok())
+            {
+                fill_rounded_rect(
+                    ctx,
+                    to_d2d_rect(RectF::new(
+                        vp.left + 10.0,
+                        y0 + 7.0,
+                        vp.left + 22.0,
+                        y1 - 7.0,
+                    )),
+                    &swb,
+                    2.0,
+                );
+            }
+            let bytes = if self.use_allocated {
+                ext.allocated_bytes
+            } else {
+                ext.logical_bytes
+            };
+            let label = format!(
+                "{}  ({})",
+                tree.extension_of(ext.ext_id),
+                treemap_format_size(bytes)
+            );
+            if let Some(tb) = renderer
+                .solid_brush(to_d2d_color(theme.text))
+                .and_then(|b| b.cast::<ID2D1Brush>().ok())
+            {
+                draw_text_at(ctx, &caption_fmt, &label, vp.left + 28.0, y0, y1, &tb);
+            }
+        }
+        // SAFETY: Matching `PushAxisAlignedClip`.
+        unsafe {
+            ctx.PopAxisAlignedClip();
+        }
+        self.render_scrollbar(ctx, renderer, theme, &self.ext_scrollbar);
+    }
+
+    fn render_splitter(
+        &self,
+        ctx: &ID2D1DeviceContext,
+        renderer: &mut D2DRenderer,
+        theme: &UiTheme,
+    ) {
+        let col = if self.splitter_hovered || self.splitter_dragging {
+            theme.accent
+        } else {
+            theme.border
+        };
+        if let Some(b) = renderer
+            .solid_brush(to_d2d_color(col))
+            .and_then(|br| br.cast::<ID2D1Brush>().ok())
+        {
+            // SAFETY: Filling splitter bar.
+            unsafe {
+                ctx.FillRectangle(&to_d2d_rect(self.splitter_rect), &b);
+            }
+        }
+    }
+
+    fn render_treemap_pane(
+        &self,
+        ctx: &ID2D1DeviceContext,
+        renderer: &mut D2DRenderer,
+        theme: &UiTheme,
+        dark_theme: bool,
+    ) {
+        if let Some(bmp) = self.treemap_bitmap.as_ref() {
+            // SAFETY: Drawing baked cushion treemap BGRA8 bitmap scaled into `treemap_rect`.
+            unsafe {
+                ctx.DrawBitmap(
+                    bmp,
+                    Some(&to_d2d_rect(self.treemap_rect)),
+                    1.0,
+                    D2D1_INTERPOLATION_MODE_LINEAR,
+                    None,
+                    None,
+                );
+            }
+        } else if let Some(body_fmt) = renderer.get_text_format(TextStyle::Body).cloned()
+            && let Some(tb) = renderer
+                .solid_brush(to_d2d_color(theme.text_secondary))
+                .and_then(|b| b.cast::<ID2D1Brush>().ok())
+        {
+            let msg = if self.scanning {
+                "Scanning storage\u{2026}"
+            } else {
+                "Select a drive or folder and click Scan to view the Disk Map."
+            };
+            draw_text_centered(ctx, &body_fmt, msg, to_d2d_rect(self.treemap_rect), &tb);
+        }
+
+        // 120 FPS vector selection/hover overlay + dashed parent outline + tooltip card.
+        if let Some(sel_rect) = self.selected_tile_rect {
+            let dip_r = self.map_treemap_rect_to_dip(sel_rect);
+            if let Some(sb) = renderer
+                .solid_brush(to_d2d_color(theme.accent))
+                .and_then(|b| b.cast::<ID2D1Brush>().ok())
+            {
+                // SAFETY: Drawing selected node (file or folder) accent outline.
+                unsafe {
+                    ctx.DrawRectangle(&to_d2d_rect(dip_r), &sb, 2.0, None);
+                }
+            }
+        }
+
+        if self.pointer_in_treemap && self.hovered_hit.hit {
+            let parent_dip = self.map_treemap_rect_to_dip(self.hovered_hit.parent_rect);
+            if parent_dip.width() > 4.0
+                && parent_dip.height() > 4.0
+                && let Some(pb) = renderer
+                    .solid_brush(to_d2d_color(ColorF::new(1.0, 1.0, 1.0, 0.45)))
+                    .and_then(|b| b.cast::<ID2D1Brush>().ok())
+            {
+                // SAFETY: Drawing dashed parent folder outline.
+                unsafe {
+                    ctx.DrawRectangle(
+                        &to_d2d_rect(parent_dip),
+                        &pb,
+                        1.0,
+                        self.dashed_stroke.as_ref(),
+                    );
+                }
+            }
+
+            let tile_dip = self.map_treemap_rect_to_dip(self.hovered_hit.tile_rect);
+            if let Some(hb) = renderer
+                .solid_brush(to_d2d_color(ColorF::new(1.0, 1.0, 1.0, 0.85)))
+                .and_then(|b| b.cast::<ID2D1Brush>().ok())
+            {
+                // SAFETY: Drawing hovered tile crisp highlight rect.
+                unsafe {
+                    ctx.DrawRectangle(&to_d2d_rect(tile_dip), &hb, 1.5, None);
+                }
+            }
+
+            self.render_treemap_tooltip(ctx, renderer, theme, dark_theme);
+        }
+    }
+
+    fn render_treemap_tooltip(
+        &self,
+        ctx: &ID2D1DeviceContext,
+        renderer: &mut D2DRenderer,
+        theme: &UiTheme,
+        _dark_theme: bool,
+    ) {
+        let Some(tree) = self.tree.as_ref() else {
+            return;
+        };
+        let Some(caption_fmt) = renderer.get_text_format(TextStyle::Caption).cloned() else {
+            return;
+        };
+        let idx = self.hovered_hit.node_idx;
+        if (idx as usize) >= tree.nodes.len() {
+            return;
+        }
+        let name = if self.hovered_hit.is_aggregated {
+            format!("Other small items ({})", self.hovered_hit.aggregated_count)
+        } else {
+            tree.name_of(idx).to_owned()
+        };
+        let bytes = tree.metric_bytes(idx, self.use_allocated);
+        let tip = format!("{name} \u{2022} {}", treemap_format_size(bytes));
+        let tip_w = (tip.len() as f32 * 7.0 + 20.0).clamp(120.0, 360.0);
+        let tip_h = 28.0;
+        let x = (self.hover_mouse_x + 14.0)
+            .min((self.treemap_rect.right - tip_w - 8.0).max(self.treemap_rect.left));
+        let y = (self.hover_mouse_y + 18.0)
+            .min((self.treemap_rect.bottom - tip_h - 8.0).max(self.treemap_rect.top));
+        let rect = to_d2d_rect(RectF::new(x, y, x + tip_w, y + tip_h));
+
+        if let Some(bg) = renderer
+            .solid_brush(to_d2d_color(theme.surface_elevated))
+            .and_then(|b| b.cast::<ID2D1Brush>().ok())
+        {
+            fill_rounded_rect(ctx, rect, &bg, 6.0);
+        }
+        if let Some(br) = renderer
+            .solid_brush(to_d2d_color(theme.border))
+            .and_then(|b| b.cast::<ID2D1Brush>().ok())
+        {
+            draw_rounded_rect(ctx, rect, &br, 6.0, 1.0);
+        }
+        if let Some(tb) = renderer
+            .solid_brush(to_d2d_color(theme.text))
+            .and_then(|b| b.cast::<ID2D1Brush>().ok())
+        {
+            draw_text_at(ctx, &caption_fmt, &tip, x + 10.0, y, y + tip_h, &tb);
+        }
+    }
+
+    fn render_scrollbar(
+        &self,
+        ctx: &ID2D1DeviceContext,
+        renderer: &mut D2DRenderer,
+        theme: &UiTheme,
+        sb: &ScrollbarState,
+    ) {
+        if !sb.visible() {
+            return;
+        }
+        if let Some(tb) = renderer
+            .solid_brush(to_d2d_color(theme.control_stroke))
+            .and_then(|b| b.cast::<ID2D1Brush>().ok())
+        {
+            fill_rounded_rect(ctx, to_d2d_rect(sb.thumb_rect()), &tb, 3.0);
+        }
+    }
+}
+
+impl Drop for DiskMapView {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.debounce_sync;
+        {
+            let mut st = lock.lock();
+            st.stop = true;
+            st.deadline = None;
+            st.callbacks = None;
+            cv.notify_all();
+        }
+        if let Some(handle) = self.debounce_worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl DiskMapHost for DiskMapView {
+    fn set_callbacks(&mut self, callbacks: DiskMapCallbacks) {
+        let arc_cb = Arc::new(callbacks);
+        let (lock, _) = &*self.debounce_sync;
+        lock.lock().callbacks = Some(Arc::clone(&arc_cb));
+        self.callbacks = Some(arc_cb);
+    }
+
+    fn set_owner_hwnd(&mut self, hwnd: BridgeHwnd) {
+        self.owner_hwnd = hwnd;
+        self.owner_hwnd_raw.store(hwnd.0, Ordering::Release);
+    }
+
+    fn set_scope_path(&mut self, scope_path: &str) {
+        if !windows_path_equal(&self.scope_path, scope_path) {
+            self.scope_path = scope_path.to_owned();
+            self.rebuild_header_layout();
+            self.notify_repaint();
+        }
+    }
+
+    fn scope_path(&self) -> &str {
+        &self.scope_path
+    }
+
+    fn refresh_drives(&mut self) {
+        self.cached_drives = query_all_drive_metadata();
+        self.rebuild_header_layout();
+    }
+
+    fn set_scan_progress(&mut self, scanning: bool, files: u64, folders: u64, bytes: u64) {
+        self.scanning = scanning;
+        self.scan_files = files;
+        self.scan_folders = folders;
+        self.scan_bytes = bytes;
+        self.rebuild_header_layout();
+        self.notify_repaint();
+    }
+
+    fn is_scanning(&self) -> bool {
+        self.scanning
+    }
+
+    fn set_use_allocated(&mut self, use_allocated: bool) {
+        if self.use_allocated != use_allocated {
+            self.use_allocated = use_allocated;
+            self.tree_rows_dirty = true;
+            self.ext_rows_dirty = true;
+            self.rebuild_header_layout();
+            self.notify_repaint();
+        }
+    }
+
+    fn use_allocated(&self) -> bool {
+        self.use_allocated
+    }
+
+    fn set_color_by_extension(&mut self, color_by_extension: bool) {
+        if self.color_by_extension != color_by_extension {
+            self.color_by_extension = color_by_extension;
+            self.rebuild_header_layout();
+            self.notify_repaint();
+        }
+    }
+
+    fn set_colorblind_safe(&mut self, colorblind_safe: bool) {
+        if self.colorblind_safe != colorblind_safe {
+            self.colorblind_safe = colorblind_safe;
+            self.notify_repaint();
+        }
+    }
+
+    fn set_show_legend(&mut self, show: bool) {
+        if self.show_legend != show {
+            self.show_legend = show;
+            self.update_sub_rects();
+            self.notify_repaint();
+        }
+    }
+
+    fn set_highlight_extension(&mut self, ext_id: u16) {
+        if self.highlight_ext_id != ext_id {
+            self.highlight_ext_id = ext_id;
+            self.rebuild_header_layout();
+            self.notify_repaint();
+        }
+    }
+
+    fn zoom_to_path(&mut self, full_path: &str) -> bool {
+        let Some(tree) = self.tree.as_ref() else {
+            return false;
+        };
+        if tree.nodes.is_empty() || !tree.nodes[0].is_dir() {
+            return false;
+        }
+        let matched = find_dir_node_by_path(tree, full_path);
+        matched.is_some_and(|idx| self.zoom_to_node(idx))
+    }
+
+    fn zoom_in(&mut self) -> bool {
+        let Some(tree) = self.tree.as_ref() else {
+            return false;
+        };
+        if (self.selected_node_idx as usize) >= tree.nodes.len() {
+            return false;
+        }
+        let mut target = self.selected_node_idx;
+        if !tree.nodes[target as usize].is_dir() {
+            target = tree.nodes[target as usize].parent_idx;
+        }
+        if target == u32::MAX || target == self.zoom_root_idx {
+            return false;
+        }
+        self.zoom_to_node(target)
+    }
+
+    fn zoom_out(&mut self) -> bool {
+        let Some(prev) = self.zoom_stack.pop() else {
+            return false;
+        };
+        self.zoom_root_idx = prev;
+        self.tree_rows_dirty = true;
+        self.hovered_hit = TreemapHitResult::default();
+        self.rebuild_breadcrumb_layout();
+        self.rebuild_header_layout();
+        self.notify_repaint();
+        true
+    }
+
+    fn reset_zoom(&mut self) {
+        if self.zoom_root_idx == 0 && self.zoom_stack.is_empty() {
+            return;
+        }
+        self.zoom_root_idx = 0;
+        self.zoom_stack.clear();
+        self.tree_rows_dirty = true;
+        self.hovered_hit = TreemapHitResult::default();
+        self.rebuild_breadcrumb_layout();
+        self.rebuild_header_layout();
+        self.notify_repaint();
+    }
+
+    fn selected_item(&self) -> Option<BridgeFileItem> {
+        self.build_file_item(self.selected_node_idx)
+    }
+
+    fn selected_path(&self) -> String {
+        let Some(tree) = self.tree.as_ref() else {
+            return String::new();
+        };
+        if (self.selected_node_idx as usize) < tree.nodes.len() {
+            tree.full_path_of(self.selected_node_idx)
+        } else {
+            String::new()
+        }
+    }
+
+    fn clear_device_resources(&mut self) {
+        self.clear_resize_debounce_wake();
+        self.pending_resize_dim = None;
+        self.treemap_bitmap = None;
+        self.baked_key = TreemapBakeKey::default();
+        self.dashed_stroke = None;
+    }
+
+    fn set_bounds(&mut self, bounds: BridgeRectF) {
+        let next = RectF::new(bounds.left, bounds.top, bounds.right, bounds.bottom);
+        if next != self.bounds {
+            self.bounds = next;
+            self.update_sub_rects();
+        }
+    }
+
+    fn on_mouse_move(&mut self, x_dip: f32, y_dip: f32) -> bool {
+        if self.splitter_dragging {
+            let body_top = self.breadcrumb_rect.bottom;
+            let body_h = (self.bounds.bottom - body_top - K_SPLITTER_HEIGHT).max(1.0);
+            self.split_ratio = ((y_dip - body_top) / body_h).clamp(0.20, 0.80);
+            self.update_sub_rects();
+            return true;
+        }
+        if self.tree_scrollbar.on_mouse_move(x_dip, y_dip)
+            || self.ext_scrollbar.on_mouse_move(x_dip, y_dip)
+        {
+            return true;
+        }
+
+        let prev_btn = self.hovered_header_btn;
+        self.hovered_header_btn = self
+            .header_buttons
+            .iter()
+            .find(|b| b.enabled && b.rect.contains(x_dip, y_dip))
+            .map(|b| b.id);
+
+        let prev_bc = self.hovered_breadcrumb;
+        self.hovered_breadcrumb = self
+            .breadcrumbs
+            .iter()
+            .position(|s| s.rect.contains(x_dip, y_dip));
+
+        let prev_sp = self.splitter_hovered;
+        self.splitter_hovered = self.splitter_rect.contains(x_dip, y_dip);
+
+        let prev_row = self.hovered_tree_row;
+        self.hovered_tree_row = if self.tree_viewport_rect.contains(x_dip, y_dip) {
+            let rel_y = y_dip - self.tree_viewport_rect.top + self.tree_scrollbar.scroll_y;
+            let idx = (rel_y / K_TREE_ROW_HEIGHT).floor() as isize;
+            if idx >= 0 && (idx as usize) < self.visible_rows.len() {
+                Some(idx as usize)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let prev_ext = self.hovered_ext_row;
+        self.hovered_ext_row = if self.legend_viewport_rect.contains(x_dip, y_dip) {
+            let rel_y = y_dip - self.legend_viewport_rect.top + self.ext_scrollbar.scroll_y;
+            let idx = (rel_y / 26.0).floor() as isize;
+            if idx >= 0 && (idx as usize) < self.sorted_extensions.len() {
+                Some(idx as usize)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some((tx, ty)) = self.map_dip_to_treemap_coords(x_dip, y_dip) {
+            self.pointer_in_treemap = true;
+            self.hover_mouse_x = x_dip;
+            self.hover_mouse_y = y_dip;
+            self.hovered_hit = self.treemap.hit_test(tx, ty);
+            return true;
+        } else if self.pointer_in_treemap {
+            self.pointer_in_treemap = false;
+            self.hovered_hit = TreemapHitResult::default();
+            return true;
+        }
+
+        prev_btn != self.hovered_header_btn
+            || prev_bc != self.hovered_breadcrumb
+            || prev_sp != self.splitter_hovered
+            || prev_row != self.hovered_tree_row
+            || prev_ext != self.hovered_ext_row
+    }
+
+    fn on_mouse_leave(&mut self) -> bool {
+        let dirty = self.hovered_header_btn.is_some()
+            || self.hovered_breadcrumb.is_some()
+            || self.splitter_hovered
+            || self.hovered_tree_row.is_some()
+            || self.hovered_ext_row.is_some()
+            || self.pointer_in_treemap;
+        self.hovered_header_btn = None;
+        self.hovered_breadcrumb = None;
+        self.splitter_hovered = false;
+        self.hovered_tree_row = None;
+        self.hovered_ext_row = None;
+        self.pointer_in_treemap = false;
+        self.hovered_hit = TreemapHitResult::default();
+        dirty
+    }
+
+    fn on_lbutton_down(&mut self, x_dip: f32, y_dip: f32) -> bool {
+        if self.splitter_rect.contains(x_dip, y_dip) {
+            self.splitter_dragging = true;
+            return true;
+        }
+        if self.tree_scrollbar.on_lbutton_down(x_dip, y_dip)
+            || self.ext_scrollbar.on_lbutton_down(x_dip, y_dip)
+        {
+            return true;
+        }
+        if let Some(btn) = self
+            .header_buttons
+            .iter()
+            .find(|b| b.enabled && b.rect.contains(x_dip, y_dip))
+            .copied()
+        {
+            self.pressed_header_btn = Some(btn.id);
+            self.activate_header_button(btn.id, btn.rect);
+            return true;
+        }
+        if let Some(seg) = self
+            .breadcrumbs
+            .iter()
+            .find(|s| s.rect.contains(x_dip, y_dip))
+            .cloned()
+        {
+            let _ = self.zoom_to_node(seg.node_idx);
+            return true;
+        }
+        if self.tree_header_rect.contains(x_dip, y_dip) {
+            let cols = self.compute_tree_columns();
+            let clicked_col = if cols.show_on_disk && cols.on_disk.contains(x_dip, y_dip) {
+                Some(TreeSortColumn::OnDisk)
+            } else if cols.size.contains(x_dip, y_dip) {
+                Some(TreeSortColumn::Size)
+            } else if cols.percent.contains(x_dip, y_dip) {
+                Some(TreeSortColumn::PercentOfParent)
+            } else if cols.name.contains(x_dip, y_dip) {
+                Some(TreeSortColumn::Name)
+            } else {
+                None
+            };
+            if let Some(col) = clicked_col {
+                if self.sort_col == col {
+                    self.sort_asc = !self.sort_asc;
+                } else {
+                    self.sort_col = col;
+                    self.sort_asc = col == TreeSortColumn::Name;
+                }
+                self.tree_rows_dirty = true;
+                self.notify_repaint();
+                return true;
+            }
+        }
+        if let Some(row_idx) = self.hovered_tree_row
+            && let Some(row) = self.visible_rows.get(row_idx).copied()
+        {
+            if row.has_children {
+                let chevron_x = self.tree_viewport_rect.left + row.depth as f32 * 14.0 + 22.0;
+                if x_dip <= chevron_x {
+                    if !self.expanded_nodes.insert(row.node_idx) {
+                        self.expanded_nodes.remove(&row.node_idx);
+                    }
+                    self.tree_rows_dirty = true;
+                    return true;
+                }
+            }
+            self.select_node(row.node_idx, false, true);
+            return true;
+        }
+        if let Some(ext_idx) = self.hovered_ext_row
+            && let Some(ext) = self.sorted_extensions.get(ext_idx)
+        {
+            let next = if self.highlight_ext_id == ext.ext_id {
+                0
+            } else {
+                ext.ext_id
+            };
+            self.set_highlight_extension(next);
+            return true;
+        }
+        if let Some((tx, ty)) = self.map_dip_to_treemap_coords(x_dip, y_dip) {
+            let hit = self.treemap.hit_test(tx, ty);
+            if hit.hit {
+                self.select_node(hit.node_idx, true, true);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn on_lbutton_up(&mut self, _x_dip: f32, _y_dip: f32) -> bool {
+        let mut changed = self.splitter_dragging;
+        self.splitter_dragging = false;
+        self.pressed_header_btn = None;
+        changed |= self.tree_scrollbar.on_lbutton_up();
+        changed |= self.ext_scrollbar.on_lbutton_up();
+        changed
+    }
+
+    fn on_lbutton_dblclk(&mut self, x_dip: f32, y_dip: f32) -> bool {
+        if let Some((tx, ty)) = self.map_dip_to_treemap_coords(x_dip, y_dip) {
+            let hit = self.treemap.hit_test(tx, ty);
+            if hit.hit && !hit.is_aggregated {
+                let is_dir = self
+                    .tree
+                    .as_ref()
+                    .and_then(|t| t.nodes.get(hit.node_idx as usize))
+                    .is_some_and(|n| n.is_dir());
+                if is_dir {
+                    return self.zoom_to_node(hit.node_idx);
+                }
+                if let Some(tree) = self.tree.as_ref() {
+                    let path = tree.full_path_of(hit.node_idx);
+                    if let Some(cb) = self.callbacks.as_ref() {
+                        (cb.on_open_path)(&path, false);
+                    }
+                    return true;
+                }
+            }
+        }
+        if let Some(row_idx) = self.hovered_tree_row
+            && let Some(row) = self.visible_rows.get(row_idx).copied()
+        {
+            if row.is_dir {
+                return self.zoom_to_node(row.node_idx);
+            }
+            if let Some(tree) = self.tree.as_ref() {
+                let path = tree.full_path_of(row.node_idx);
+                if let Some(cb) = self.callbacks.as_ref() {
+                    (cb.on_open_path)(&path, false);
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    fn on_rbutton_down(&mut self, x_dip: f32, y_dip: f32) -> bool {
+        if let Some((tx, ty)) = self.map_dip_to_treemap_coords(x_dip, y_dip) {
+            let hit = self.treemap.hit_test(tx, ty);
+            if hit.hit {
+                self.select_node(hit.node_idx, true, true);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn on_rbutton_up(&mut self, x_dip: f32, y_dip: f32, screen_pt: BridgePoint) -> bool {
+        if let Some((tx, ty)) = self.map_dip_to_treemap_coords(x_dip, y_dip) {
+            let hit = self.treemap.hit_test(tx, ty);
+            if hit.hit
+                && !hit.is_aggregated
+                && let Some(tree) = self.tree.as_ref()
+                && let Some(node) = tree.nodes.get(hit.node_idx as usize)
+                && let Some(cb) = self.callbacks.as_ref()
+            {
+                (cb.on_context_menu)(&tree.full_path_of(hit.node_idx), node.is_dir(), screen_pt);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn on_mouse_wheel(&mut self, x_dip: f32, y_dip: f32, wheel_delta: i32) -> bool {
+        if self.tree_viewport_rect.contains(x_dip, y_dip) {
+            return self.tree_scrollbar.scroll_by_wheel(wheel_delta, 56.0);
+        }
+        if self.legend_viewport_rect.contains(x_dip, y_dip) {
+            return self.ext_scrollbar.scroll_by_wheel(wheel_delta, 52.0);
+        }
+        false
+    }
+
+    fn on_key_down(&mut self, vk: u16, ctrl: bool, _shift: bool) -> bool {
+        if vk == 0x08 || (ctrl && vk == 0x26) {
+            // Backspace / Ctrl+Up -> zoom out
+            return self.zoom_out();
+        }
+        false
+    }
+
+    fn is_capturing_pointer(&self) -> bool {
+        self.splitter_dragging || self.tree_scrollbar.dragging || self.ext_scrollbar.dragging
+    }
+}
+
+fn compare_tree_names_ci(tree: &StorageTree, a: u32, b: u32) -> std::cmp::Ordering {
+    let ua = tree.name_u16_of(a);
+    let ub = tree.name_u16_of(b);
+    if ua.iter().all(|&u| u <= 0x7F) && ub.iter().all(|&u| u <= 0x7F) {
+        let common = ua.len().min(ub.len());
+        for i in 0..common {
+            let ca = (ua[i] as u8).to_ascii_lowercase();
+            let cb = (ub[i] as u8).to_ascii_lowercase();
+            if ca != cb {
+                return ca.cmp(&cb);
+            }
+        }
+        return ua.len().cmp(&ub.len());
+    }
+    tree.name_of(a)
+        .to_lowercase()
+        .cmp(&tree.name_of(b).to_lowercase())
+}
+
+fn u16_name_equals_str_ci(units: &[u16], target: &str) -> bool {
+    if target.is_ascii() {
+        let bytes = target.as_bytes();
+        if units.len() != bytes.len() {
+            return false;
+        }
+        for (&u, &b) in units.iter().zip(bytes.iter()) {
+            if u > 0x7F || !(u as u8).eq_ignore_ascii_case(&b) {
+                return false;
+            }
+        }
+        return true;
+    }
+    let target_u16: Vec<u16> = target.encode_utf16().collect();
+    ff_protocol::windows_path::windows_path_equal_u16(units, &target_u16)
+}
+
+fn find_dir_node_by_path(tree: &StorageTree, full_path: &str) -> Option<u32> {
+    if tree.nodes.is_empty() || !tree.nodes[0].is_dir() {
+        return None;
+    }
+    let root = tree.root_path.as_str();
+    if windows_path_equal(root, full_path) {
+        return Some(0);
+    }
+    // Strip matching root prefix (case-insensitive) and descend O(depth).
+    let root_trimmed = root.trim_end_matches(['\\', '/']);
+    let full_trimmed = full_path.trim_end_matches(['\\', '/']);
+    if windows_path_equal(root_trimmed, full_trimmed) {
+        return Some(0);
+    }
+    let rest = if full_trimmed.len() > root_trimmed.len()
+        && full_trimmed.is_char_boundary(root_trimmed.len())
+        && windows_path_equal(&full_trimmed[..root_trimmed.len()], root_trimmed)
+    {
+        let tail = &full_trimmed[root_trimmed.len()..];
+        if !tail.starts_with(['\\', '/']) {
+            return None;
+        }
+        &tail[1..]
+    } else if !root.is_ascii() || !full_path.is_ascii() {
+        // Fallback for rare Unicode case-folding length changes across prefix boundary.
+        for idx in 0..tree.nodes.len() as u32 {
+            if tree.nodes[idx as usize].is_dir()
+                && windows_path_equal(&tree.full_path_of(idx), full_path)
+            {
+                return Some(idx);
+            }
+        }
+        return None;
+    } else {
+        return None;
+    };
+
+    let mut cur = 0u32;
+    for seg in rest.split(['\\', '/']) {
+        if seg.is_empty() {
+            continue;
+        }
+        let node = &tree.nodes[cur as usize];
+        let start = node.first_child_idx as usize;
+        let end = start
+            .saturating_add(node.child_count as usize)
+            .min(tree.nodes.len());
+        let mut next = None;
+        for c in start..end {
+            if tree.nodes[c].is_dir() && u16_name_equals_str_ci(tree.name_u16_of(c as u32), seg) {
+                next = Some(c as u32);
+                break;
+            }
+        }
+        cur = next?;
+    }
+    Some(cur)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ff_ui_core::storage::{K_STORAGE_FLAG_ALLOCATED_KNOWN, K_STORAGE_FLAG_DIR, StorageNode};
+
+    #[test]
+    fn zoom_to_path_descends_tree_in_o_depth_case_insensitively() {
+        let mut tree = StorageTree::new();
+        tree.root_path = r"C:\Work".to_owned();
+        let (o0, l0) = tree.append_name("Work");
+        let (o1, l1) = tree.append_name("Alpha");
+        let (o2, l2) = tree.append_name("Beta");
+        let (o3, l3) = tree.append_name("leaf.txt");
+        tree.nodes.push(StorageNode {
+            parent_idx: u32::MAX,
+            first_child_idx: 1,
+            child_count: 1,
+            name_offset: o0,
+            name_len: l0,
+            flags: K_STORAGE_FLAG_DIR | K_STORAGE_FLAG_ALLOCATED_KNOWN,
+            ..Default::default()
+        });
+        tree.nodes.push(StorageNode {
+            parent_idx: 0,
+            first_child_idx: 2,
+            child_count: 2,
+            name_offset: o1,
+            name_len: l1,
+            flags: K_STORAGE_FLAG_DIR | K_STORAGE_FLAG_ALLOCATED_KNOWN,
+            ..Default::default()
+        });
+        tree.nodes.push(StorageNode {
+            parent_idx: 1,
+            name_offset: o2,
+            name_len: l2,
+            flags: K_STORAGE_FLAG_DIR | K_STORAGE_FLAG_ALLOCATED_KNOWN,
+            ..Default::default()
+        });
+        tree.nodes.push(StorageNode {
+            parent_idx: 1,
+            name_offset: o3,
+            name_len: l3,
+            logical_bytes: 128,
+            flags: K_STORAGE_FLAG_ALLOCATED_KNOWN,
+            ..Default::default()
+        });
+        assert_eq!(find_dir_node_by_path(&tree, r"c:\work"), Some(0));
+        assert_eq!(find_dir_node_by_path(&tree, r"c:\WORK\alpha"), Some(1));
+        assert_eq!(find_dir_node_by_path(&tree, r"C:\work\ALPHA\beta"), Some(2));
+        assert_eq!(
+            find_dir_node_by_path(&tree, r"C:\Work\Alpha\leaf.txt"),
+            None
+        );
+        assert_eq!(find_dir_node_by_path(&tree, r"C:\Other\Alpha"), None);
+    }
+}

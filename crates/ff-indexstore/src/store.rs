@@ -1,0 +1,2500 @@
+//! Durable single-writer SQLite WAL + FTS5 index store (`user_version = 3`).
+
+use std::borrow::Cow;
+use std::collections::HashSet;
+use std::ffi::c_int;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+
+use crate::entry_record::{
+    EntryChange, EntryChangeKind, EntryFieldMask, EntryRecord, FolderAggregateResult,
+};
+use crate::fold_classification::{
+    current_windows_os_build, host_fold_signature, name_requires_candidate_side_set,
+};
+use crate::identity::{EntryKey, FileId, VolumeKey, VolumeRowId};
+use crate::read_session::{StoreReadSession, StoreReadSessionOptions};
+
+pub const K_CURRENT_SCHEMA_VERSION: i32 = 3;
+pub const K_CANDIDATE_FALLBACK_CAP: usize = 16384;
+const K_MAX_FOLDER_AGGREGATE_DEPTH: usize = 4096;
+const K_FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
+const K_MMAP_SIZE_BYTES: i64 = 268_435_456; // 256 MiB
+const K_MAINTENANCE_PROGRESS_OPS_PER_CHECK: c_int = 100;
+
+const K_SCHEMA_SQL: &str = "
+CREATE TABLE IF NOT EXISTS volumes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  volume_guid BLOB NOT NULL,
+  serial_number INTEGER NOT NULL,
+  available INTEGER NOT NULL DEFAULT 1,
+  last_seen_time INTEGER NOT NULL DEFAULT 0,
+  journal_id INTEGER,
+  resume_usn INTEGER NOT NULL DEFAULT 0,
+  scan_cursor BLOB,
+  scan_complete INTEGER NOT NULL DEFAULT 0,
+  last_reconciliation_time INTEGER NOT NULL DEFAULT 0,
+  UNIQUE(volume_guid, serial_number)
+);
+CREATE TABLE IF NOT EXISTS entries (
+  volume_id INTEGER NOT NULL REFERENCES volumes(id),
+  frn_low INTEGER NOT NULL,
+  frn_high INTEGER NOT NULL DEFAULT 0,
+  parent_frn_low INTEGER NOT NULL,
+  parent_frn_high INTEGER NOT NULL DEFAULT 0,
+  name TEXT NOT NULL,
+  size_bytes INTEGER NOT NULL DEFAULT 0,
+  allocated_size_bytes INTEGER,
+  creation_time INTEGER NOT NULL DEFAULT 0,
+  last_modified_time INTEGER NOT NULL DEFAULT 0,
+  last_access_time INTEGER NOT NULL DEFAULT 0,
+  attributes INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (volume_id, frn_low, frn_high)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_entries_parent ON entries(volume_id, parent_frn_low, parent_frn_high);
+CREATE TABLE IF NOT EXISTS store_maintenance_meta (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  last_vacuum_time INTEGER NOT NULL DEFAULT 0,
+  last_vacuum_size_bytes INTEGER NOT NULL DEFAULT 0
+);";
+
+const K_MIGRATE_V1_TO_V2_SQL: &str = "ALTER TABLE entries ADD COLUMN allocated_size_bytes INTEGER;";
+
+const K_SCHEMA_V3_SQL: &str = "
+CREATE TABLE IF NOT EXISTS entry_name_index_map (
+  volume_id INTEGER NOT NULL,
+  frn_low INTEGER NOT NULL,
+  frn_high INTEGER NOT NULL DEFAULT 0,
+  term_rowid INTEGER PRIMARY KEY,
+  UNIQUE(volume_id, frn_low, frn_high)
+);
+CREATE VIRTUAL TABLE IF NOT EXISTS entry_name_terms USING fts5(
+  name_folded, tokenize=\"trigram case_sensitive 1\");
+CREATE TABLE IF NOT EXISTS entry_name_exceptions (
+  term_rowid INTEGER PRIMARY KEY
+);
+CREATE TABLE IF NOT EXISTS entry_name_index_meta (
+  volume_id INTEGER PRIMARY KEY,
+  state INTEGER NOT NULL DEFAULT 0,
+  fold_signature INTEGER NOT NULL DEFAULT 0,
+  os_build TEXT NOT NULL DEFAULT ''
+);";
+
+// Testing seam state (mirrors Store.cpp). Production code never arms these.
+static TESTING_CANDIDATE_FAULT_REMAINING: AtomicI32 = AtomicI32::new(0);
+static TESTING_CANDIDATE_FAULT_HARD_EXIT: AtomicBool = AtomicBool::new(false);
+static TESTING_CANDIDATE_CAP_OVERRIDE: AtomicI32 = AtomicI32::new(0);
+static TESTING_CANDIDATE_MAINTENANCE_DISABLED: AtomicBool = AtomicBool::new(false);
+static TESTING_GLOBAL_ADMISSION: AtomicBool = AtomicBool::new(false);
+static TESTING_STAGED_DELIVERY: AtomicBool = AtomicBool::new(true);
+
+pub fn set_testing_candidate_maintenance_fault(nth_operation: i32, hard_process_exit: bool) {
+    TESTING_CANDIDATE_FAULT_REMAINING.store(nth_operation.max(0), Ordering::Release);
+    TESTING_CANDIDATE_FAULT_HARD_EXIT.store(hard_process_exit, Ordering::Release);
+}
+
+pub fn set_testing_candidate_cap_override(cap: usize) {
+    let bounded = cap.min(i32::MAX as usize) as i32;
+    TESTING_CANDIDATE_CAP_OVERRIDE.store(if bounded > 0 { bounded } else { 0 }, Ordering::Release);
+}
+
+pub fn set_testing_candidate_maintenance_disabled(disabled: bool) {
+    TESTING_CANDIDATE_MAINTENANCE_DISABLED.store(disabled, Ordering::Release);
+}
+
+pub fn set_testing_candidate_global_admission(global_only: bool) {
+    TESTING_GLOBAL_ADMISSION.store(global_only, Ordering::Release);
+}
+
+pub fn set_testing_candidate_staged_delivery(staged: bool) {
+    TESTING_STAGED_DELIVERY.store(staged, Ordering::Release);
+}
+
+#[inline]
+pub(crate) fn candidate_fallback_cap() -> usize {
+    let over = TESTING_CANDIDATE_CAP_OVERRIDE.load(Ordering::Acquire);
+    if over > 0 {
+        over as usize
+    } else {
+        K_CANDIDATE_FALLBACK_CAP
+    }
+}
+
+#[inline]
+pub(crate) fn testing_global_admission() -> bool {
+    TESTING_GLOBAL_ADMISSION.load(Ordering::Acquire)
+}
+
+#[inline]
+pub(crate) fn testing_staged_delivery() -> bool {
+    TESTING_STAGED_DELIVERY.load(Ordering::Acquire)
+}
+
+fn candidate_fault_should_fire() -> bool {
+    let mut remaining = TESTING_CANDIDATE_FAULT_REMAINING.load(Ordering::Acquire);
+    while remaining > 0 {
+        match TESTING_CANDIDATE_FAULT_REMAINING.compare_exchange_weak(
+            remaining,
+            remaining - 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return remaining == 1,
+            Err(actual) => remaining = actual,
+        }
+    }
+    false
+}
+
+fn candidate_fault_fire() -> bool {
+    if !candidate_fault_should_fire() {
+        return false;
+    }
+    if TESTING_CANDIDATE_FAULT_HARD_EXIT.load(Ordering::Acquire) {
+        std::process::exit(0xDEAD);
+    }
+    true
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub enum IntegrityVerdict {
+    Ok,
+    Corrupt,
+    Inconclusive,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct OpenPhaseTimings {
+    pub connection_open_ms: f64,
+    pub integrity_check_ms: f64,
+    pub pragma_config_ms: f64,
+    pub schema_init_ms: f64,
+    pub schema_version_read_ms: f64,
+    pub host_fold_signature_ms: f64,
+    pub signature_compare_ms: f64,
+    pub consistency_check_ms: f64,
+    pub candidate_rebuild_ms: f64,
+    pub candidate_map_ms: f64,
+    pub candidate_terms_ms: f64,
+    pub candidate_exception_ms: f64,
+    pub candidate_rows_processed: u64,
+    pub total_ms: f64,
+    pub host_fold_signature: u64,
+    pub prior_schema_version: i32,
+    pub candidate_index_rebuilt: bool,
+    pub host_fold_signature_cached: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct OpenResult {
+    pub opened: bool,
+    pub integrity_failed: bool,
+    pub timings: OpenPhaseTimings,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VolumeMetadata {
+    pub row_id: VolumeRowId,
+    pub key: VolumeKey,
+    pub available: bool,
+    pub last_seen_time: u64,
+    pub journal_id: Option<u64>,
+    pub resume_usn: u64,
+    pub scan_cursor: Vec<u8>,
+    pub scan_complete: bool,
+    pub entry_count: u64,
+    pub last_reconciliation_time: u64,
+}
+
+impl Default for VolumeMetadata {
+    fn default() -> Self {
+        Self {
+            row_id: VolumeRowId(0),
+            key: VolumeKey::default(),
+            available: true,
+            last_seen_time: 0,
+            journal_id: None,
+            resume_usn: 0,
+            scan_cursor: Vec::new(),
+            scan_complete: false,
+            entry_count: 0,
+            last_reconciliation_time: 0,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct CheckpointDiagnostics {
+    pub sqlite_calls: u64,
+    pub busy_results: u64,
+    pub error_results: u64,
+    pub last_result_code: i32,
+    pub log_frames: i32,
+    pub checkpointed_frames: i32,
+    pub restart_attempted: bool,
+}
+
+impl Default for CheckpointDiagnostics {
+    fn default() -> Self {
+        Self {
+            sqlite_calls: 0,
+            busy_results: 0,
+            error_results: 0,
+            last_result_code: 0,
+            log_frames: -1,
+            checkpointed_frames: -1,
+            restart_attempted: false,
+        }
+    }
+}
+
+/// Borrowed zero-allocation view of an entry row streamed directly as UTF-8 bytes
+/// from SQLite via [`Store::for_each_entry_utf8`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+pub struct EntryUtf8View<'a> {
+    pub id: FileId,
+    pub parent_id: FileId,
+    pub name_bytes: &'a [u8],
+    pub size_bytes: u64,
+    pub allocated_size_bytes: u64,
+    pub allocated_size_known: bool,
+    pub creation_time: u64,
+    pub last_modified_time: u64,
+    pub last_access_time: u64,
+    pub attributes: u32,
+}
+
+/// Durable SQLite WAL store for indexed NTFS volume entries and metadata.
+pub struct Store {
+    conn: Option<Connection>,
+    db_path_utf8: String,
+    open_complete: bool,
+    last_vacuum_time_seconds: u64,
+    last_vacuum_size_bytes: u64,
+    cached_page_size: i32,
+    checkpoint_diagnostics: CheckpointDiagnostics,
+}
+
+impl Default for Store {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        self.close(true);
+    }
+}
+
+impl Store {
+    pub fn new() -> Self {
+        Self {
+            conn: None,
+            db_path_utf8: String::new(),
+            open_complete: false,
+            last_vacuum_time_seconds: 0,
+            last_vacuum_size_bytes: 0,
+            cached_page_size: 0,
+            checkpoint_diagnostics: CheckpointDiagnostics::default(),
+        }
+    }
+
+    #[inline]
+    pub fn is_open(&self) -> bool {
+        self.conn.is_some()
+    }
+
+    #[inline]
+    pub fn database_path_utf8(&self) -> &str {
+        &self.db_path_utf8
+    }
+
+    #[inline]
+    pub fn last_vacuum_time_seconds(&self) -> u64 {
+        self.last_vacuum_time_seconds
+    }
+
+    #[inline]
+    pub fn last_vacuum_size_bytes(&self) -> u64 {
+        self.last_vacuum_size_bytes
+    }
+
+    #[inline]
+    pub fn note_vacuum_completed(&mut self, vacuum_time_seconds: u64, vacuum_size_bytes: u64) {
+        self.last_vacuum_time_seconds = vacuum_time_seconds;
+        self.last_vacuum_size_bytes = vacuum_size_bytes;
+    }
+
+    #[inline]
+    pub fn checkpoint_diagnostics(&self) -> CheckpointDiagnostics {
+        self.checkpoint_diagnostics
+    }
+
+    /// Classifies a non-row SQLite step/prepare error code from an integrity
+    /// check. Only `SQLITE_CORRUPT` (11) and `SQLITE_NOTADB` (26) (after
+    /// masking extended codes with `& 0xff`) classify as `Corrupt`; transient
+    /// errors (`BUSY`, `LOCKED`, `IOERR`, `NOMEM`, etc.) classify as
+    /// `Inconclusive` so data is never deleted on an unproven error.
+    #[inline]
+    pub const fn classify_integrity_step(step_code: i32) -> IntegrityVerdict {
+        match step_code & 0xff {
+            11 | 26 => IntegrityVerdict::Corrupt,
+            _ => IntegrityVerdict::Inconclusive,
+        }
+    }
+
+    pub fn open(&mut self, db_path_utf8: &str) -> OpenResult {
+        self.open_with_abort(db_path_utf8, None::<fn() -> bool>)
+    }
+
+    pub fn open_with_abort<F>(&mut self, db_path_utf8: &str, should_abort: Option<F>) -> OpenResult
+    where
+        F: Fn() -> bool + Send + 'static,
+    {
+        self.close(true);
+        let mut result = OpenResult::default();
+        let open_start = Instant::now();
+
+        let conn_start = Instant::now();
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE;
+        let mut conn = match Connection::open_with_flags(db_path_utf8, flags) {
+            Ok(c) => c,
+            Err(_) => {
+                result.timings.connection_open_ms = elapsed_ms(conn_start);
+                result.timings.total_ms = elapsed_ms(open_start);
+                return result;
+            }
+        };
+        result.timings.connection_open_ms = elapsed_ms(conn_start);
+        let _ = conn.busy_timeout(Duration::from_millis(250));
+        if let Some(abort_cb) = should_abort {
+            let _ = conn.progress_handler(K_MAINTENANCE_PROGRESS_OPS_PER_CHECK, Some(abort_cb));
+        }
+        self.conn = Some(conn);
+
+        let integrity_start = Instant::now();
+        let verdict = self.run_quick_check_detailed();
+        result.timings.integrity_check_ms = elapsed_ms(integrity_start);
+        if verdict != IntegrityVerdict::Ok {
+            if verdict == IntegrityVerdict::Corrupt {
+                result.integrity_failed = true;
+            }
+            self.close(true);
+            result.timings.total_ms = elapsed_ms(open_start);
+            return result;
+        }
+
+        let pragma_start = Instant::now();
+        let pragma_ok = {
+            let conn = self.conn.as_ref().expect("connection open");
+            let ok = exec_sql(conn, "PRAGMA journal_mode=WAL;")
+                && exec_sql(conn, "PRAGMA synchronous=NORMAL;")
+                && exec_sql(conn, "PRAGMA foreign_keys=ON;")
+                && exec_sql(conn, "PRAGMA cache_size=-65536;")
+                && exec_sql(conn, "PRAGMA temp_store=MEMORY;");
+            if ok && !is_in_memory_database_path(db_path_utf8) {
+                let _ = exec_sql(conn, &format!("PRAGMA mmap_size={K_MMAP_SIZE_BYTES};"));
+            }
+            ok
+        };
+        result.timings.pragma_config_ms = elapsed_ms(pragma_start);
+        if !pragma_ok {
+            self.close(true);
+            result.timings.total_ms = elapsed_ms(open_start);
+            return result;
+        }
+
+        let version_start = Instant::now();
+        let existing_version = {
+            let conn = self.conn.as_ref().expect("connection open");
+            match conn.query_row("PRAGMA user_version;", [], |row| row.get::<_, i32>(0)) {
+                Ok(v) => v,
+                Err(_) => {
+                    self.close(true);
+                    result.timings.total_ms = elapsed_ms(open_start);
+                    return result;
+                }
+            }
+        };
+        result.timings.schema_version_read_ms = elapsed_ms(version_start);
+        result.timings.prior_schema_version = existing_version;
+
+        if !matches!(existing_version, 0 | 1 | 2 | K_CURRENT_SCHEMA_VERSION) {
+            self.close(true);
+            result.timings.total_ms = elapsed_ms(open_start);
+            return result;
+        }
+
+        let schema_start = Instant::now();
+        let candidate_structures_existed = {
+            let conn = self.conn.as_ref().expect("connection open");
+            match conn.query_row(
+                "SELECT COUNT(*) FROM sqlite_schema WHERE type='table' AND name IN (\
+                 'entry_name_index_map','entry_name_terms','entry_name_exceptions','entry_name_index_meta',\
+                 'entry_name_terms_data','entry_name_terms_idx','entry_name_terms_content',\
+                 'entry_name_terms_docsize','entry_name_terms_config');",
+                [],
+                |row| row.get::<_, i64>(0),
+            ) {
+                Ok(count) => count == 9,
+                Err(_) => {
+                    self.close(true);
+                    result.timings.total_ms = elapsed_ms(open_start);
+                    return result;
+                }
+            }
+        };
+
+        let schema_ok = {
+            let conn = self.conn.as_ref().expect("connection open");
+            if !candidate_structures_existed && !exec_sql(conn, "BEGIN IMMEDIATE;") {
+                false
+            } else {
+                let mut ok = exec_sql(conn, K_SCHEMA_SQL) && exec_sql(conn, K_SCHEMA_V3_SQL);
+                if !candidate_structures_existed {
+                    ok = ok
+                        && exec_sql(conn, "UPDATE entry_name_index_meta SET state=0;")
+                        && exec_sql(conn, "COMMIT;");
+                    if !ok {
+                        let _ = exec_sql(conn, "ROLLBACK;");
+                    }
+                }
+                ok
+            }
+        };
+        result.timings.schema_init_ms = elapsed_ms(schema_start);
+        if !schema_ok {
+            self.close(true);
+            result.timings.total_ms = elapsed_ms(open_start);
+            return result;
+        }
+
+        // Ensure `os_build` column exists before any branch below calls rebuild.
+        let os_build_ready = {
+            let conn = self.conn.as_ref().expect("connection open");
+            match table_has_column(conn, "entry_name_index_meta", "os_build") {
+                Ok(true) => true,
+                Ok(false) => exec_sql(
+                    conn,
+                    "ALTER TABLE entry_name_index_meta ADD COLUMN os_build TEXT NOT NULL DEFAULT '';",
+                ),
+                Err(_) => false,
+            }
+        };
+        if !os_build_ready {
+            self.close(true);
+            result.timings.total_ms = elapsed_ms(open_start);
+            return result;
+        }
+
+        let mut candidate_index_ready = false;
+        if existing_version == 0 {
+            if !Self::timed_rebuild(
+                self.conn.as_ref().expect("connection open"),
+                &mut result.timings,
+            ) || !exec_sql(
+                self.conn.as_ref().expect("connection open"),
+                &format!("PRAGMA user_version={K_CURRENT_SCHEMA_VERSION};"),
+            ) {
+                self.close(true);
+                result.timings.total_ms = elapsed_ms(open_start);
+                return result;
+            }
+            candidate_index_ready = true;
+        } else if existing_version == 1 {
+            let alter_ok = {
+                let conn = self.conn.as_ref().expect("connection open");
+                match table_has_column(conn, "entries", "allocated_size_bytes") {
+                    Ok(true) => true,
+                    Ok(false) => exec_sql(conn, K_MIGRATE_V1_TO_V2_SQL),
+                    Err(_) => false,
+                }
+            };
+            if !alter_ok
+                || !Self::timed_rebuild(
+                    self.conn.as_ref().expect("connection open"),
+                    &mut result.timings,
+                )
+                || !exec_sql(
+                    self.conn.as_ref().expect("connection open"),
+                    &format!("PRAGMA user_version={K_CURRENT_SCHEMA_VERSION};"),
+                )
+            {
+                self.close(true);
+                result.timings.total_ms = elapsed_ms(open_start);
+                return result;
+            }
+            candidate_index_ready = true;
+        } else if existing_version == 2 {
+            if !Self::timed_rebuild(
+                self.conn.as_ref().expect("connection open"),
+                &mut result.timings,
+            ) || !exec_sql(
+                self.conn.as_ref().expect("connection open"),
+                &format!("PRAGMA user_version={K_CURRENT_SCHEMA_VERSION};"),
+            ) {
+                self.close(true);
+                result.timings.total_ms = elapsed_ms(open_start);
+                return result;
+            }
+            candidate_index_ready = true;
+        }
+
+        if !candidate_index_ready {
+            let consistency_start = Instant::now();
+            let mut fold_signature_ms = 0.0f64;
+            let mut signature_compare_ms = 0.0f64;
+            let mut rebuild_needed = true;
+
+            {
+                let conn = self.conn.as_ref().expect("connection open");
+                let meta_row: Option<(i32, i64, String, i64, i64)> = conn
+                    .query_row(
+                        "SELECT state, fold_signature, os_build, \
+                         (SELECT COUNT(*) FROM entry_name_index_map), \
+                         (SELECT COUNT(*) FROM entries) \
+                         FROM entry_name_index_meta WHERE volume_id=1;",
+                        [],
+                        |row| {
+                            Ok((
+                                row.get(0)?,
+                                row.get(1)?,
+                                row.get(2)?,
+                                row.get(3)?,
+                                row.get(4)?,
+                            ))
+                        },
+                    )
+                    .optional()
+                    .unwrap_or(None);
+
+                if let Some((state, fold_sig, stored_os_build, mapped, entries)) = meta_row {
+                    let current_os_build = current_windows_os_build();
+                    if candidate_structures_existed
+                        && state == 1
+                        && mapped == entries
+                        && fold_sig != 0
+                        && !current_os_build.is_empty()
+                        && stored_os_build == current_os_build
+                    {
+                        rebuild_needed = false;
+                        result.timings.host_fold_signature = fold_sig as u64;
+                        result.timings.host_fold_signature_cached = true;
+                    } else {
+                        let fold_start = Instant::now();
+                        let host_sig = host_fold_signature();
+                        fold_signature_ms = elapsed_ms(fold_start);
+                        let cmp_start = Instant::now();
+                        let host_sig_i64 = host_sig as i64;
+                        rebuild_needed = !candidate_structures_existed
+                            || state != 1
+                            || mapped != entries
+                            || fold_sig != host_sig_i64;
+                        signature_compare_ms = elapsed_ms(cmp_start);
+                        result.timings.host_fold_signature = host_sig;
+                        if !rebuild_needed && !current_os_build.is_empty() {
+                            let _ = conn.execute(
+                                "UPDATE entry_name_index_meta SET os_build=?1 WHERE volume_id=1;",
+                                params![current_os_build],
+                            );
+                        }
+                    }
+                }
+            }
+
+            result.timings.host_fold_signature_ms += fold_signature_ms;
+            result.timings.signature_compare_ms += signature_compare_ms;
+            let total_consistency = elapsed_ms(consistency_start);
+            result.timings.consistency_check_ms +=
+                (total_consistency - fold_signature_ms - signature_compare_ms).max(0.0);
+
+            if rebuild_needed
+                && !Self::timed_rebuild(
+                    self.conn.as_ref().expect("connection open"),
+                    &mut result.timings,
+                )
+            {
+                self.close(true);
+                result.timings.total_ms = elapsed_ms(open_start);
+                return result;
+            }
+        }
+
+        self.db_path_utf8 = db_path_utf8.to_owned();
+        let now_seconds = now_epoch_seconds();
+        let current_db_size = database_file_size(&self.db_path_utf8);
+        self.last_vacuum_time_seconds = now_seconds;
+        self.last_vacuum_size_bytes = current_db_size;
+
+        if let Some(conn) = self.conn.as_ref() {
+            let meta: Option<(i64, i64)> = conn
+                .query_row(
+                    "SELECT last_vacuum_time, last_vacuum_size_bytes FROM store_maintenance_meta WHERE id=1;",
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()
+                .unwrap_or(None);
+            if let Some((stored_time, stored_size)) = meta {
+                if stored_time > 0 {
+                    self.last_vacuum_time_seconds = stored_time as u64;
+                }
+                if stored_size > 0 {
+                    self.last_vacuum_size_bytes = stored_size as u64;
+                }
+            } else {
+                let _ = conn.execute(
+                    "INSERT OR REPLACE INTO store_maintenance_meta (id, last_vacuum_time, last_vacuum_size_bytes) VALUES (1, ?1, ?2);",
+                    params![self.last_vacuum_time_seconds as i64, self.last_vacuum_size_bytes as i64],
+                );
+            }
+        }
+
+        if let Some(conn) = self.conn.as_mut() {
+            let _ = conn.progress_handler(0, None::<fn() -> bool>);
+        }
+        self.cached_page_size = 0;
+        self.open_complete = true;
+        result.opened = true;
+        result.timings.total_ms = elapsed_ms(open_start);
+        result
+    }
+
+    fn timed_rebuild(conn: &Connection, timings: &mut OpenPhaseTimings) -> bool {
+        let rebuild_start = Instant::now();
+        let rebuilt = rebuild_candidate_index(conn, Some(timings));
+        timings.candidate_rebuild_ms += elapsed_ms(rebuild_start);
+        if rebuilt {
+            timings.candidate_index_rebuilt = true;
+        }
+        rebuilt
+    }
+
+    pub fn close(&mut self, truncate_wal: bool) {
+        if let Some(conn) = self.conn.take() {
+            if self.open_complete && !is_in_memory_database_path(&self.db_path_utf8) {
+                let _ = exec_sql(&conn, "PRAGMA optimize;");
+            }
+            let mode = if truncate_wal {
+                rusqlite::wal::CheckpointMode::TRUNCATE
+            } else {
+                rusqlite::wal::CheckpointMode::PASSIVE
+            };
+            let _ = conn.wal_checkpoint_v2(None::<&str>, mode);
+            drop(conn);
+        }
+        self.open_complete = false;
+        self.db_path_utf8.clear();
+        self.last_vacuum_time_seconds = 0;
+        self.last_vacuum_size_bytes = 0;
+        self.cached_page_size = 0;
+        self.checkpoint_diagnostics = CheckpointDiagnostics::default();
+    }
+
+    pub fn open_read_session(&self) -> Option<StoreReadSession> {
+        self.open_read_session_with_options(StoreReadSessionOptions::default())
+    }
+
+    pub fn open_read_session_with_options(
+        &self,
+        options: StoreReadSessionOptions,
+    ) -> Option<StoreReadSession> {
+        if self.conn.is_none() || self.db_path_utf8.is_empty() {
+            return None;
+        }
+        StoreReadSession::open_internal(&self.db_path_utf8, options)
+    }
+
+    pub fn run_integrity_check(&self) -> bool {
+        self.run_integrity_check_detailed() == IntegrityVerdict::Ok
+    }
+
+    pub fn run_integrity_check_detailed(&self) -> IntegrityVerdict {
+        self.run_check_pragma("PRAGMA integrity_check;")
+    }
+
+    pub fn run_quick_check_detailed(&self) -> IntegrityVerdict {
+        self.run_check_pragma("PRAGMA quick_check;")
+    }
+
+    fn run_check_pragma(&self, sql: &str) -> IntegrityVerdict {
+        let Some(conn) = self.conn.as_ref() else {
+            return IntegrityVerdict::Inconclusive;
+        };
+        let mut stmt = match conn.prepare(sql) {
+            Ok(s) => s,
+            Err(err) => return classify_rusqlite_error(&err),
+        };
+        let mut rows = match stmt.query([]) {
+            Ok(r) => r,
+            Err(err) => return classify_rusqlite_error(&err),
+        };
+        match rows.next() {
+            Ok(Some(row)) => match row.get::<_, Option<String>>(0) {
+                Ok(Some(text)) => {
+                    if text == "ok" {
+                        IntegrityVerdict::Ok
+                    } else {
+                        IntegrityVerdict::Corrupt
+                    }
+                }
+                Ok(None) => IntegrityVerdict::Inconclusive,
+                Err(err) => classify_rusqlite_error(&err),
+            },
+            Ok(None) => IntegrityVerdict::Inconclusive,
+            Err(err) => classify_rusqlite_error(&err),
+        }
+    }
+
+    pub fn checkpoint_passive(&mut self) -> bool {
+        self.run_checkpoint(rusqlite::wal::CheckpointMode::PASSIVE)
+    }
+
+    pub fn checkpoint_if_needed(&mut self, threshold_bytes: u64) -> bool {
+        self.checkpoint_if_wal_exceeds(threshold_bytes)
+    }
+
+    pub fn checkpoint_if_wal_exceeds(&mut self, threshold_bytes: u64) -> bool {
+        if self.conn.is_none() {
+            return false;
+        }
+        if !self.run_checkpoint(rusqlite::wal::CheckpointMode::PASSIVE) {
+            return false;
+        }
+        let frame_count = self.checkpoint_diagnostics.log_frames;
+        if frame_count <= 0 {
+            return true;
+        }
+        let mut page_size = self.cached_page_size;
+        if page_size <= 0 {
+            page_size = 4096;
+            if let Some(conn) = self.conn.as_ref()
+                && let Ok(p) = conn.query_row("PRAGMA page_size;", [], |row| row.get::<_, i32>(0))
+                && p > 0
+            {
+                page_size = p;
+            }
+            self.cached_page_size = page_size;
+        }
+        let approx_wal_bytes = (frame_count as u64).saturating_mul(page_size as u64);
+        if approx_wal_bytes > threshold_bytes {
+            return self.run_checkpoint(rusqlite::wal::CheckpointMode::RESTART);
+        }
+        true
+    }
+
+    fn run_checkpoint(&mut self, mode: rusqlite::wal::CheckpointMode) -> bool {
+        let is_restart = matches!(mode, rusqlite::wal::CheckpointMode::RESTART);
+        self.checkpoint_diagnostics.sqlite_calls += 1;
+        self.checkpoint_diagnostics.log_frames = -1;
+        self.checkpoint_diagnostics.checkpointed_frames = -1;
+        self.checkpoint_diagnostics.restart_attempted = is_restart;
+
+        let Some(conn) = self.conn.as_ref() else {
+            self.checkpoint_diagnostics.last_result_code = 21; // SQLITE_MISUSE
+            self.checkpoint_diagnostics.error_results += 1;
+            return false;
+        };
+        match conn.wal_checkpoint_v2(None::<&str>, mode) {
+            Ok((log_frames, checkpointed_frames)) => {
+                self.checkpoint_diagnostics.last_result_code = 0;
+                self.checkpoint_diagnostics.log_frames = log_frames;
+                self.checkpoint_diagnostics.checkpointed_frames = checkpointed_frames;
+                true
+            }
+            Err(err) => {
+                let code = match err {
+                    rusqlite::Error::SqliteFailure(ffi_err, _) => ffi_err.extended_code.get(),
+                    _ => 1,
+                };
+                self.checkpoint_diagnostics.last_result_code = code;
+                let primary = code & 0xff;
+                if primary == 5 || primary == 6 {
+                    // SQLITE_BUSY | SQLITE_LOCKED
+                    self.checkpoint_diagnostics.busy_results += 1;
+                } else {
+                    self.checkpoint_diagnostics.error_results += 1;
+                }
+                false
+            }
+        }
+    }
+
+    pub fn query_mmap_size(&self) -> i64 {
+        query_sqlite_mmap_size(self.conn.as_ref())
+    }
+
+    pub fn analyze<F>(&mut self, should_abort: Option<F>) -> bool
+    where
+        F: Fn() -> bool + Send + 'static,
+    {
+        if should_abort.as_ref().is_some_and(|f| f()) {
+            return false;
+        }
+        let Some(conn) = self.conn.as_mut() else {
+            return false;
+        };
+        let guard = ProgressGuard::install(conn, should_abort);
+        exec_sql(guard.conn, "ANALYZE;")
+    }
+
+    pub fn optimize<F>(&mut self, should_abort: Option<F>) -> bool
+    where
+        F: Fn() -> bool + Send + 'static,
+    {
+        if should_abort.as_ref().is_some_and(|f| f()) {
+            return false;
+        }
+        let Some(conn) = self.conn.as_mut() else {
+            return false;
+        };
+        let guard = ProgressGuard::install(conn, should_abort);
+        exec_sql(guard.conn, "PRAGMA optimize;")
+    }
+
+    pub fn vacuum_if_due<F>(
+        &mut self,
+        user_idle: bool,
+        now_epoch_seconds: u64,
+        interval_hours: u64,
+        size_growth_percent: u64,
+        should_abort: Option<F>,
+    ) -> bool
+    where
+        F: Fn() -> bool + Send + 'static,
+    {
+        if self.conn.is_none() || !user_idle || self.db_path_utf8.is_empty() {
+            return false;
+        }
+        if should_abort.as_ref().is_some_and(|f| f()) {
+            return false;
+        }
+        let interval_seconds = interval_hours.saturating_mul(3600);
+        if now_epoch_seconds < self.last_vacuum_time_seconds
+            || now_epoch_seconds - self.last_vacuum_time_seconds < interval_seconds
+        {
+            return false;
+        }
+        let current_size = database_file_size(&self.db_path_utf8);
+        if current_size <= self.last_vacuum_size_bytes {
+            return false;
+        }
+        let growth = current_size - self.last_vacuum_size_bytes;
+        if size_growth_percent != 0 {
+            let Some(scaled) = self.last_vacuum_size_bytes.checked_mul(size_growth_percent) else {
+                return false;
+            };
+            if growth <= scaled / 100 {
+                return false;
+            }
+        }
+        {
+            let conn = self.conn.as_mut().expect("connection open");
+            let guard = ProgressGuard::install(conn, should_abort);
+            if !exec_sql(guard.conn, "VACUUM;") {
+                return false;
+            }
+        }
+        self.last_vacuum_time_seconds = now_epoch_seconds;
+        self.last_vacuum_size_bytes = database_file_size(&self.db_path_utf8);
+        if let Some(conn) = self.conn.as_ref() {
+            let _ = conn.execute(
+                "INSERT OR REPLACE INTO store_maintenance_meta (id, last_vacuum_time, last_vacuum_size_bytes) VALUES (1, ?1, ?2);",
+                params![self.last_vacuum_time_seconds as i64, self.last_vacuum_size_bytes as i64],
+            );
+        }
+        true
+    }
+
+    pub fn analyze_database_file<F>(db_path_utf8: &str, should_abort: Option<F>) -> bool
+    where
+        F: Fn() -> bool + Send + 'static,
+    {
+        if db_path_utf8.is_empty() || should_abort.as_ref().is_some_and(|f| f()) {
+            return false;
+        }
+        let Ok(mut conn) =
+            Connection::open_with_flags(db_path_utf8, OpenFlags::SQLITE_OPEN_READ_WRITE)
+        else {
+            return false;
+        };
+        let _ = conn.busy_timeout(Duration::from_millis(250));
+        let guard = ProgressGuard::install(&mut conn, should_abort);
+        exec_sql(guard.conn, "ANALYZE;")
+    }
+
+    pub fn optimize_database_file<F>(db_path_utf8: &str, should_abort: Option<F>) -> bool
+    where
+        F: Fn() -> bool + Send + 'static,
+    {
+        if db_path_utf8.is_empty() || should_abort.as_ref().is_some_and(|f| f()) {
+            return false;
+        }
+        let Ok(mut conn) =
+            Connection::open_with_flags(db_path_utf8, OpenFlags::SQLITE_OPEN_READ_WRITE)
+        else {
+            return false;
+        };
+        let _ = conn.busy_timeout(Duration::from_millis(250));
+        let guard = ProgressGuard::install(&mut conn, should_abort);
+        exec_sql(guard.conn, "PRAGMA optimize;")
+    }
+
+    pub fn vacuum_database_file_if_due<F>(
+        db_path_utf8: &str,
+        now_epoch_seconds: u64,
+        interval_hours: u64,
+        size_growth_percent: u64,
+        last_vacuum_time_seconds: &mut u64,
+        last_vacuum_size_bytes: &mut u64,
+        should_abort: Option<F>,
+    ) -> bool
+    where
+        F: Fn() -> bool + Send + 'static,
+    {
+        if db_path_utf8.is_empty() || should_abort.as_ref().is_some_and(|f| f()) {
+            return false;
+        }
+        let interval_seconds = interval_hours.saturating_mul(3600);
+        if now_epoch_seconds < *last_vacuum_time_seconds
+            || now_epoch_seconds - *last_vacuum_time_seconds < interval_seconds
+        {
+            return false;
+        }
+        let current_size = database_file_size(db_path_utf8);
+        if current_size <= *last_vacuum_size_bytes {
+            return false;
+        }
+        let growth = current_size - *last_vacuum_size_bytes;
+        if size_growth_percent != 0 {
+            let Some(scaled) = last_vacuum_size_bytes.checked_mul(size_growth_percent) else {
+                return false;
+            };
+            if growth <= scaled / 100 {
+                return false;
+            }
+        }
+        let Ok(mut conn) =
+            Connection::open_with_flags(db_path_utf8, OpenFlags::SQLITE_OPEN_READ_WRITE)
+        else {
+            return false;
+        };
+        let _ = conn.busy_timeout(Duration::from_millis(250));
+        {
+            let guard = ProgressGuard::install(&mut conn, should_abort);
+            if !exec_sql(guard.conn, "VACUUM;") {
+                return false;
+            }
+        }
+        *last_vacuum_time_seconds = now_epoch_seconds;
+        *last_vacuum_size_bytes = database_file_size(db_path_utf8);
+        let _ = conn.execute(
+            "INSERT OR REPLACE INTO store_maintenance_meta (id, last_vacuum_time, last_vacuum_size_bytes) VALUES (1, ?1, ?2);",
+            params![*last_vacuum_time_seconds as i64, *last_vacuum_size_bytes as i64],
+        );
+        true
+    }
+
+    // --- Volume metadata CRUD ---
+
+    pub fn get_or_create_volume(&self, key: &VolumeKey) -> Option<(VolumeRowId, bool)> {
+        let conn = self.conn.as_ref()?;
+        let existing: Option<i64> = conn
+            .query_row(
+                "SELECT id FROM volumes WHERE volume_guid=?1 AND serial_number=?2;",
+                params![key.volume_guid.as_slice(), i64::from(key.serial_number)],
+                |row| row.get(0),
+            )
+            .optional()
+            .ok()?;
+        if let Some(id) = existing {
+            return Some((VolumeRowId(id), false));
+        }
+
+        conn.execute(
+            "INSERT INTO volumes(volume_guid, serial_number, available, last_seen_time) VALUES (?1,?2,1,0);",
+            params![key.volume_guid.as_slice(), i64::from(key.serial_number)],
+        )
+        .ok()?;
+        Some((VolumeRowId(conn.last_insert_rowid()), true))
+    }
+
+    pub fn get_volume_metadata(&self, volume_row_id: VolumeRowId) -> Option<VolumeMetadata> {
+        let conn = self.conn.as_ref()?;
+        let sql = format!("SELECT {K_VOLUME_COLUMNS} FROM volumes WHERE id=?1;");
+        let mut meta = conn
+            .query_row(&sql, params![volume_row_id.0], read_volume_metadata_row)
+            .optional()
+            .ok()??;
+        meta.entry_count = self.count_entries(volume_row_id);
+        Some(meta)
+    }
+
+    pub fn get_all_volumes(&self) -> Vec<VolumeMetadata> {
+        self.get_all_volumes_impl(true)
+    }
+
+    pub fn get_all_volumes_without_entry_counts(&self) -> Vec<VolumeMetadata> {
+        self.get_all_volumes_impl(false)
+    }
+
+    fn get_all_volumes_impl(&self, include_entry_counts: bool) -> Vec<VolumeMetadata> {
+        let Some(conn) = self.conn.as_ref() else {
+            return Vec::new();
+        };
+        let sql = format!("SELECT {K_VOLUME_COLUMNS} FROM volumes ORDER BY id;");
+        let Ok(mut stmt) = conn.prepare(&sql) else {
+            return Vec::new();
+        };
+        let Ok(mut rows) = stmt.query([]) else {
+            return Vec::new();
+        };
+        let mut result = Vec::new();
+        while let Ok(Some(row)) = rows.next() {
+            if let Ok(mut meta) = read_volume_metadata_row(row) {
+                if include_entry_counts {
+                    meta.entry_count = self.count_entries(meta.row_id);
+                }
+                result.push(meta);
+            }
+        }
+        result
+    }
+
+    pub fn set_volume_available(
+        &self,
+        volume_row_id: VolumeRowId,
+        available: bool,
+        now_timestamp: u64,
+    ) -> Option<bool> {
+        let conn = self.conn.as_ref()?;
+        let current_avail: i32 = conn
+            .query_row(
+                "SELECT available FROM volumes WHERE id=?1;",
+                params![volume_row_id.0],
+                |row| row.get(0),
+            )
+            .ok()?;
+        let visibility_changed = (current_avail != 0) != available;
+        conn.execute(
+            "UPDATE volumes SET available=?1, last_seen_time=?2 WHERE id=?3;",
+            params![i32::from(available), now_timestamp as i64, volume_row_id.0],
+        )
+        .ok()?;
+        Some(visibility_changed)
+    }
+
+    pub fn set_journal_position(
+        &self,
+        volume_row_id: VolumeRowId,
+        journal_id: u64,
+        resume_usn: u64,
+    ) -> bool {
+        let Some(conn) = self.conn.as_ref() else {
+            return false;
+        };
+        conn.execute(
+            "UPDATE volumes SET journal_id=?1, resume_usn=?2 WHERE id=?3;",
+            params![journal_id as i64, resume_usn as i64, volume_row_id.0],
+        )
+        .is_ok()
+    }
+
+    pub fn set_scan_cursor(&self, volume_row_id: VolumeRowId, cursor: &[u8]) -> bool {
+        let Some(conn) = self.conn.as_ref() else {
+            return false;
+        };
+        let cursor_opt: Option<&[u8]> = if cursor.is_empty() {
+            None
+        } else {
+            Some(cursor)
+        };
+        conn.execute(
+            "UPDATE volumes SET scan_cursor=?1 WHERE id=?2;",
+            params![cursor_opt, volume_row_id.0],
+        )
+        .is_ok()
+    }
+
+    pub fn mark_scan_complete(&self, volume_row_id: VolumeRowId) -> bool {
+        let Some(conn) = self.conn.as_ref() else {
+            return false;
+        };
+        conn.execute(
+            "UPDATE volumes SET scan_complete=1, scan_cursor=NULL WHERE id=?1;",
+            params![volume_row_id.0],
+        )
+        .is_ok()
+    }
+
+    pub fn set_last_reconciliation_time(
+        &self,
+        volume_row_id: VolumeRowId,
+        now_timestamp: u64,
+    ) -> bool {
+        let Some(conn) = self.conn.as_ref() else {
+            return false;
+        };
+        conn.execute(
+            "UPDATE volumes SET last_reconciliation_time=?1 WHERE id=?2;",
+            params![now_timestamp as i64, volume_row_id.0],
+        )
+        .is_ok()
+    }
+
+    pub fn forget_volume(&self, volume_row_id: VolumeRowId) -> bool {
+        let Some(conn) = self.conn.as_ref() else {
+            return false;
+        };
+        if !exec_sql(conn, "BEGIN IMMEDIATE;") {
+            return false;
+        }
+
+        let eligible = conn
+            .query_row(
+                "SELECT available FROM volumes WHERE id=?1;",
+                params![volume_row_id.0],
+                |row| row.get::<_, i32>(0),
+            )
+            .ok()
+            == Some(0);
+        if !eligible {
+            let _ = exec_sql(conn, "ROLLBACK;");
+            return false;
+        }
+
+        let mut ok = conn
+            .execute(
+                "DELETE FROM entries WHERE volume_id=?1;",
+                params![volume_row_id.0],
+            )
+            .is_ok();
+        if ok {
+            ok = candidate_index_remove_volume(conn, volume_row_id.0);
+        }
+        if ok {
+            ok = conn
+                .execute("DELETE FROM volumes WHERE id=?1;", params![volume_row_id.0])
+                .is_ok();
+        }
+        if ok && exec_sql(conn, "COMMIT;") {
+            true
+        } else {
+            let _ = exec_sql(conn, "ROLLBACK;");
+            false
+        }
+    }
+
+    // --- Entries ---
+
+    pub fn apply_batch(&self, volume_row_id: VolumeRowId, changes: &[EntryChange]) -> bool {
+        let Some(conn) = self.conn.as_ref() else {
+            return false;
+        };
+        if changes.is_empty() {
+            return true;
+        }
+        if !exec_sql(conn, "BEGIN IMMEDIATE;") {
+            return false;
+        }
+
+        let ok = apply_batch_inner(conn, volume_row_id, changes);
+        if !ok {
+            let _ = exec_sql(conn, "ROLLBACK;");
+            return false;
+        }
+        if !exec_sql(conn, "COMMIT;") {
+            let _ = exec_sql(conn, "ROLLBACK;");
+            return false;
+        }
+        true
+    }
+
+    pub fn for_each_entry(
+        &self,
+        volume_row_id: VolumeRowId,
+        mut visitor: impl FnMut(&EntryRecord),
+    ) -> bool {
+        self.for_each_entry_until(volume_row_id, |rec| {
+            visitor(rec);
+            true
+        })
+    }
+
+    pub fn for_each_entry_until(
+        &self,
+        volume_row_id: VolumeRowId,
+        mut visitor: impl FnMut(&EntryRecord) -> bool,
+    ) -> bool {
+        let Some(conn) = self.conn.as_ref() else {
+            return false;
+        };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT frn_low, frn_high, parent_frn_low, parent_frn_high, name, size_bytes, \
+             allocated_size_bytes, creation_time, last_modified_time, last_access_time, attributes \
+             FROM entries WHERE volume_id=?1;",
+        ) else {
+            return false;
+        };
+        let Ok(mut rows) = stmt.query(params![volume_row_id.0]) else {
+            return false;
+        };
+        loop {
+            match rows.next() {
+                Ok(Some(row)) => {
+                    let Ok(record) = read_entry_record(row) else {
+                        return false;
+                    };
+                    if !visitor(&record) {
+                        return true;
+                    }
+                }
+                Ok(None) => return true,
+                Err(_) => return false,
+            }
+        }
+    }
+
+    /// Streams every entry on `volume_row_id` as a borrowed zero-allocation UTF-8 view
+    /// directly from SQLite without intermediate UTF-16 `Vec<u16>` allocations.
+    pub fn for_each_entry_utf8(
+        &self,
+        volume_row_id: VolumeRowId,
+        mut visitor: impl FnMut(&EntryUtf8View<'_>),
+    ) -> bool {
+        self.for_each_entry_utf8_until(volume_row_id, |view| {
+            visitor(view);
+            true
+        })
+    }
+
+    /// Streams entries on `volume_row_id` as borrowed UTF-8 views until `visitor` returns `false`.
+    pub fn for_each_entry_utf8_until(
+        &self,
+        volume_row_id: VolumeRowId,
+        mut visitor: impl FnMut(&EntryUtf8View<'_>) -> bool,
+    ) -> bool {
+        let Some(conn) = self.conn.as_ref() else {
+            return false;
+        };
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT frn_low, frn_high, parent_frn_low, parent_frn_high, name, size_bytes, \
+             allocated_size_bytes, creation_time, last_modified_time, last_access_time, attributes \
+             FROM entries WHERE volume_id=?1;",
+        ) else {
+            return false;
+        };
+        let Ok(mut rows) = stmt.query(params![volume_row_id.0]) else {
+            return false;
+        };
+        loop {
+            match rows.next() {
+                Ok(Some(row)) => {
+                    let Ok(frn_low) = row.get::<_, i64>(0) else {
+                        return false;
+                    };
+                    let Ok(frn_high) = row.get::<_, i64>(1) else {
+                        return false;
+                    };
+                    let Ok(parent_low) = row.get::<_, i64>(2) else {
+                        return false;
+                    };
+                    let Ok(parent_high) = row.get::<_, i64>(3) else {
+                        return false;
+                    };
+                    let Ok(name_ref) = row.get_ref(4) else {
+                        return false;
+                    };
+                    let name_bytes = match name_ref {
+                        rusqlite::types::ValueRef::Text(b) => b,
+                        rusqlite::types::ValueRef::Blob(b) => b,
+                        _ => &[],
+                    };
+                    let Ok(size_bytes) = row.get::<_, i64>(5) else {
+                        return false;
+                    };
+                    let Ok(alloc_col) = row.get::<_, Option<i64>>(6) else {
+                        return false;
+                    };
+                    let (allocated_size_known, allocated_size_bytes) = match alloc_col {
+                        Some(v) => (true, v as u64),
+                        None => (false, 0),
+                    };
+                    let Ok(creation_time) = row.get::<_, i64>(7) else {
+                        return false;
+                    };
+                    let Ok(last_modified_time) = row.get::<_, i64>(8) else {
+                        return false;
+                    };
+                    let Ok(last_access_time) = row.get::<_, i64>(9) else {
+                        return false;
+                    };
+                    let Ok(attributes) = row.get::<_, i64>(10) else {
+                        return false;
+                    };
+
+                    let view = EntryUtf8View {
+                        id: FileId::new(frn_low as u64, frn_high as u64),
+                        parent_id: FileId::new(parent_low as u64, parent_high as u64),
+                        name_bytes,
+                        size_bytes: size_bytes as u64,
+                        allocated_size_bytes,
+                        allocated_size_known,
+                        creation_time: creation_time as u64,
+                        last_modified_time: last_modified_time as u64,
+                        last_access_time: last_access_time as u64,
+                        attributes: attributes as u32,
+                    };
+                    if !visitor(&view) {
+                        return true;
+                    }
+                }
+                Ok(None) => return true,
+                Err(_) => return false,
+            }
+        }
+    }
+
+    pub fn find_entry(&self, volume_row_id: VolumeRowId, frn: FileId) -> Option<EntryRecord> {
+        let conn = self.conn.as_ref()?;
+        conn.query_row(
+            "SELECT frn_low, frn_high, parent_frn_low, parent_frn_high, name, size_bytes, \
+             allocated_size_bytes, creation_time, last_modified_time, last_access_time, attributes \
+             FROM entries WHERE volume_id=?1 AND frn_low=?2 AND frn_high=?3;",
+            params![volume_row_id.0, frn.low as i64, frn.high as i64],
+            read_entry_record,
+        )
+        .optional()
+        .ok()?
+    }
+
+    pub fn list_entry_ids(&self, volume_row_id: VolumeRowId) -> (Vec<FileId>, bool) {
+        let Some(conn) = self.conn.as_ref() else {
+            return (Vec::new(), false);
+        };
+        let Ok(mut stmt) =
+            conn.prepare("SELECT frn_low, frn_high FROM entries WHERE volume_id=?1;")
+        else {
+            return (Vec::new(), false);
+        };
+        let Ok(mut rows) = stmt.query(params![volume_row_id.0]) else {
+            return (Vec::new(), false);
+        };
+        let mut result = Vec::new();
+        loop {
+            match rows.next() {
+                Ok(Some(row)) => {
+                    let Ok(low) = row.get::<_, i64>(0) else {
+                        return (result, false);
+                    };
+                    let Ok(high) = row.get::<_, i64>(1) else {
+                        return (result, false);
+                    };
+                    result.push(FileId::new(low as u64, high as u64));
+                }
+                Ok(None) => return (result, true),
+                Err(_) => return (result, false),
+            }
+        }
+    }
+
+    pub fn count_entries(&self, volume_row_id: VolumeRowId) -> u64 {
+        let Some(conn) = self.conn.as_ref() else {
+            return 0;
+        };
+        conn.query_row(
+            "SELECT COUNT(*) FROM entries WHERE volume_id=?1;",
+            params![volume_row_id.0],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|v| v.max(0) as u64)
+        .unwrap_or(0)
+    }
+
+    pub fn count_entries_up_to(&self, volume_row_id: VolumeRowId, limit: u64) -> u64 {
+        let Some(conn) = self.conn.as_ref() else {
+            return 0;
+        };
+        if limit == 0 {
+            return 0;
+        }
+        let clamped = limit.min(i64::MAX as u64) as i64;
+        conn.query_row(
+            "SELECT COUNT(*) FROM (SELECT 1 FROM entries WHERE volume_id=?1 LIMIT ?2);",
+            params![volume_row_id.0, clamped],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|v| v.max(0) as u64)
+        .unwrap_or(0)
+    }
+
+    pub fn get_folder_aggregate(
+        &self,
+        volume_row_id: VolumeRowId,
+        parent_frn: FileId,
+    ) -> FolderAggregateResult {
+        let Some(conn) = self.conn.as_ref() else {
+            return FolderAggregateResult::default();
+        };
+        query_folder_aggregate(conn, volume_row_id, parent_frn).0
+    }
+}
+
+// --- Shared internal helpers for `Store` and `StoreReadSession` ---
+
+const K_VOLUME_COLUMNS: &str = "id, volume_guid, serial_number, available, last_seen_time, \
+     journal_id, resume_usn, scan_cursor, scan_complete, last_reconciliation_time";
+
+fn read_volume_metadata_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<VolumeMetadata> {
+    let row_id = VolumeRowId(row.get::<_, i64>(0)?);
+    let guid_blob: Vec<u8> = row.get(1)?;
+    let mut volume_guid = [0u8; 16];
+    if guid_blob.len() == 16 {
+        volume_guid.copy_from_slice(&guid_blob);
+    }
+    let serial_number = row.get::<_, i64>(2)? as u32;
+    let available = row.get::<_, i32>(3)? != 0;
+    let last_seen_time = row.get::<_, i64>(4)? as u64;
+    let journal_id: Option<i64> = row.get(5)?;
+    let resume_usn = row.get::<_, i64>(6)? as u64;
+    let scan_cursor: Option<Vec<u8>> = row.get(7)?;
+    let scan_complete = row.get::<_, i32>(8)? != 0;
+    let last_reconciliation_time = row.get::<_, i64>(9)? as u64;
+
+    Ok(VolumeMetadata {
+        row_id,
+        key: VolumeKey {
+            volume_guid,
+            serial_number,
+        },
+        available,
+        last_seen_time,
+        journal_id: journal_id.map(|v| v as u64),
+        resume_usn,
+        scan_cursor: scan_cursor.unwrap_or_default(),
+        scan_complete,
+        entry_count: 0,
+        last_reconciliation_time,
+    })
+}
+
+pub(crate) fn read_entry_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<EntryRecord> {
+    let id = FileId::new(row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)? as u64);
+    let parent_id = FileId::new(row.get::<_, i64>(2)? as u64, row.get::<_, i64>(3)? as u64);
+    let name_ref = row.get_ref(4)?;
+    let name_bytes = match name_ref {
+        rusqlite::types::ValueRef::Text(b) => b,
+        rusqlite::types::ValueRef::Blob(b) => b,
+        _ => &[],
+    };
+    let name = utf8_bytes_to_utf16(name_bytes);
+    let size_bytes = row.get::<_, i64>(5)? as u64;
+    let alloc_col: Option<i64> = row.get(6)?;
+    let (allocated_size_known, allocated_size_bytes) = match alloc_col {
+        Some(v) => (true, v as u64),
+        None => (false, 0),
+    };
+    let creation_time = row.get::<_, i64>(7)? as u64;
+    let last_modified_time = row.get::<_, i64>(8)? as u64;
+    let last_access_time = row.get::<_, i64>(9)? as u64;
+    let attributes = row.get::<_, i64>(10)? as u32;
+
+    Ok(EntryRecord {
+        id,
+        parent_id,
+        name,
+        size_bytes,
+        allocated_size_bytes,
+        allocated_size_known,
+        creation_time,
+        last_modified_time,
+        last_access_time,
+        attributes,
+    })
+}
+
+fn utf16_into_utf8(units: &[u16], out: &mut String) {
+    out.clear();
+    if units.iter().all(|&u| u <= 0x7F) {
+        out.reserve(units.len());
+        // SAFETY: Every code unit is `<= 0x7F`, so writing each low byte yields valid UTF-8.
+        let buf = unsafe { out.as_mut_vec() };
+        buf.extend(units.iter().map(|&u| u as u8));
+        return;
+    }
+    for decoded in char::decode_utf16(units.iter().copied()) {
+        out.push(decoded.unwrap_or(char::REPLACEMENT_CHARACTER));
+    }
+}
+
+pub(crate) fn utf8_bytes_to_utf16(bytes: &[u8]) -> Vec<u16> {
+    if bytes.iter().all(|&b| b < 0x80) {
+        return bytes.iter().map(|&b| u16::from(b)).collect();
+    }
+    String::from_utf8_lossy(bytes).encode_utf16().collect()
+}
+
+#[inline]
+fn fold_ascii_utf8_cow(utf8: &str) -> Cow<'_, str> {
+    if !utf8.bytes().any(|b| b.is_ascii_uppercase()) {
+        return Cow::Borrowed(utf8);
+    }
+    let bytes: Vec<u8> = utf8
+        .bytes()
+        .map(|b| if b.is_ascii_uppercase() { b + 0x20 } else { b })
+        .collect();
+    // SAFETY: Transforming ASCII `A..=Z` (`0x41..=0x5A`) to `a..=z` (`0x61..=0x7A`)
+    // preserves all multi-byte UTF-8 sequences verbatim and produces valid UTF-8.
+    Cow::Owned(unsafe { String::from_utf8_unchecked(bytes) })
+}
+
+pub(crate) fn fold_ascii_utf8(utf8: &str) -> String {
+    fold_ascii_utf8_cow(utf8).into_owned()
+}
+
+pub(crate) fn exec_sql(conn: &Connection, sql: &str) -> bool {
+    conn.execute_batch(sql).is_ok()
+}
+
+pub(crate) fn is_in_memory_database_path(path: &str) -> bool {
+    path.is_empty()
+        || path == ":memory:"
+        || path.starts_with("file::memory:")
+        || path.contains("mode=memory")
+}
+
+pub(crate) fn query_sqlite_mmap_size(conn: Option<&Connection>) -> i64 {
+    let Some(c) = conn else {
+        return -1;
+    };
+    c.query_row("PRAGMA mmap_size;", [], |row| row.get::<_, i64>(0))
+        .unwrap_or(-1)
+}
+
+pub(crate) fn query_folder_aggregate(
+    conn: &Connection,
+    volume_row_id: VolumeRowId,
+    parent_frn: FileId,
+) -> (FolderAggregateResult, bool) {
+    let mut result = FolderAggregateResult::default();
+    let exists: Option<i32> = match conn
+        .query_row(
+            "SELECT 1 FROM entries WHERE volume_id=?1 AND frn_low=?2 AND frn_high=?3;",
+            params![
+                volume_row_id.0,
+                parent_frn.low as i64,
+                parent_frn.high as i64
+            ],
+            |row| row.get(0),
+        )
+        .optional()
+    {
+        Ok(v) => v,
+        Err(_) => return (result, false),
+    };
+    if exists.is_none() {
+        return (result, true);
+    }
+
+    let Ok(mut children_stmt) = conn.prepare(
+        "SELECT frn_low, frn_high, size_bytes, allocated_size_bytes, attributes \
+         FROM entries INDEXED BY idx_entries_parent \
+         WHERE volume_id=?1 AND parent_frn_low=?2 AND parent_frn_high=?3;",
+    ) else {
+        return (result, false);
+    };
+
+    let mut stack = vec![(parent_frn, 0usize)];
+    let mut visited = HashSet::new();
+    visited.insert(EntryKey::new(volume_row_id, parent_frn));
+
+    let mut overflowed = false;
+    let mut cycle_or_depth_exceeded = false;
+
+    while let Some((current, depth)) = stack.pop() {
+        let Ok(mut rows) = children_stmt.query(params![
+            volume_row_id.0,
+            current.low as i64,
+            current.high as i64
+        ]) else {
+            return (FolderAggregateResult::default(), false);
+        };
+        loop {
+            match rows.next() {
+                Ok(Some(row)) => {
+                    let Ok(low) = row.get::<_, i64>(0) else {
+                        return (FolderAggregateResult::default(), false);
+                    };
+                    let Ok(high) = row.get::<_, i64>(1) else {
+                        return (FolderAggregateResult::default(), false);
+                    };
+                    let child_frn = FileId::new(low as u64, high as u64);
+                    if child_frn == current {
+                        continue;
+                    }
+                    if !visited.insert(EntryKey::new(volume_row_id, child_frn)) {
+                        cycle_or_depth_exceeded = true;
+                        continue;
+                    }
+                    let size_bytes = row.get::<_, i64>(2).unwrap_or(0) as u64;
+                    let alloc_opt = row.get::<_, Option<i64>>(3).unwrap_or(None);
+                    let attributes = row.get::<_, i64>(4).unwrap_or(0) as u32;
+
+                    result.item_count += 1;
+                    saturating_add_assign(
+                        &mut result.total_size_bytes,
+                        size_bytes,
+                        &mut overflowed,
+                    );
+                    result.allocated_bytes_total_count += 1;
+                    if let Some(alloc_val) = alloc_opt {
+                        saturating_add_assign(
+                            &mut result.total_allocated_size_bytes,
+                            alloc_val as u64,
+                            &mut overflowed,
+                        );
+                        result.allocated_bytes_known_count += 1;
+                    }
+                    if (attributes & K_FILE_ATTRIBUTE_DIRECTORY) != 0 || attributes == 0 {
+                        if depth + 1 >= K_MAX_FOLDER_AGGREGATE_DEPTH {
+                            cycle_or_depth_exceeded = true;
+                        } else {
+                            stack.push((child_frn, depth + 1));
+                        }
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => return (FolderAggregateResult::default(), false),
+            }
+        }
+    }
+
+    result.truncated_or_overflowed = overflowed || cycle_or_depth_exceeded;
+    result.complete = !result.truncated_or_overflowed
+        && result.allocated_bytes_known_count == result.allocated_bytes_total_count;
+    (result, true)
+}
+
+#[inline]
+fn saturating_add_assign(dest: &mut u64, value: u64, overflowed: &mut bool) {
+    match dest.checked_add(value) {
+        Some(sum) => *dest = sum,
+        None => {
+            *dest = u64::MAX;
+            *overflowed = true;
+        }
+    }
+}
+
+fn classify_rusqlite_error(err: &rusqlite::Error) -> IntegrityVerdict {
+    match err {
+        rusqlite::Error::SqliteFailure(ffi_err, _) => {
+            Store::classify_integrity_step(ffi_err.extended_code.get())
+        }
+        _ => IntegrityVerdict::Inconclusive,
+    }
+}
+
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
+    let sql = format!("PRAGMA table_info({table});");
+    let mut stmt = conn.prepare(&sql)?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+struct CandidateStatements<'conn, 't> {
+    map_upsert: rusqlite::Statement<'conn>,
+    terms_insert: rusqlite::Statement<'conn>,
+    lookup: Option<rusqlite::Statement<'conn>>,
+    terms_update: Option<rusqlite::Statement<'conn>>,
+    mark_exception: Option<rusqlite::Statement<'conn>>,
+    clear_exception: Option<rusqlite::Statement<'conn>>,
+    clear_term: Option<rusqlite::Statement<'conn>>,
+    clear_map: Option<rusqlite::Statement<'conn>>,
+    timings: Option<&'t mut OpenPhaseTimings>,
+}
+
+impl<'conn, 't> CandidateStatements<'conn, 't> {
+    fn prepare(
+        conn: &'conn Connection,
+        timings: Option<&'t mut OpenPhaseTimings>,
+    ) -> rusqlite::Result<Self> {
+        Ok(Self {
+            map_upsert: conn.prepare(
+                "INSERT INTO entry_name_index_map(volume_id, frn_low, frn_high) VALUES(?1,?2,?3) \
+                 ON CONFLICT(volume_id, frn_low, frn_high) DO NOTHING;",
+            )?,
+            terms_insert: conn
+                .prepare("INSERT INTO entry_name_terms(rowid, name_folded) VALUES(?1,?2);")?,
+            lookup: None,
+            terms_update: None,
+            mark_exception: None,
+            clear_exception: None,
+            clear_term: None,
+            clear_map: None,
+            timings,
+        })
+    }
+
+    fn lookup_stmt(
+        &mut self,
+        conn: &'conn Connection,
+    ) -> rusqlite::Result<&mut rusqlite::Statement<'conn>> {
+        if self.lookup.is_none() {
+            self.lookup = Some(conn.prepare(
+                "SELECT term_rowid FROM entry_name_index_map \
+                 WHERE volume_id=?1 AND frn_low=?2 AND frn_high=?3;",
+            )?);
+        }
+        Ok(self.lookup.as_mut().expect("prepared"))
+    }
+
+    fn terms_update_stmt(
+        &mut self,
+        conn: &'conn Connection,
+    ) -> rusqlite::Result<&mut rusqlite::Statement<'conn>> {
+        if self.terms_update.is_none() {
+            self.terms_update =
+                Some(conn.prepare("UPDATE entry_name_terms SET name_folded=?1 WHERE rowid=?2;")?);
+        }
+        Ok(self.terms_update.as_mut().expect("prepared"))
+    }
+
+    fn mark_exception_stmt(
+        &mut self,
+        conn: &'conn Connection,
+    ) -> rusqlite::Result<&mut rusqlite::Statement<'conn>> {
+        if self.mark_exception.is_none() {
+            self.mark_exception =
+                Some(conn.prepare(
+                    "INSERT OR IGNORE INTO entry_name_exceptions(term_rowid) VALUES(?1);",
+                )?);
+        }
+        Ok(self.mark_exception.as_mut().expect("prepared"))
+    }
+
+    fn clear_exception_stmt(
+        &mut self,
+        conn: &'conn Connection,
+    ) -> rusqlite::Result<&mut rusqlite::Statement<'conn>> {
+        if self.clear_exception.is_none() {
+            self.clear_exception =
+                Some(conn.prepare("DELETE FROM entry_name_exceptions WHERE term_rowid=?1;")?);
+        }
+        Ok(self.clear_exception.as_mut().expect("prepared"))
+    }
+
+    fn clear_term_stmt(
+        &mut self,
+        conn: &'conn Connection,
+    ) -> rusqlite::Result<&mut rusqlite::Statement<'conn>> {
+        if self.clear_term.is_none() {
+            self.clear_term = Some(conn.prepare("DELETE FROM entry_name_terms WHERE rowid=?1;")?);
+        }
+        Ok(self.clear_term.as_mut().expect("prepared"))
+    }
+
+    fn clear_map_stmt(
+        &mut self,
+        conn: &'conn Connection,
+    ) -> rusqlite::Result<&mut rusqlite::Statement<'conn>> {
+        if self.clear_map.is_none() {
+            self.clear_map =
+                Some(conn.prepare("DELETE FROM entry_name_index_map WHERE term_rowid=?1;")?);
+        }
+        Ok(self.clear_map.as_mut().expect("prepared"))
+    }
+}
+
+fn candidate_index_upsert<'conn>(
+    conn: &'conn Connection,
+    stmts: &mut CandidateStatements<'conn, '_>,
+    key: EntryKey,
+    name_utf8: &str,
+    name_utf16: &[u16],
+    update_name: bool,
+) -> bool {
+    if TESTING_CANDIDATE_MAINTENANCE_DISABLED.load(Ordering::Acquire) {
+        return true;
+    }
+    if candidate_fault_fire() {
+        return false;
+    }
+
+    let volume_row_id = key.volume_row_id.0;
+    let frn_low = key.frn.low;
+    let frn_high = key.frn.high;
+
+    let map_start = stmts.timings.as_ref().map(|_| Instant::now());
+    let inserted =
+        match stmts
+            .map_upsert
+            .execute(params![volume_row_id, frn_low as i64, frn_high as i64])
+        {
+            Ok(n) => n,
+            Err(_) => return false,
+        };
+    let (term_rowid, is_fresh_map_row) = if inserted > 0 {
+        (conn.last_insert_rowid(), true)
+    } else {
+        let Ok(lookup) = stmts.lookup_stmt(conn) else {
+            return false;
+        };
+        let rowid: Option<i64> = match lookup
+            .query_row(
+                params![volume_row_id, frn_low as i64, frn_high as i64],
+                |row| row.get(0),
+            )
+            .optional()
+        {
+            Ok(v) => v,
+            Err(_) => return false,
+        };
+        let Some(rowid) = rowid else {
+            return false;
+        };
+        (rowid, false)
+    };
+    if let (Some(t), Some(t0)) = (stmts.timings.as_deref_mut(), map_start) {
+        t.candidate_map_ms += elapsed_ms(t0);
+        t.candidate_rows_processed += 1;
+    }
+    if !update_name {
+        return true;
+    }
+
+    let terms_start = stmts.timings.as_ref().map(|_| Instant::now());
+    let folded = fold_ascii_utf8_cow(name_utf8);
+    let is_new_row = if is_fresh_map_row {
+        if stmts
+            .terms_insert
+            .execute(params![term_rowid, folded.as_ref()])
+            .is_err()
+        {
+            return false;
+        }
+        true
+    } else {
+        let Ok(terms_update) = stmts.terms_update_stmt(conn) else {
+            return false;
+        };
+        if terms_update
+            .execute(params![folded.as_ref(), term_rowid])
+            .is_err()
+        {
+            return false;
+        }
+        let created = conn.changes() == 0;
+        if created
+            && stmts
+                .terms_insert
+                .execute(params![term_rowid, folded.as_ref()])
+                .is_err()
+        {
+            return false;
+        }
+        created
+    };
+    if let (Some(t), Some(t0)) = (stmts.timings.as_deref_mut(), terms_start) {
+        t.candidate_terms_ms += elapsed_ms(t0);
+    }
+
+    let exception_start = stmts.timings.as_ref().map(|_| Instant::now());
+    let exceptional = name_requires_candidate_side_set(name_utf16);
+    if exceptional {
+        let Ok(mark_exception) = stmts.mark_exception_stmt(conn) else {
+            return false;
+        };
+        if mark_exception.execute(params![term_rowid]).is_err() {
+            return false;
+        }
+    } else if !is_new_row {
+        let Ok(clear_exception) = stmts.clear_exception_stmt(conn) else {
+            return false;
+        };
+        if clear_exception.execute(params![term_rowid]).is_err() {
+            return false;
+        }
+    }
+    if let (Some(t), Some(t0)) = (stmts.timings.as_deref_mut(), exception_start) {
+        t.candidate_exception_ms += elapsed_ms(t0);
+    }
+    true
+}
+
+fn candidate_index_remove<'conn>(
+    conn: &'conn Connection,
+    stmts: &mut CandidateStatements<'conn, '_>,
+    volume_row_id: i64,
+    frn_low: u64,
+    frn_high: u64,
+) -> bool {
+    if TESTING_CANDIDATE_MAINTENANCE_DISABLED.load(Ordering::Acquire) {
+        return true;
+    }
+    if candidate_fault_fire() {
+        return false;
+    }
+    let Ok(lookup) = stmts.lookup_stmt(conn) else {
+        return false;
+    };
+    let term_rowid: Option<i64> = match lookup
+        .query_row(
+            params![volume_row_id, frn_low as i64, frn_high as i64],
+            |row| row.get(0),
+        )
+        .optional()
+    {
+        Ok(v) => v,
+        Err(_) => return false,
+    };
+    let Some(term_rowid) = term_rowid else {
+        return true;
+    };
+    let Ok(clear_exception) = stmts.clear_exception_stmt(conn) else {
+        return false;
+    };
+    if clear_exception.execute(params![term_rowid]).is_err() {
+        return false;
+    }
+    let Ok(clear_term) = stmts.clear_term_stmt(conn) else {
+        return false;
+    };
+    if clear_term.execute(params![term_rowid]).is_err() {
+        return false;
+    }
+    let Ok(clear_map) = stmts.clear_map_stmt(conn) else {
+        return false;
+    };
+    clear_map.execute(params![term_rowid]).is_ok()
+}
+
+fn candidate_index_remove_volume(conn: &Connection, volume_row_id: i64) -> bool {
+    let mut rowids = Vec::new();
+    {
+        let Ok(mut stmt) =
+            conn.prepare("SELECT term_rowid FROM entry_name_index_map WHERE volume_id=?1;")
+        else {
+            return false;
+        };
+        let Ok(mut rows) = stmt.query(params![volume_row_id]) else {
+            return false;
+        };
+        loop {
+            match rows.next() {
+                Ok(Some(row)) => match row.get::<_, i64>(0) {
+                    Ok(id) => rowids.push(id),
+                    Err(_) => return false,
+                },
+                Ok(None) => break,
+                Err(_) => return false,
+            }
+        }
+    }
+
+    let Ok(mut clear_term) = conn.prepare("DELETE FROM entry_name_terms WHERE rowid=?1;") else {
+        return false;
+    };
+    for rowid in rowids {
+        if clear_term.execute(params![rowid]).is_err() {
+            return false;
+        }
+    }
+    if conn
+        .execute(
+            "DELETE FROM entry_name_exceptions WHERE term_rowid IN \
+             (SELECT term_rowid FROM entry_name_index_map WHERE volume_id=?1);",
+            params![volume_row_id],
+        )
+        .is_err()
+    {
+        return false;
+    }
+    conn.execute(
+        "DELETE FROM entry_name_index_map WHERE volume_id=?1;",
+        params![volume_row_id],
+    )
+    .is_ok()
+}
+
+fn rebuild_candidate_index(conn: &Connection, mut timings: Option<&mut OpenPhaseTimings>) -> bool {
+    if !exec_sql(conn, "BEGIN IMMEDIATE;") {
+        return false;
+    }
+    let cleared = exec_sql(conn, "DELETE FROM entry_name_exceptions;")
+        && exec_sql(conn, "DELETE FROM entry_name_terms;")
+        && exec_sql(conn, "DELETE FROM entry_name_index_map;")
+        && exec_sql(conn, "DELETE FROM entry_name_index_meta;")
+        && exec_sql(
+            conn,
+            "INSERT INTO entry_name_index_meta(volume_id, state) VALUES(1, 0) \
+             ON CONFLICT(volume_id) DO UPDATE SET state=0;",
+        );
+    if !cleared || !exec_sql(conn, "COMMIT;") {
+        let _ = exec_sql(conn, "ROLLBACK;");
+        return false;
+    }
+
+    let mut volumes = Vec::new();
+    {
+        let Ok(mut stmt) = conn.prepare("SELECT id FROM volumes;") else {
+            return false;
+        };
+        let Ok(mut rows) = stmt.query([]) else {
+            return false;
+        };
+        loop {
+            match rows.next() {
+                Ok(Some(row)) => match row.get::<_, i64>(0) {
+                    Ok(id) => volumes.push(id),
+                    Err(_) => return false,
+                },
+                Ok(None) => break,
+                Err(_) => return false,
+            }
+        }
+    }
+
+    for volume_row_id in volumes {
+        if !exec_sql(conn, "BEGIN IMMEDIATE;") {
+            return false;
+        }
+        let ok = {
+            let Ok(mut candidate_stmts) =
+                CandidateStatements::prepare(conn, timings.as_deref_mut())
+            else {
+                let _ = exec_sql(conn, "ROLLBACK;");
+                return false;
+            };
+            let Ok(mut rows_stmt) =
+                conn.prepare("SELECT frn_low, frn_high, name FROM entries WHERE volume_id=?1;")
+            else {
+                let _ = exec_sql(conn, "ROLLBACK;");
+                return false;
+            };
+            let Ok(mut rows) = rows_stmt.query(params![volume_row_id]) else {
+                let _ = exec_sql(conn, "ROLLBACK;");
+                return false;
+            };
+            let mut vol_ok = true;
+            let mut u16_scratch: Vec<u16> = Vec::with_capacity(64);
+            loop {
+                match rows.next() {
+                    Ok(Some(row)) => {
+                        let frn_low = row.get::<_, i64>(0).unwrap_or(0) as u64;
+                        let frn_high = row.get::<_, i64>(1).unwrap_or(0) as u64;
+                        let name_bytes = match row.get_ref(2) {
+                            Ok(rusqlite::types::ValueRef::Text(b)) => b,
+                            Ok(rusqlite::types::ValueRef::Blob(b)) => b,
+                            _ => &[],
+                        };
+                        let ok_row = if name_bytes.is_ascii() {
+                            // SAFETY: `name_bytes.is_ascii()` guarantees valid UTF-8 and zero
+                            // units `> 0x7F`, so `name_requires_candidate_side_set` is false.
+                            let name_utf8 = unsafe { std::str::from_utf8_unchecked(name_bytes) };
+                            candidate_index_upsert(
+                                conn,
+                                &mut candidate_stmts,
+                                EntryKey::new(
+                                    VolumeRowId(volume_row_id),
+                                    FileId::new(frn_low, frn_high),
+                                ),
+                                name_utf8,
+                                &[],
+                                true,
+                            )
+                        } else {
+                            let name_utf8 = String::from_utf8_lossy(name_bytes);
+                            u16_scratch.clear();
+                            u16_scratch.extend(name_utf8.encode_utf16());
+                            candidate_index_upsert(
+                                conn,
+                                &mut candidate_stmts,
+                                EntryKey::new(
+                                    VolumeRowId(volume_row_id),
+                                    FileId::new(frn_low, frn_high),
+                                ),
+                                &name_utf8,
+                                &u16_scratch,
+                                true,
+                            )
+                        };
+                        if !ok_row {
+                            vol_ok = false;
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(_) => {
+                        vol_ok = false;
+                        break;
+                    }
+                }
+            }
+            vol_ok
+        };
+        if !ok || !exec_sql(conn, "COMMIT;") {
+            let _ = exec_sql(conn, "ROLLBACK;");
+            return false;
+        }
+    }
+
+    if !exec_sql(conn, "BEGIN IMMEDIATE;") {
+        return false;
+    }
+    let counts_match = conn
+        .query_row(
+            "SELECT (SELECT COUNT(*) FROM entry_name_index_map) = (SELECT COUNT(*) FROM entries);",
+            [],
+            |row| row.get::<_, i32>(0),
+        )
+        .unwrap_or(0)
+        == 1;
+    let mut final_ok = counts_match;
+    if final_ok {
+        let fold_start = Instant::now();
+        let host_sig = host_fold_signature();
+        if let Some(t) = timings {
+            t.host_fold_signature_ms += elapsed_ms(fold_start);
+            t.host_fold_signature = host_sig;
+        }
+        let os_build = current_windows_os_build();
+        final_ok = conn
+            .execute(
+                "UPDATE entry_name_index_meta SET state=1, fold_signature=?1, os_build=?2 WHERE volume_id=1;",
+                params![host_sig as i64, os_build],
+            )
+            .is_ok();
+    }
+    if !final_ok || !exec_sql(conn, "COMMIT;") {
+        let _ = exec_sql(conn, "ROLLBACK;");
+        return false;
+    }
+    true
+}
+
+fn apply_batch_inner(
+    conn: &Connection,
+    volume_row_id: VolumeRowId,
+    changes: &[EntryChange],
+) -> bool {
+    let Ok(mut upsert) = conn.prepare(
+        "INSERT INTO entries(volume_id, frn_low, frn_high, parent_frn_low, parent_frn_high, \
+         name, size_bytes, allocated_size_bytes, creation_time, last_modified_time, \
+         last_access_time, attributes) \
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12) \
+         ON CONFLICT(volume_id, frn_low, frn_high) DO UPDATE SET \
+         parent_frn_low=CASE WHEN (?13 & 1) != 0 THEN excluded.parent_frn_low ELSE entries.parent_frn_low END, \
+         parent_frn_high=CASE WHEN (?13 & 1) != 0 THEN excluded.parent_frn_high ELSE entries.parent_frn_high END, \
+         name=CASE WHEN (?13 & 2) != 0 THEN excluded.name ELSE entries.name END, \
+         size_bytes=CASE WHEN (?13 & 4) != 0 THEN excluded.size_bytes ELSE entries.size_bytes END, \
+         allocated_size_bytes=CASE WHEN (?13 & 128) != 0 THEN excluded.allocated_size_bytes ELSE entries.allocated_size_bytes END, \
+         creation_time=CASE WHEN (?13 & 8) != 0 THEN excluded.creation_time ELSE entries.creation_time END, \
+         last_modified_time=CASE WHEN (?13 & 16) != 0 THEN excluded.last_modified_time ELSE entries.last_modified_time END, \
+         last_access_time=CASE WHEN (?13 & 32) != 0 THEN excluded.last_access_time ELSE entries.last_access_time END, \
+         attributes=CASE WHEN (?13 & 64) != 0 THEN excluded.attributes ELSE entries.attributes END;",
+    ) else {
+        return false;
+    };
+    let mut remove: Option<rusqlite::Statement<'_>> = None;
+    let Ok(mut candidate_stmts) = CandidateStatements::prepare(conn, None) else {
+        return false;
+    };
+
+    let mut name_utf8_buf = String::with_capacity(128);
+    for change in changes {
+        match change.kind {
+            EntryChangeKind::Upsert => {
+                let record = &change.record;
+                let fields = change.fields;
+                let has_parent = fields.has(EntryFieldMask::PARENT_ID);
+                let has_name = fields.has(EntryFieldMask::NAME);
+                let has_size = fields.has(EntryFieldMask::SIZE_BYTES);
+                let has_allocated = fields.has(EntryFieldMask::ALLOCATED_SIZE_BYTES);
+                let has_creation = fields.has(EntryFieldMask::CREATION_TIME);
+                let has_modified = fields.has(EntryFieldMask::LAST_MODIFIED_TIME);
+                let has_access = fields.has(EntryFieldMask::LAST_ACCESS_TIME);
+                let has_attributes = fields.has(EntryFieldMask::ATTRIBUTES);
+
+                if has_name {
+                    utf16_into_utf8(&record.name, &mut name_utf8_buf);
+                } else {
+                    name_utf8_buf.clear();
+                }
+                let alloc_param: Option<i64> = if has_allocated && record.allocated_size_known {
+                    Some(record.allocated_size_bytes as i64)
+                } else {
+                    None
+                };
+
+                let exec_ok = upsert
+                    .execute(params![
+                        volume_row_id.0,
+                        record.id.low as i64,
+                        record.id.high as i64,
+                        if has_parent {
+                            record.parent_id.low as i64
+                        } else {
+                            0
+                        },
+                        if has_parent {
+                            record.parent_id.high as i64
+                        } else {
+                            0
+                        },
+                        name_utf8_buf.as_str(),
+                        if has_size {
+                            record.size_bytes as i64
+                        } else {
+                            0
+                        },
+                        alloc_param,
+                        if has_creation {
+                            record.creation_time as i64
+                        } else {
+                            0
+                        },
+                        if has_modified {
+                            record.last_modified_time as i64
+                        } else {
+                            0
+                        },
+                        if has_access {
+                            record.last_access_time as i64
+                        } else {
+                            0
+                        },
+                        if has_attributes {
+                            i64::from(record.attributes)
+                        } else {
+                            0
+                        },
+                        i64::from(fields.bits()),
+                    ])
+                    .is_ok();
+                if !exec_ok {
+                    return false;
+                }
+                if !candidate_index_upsert(
+                    conn,
+                    &mut candidate_stmts,
+                    EntryKey::new(volume_row_id, record.id),
+                    name_utf8_buf.as_str(),
+                    &record.name,
+                    has_name,
+                ) {
+                    return false;
+                }
+            }
+            EntryChangeKind::Remove => {
+                let remove_stmt = match remove.as_mut() {
+                    Some(s) => s,
+                    None => {
+                        let Ok(s) = conn.prepare(
+                            "DELETE FROM entries WHERE volume_id=?1 AND frn_low=?2 AND frn_high=?3;",
+                        ) else {
+                            return false;
+                        };
+                        remove.insert(s)
+                    }
+                };
+                if remove_stmt
+                    .execute(params![
+                        volume_row_id.0,
+                        change.record.id.low as i64,
+                        change.record.id.high as i64,
+                    ])
+                    .is_err()
+                {
+                    return false;
+                }
+                if !candidate_index_remove(
+                    conn,
+                    &mut candidate_stmts,
+                    volume_row_id.0,
+                    change.record.id.low,
+                    change.record.id.high,
+                ) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+struct ProgressGuard<'conn> {
+    conn: &'conn mut Connection,
+    installed: bool,
+}
+
+impl<'conn> ProgressGuard<'conn> {
+    fn install<F>(conn: &'conn mut Connection, should_abort: Option<F>) -> Self
+    where
+        F: Fn() -> bool + Send + 'static,
+    {
+        let installed = if let Some(pred) = should_abort {
+            conn.progress_handler(K_MAINTENANCE_PROGRESS_OPS_PER_CHECK, Some(pred))
+                .is_ok()
+        } else {
+            false
+        };
+        Self { conn, installed }
+    }
+}
+
+impl Drop for ProgressGuard<'_> {
+    fn drop(&mut self) {
+        if self.installed {
+            let _ = self.conn.progress_handler(0, None::<fn() -> bool>);
+        }
+    }
+}
+
+#[inline]
+fn elapsed_ms(start: Instant) -> f64 {
+    start.elapsed().as_secs_f64() * 1000.0
+}
+
+fn now_epoch_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn database_file_size(path_utf8: &str) -> u64 {
+    if is_in_memory_database_path(path_utf8) {
+        return 0;
+    }
+    std::fs::metadata(Path::new(path_utf8))
+        .map(|m| m.len())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn fold_ascii_utf8_preserves_multibyte_and_folds_ascii() {
+        assert_eq!(fold_ascii_utf8("already_lower.rs"), "already_lower.rs");
+        assert_eq!(fold_ascii_utf8("MixedCase_FILE.TXT"), "mixedcase_file.txt");
+        assert_eq!(fold_ascii_utf8("Café_REPORT.md"), "café_report.md");
+    }
+
+    #[test]
+    fn for_each_entry_utf8_matches_for_each_entry_and_updates_candidate_index() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db = tmp.path().join("utf8_stream.db");
+        let mut store = Store::new();
+        assert!(store.open(&db.to_string_lossy()).opened);
+        let (vol, created) = store
+            .get_or_create_volume(&VolumeKey::new([0x11; 16], 123))
+            .expect("vol");
+        assert!(created);
+
+        let batch = vec![
+            EntryChange::upsert(EntryRecord {
+                id: FileId::from_ntfs(5),
+                parent_id: FileId::from_ntfs(5),
+                name: "C:".encode_utf16().collect(),
+                size_bytes: 0,
+                allocated_size_bytes: 0,
+                allocated_size_known: false,
+                attributes: K_FILE_ATTRIBUTE_DIRECTORY,
+                ..Default::default()
+            }),
+            EntryChange::upsert(EntryRecord {
+                id: FileId::from_ntfs(10),
+                parent_id: FileId::from_ntfs(5),
+                name: "Alpha_Report.TXT".encode_utf16().collect(),
+                size_bytes: 1234,
+                allocated_size_bytes: 0,
+                allocated_size_known: true,
+                creation_time: 10,
+                last_modified_time: 20,
+                last_access_time: 30,
+                attributes: 0x20,
+            }),
+            EntryChange::upsert(EntryRecord {
+                id: FileId::from_ntfs(11),
+                parent_id: FileId::from_ntfs(5),
+                name: "Café_Notes.md".encode_utf16().collect(),
+                size_bytes: 5678,
+                allocated_size_bytes: 8192,
+                allocated_size_known: true,
+                creation_time: 11,
+                last_modified_time: 21,
+                last_access_time: 31,
+                attributes: 0x20,
+            }),
+        ];
+        assert!(store.apply_batch(vol, &batch));
+
+        // Update existing entry (exercises conflict path in candidate_index_upsert).
+        let update = vec![EntryChange::upsert(EntryRecord {
+            id: FileId::from_ntfs(10),
+            parent_id: FileId::from_ntfs(5),
+            name: "Renamed_Report.rs".encode_utf16().collect(),
+            size_bytes: 4321,
+            allocated_size_bytes: 4096,
+            allocated_size_known: true,
+            creation_time: 10,
+            last_modified_time: 25,
+            last_access_time: 35,
+            attributes: 0x20,
+        })];
+        assert!(store.apply_batch(vol, &update));
+
+        let mut via_u16 = Vec::new();
+        assert!(store.for_each_entry(vol, |r| via_u16.push(r.clone())));
+
+        let mut via_utf8 = Vec::new();
+        assert!(store.for_each_entry_utf8(vol, |v| {
+            via_utf8.push(EntryRecord {
+                id: v.id,
+                parent_id: v.parent_id,
+                name: utf8_bytes_to_utf16(v.name_bytes),
+                size_bytes: v.size_bytes,
+                allocated_size_bytes: v.allocated_size_bytes,
+                allocated_size_known: v.allocated_size_known,
+                creation_time: v.creation_time,
+                last_modified_time: v.last_modified_time,
+                last_access_time: v.last_access_time,
+                attributes: v.attributes,
+            });
+        }));
+        assert_eq!(via_utf8, via_u16);
+
+        // Early termination check.
+        let mut seen = 0usize;
+        assert!(store.for_each_entry_utf8_until(vol, |_| {
+            seen += 1;
+            false
+        }));
+        assert_eq!(seen, 1);
+
+        // Candidate search on renamed row via read session.
+        let mut session = store.open_read_session().expect("read session");
+        let mut cands = Vec::new();
+        assert!(
+            session.for_each_entry_with_ascii_name_until(vol, "renamed_report", |rec| {
+                cands.push(rec.id);
+                true
+            },)
+        );
+        assert_eq!(cands, vec![FileId::from_ntfs(10)]);
+    }
+}

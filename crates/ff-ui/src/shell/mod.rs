@@ -1,0 +1,14 @@
+//! Explorer shell surfaces, navigation, engine integration, and main window.
+
+pub mod engine_client;
+pub mod engine_discovery;
+pub mod engine_status_policy;
+pub mod explorer_chrome;
+pub mod explorer_sidebar;
+pub mod file_list_view;
+pub mod helpers;
+pub mod icon_cache;
+pub mod inspector_pane;
+pub mod special_views;
+pub mod thumbnail_cache;
+pub mod window_shell;

@@ -1,0 +1,9 @@
+[target.x86_64-pc-windows-msvc]
+rustflags = [
+    "-C", "control-flow-guard=checks",
+    "-C", "target-feature=+crt-static",
+    "-C", "link-arg=/DYNAMICBASE",
+    "-C", "link-arg=/NXCOMPAT",
+    "-C", "link-arg=/GUARD:CF",
+    "-C", "link-arg=/DEPENDENTLOADFLAG:0x800",
+]

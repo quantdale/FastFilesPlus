@@ -1,0 +1,1808 @@
+//! Single-owner privileged volume lifecycle manager (`Start` / `Resume` /
+//! `Reconcile` per volume, USN journal streaming, retry ownership, and periodic
+//! reconciliation).
+//!
+//! Eliminates the C++ dual-lock hazard by consolidating all session, volume,
+//! retry, pause, and lifecycle fields under a single `Mutex<ManagerState>`.
+//! Pipe request serialization uses a dedicated `request_mutex` that is never
+//! acquired while holding `state`, and `state` is never held across outbound
+//! `PrivilegedConnection::send_request` calls or external callbacks.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use ff_indexstore::identity::{VolumeKey, VolumeRowId};
+use ff_protocol::commands::{
+    CloseUsnJournalRequest, K_MAX_SCAN_CURSOR_LENGTH_BYTES, K_START_VOLUME_SCAN_LOW_PRIORITY,
+    MessageType, OpenUsnJournalRequest, StartVolumeScanRequest, StopVolumeScanRequest, VolumeId,
+    VolumeInfo,
+};
+use ff_protocol::diagnostics::{
+    DiagnosticCategory, DiagnosticCode, DiagnosticEvent, DiagnosticFormat, append_diagnostic,
+};
+use ff_protocol::records::{
+    MftRecordV1, MftRecordV2, UsnDeltaV2, UsnDeltaV3, upgrade_usn_delta_v1,
+};
+use ff_protocol::settings::{VolumeSetting, load_settings};
+use ff_protocol::ui_protocol::{
+    ForgetUnavailableVolumeStatus, UnavailableVolumeRecord, VolumeStatusFlags, VolumeStatusRecord,
+};
+use ff_protocol::version::{
+    K_CURRENT_PROTOCOL_VERSION, ProtocolVersion, supports_scan_attempt_started,
+};
+use parking_lot::{Condvar, Mutex};
+
+use crate::index_pipeline::IndexPipeline;
+use crate::privileged_connection::{ConnectionState, PrivilegedConnection, UnavailableReason};
+use crate::volume_identity::{
+    resolve_drive_letter_for_volume_key, resolve_volume_key_for_drive_letter,
+};
+
+const K_BATCH_PUBLISH_INTERVAL: Duration = Duration::from_millis(1500);
+const K_SCHEDULER_INTERVAL: Duration = Duration::from_secs(10 * 60);
+const K_FAILED_SCAN_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+const K_RECONCILIATION_INTERVAL_SECS: u64 = 6 * 60 * 60;
+const K_MAX_FAILED_SCAN_RETRIES: u32 = 3;
+const K_SCAN_CURSOR_CAPACITY: usize = K_MAX_SCAN_CURSOR_LENGTH_BYTES as usize;
+
+pub type SnapshotPublishCallback = Arc<dyn Fn() + Send + Sync>;
+pub type VolumeStatusChangeCallback = Arc<dyn Fn(&[VolumeStatusRecord]) + Send + Sync>;
+pub type MaintenanceCallback = Arc<dyn Fn(&IndexPipeline) + Send + Sync>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RetryPhase {
+    None,
+    Immediate,
+    Scheduler,
+    AwaitingIdleDrop,
+}
+
+#[derive(Debug, Clone)]
+struct RetryState {
+    phase: RetryPhase,
+    attempt_count: u32,
+    next_retry_at: Option<Instant>,
+}
+
+impl Default for RetryState {
+    fn default() -> Self {
+        Self {
+            phase: RetryPhase::None,
+            attempt_count: 0,
+            next_retry_at: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct VolumeSession {
+    ephemeral_id: VolumeId,
+    volume_row_id: VolumeRowId,
+    drive_letter: u16,
+    scan_complete: bool,
+    scan_cursor: Vec<u8>,
+    journal_id: u64,
+    last_usn: u64,
+    last_reconciliation_time: u64,
+    scan_active: bool,
+    awaiting_attempt_start: bool,
+    scan_batch_failed: bool,
+    reconciling: bool,
+    reconcile_failed: bool,
+    journal_active: bool,
+    batch_count: u64,
+    total_records_received: u64,
+    setting: VolumeSetting,
+    retry: RetryState,
+}
+
+#[derive(Debug, Clone)]
+enum OutboundCommand {
+    EnumerateVolumes,
+    StartScan {
+        ephemeral_id: VolumeId,
+        flags: u16,
+        cursor: Vec<u8>,
+        protocol: ProtocolVersion,
+    },
+    StopScan {
+        ephemeral_id: VolumeId,
+    },
+    OpenJournal {
+        ephemeral_id: VolumeId,
+        resume_usn: u64,
+    },
+    CloseJournal {
+        ephemeral_id: VolumeId,
+    },
+    ResetScanAuthority,
+}
+
+struct ManagerState {
+    running: bool,
+    connection_state: ConnectionState,
+    unavailable_reason: UnavailableReason,
+    negotiated_version: ProtocolVersion,
+    globally_paused: bool,
+    paused_drives: HashSet<u16>,
+    sessions_by_ephemeral: HashMap<u32, VolumeSession>,
+    ephemeral_by_row: HashMap<i64, VolumeId>,
+    observed_letters: HashSet<u16>,
+    scan_attempt_seq: u64,
+    last_snapshot_publish: Instant,
+    last_scheduler_tick: Instant,
+    settings_cache: Vec<VolumeSetting>,
+    last_emitted_statuses: Vec<VolumeStatusRecord>,
+    idle_drop_pending: bool,
+}
+
+impl ManagerState {
+    fn new() -> Self {
+        let now = Instant::now();
+        Self {
+            running: false,
+            connection_state: ConnectionState::Disconnected,
+            unavailable_reason: UnavailableReason::None,
+            negotiated_version: K_CURRENT_PROTOCOL_VERSION,
+            globally_paused: false,
+            paused_drives: HashSet::new(),
+            sessions_by_ephemeral: HashMap::new(),
+            ephemeral_by_row: HashMap::new(),
+            observed_letters: HashSet::new(),
+            scan_attempt_seq: 0,
+            last_snapshot_publish: now,
+            last_scheduler_tick: now,
+            settings_cache: Vec::new(),
+            last_emitted_statuses: Vec::new(),
+            idle_drop_pending: false,
+        }
+    }
+
+    fn is_drive_paused(&self, drive_letter: u16) -> bool {
+        let upper = ascii_upper_u16(drive_letter);
+        self.globally_paused || self.paused_drives.contains(&upper)
+    }
+
+    fn build_volume_statuses(&self) -> Vec<VolumeStatusRecord> {
+        let mut by_drive: HashMap<u8, VolumeStatusRecord> = HashMap::new();
+
+        for session in self.sessions_by_ephemeral.values() {
+            if session.drive_letter == 0 || session.drive_letter > u16::from(u8::MAX) {
+                continue;
+            }
+            let drive_u16 = ascii_upper_u16(session.drive_letter);
+            let drive_u8 = drive_u16 as u8;
+            let mut flags = VolumeStatusFlags::empty();
+            if self.connection_state == ConnectionState::Active {
+                flags |= VolumeStatusFlags::REACHABLE;
+            }
+            if session.scan_active {
+                flags |= VolumeStatusFlags::SCANNING;
+            }
+            if session.reconciling || session.reconcile_failed {
+                flags |= VolumeStatusFlags::NEEDS_RECONCILIATION;
+            }
+            if !session.scan_complete || session.retry.phase != RetryPhase::None {
+                flags |= VolumeStatusFlags::PARTIALLY_INDEXED;
+            }
+            if self.is_drive_paused(drive_u16) {
+                flags |= VolumeStatusFlags::PAUSED;
+            }
+            if session.awaiting_attempt_start {
+                flags |= VolumeStatusFlags::PENDING_DECISION;
+            }
+            by_drive.insert(
+                drive_u8,
+                VolumeStatusRecord {
+                    drive_letter: drive_u8,
+                    flags: flags.bits(),
+                },
+            );
+        }
+
+        for &drive in &self.observed_letters {
+            let upper = ascii_upper_u16(drive);
+            if upper == 0 || upper > u16::from(u8::MAX) {
+                continue;
+            }
+            let drive_u8 = upper as u8;
+            by_drive.entry(drive_u8).or_insert_with(|| {
+                let mut flags = VolumeStatusFlags::PARTIALLY_INDEXED;
+                if self.is_drive_paused(upper) {
+                    flags |= VolumeStatusFlags::PAUSED;
+                }
+                VolumeStatusRecord {
+                    drive_letter: drive_u8,
+                    flags: flags.bits(),
+                }
+            });
+        }
+
+        let mut list: Vec<VolumeStatusRecord> = by_drive.into_values().collect();
+        list.sort_by_key(|r| r.drive_letter);
+        list
+    }
+}
+
+#[derive(Default)]
+struct Callbacks {
+    on_snapshot_publish: Option<SnapshotPublishCallback>,
+    on_volume_status_change: Option<VolumeStatusChangeCallback>,
+    on_maintenance: Option<MaintenanceCallback>,
+}
+
+/// Coordinates privileged volume scanning, USN streaming, retry scheduling,
+/// and reconciliation over `PrivilegedConnection` + `IndexPipeline`.
+pub struct VolumeSessionManager {
+    connection: Arc<PrivilegedConnection>,
+    pipeline: Arc<IndexPipeline>,
+    state: Mutex<ManagerState>,
+    wake_cv: Condvar,
+    request_mutex: Mutex<()>,
+    callbacks: Mutex<Callbacks>,
+    scheduler_thread: Mutex<Option<JoinHandle<()>>>,
+    stopping: AtomicBool,
+}
+
+impl VolumeSessionManager {
+    #[must_use]
+    pub fn new(connection: Arc<PrivilegedConnection>, pipeline: Arc<IndexPipeline>) -> Self {
+        Self {
+            connection,
+            pipeline,
+            state: Mutex::new(ManagerState::new()),
+            wake_cv: Condvar::new(),
+            request_mutex: Mutex::new(()),
+            callbacks: Mutex::new(Callbacks::default()),
+            scheduler_thread: Mutex::new(None),
+            stopping: AtomicBool::new(false),
+        }
+    }
+
+    pub fn set_snapshot_publish_callback(&self, cb: Option<SnapshotPublishCallback>) {
+        self.callbacks.lock().on_snapshot_publish = cb;
+    }
+
+    pub fn set_volume_status_change_callback(&self, cb: Option<VolumeStatusChangeCallback>) {
+        self.callbacks.lock().on_volume_status_change = cb;
+    }
+
+    pub fn set_maintenance_callback(&self, cb: Option<MaintenanceCallback>) {
+        self.callbacks.lock().on_maintenance = cb;
+    }
+
+    pub fn start(self: &Arc<Self>, install_dir: std::path::PathBuf) {
+        {
+            let mut guard = self.state.lock();
+            if guard.running {
+                return;
+            }
+            guard.running = true;
+            let loaded = load_settings(false);
+            guard.settings_cache = loaded.indexing;
+            guard.last_scheduler_tick = Instant::now();
+            guard.last_snapshot_publish = Instant::now();
+        }
+        self.stopping.store(false, Ordering::Release);
+        self.install_connection_callbacks();
+
+        let mgr_weak = Arc::downgrade(self);
+        self.connection.start(
+            install_dir,
+            Arc::new(move |conn_state, reason| {
+                if let Some(mgr) = mgr_weak.upgrade() {
+                    mgr.on_connection_state_change(conn_state, reason);
+                }
+            }),
+        );
+
+        let mgr_sched = Arc::clone(self);
+        let handle = thread::Builder::new()
+            .name("ff-volume-scheduler".to_owned())
+            .spawn(move || mgr_sched.scheduler_loop())
+            .ok();
+        *self.scheduler_thread.lock() = handle;
+    }
+
+    pub fn stop(&self) {
+        self.stopping.store(true, Ordering::Release);
+        {
+            let mut guard = self.state.lock();
+            if !guard.running {
+                return;
+            }
+            guard.running = false;
+            guard.sessions_by_ephemeral.clear();
+            guard.ephemeral_by_row.clear();
+            self.wake_cv.notify_all();
+        }
+
+        self.connection.stop();
+
+        if let Some(handle) = self.scheduler_thread.lock().take() {
+            let _ = handle.join();
+        }
+        self.pipeline.set_bulk_scan_active(false);
+    }
+
+    /// Refreshes settings from disk and reconciles active scan/watch rules.
+    pub fn reload_settings(&self) {
+        let loaded = load_settings(false);
+        let settings_list = loaded.indexing;
+        let mut commands = Vec::new();
+        let mut began_reconcile_rows = Vec::new();
+        let mut any_rule_changed = false;
+        {
+            let mut guard = self.state.lock();
+            guard.settings_cache = settings_list.clone();
+            let protocol = guard.negotiated_version;
+            let active = guard.connection_state == ConnectionState::Active;
+            let globally_paused = guard.globally_paused;
+            let paused_drives = guard.paused_drives.clone();
+            let mut attempt_seq = guard.scan_attempt_seq;
+
+            for session in guard.sessions_by_ephemeral.values_mut() {
+                let new_setting = find_setting_for_drive(&settings_list, session.drive_letter);
+                let changed = new_setting != session.setting;
+                if changed {
+                    any_rule_changed = true;
+                }
+                session.setting = new_setting;
+                self.pipeline
+                    .set_volume_rules(session.volume_row_id, session.setting.clone());
+
+                if !session.setting.enabled {
+                    if session.scan_active {
+                        commands.push(OutboundCommand::StopScan {
+                            ephemeral_id: session.ephemeral_id,
+                        });
+                        if !supports_scan_attempt_started(protocol) {
+                            commands.push(OutboundCommand::ResetScanAuthority);
+                        }
+                        session.scan_active = false;
+                        session.awaiting_attempt_start = false;
+                    }
+                    if session.journal_active {
+                        commands.push(OutboundCommand::CloseJournal {
+                            ephemeral_id: session.ephemeral_id,
+                        });
+                        session.journal_active = false;
+                    }
+                } else if changed
+                    && active
+                    && !globally_paused
+                    && !paused_drives.contains(&ascii_upper_u16(session.drive_letter))
+                {
+                    if session.scan_complete && !session.reconciling && !session.scan_active {
+                        session.reconciling = true;
+                        session.reconcile_failed = false;
+                        session.scan_active = true;
+                        session.scan_batch_failed = false;
+                        session.awaiting_attempt_start = supports_scan_attempt_started(protocol);
+                        session.batch_count = 0;
+                        session.total_records_received = 0;
+                        attempt_seq = attempt_seq.wrapping_add(1);
+                        began_reconcile_rows.push(session.volume_row_id);
+                        commands.push(OutboundCommand::StartScan {
+                            ephemeral_id: session.ephemeral_id,
+                            flags: K_START_VOLUME_SCAN_LOW_PRIORITY,
+                            cursor: Vec::new(),
+                            protocol,
+                        });
+                    } else if !session.scan_complete && !session.scan_active {
+                        enqueue_session_activation(
+                            session,
+                            protocol,
+                            &mut attempt_seq,
+                            &mut commands,
+                        );
+                    }
+                }
+            }
+            guard.scan_attempt_seq = attempt_seq;
+        }
+        for row_id in began_reconcile_rows {
+            self.pipeline.begin_reconciliation_pass(row_id);
+        }
+        self.update_bulk_scan_flag();
+        self.execute_commands(&commands);
+        if any_rule_changed {
+            self.publish_snapshot();
+        }
+        self.emit_status_if_changed();
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        let mut commands = Vec::new();
+        {
+            let mut guard = self.state.lock();
+            if guard.globally_paused == paused && (paused || guard.paused_drives.is_empty()) {
+                return;
+            }
+            guard.globally_paused = paused;
+            if !paused {
+                guard.paused_drives.clear();
+            }
+            let protocol = guard.negotiated_version;
+            let paused_drives = guard.paused_drives.clone();
+            let active = guard.connection_state == ConnectionState::Active;
+            let mut attempt_seq = guard.scan_attempt_seq;
+
+            if paused {
+                let mut stopped_legacy_scan = false;
+                for session in guard.sessions_by_ephemeral.values_mut() {
+                    if session.scan_active {
+                        commands.push(OutboundCommand::StopScan {
+                            ephemeral_id: session.ephemeral_id,
+                        });
+                        if !supports_scan_attempt_started(protocol) {
+                            stopped_legacy_scan = true;
+                        }
+                        session.scan_active = false;
+                        session.awaiting_attempt_start = false;
+                    }
+                    if session.journal_active {
+                        commands.push(OutboundCommand::CloseJournal {
+                            ephemeral_id: session.ephemeral_id,
+                        });
+                        session.journal_active = false;
+                    }
+                }
+                if stopped_legacy_scan {
+                    commands.push(OutboundCommand::ResetScanAuthority);
+                }
+            } else if active {
+                for session in guard.sessions_by_ephemeral.values_mut() {
+                    if !paused_drives.contains(&ascii_upper_u16(session.drive_letter)) {
+                        enqueue_session_activation(
+                            session,
+                            protocol,
+                            &mut attempt_seq,
+                            &mut commands,
+                        );
+                    }
+                }
+            }
+            guard.scan_attempt_seq = attempt_seq;
+        }
+        self.update_bulk_scan_flag();
+        self.execute_commands(&commands);
+        self.emit_status_if_changed();
+    }
+
+    pub fn set_volume_paused(&self, drive_letter: u16, paused: bool) {
+        let upper = ascii_upper_u16(drive_letter);
+        if !(b'A' as u16..=b'Z' as u16).contains(&upper) {
+            return;
+        }
+        let mut commands = Vec::new();
+        {
+            let mut guard = self.state.lock();
+            if paused {
+                guard.paused_drives.insert(upper);
+            } else {
+                guard.paused_drives.remove(&upper);
+            }
+            let globally_paused = guard.globally_paused;
+            let active = guard.connection_state == ConnectionState::Active;
+            let protocol = guard.negotiated_version;
+            let mut attempt_seq = guard.scan_attempt_seq;
+
+            for session in guard.sessions_by_ephemeral.values_mut() {
+                if ascii_upper_u16(session.drive_letter) != upper {
+                    continue;
+                }
+                if paused || globally_paused {
+                    if session.scan_active {
+                        commands.push(OutboundCommand::StopScan {
+                            ephemeral_id: session.ephemeral_id,
+                        });
+                        if !supports_scan_attempt_started(protocol) {
+                            commands.push(OutboundCommand::ResetScanAuthority);
+                        }
+                        session.scan_active = false;
+                        session.awaiting_attempt_start = false;
+                    }
+                    if session.journal_active {
+                        commands.push(OutboundCommand::CloseJournal {
+                            ephemeral_id: session.ephemeral_id,
+                        });
+                        session.journal_active = false;
+                    }
+                } else if active {
+                    enqueue_session_activation(session, protocol, &mut attempt_seq, &mut commands);
+                }
+            }
+            guard.scan_attempt_seq = attempt_seq;
+        }
+        self.update_bulk_scan_flag();
+        self.execute_commands(&commands);
+        self.emit_status_if_changed();
+    }
+
+    #[must_use]
+    pub fn is_paused(&self) -> bool {
+        self.state.lock().globally_paused
+    }
+
+    #[must_use]
+    pub fn is_privileged_active(&self) -> bool {
+        self.state.lock().connection_state == ConnectionState::Active
+    }
+
+    #[must_use]
+    pub fn has_active_scan(&self) -> bool {
+        self.state
+            .lock()
+            .sessions_by_ephemeral
+            .values()
+            .any(|s| s.scan_active)
+    }
+
+    pub fn observe_drive_letter(&self, drive_letter: u16) {
+        let upper = ascii_upper_u16(drive_letter);
+        if !(b'A' as u16..=b'Z' as u16).contains(&upper) {
+            return;
+        }
+        let inserted = self.state.lock().observed_letters.insert(upper);
+        if inserted {
+            self.emit_status_if_changed();
+        }
+    }
+
+    #[must_use]
+    pub fn get_volume_statuses(&self) -> Vec<VolumeStatusRecord> {
+        self.state.lock().build_volume_statuses()
+    }
+
+    pub fn on_user_activity(&self) {
+        self.pipeline.notify_user_activity();
+        let mut should_reconnect = false;
+        {
+            let mut guard = self.state.lock();
+            guard.idle_drop_pending = false;
+            if guard.running
+                && guard.unavailable_reason == UnavailableReason::IdleDropped
+                && guard.connection_state == ConnectionState::Disconnected
+            {
+                should_reconnect = true;
+            }
+        }
+        if should_reconnect {
+            self.connection.request_reconnect();
+        }
+    }
+
+    /// Initiates a privileged scan-based reconciliation pass for `drive_letter`
+    /// (or all active non-paused volumes when `drive_letter == 0`).
+    pub fn request_reconciliation(&self, drive_letter: u16) -> bool {
+        let upper = ascii_upper_u16(drive_letter);
+        let mut commands = Vec::new();
+        let mut started_any = false;
+
+        {
+            let mut guard = self.state.lock();
+            if guard.connection_state != ConnectionState::Active || guard.globally_paused {
+                return false;
+            }
+            let protocol = guard.negotiated_version;
+            let paused_drives = guard.paused_drives.clone();
+            let mut attempt_seq = guard.scan_attempt_seq;
+
+            for session in guard.sessions_by_ephemeral.values_mut() {
+                if upper != 0 && ascii_upper_u16(session.drive_letter) != upper {
+                    continue;
+                }
+                if paused_drives.contains(&ascii_upper_u16(session.drive_letter))
+                    || !session.setting.enabled
+                    || session.reconciling
+                    || session.scan_active
+                {
+                    continue;
+                }
+                session.reconciling = true;
+                session.reconcile_failed = false;
+                session.scan_active = true;
+                session.scan_batch_failed = false;
+                session.awaiting_attempt_start = supports_scan_attempt_started(protocol);
+                session.batch_count = 0;
+                session.total_records_received = 0;
+                attempt_seq = attempt_seq.wrapping_add(1);
+                let ephemeral_id = session.ephemeral_id;
+
+                self.pipeline
+                    .begin_reconciliation_pass(session.volume_row_id);
+                commands.push(OutboundCommand::StartScan {
+                    ephemeral_id,
+                    flags: K_START_VOLUME_SCAN_LOW_PRIORITY,
+                    cursor: Vec::new(),
+                    protocol,
+                });
+                started_any = true;
+            }
+            guard.scan_attempt_seq = attempt_seq;
+        }
+
+        if started_any {
+            self.update_bulk_scan_flag();
+            self.execute_commands(&commands);
+            self.emit_status_if_changed();
+        }
+        started_any
+    }
+
+    #[must_use]
+    pub fn get_unavailable_volumes(&self) -> Vec<UnavailableVolumeRecord> {
+        let active_rows: HashSet<VolumeRowId> = {
+            let guard = self.state.lock();
+            guard
+                .sessions_by_ephemeral
+                .values()
+                .map(|s| s.volume_row_id)
+                .collect()
+        };
+
+        self.pipeline
+            .get_all_volumes()
+            .into_iter()
+            .filter(|v| !active_rows.contains(&v.row_id) && v.entry_count > 0)
+            .map(|v| UnavailableVolumeRecord {
+                volume_row_id: v.row_id.0,
+                volume_guid: v.key.volume_guid,
+                serial_number: v.key.serial_number,
+                entry_count: v.entry_count,
+            })
+            .collect()
+    }
+
+    pub fn forget_unavailable_volume(&self, volume_row_id: i64) -> ForgetUnavailableVolumeStatus {
+        let row_id = VolumeRowId(volume_row_id);
+        let is_active = {
+            let guard = self.state.lock();
+            guard.ephemeral_by_row.contains_key(&volume_row_id)
+        };
+        if is_active {
+            return ForgetUnavailableVolumeStatus::VolumeAvailable;
+        }
+        let exists = self
+            .pipeline
+            .get_all_volumes()
+            .iter()
+            .any(|v| v.row_id == row_id);
+        if !exists {
+            return ForgetUnavailableVolumeStatus::NotFound;
+        }
+        if self.pipeline.forget_volume(row_id) {
+            self.publish_snapshot();
+            ForgetUnavailableVolumeStatus::Removed
+        } else {
+            ForgetUnavailableVolumeStatus::Failed
+        }
+    }
+
+    fn install_connection_callbacks(self: &Arc<Self>) {
+        let w = Arc::downgrade(self);
+        self.connection
+            .set_volume_list_callback(Arc::new(move |volumes| {
+                if let Some(m) = w.upgrade() {
+                    m.on_volume_list(volumes);
+                }
+            }));
+
+        let w = Arc::downgrade(self);
+        self.connection
+            .set_scan_attempt_started_callback(Arc::new(move |vol_id| {
+                if let Some(m) = w.upgrade() {
+                    m.on_scan_attempt_started(vol_id);
+                }
+            }));
+
+        let w = Arc::downgrade(self);
+        self.connection
+            .set_scan_batch_callback(Arc::new(move |vol_id, cursor, records| {
+                if let Some(m) = w.upgrade() {
+                    m.on_scan_batch(vol_id, cursor, records);
+                }
+            }));
+
+        let w = Arc::downgrade(self);
+        self.connection
+            .set_scan_batch_v2_callback(Arc::new(move |vol_id, cursor, records| {
+                if let Some(m) = w.upgrade() {
+                    m.on_scan_batch_v2(vol_id, cursor, records);
+                }
+            }));
+
+        let w = Arc::downgrade(self);
+        self.connection
+            .set_scan_complete_callback(Arc::new(move |vol_id| {
+                if let Some(m) = w.upgrade() {
+                    m.on_scan_complete(vol_id);
+                }
+            }));
+
+        let w = Arc::downgrade(self);
+        self.connection
+            .set_scan_failed_callback(Arc::new(move |vol_id| {
+                if let Some(m) = w.upgrade() {
+                    m.on_scan_failed(vol_id);
+                }
+            }));
+
+        let w = Arc::downgrade(self);
+        self.connection.set_journal_opened_callback(Arc::new(
+            move |vol_id, journal_id, first_usn| {
+                if let Some(m) = w.upgrade() {
+                    m.on_journal_opened(vol_id, journal_id, first_usn);
+                }
+            },
+        ));
+
+        let w = Arc::downgrade(self);
+        self.connection
+            .set_journal_batch_callback(Arc::new(move |vol_id, next_usn, records| {
+                if let Some(m) = w.upgrade() {
+                    m.on_journal_batch(vol_id, next_usn, records);
+                }
+            }));
+
+        let w = Arc::downgrade(self);
+        self.connection.set_journal_batch_v3_callback(Arc::new(
+            move |vol_id, next_usn, records| {
+                if let Some(m) = w.upgrade() {
+                    m.on_journal_batch_v3(vol_id, next_usn, records);
+                }
+            },
+        ));
+
+        let w = Arc::downgrade(self);
+        self.connection
+            .set_journal_resume_invalid_callback(Arc::new(move |vol_id| {
+                if let Some(m) = w.upgrade() {
+                    m.on_journal_resume_invalid(vol_id);
+                }
+            }));
+    }
+
+    fn on_connection_state_change(&self, conn_state: ConnectionState, reason: UnavailableReason) {
+        let mut enumerate_needed = false;
+        let mut aborted_reconciliations = Vec::new();
+        let mut should_wake = false;
+        let now_ts = current_unix_secs();
+
+        {
+            let mut guard = self.state.lock();
+            guard.connection_state = conn_state;
+            guard.unavailable_reason = reason;
+
+            if conn_state == ConnectionState::Active {
+                guard.negotiated_version = self.connection.negotiated_version();
+                guard.idle_drop_pending = false;
+                enumerate_needed = true;
+                should_wake = true;
+            } else if conn_state == ConnectionState::Disconnected {
+                for session in guard.sessions_by_ephemeral.values_mut() {
+                    session.scan_active = false;
+                    session.awaiting_attempt_start = false;
+                    session.journal_active = false;
+                    if session.reconciling {
+                        session.reconciling = false;
+                        aborted_reconciliations.push(session.volume_row_id);
+                    }
+                    let _ =
+                        self.pipeline
+                            .set_volume_available(session.volume_row_id, false, now_ts);
+                }
+                guard.sessions_by_ephemeral.clear();
+                guard.ephemeral_by_row.clear();
+            }
+        }
+
+        for row_id in aborted_reconciliations {
+            self.pipeline.abort_reconciliation_pass(row_id);
+        }
+        self.update_bulk_scan_flag();
+
+        if enumerate_needed {
+            self.execute_commands(&[OutboundCommand::EnumerateVolumes]);
+        }
+        if should_wake {
+            self.wake_cv.notify_all();
+        }
+        self.emit_status_if_changed();
+    }
+
+    fn on_volume_list(&self, volumes: Vec<VolumeInfo>) {
+        self.on_volume_list_with_resolver(volumes, &|vol| {
+            if vol.drive_letter == 0 {
+                None
+            } else {
+                resolve_volume_key_for_drive_letter(vol.drive_letter)
+            }
+        });
+    }
+
+    fn on_volume_list_with_resolver(
+        &self,
+        volumes: Vec<VolumeInfo>,
+        resolver: &dyn Fn(&VolumeInfo) -> Option<VolumeKey>,
+    ) {
+        let mut commands = Vec::new();
+        let mut previously_active_rows = Vec::new();
+        let now_ts = current_unix_secs();
+
+        {
+            let mut guard = self.state.lock();
+            if !guard.running || guard.connection_state != ConnectionState::Active {
+                return;
+            }
+
+            let protocol = guard.negotiated_version;
+            let loaded_settings = load_settings(false).indexing;
+            guard.settings_cache = loaded_settings.clone();
+            let globally_paused = guard.globally_paused;
+            let paused_drives = guard.paused_drives.clone();
+            let mut attempt_seq = guard.scan_attempt_seq;
+
+            for old in guard.sessions_by_ephemeral.values() {
+                previously_active_rows.push(old.volume_row_id);
+            }
+            guard.sessions_by_ephemeral.clear();
+            guard.ephemeral_by_row.clear();
+
+            for vol in volumes {
+                let Some(key) = resolver(&vol) else {
+                    continue;
+                };
+                let row_id = self.pipeline.resolve_volume(&key);
+                if row_id.0 <= 0 {
+                    continue;
+                }
+                let meta = self.pipeline.get_volume_metadata(row_id);
+                let drive_letter = ascii_upper_u16(if vol.drive_letter != 0 {
+                    vol.drive_letter
+                } else {
+                    resolve_drive_letter_for_volume_key(&key).unwrap_or(0)
+                });
+                if drive_letter != 0 {
+                    guard.observed_letters.insert(drive_letter);
+                }
+
+                let _ = self.pipeline.set_volume_available(row_id, true, now_ts);
+
+                let setting = find_setting_for_drive(&loaded_settings, drive_letter);
+                self.pipeline.set_volume_rules(row_id, setting.clone());
+
+                let mut session = VolumeSession {
+                    ephemeral_id: vol.id,
+                    volume_row_id: row_id,
+                    drive_letter,
+                    scan_complete: meta.as_ref().is_some_and(|m| m.scan_complete),
+                    scan_cursor: meta
+                        .as_ref()
+                        .map_or_else(Vec::new, |m| m.scan_cursor.clone()),
+                    journal_id: meta.as_ref().and_then(|m| m.journal_id).unwrap_or(0),
+                    last_usn: meta.as_ref().map_or(0, |m| m.resume_usn),
+                    last_reconciliation_time: meta
+                        .as_ref()
+                        .map_or(0, |m| m.last_reconciliation_time),
+                    scan_active: false,
+                    awaiting_attempt_start: false,
+                    scan_batch_failed: false,
+                    reconciling: false,
+                    reconcile_failed: false,
+                    journal_active: false,
+                    batch_count: 0,
+                    total_records_received: 0,
+                    setting,
+                    retry: RetryState::default(),
+                };
+
+                let paused =
+                    globally_paused || paused_drives.contains(&ascii_upper_u16(drive_letter));
+                if !paused && session.setting.enabled {
+                    enqueue_session_activation(
+                        &mut session,
+                        protocol,
+                        &mut attempt_seq,
+                        &mut commands,
+                    );
+                }
+
+                guard.ephemeral_by_row.insert(row_id.0, vol.id);
+                guard.sessions_by_ephemeral.insert(vol.id.0, session);
+            }
+            guard.scan_attempt_seq = attempt_seq;
+
+            let current_rows: HashSet<i64> = guard.ephemeral_by_row.keys().copied().collect();
+            for old_row in previously_active_rows {
+                if !current_rows.contains(&old_row.0) {
+                    let _ = self.pipeline.set_volume_available(old_row, false, now_ts);
+                }
+            }
+        }
+
+        self.update_bulk_scan_flag();
+        self.execute_commands(&commands);
+        self.emit_status_if_changed();
+    }
+
+    fn on_scan_attempt_started(&self, ephemeral_id: VolumeId) {
+        let mut woke = false;
+        {
+            let mut guard = self.state.lock();
+            if let Some(session) = guard.sessions_by_ephemeral.get_mut(&ephemeral_id.0)
+                && session.awaiting_attempt_start
+            {
+                session.awaiting_attempt_start = false;
+                woke = true;
+            }
+        }
+        if woke {
+            self.wake_cv.notify_all();
+        }
+    }
+
+    fn on_scan_batch(&self, ephemeral_id: VolumeId, cursor: Vec<u8>, records: Vec<MftRecordV1>) {
+        let row_id = {
+            let mut guard = self.state.lock();
+            let Some(session) = guard.sessions_by_ephemeral.get_mut(&ephemeral_id.0) else {
+                return;
+            };
+            if session.awaiting_attempt_start || !session.scan_active {
+                // Ordering barrier: discard stale frames from a superseded scan attempt.
+                return;
+            }
+            session.batch_count += 1;
+            session.total_records_received += records.len() as u64;
+            session.volume_row_id
+        };
+
+        if !self.pipeline.apply_mft_batch(row_id, &records) {
+            if let Some(session) = self
+                .state
+                .lock()
+                .sessions_by_ephemeral
+                .get_mut(&ephemeral_id.0)
+            {
+                session.scan_batch_failed = true;
+            }
+            return;
+        }
+        if !cursor.is_empty() {
+            let _ = self.pipeline.set_scan_cursor(row_id, &cursor);
+        }
+
+        let publish_now = {
+            let mut guard = self.state.lock();
+            if let Some(session) = guard.sessions_by_ephemeral.get_mut(&ephemeral_id.0) {
+                session.scan_cursor = cursor;
+            }
+            let now = Instant::now();
+            if now.duration_since(guard.last_snapshot_publish) >= K_BATCH_PUBLISH_INTERVAL {
+                guard.last_snapshot_publish = now;
+                true
+            } else {
+                false
+            }
+        };
+
+        if publish_now {
+            self.publish_snapshot();
+        }
+    }
+
+    fn on_scan_batch_v2(&self, ephemeral_id: VolumeId, cursor: Vec<u8>, records: Vec<MftRecordV2>) {
+        let row_id = {
+            let mut guard = self.state.lock();
+            let Some(session) = guard.sessions_by_ephemeral.get_mut(&ephemeral_id.0) else {
+                return;
+            };
+            if session.awaiting_attempt_start || !session.scan_active {
+                return;
+            }
+            session.batch_count += 1;
+            session.total_records_received += records.len() as u64;
+            session.volume_row_id
+        };
+
+        if !self.pipeline.apply_mft_batch_v2(row_id, &records) {
+            if let Some(session) = self
+                .state
+                .lock()
+                .sessions_by_ephemeral
+                .get_mut(&ephemeral_id.0)
+            {
+                session.scan_batch_failed = true;
+            }
+            return;
+        }
+        if !cursor.is_empty() {
+            let _ = self.pipeline.set_scan_cursor(row_id, &cursor);
+        }
+
+        let publish_now = {
+            let mut guard = self.state.lock();
+            if let Some(session) = guard.sessions_by_ephemeral.get_mut(&ephemeral_id.0) {
+                session.scan_cursor = cursor;
+            }
+            let now = Instant::now();
+            if now.duration_since(guard.last_snapshot_publish) >= K_BATCH_PUBLISH_INTERVAL {
+                guard.last_snapshot_publish = now;
+                true
+            } else {
+                false
+            }
+        };
+
+        if publish_now {
+            self.publish_snapshot();
+        }
+    }
+
+    fn on_scan_complete(&self, ephemeral_id: VolumeId) {
+        let mut commands = Vec::new();
+        let mut finished_reconcile_row = None;
+        let mut aborted_reconcile_row = None;
+        let mut mark_complete_row = None;
+
+        {
+            let mut guard = self.state.lock();
+            let paused = guard.globally_paused;
+            let paused_drives = guard.paused_drives.clone();
+            let Some(session) = guard.sessions_by_ephemeral.get_mut(&ephemeral_id.0) else {
+                return;
+            };
+            if session.awaiting_attempt_start || !session.scan_active {
+                return;
+            }
+            session.scan_active = false;
+
+            if session.scan_batch_failed {
+                session.scan_batch_failed = false;
+                if session.reconciling {
+                    session.reconciling = false;
+                    session.reconcile_failed = true;
+                    aborted_reconcile_row = Some(session.volume_row_id);
+                } else {
+                    session.scan_complete = false;
+                    if session.retry.phase != RetryPhase::AwaitingIdleDrop {
+                        if session.retry.attempt_count < K_MAX_FAILED_SCAN_RETRIES {
+                            session.retry.phase = RetryPhase::Immediate;
+                            session.retry.attempt_count += 1;
+                            session.retry.next_retry_at =
+                                Some(Instant::now() + K_FAILED_SCAN_RETRY_INTERVAL);
+                        } else {
+                            session.retry.phase = RetryPhase::Scheduler;
+                            session.retry.next_retry_at =
+                                Some(Instant::now() + K_SCHEDULER_INTERVAL);
+                        }
+                    }
+                }
+            } else {
+                session.scan_complete = true;
+                session.retry = RetryState::default();
+
+                if session.reconciling {
+                    session.reconciling = false;
+                    session.reconcile_failed = false;
+                    finished_reconcile_row = Some(session.volume_row_id);
+                } else {
+                    mark_complete_row = Some(session.volume_row_id);
+                }
+
+                if !paused
+                    && !paused_drives.contains(&ascii_upper_u16(session.drive_letter))
+                    && session.setting.enabled
+                    && !session.journal_active
+                {
+                    commands.push(OutboundCommand::OpenJournal {
+                        ephemeral_id,
+                        resume_usn: session.last_usn,
+                    });
+                }
+            }
+            guard.last_snapshot_publish = Instant::now();
+        }
+
+        if let Some(row_id) = aborted_reconcile_row {
+            self.pipeline.abort_reconciliation_pass(row_id);
+            let _ = append_diagnostic(
+                &DiagnosticEvent {
+                    category: DiagnosticCategory::IndexingError,
+                    code: DiagnosticCode::ScanBatchApplyFailed,
+                    volume_id: ephemeral_id.0.to_string(),
+                    ..Default::default()
+                },
+                DiagnosticFormat::Text,
+            );
+        }
+        if let Some(row_id) = mark_complete_row {
+            let _ = self.pipeline.mark_scan_complete(row_id);
+        }
+        if let Some(row_id) = finished_reconcile_row {
+            self.pipeline.finish_reconciliation_pass(row_id);
+            let now_secs = current_unix_secs();
+            let _ = self.pipeline.set_last_reconciliation_time(row_id, now_secs);
+            if let Some(session) = self
+                .state
+                .lock()
+                .sessions_by_ephemeral
+                .get_mut(&ephemeral_id.0)
+            {
+                session.last_reconciliation_time = now_secs;
+            }
+        }
+
+        self.update_bulk_scan_flag();
+        self.publish_snapshot();
+        self.execute_commands(&commands);
+        self.wake_cv.notify_all();
+        self.emit_status_if_changed();
+    }
+
+    fn on_scan_failed(&self, ephemeral_id: VolumeId) {
+        let mut aborted_reconcile_row = None;
+
+        {
+            let mut guard = self.state.lock();
+            let Some(session) = guard.sessions_by_ephemeral.get_mut(&ephemeral_id.0) else {
+                return;
+            };
+            if session.awaiting_attempt_start || !session.scan_active {
+                return;
+            }
+            session.scan_active = false;
+            if session.reconciling {
+                session.reconciling = false;
+                session.reconcile_failed = true;
+                aborted_reconcile_row = Some(session.volume_row_id);
+            } else if session.retry.phase != RetryPhase::AwaitingIdleDrop {
+                if session.retry.attempt_count < K_MAX_FAILED_SCAN_RETRIES {
+                    session.retry.phase = RetryPhase::Immediate;
+                    session.retry.attempt_count += 1;
+                    session.retry.next_retry_at =
+                        Some(Instant::now() + K_FAILED_SCAN_RETRY_INTERVAL);
+                } else {
+                    session.retry.phase = RetryPhase::Scheduler;
+                    session.retry.next_retry_at = Some(Instant::now() + K_SCHEDULER_INTERVAL);
+                }
+            }
+        }
+
+        if let Some(row_id) = aborted_reconcile_row {
+            self.pipeline.abort_reconciliation_pass(row_id);
+        }
+
+        let _ = append_diagnostic(
+            &DiagnosticEvent {
+                category: DiagnosticCategory::IndexingError,
+                code: DiagnosticCode::ScanFailed,
+                volume_id: ephemeral_id.0.to_string(),
+                ..Default::default()
+            },
+            DiagnosticFormat::Text,
+        );
+
+        self.update_bulk_scan_flag();
+        self.wake_cv.notify_all();
+        self.emit_status_if_changed();
+    }
+
+    fn on_journal_opened(&self, ephemeral_id: VolumeId, journal_id: u64, first_usn: u64) {
+        let mut commands = Vec::new();
+        let mut reconcile_row = None;
+        let mut persist_position: Option<(VolumeRowId, u64, u64)> = None;
+
+        {
+            let mut guard = self.state.lock();
+            let protocol = guard.negotiated_version;
+            let paused = guard.globally_paused;
+            let paused_drives = guard.paused_drives.clone();
+            let mut attempt_seq = guard.scan_attempt_seq;
+
+            let Some(session) = guard.sessions_by_ephemeral.get_mut(&ephemeral_id.0) else {
+                return;
+            };
+
+            if session.journal_id != 0 && session.journal_id != journal_id {
+                // Journal ID changed while offline: trigger reconciliation rather than resuming stale USN.
+                session.journal_id = journal_id;
+                session.last_usn = first_usn;
+                session.journal_active = false;
+                session.scan_complete = false;
+                session.scan_cursor.clear();
+                commands.push(OutboundCommand::CloseJournal { ephemeral_id });
+                if !paused
+                    && !paused_drives.contains(&ascii_upper_u16(session.drive_letter))
+                    && session.setting.enabled
+                    && !session.scan_active
+                {
+                    session.reconciling = true;
+                    session.reconcile_failed = false;
+                    session.scan_active = true;
+                    session.scan_batch_failed = false;
+                    session.awaiting_attempt_start = supports_scan_attempt_started(protocol);
+                    attempt_seq = attempt_seq.wrapping_add(1);
+                    commands.push(OutboundCommand::StartScan {
+                        ephemeral_id,
+                        flags: K_START_VOLUME_SCAN_LOW_PRIORITY,
+                        cursor: Vec::new(),
+                        protocol,
+                    });
+                }
+                reconcile_row = Some(session.volume_row_id);
+                persist_position = Some((session.volume_row_id, journal_id, first_usn));
+            } else if session.journal_id == 0 {
+                session.journal_active = true;
+                session.journal_id = journal_id;
+                session.last_usn = first_usn;
+                persist_position = Some((session.volume_row_id, journal_id, first_usn));
+            } else {
+                // Matching journal_id: never clobber persisted resume_usn with first_usn.
+                session.journal_active = true;
+            }
+            guard.scan_attempt_seq = attempt_seq;
+        }
+
+        if let Some((row_id, jid, usn)) = persist_position {
+            let _ = self.pipeline.set_journal_position(row_id, jid, usn);
+        }
+        if let Some(row_id) = reconcile_row {
+            self.pipeline.begin_reconciliation_pass(row_id);
+            self.update_bulk_scan_flag();
+            self.execute_commands(&commands);
+            self.emit_status_if_changed();
+        }
+    }
+
+    fn on_journal_batch(&self, ephemeral_id: VolumeId, next_usn: u64, records: Vec<UsnDeltaV2>) {
+        let row_id = {
+            let guard = self.state.lock();
+            let Some(session) = guard.sessions_by_ephemeral.get(&ephemeral_id.0) else {
+                return;
+            };
+            session.volume_row_id
+        };
+
+        if self.pipeline.apply_usn_batch_v2(row_id, &records) {
+            let journal_id = {
+                let mut guard = self.state.lock();
+                if let Some(session) = guard.sessions_by_ephemeral.get_mut(&ephemeral_id.0) {
+                    session.last_usn = next_usn;
+                    session.journal_id
+                } else {
+                    0
+                }
+            };
+            let _ = self
+                .pipeline
+                .set_journal_position(row_id, journal_id, next_usn);
+            self.maybe_publish_for_journal_update();
+        } else {
+            self.trigger_reconciliation_on_journal_failure(ephemeral_id, true);
+        }
+    }
+
+    fn on_journal_batch_v3(&self, ephemeral_id: VolumeId, next_usn: u64, records: Vec<UsnDeltaV3>) {
+        let row_id = {
+            let guard = self.state.lock();
+            let Some(session) = guard.sessions_by_ephemeral.get(&ephemeral_id.0) else {
+                return;
+            };
+            session.volume_row_id
+        };
+
+        if self.pipeline.apply_usn_batch_v3(row_id, &records) {
+            let journal_id = {
+                let mut guard = self.state.lock();
+                if let Some(session) = guard.sessions_by_ephemeral.get_mut(&ephemeral_id.0) {
+                    session.last_usn = next_usn;
+                    session.journal_id
+                } else {
+                    0
+                }
+            };
+            let _ = self
+                .pipeline
+                .set_journal_position(row_id, journal_id, next_usn);
+            self.maybe_publish_for_journal_update();
+        } else {
+            self.trigger_reconciliation_on_journal_failure(ephemeral_id, true);
+        }
+    }
+
+    fn on_journal_resume_invalid(&self, ephemeral_id: VolumeId) {
+        self.trigger_reconciliation_on_journal_failure(ephemeral_id, false);
+    }
+
+    fn trigger_reconciliation_on_journal_failure(
+        &self,
+        ephemeral_id: VolumeId,
+        close_open_journal: bool,
+    ) {
+        let mut commands = Vec::new();
+        let row_id = {
+            let mut guard = self.state.lock();
+            let protocol = guard.negotiated_version;
+            let paused = guard.globally_paused;
+            let paused_drives = guard.paused_drives.clone();
+            let mut attempt_seq = guard.scan_attempt_seq;
+            let Some(session) = guard.sessions_by_ephemeral.get_mut(&ephemeral_id.0) else {
+                return;
+            };
+            if close_open_journal && session.journal_active {
+                commands.push(OutboundCommand::CloseJournal { ephemeral_id });
+            }
+            session.journal_active = false;
+            session.scan_complete = false;
+            session.scan_cursor.clear();
+            session.last_usn = 0;
+            if !paused
+                && !paused_drives.contains(&ascii_upper_u16(session.drive_letter))
+                && session.setting.enabled
+                && !session.scan_active
+            {
+                session.reconciling = true;
+                session.reconcile_failed = false;
+                session.scan_active = true;
+                session.scan_batch_failed = false;
+                session.awaiting_attempt_start = supports_scan_attempt_started(protocol);
+                attempt_seq = attempt_seq.wrapping_add(1);
+                commands.push(OutboundCommand::StartScan {
+                    ephemeral_id,
+                    flags: K_START_VOLUME_SCAN_LOW_PRIORITY,
+                    cursor: Vec::new(),
+                    protocol,
+                });
+            }
+            let r = session.volume_row_id;
+            guard.scan_attempt_seq = attempt_seq;
+            r
+        };
+
+        self.pipeline.begin_reconciliation_pass(row_id);
+        self.update_bulk_scan_flag();
+        self.execute_commands(&commands);
+        self.emit_status_if_changed();
+    }
+
+    /// Invoked by `IdleManager` before dropping the privileged pipe on idle.
+    pub fn on_idle_drop(&self) {
+        {
+            let mut guard = self.state.lock();
+            guard.idle_drop_pending = true;
+            for session in guard.sessions_by_ephemeral.values_mut() {
+                if session.scan_active {
+                    session.retry.phase = RetryPhase::AwaitingIdleDrop;
+                }
+            }
+        }
+        self.connection.drop_for_idle();
+    }
+
+    /// Test helper: synthesizes a `VolumeList` frame delivery using a deterministic
+    /// `VolumeKey` for each `VolumeInfo` when running headless unit tests.
+    pub fn inject_volume_list_for_testing(&self, volumes: Vec<VolumeInfo>, test_key: VolumeKey) {
+        self.on_volume_list_with_resolver(volumes, &|_| Some(test_key));
+    }
+
+    /// Test helper: synthesizes a v1 USN batch delivery directly.
+    pub fn inject_usn_v1_batch_for_testing(
+        &self,
+        ephemeral_id: VolumeId,
+        next_usn: u64,
+        records: &[ff_protocol::records::UsnDeltaV1],
+    ) {
+        let upgraded: Vec<UsnDeltaV2> = records.iter().map(upgrade_usn_delta_v1).collect();
+        self.on_journal_batch(ephemeral_id, next_usn, upgraded);
+    }
+
+    fn scheduler_loop(&self) {
+        while !self.stopping.load(Ordering::Acquire) {
+            let mut commands = Vec::new();
+            let mut run_maintenance = false;
+            let mut status_changed = false;
+
+            {
+                let mut guard = self.state.lock();
+                if !guard.running {
+                    break;
+                }
+
+                let now = Instant::now();
+                let active = guard.connection_state == ConnectionState::Active;
+                let globally_paused = guard.globally_paused;
+                let paused_drives = guard.paused_drives.clone();
+                let protocol = guard.negotiated_version;
+                let now_unix = current_unix_secs();
+
+                if active && !globally_paused {
+                    for session in guard.sessions_by_ephemeral.values_mut() {
+                        if paused_drives.contains(&ascii_upper_u16(session.drive_letter))
+                            || !session.setting.enabled
+                        {
+                            continue;
+                        }
+                        if !session.scan_active
+                            && matches!(
+                                session.retry.phase,
+                                RetryPhase::Immediate | RetryPhase::Scheduler
+                            )
+                            && session.retry.next_retry_at.is_some_and(|t| now >= t)
+                        {
+                            session.retry.phase = RetryPhase::None;
+                            session.retry.next_retry_at = None;
+                            session.scan_active = true;
+                            session.scan_batch_failed = false;
+                            session.awaiting_attempt_start =
+                                supports_scan_attempt_started(protocol);
+                            let cursor_len = session.scan_cursor.len().min(K_SCAN_CURSOR_CAPACITY);
+                            commands.push(OutboundCommand::StartScan {
+                                ephemeral_id: session.ephemeral_id,
+                                flags: K_START_VOLUME_SCAN_LOW_PRIORITY,
+                                cursor: session.scan_cursor[..cursor_len].to_vec(),
+                                protocol,
+                            });
+                            status_changed = true;
+                        }
+                    }
+
+                    if now.duration_since(guard.last_scheduler_tick) >= K_SCHEDULER_INTERVAL {
+                        guard.last_scheduler_tick = now;
+                        run_maintenance = true;
+
+                        for session in guard.sessions_by_ephemeral.values_mut() {
+                            if paused_drives.contains(&ascii_upper_u16(session.drive_letter))
+                                || !session.setting.enabled
+                                || session.scan_active
+                                || session.reconciling
+                                || !session.scan_complete
+                            {
+                                continue;
+                            }
+                            let elapsed = now_unix.saturating_sub(session.last_reconciliation_time);
+                            if elapsed >= K_RECONCILIATION_INTERVAL_SECS {
+                                session.reconciling = true;
+                                session.reconcile_failed = false;
+                                session.scan_active = true;
+                                session.scan_batch_failed = false;
+                                session.awaiting_attempt_start =
+                                    supports_scan_attempt_started(protocol);
+                                self.pipeline
+                                    .begin_reconciliation_pass(session.volume_row_id);
+                                commands.push(OutboundCommand::StartScan {
+                                    ephemeral_id: session.ephemeral_id,
+                                    flags: K_START_VOLUME_SCAN_LOW_PRIORITY,
+                                    cursor: Vec::new(),
+                                    protocol,
+                                });
+                                status_changed = true;
+                            }
+                        }
+                    }
+                }
+
+                if commands.is_empty() && !run_maintenance && guard.running {
+                    let _ = self.wake_cv.wait_for(&mut guard, Duration::from_secs(1));
+                }
+            }
+
+            if !commands.is_empty() {
+                self.update_bulk_scan_flag();
+                self.execute_commands(&commands);
+            }
+            if run_maintenance {
+                let cb = self.callbacks.lock().on_maintenance.clone();
+                if let Some(cb) = cb {
+                    cb(&self.pipeline);
+                }
+            }
+            if status_changed {
+                self.emit_status_if_changed();
+            }
+        }
+    }
+
+    fn execute_commands(&self, commands: &[OutboundCommand]) {
+        if commands.is_empty() {
+            return;
+        }
+        let _req_guard = self.request_mutex.lock();
+        for cmd in commands {
+            match cmd {
+                OutboundCommand::EnumerateVolumes => {
+                    let _ = self
+                        .connection
+                        .send_request(MessageType::EnumerateVolumes.to_u16(), &[]);
+                }
+                OutboundCommand::StartScan {
+                    ephemeral_id,
+                    flags,
+                    cursor,
+                    protocol,
+                } => {
+                    let req = StartVolumeScanRequest {
+                        volume_id: *ephemeral_id,
+                        flags: *flags,
+                        resume_cursor: cursor.clone(),
+                    };
+                    let encoded = if protocol.major <= 1 {
+                        req.encode_v1()
+                    } else {
+                        req.encode()
+                    };
+                    if let Some(payload) = encoded {
+                        let _ = self
+                            .connection
+                            .send_request(MessageType::StartVolumeScan.to_u16(), &payload);
+                    }
+                }
+                OutboundCommand::StopScan { ephemeral_id } => {
+                    let payload = StopVolumeScanRequest {
+                        volume_id: *ephemeral_id,
+                    }
+                    .to_le_bytes();
+                    let _ = self
+                        .connection
+                        .send_request(MessageType::StopVolumeScan.to_u16(), &payload);
+                }
+                OutboundCommand::OpenJournal {
+                    ephemeral_id,
+                    resume_usn,
+                } => {
+                    let payload = OpenUsnJournalRequest {
+                        volume_id: *ephemeral_id,
+                        resume_usn: *resume_usn,
+                    }
+                    .to_le_bytes();
+                    let _ = self
+                        .connection
+                        .send_request(MessageType::OpenUsnJournal.to_u16(), &payload);
+                }
+                OutboundCommand::CloseJournal { ephemeral_id } => {
+                    let payload = CloseUsnJournalRequest {
+                        volume_id: *ephemeral_id,
+                    }
+                    .to_le_bytes();
+                    let _ = self
+                        .connection
+                        .send_request(MessageType::CloseUsnJournal.to_u16(), &payload);
+                }
+                OutboundCommand::ResetScanAuthority => {
+                    self.connection.reset_for_scan_authority();
+                }
+            }
+        }
+    }
+
+    fn update_bulk_scan_flag(&self) {
+        let scanning = self
+            .state
+            .lock()
+            .sessions_by_ephemeral
+            .values()
+            .any(|s| s.scan_active);
+        self.pipeline.set_bulk_scan_active(scanning);
+    }
+
+    fn maybe_publish_for_journal_update(&self) {
+        let publish_now = {
+            let mut guard = self.state.lock();
+            let now = Instant::now();
+            if now.duration_since(guard.last_snapshot_publish) >= K_BATCH_PUBLISH_INTERVAL {
+                guard.last_snapshot_publish = now;
+                true
+            } else {
+                false
+            }
+        };
+        if publish_now {
+            self.publish_snapshot();
+        }
+    }
+
+    fn publish_snapshot(&self) {
+        let cb = self.callbacks.lock().on_snapshot_publish.clone();
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+
+    fn emit_status_if_changed(&self) {
+        let changed = {
+            let mut guard = self.state.lock();
+            let current = guard.build_volume_statuses();
+            if current == guard.last_emitted_statuses {
+                None
+            } else {
+                guard.last_emitted_statuses = current.clone();
+                Some(current)
+            }
+        };
+        if let Some(statuses) = changed {
+            let cb = self.callbacks.lock().on_volume_status_change.clone();
+            if let Some(cb) = cb {
+                cb(&statuses);
+            }
+        }
+    }
+}
+
+fn enqueue_session_activation(
+    session: &mut VolumeSession,
+    protocol: ProtocolVersion,
+    scan_attempt_seq: &mut u64,
+    commands: &mut Vec<OutboundCommand>,
+) {
+    if !session.setting.enabled {
+        return;
+    }
+    if session.scan_complete {
+        if !session.journal_active {
+            commands.push(OutboundCommand::OpenJournal {
+                ephemeral_id: session.ephemeral_id,
+                resume_usn: session.last_usn,
+            });
+        }
+    } else if !session.scan_active {
+        session.scan_active = true;
+        session.scan_batch_failed = false;
+        session.awaiting_attempt_start = supports_scan_attempt_started(protocol);
+        *scan_attempt_seq = scan_attempt_seq.wrapping_add(1);
+        let cursor_len = session.scan_cursor.len().min(K_SCAN_CURSOR_CAPACITY);
+        commands.push(OutboundCommand::StartScan {
+            ephemeral_id: session.ephemeral_id,
+            flags: K_START_VOLUME_SCAN_LOW_PRIORITY,
+            cursor: session.scan_cursor[..cursor_len].to_vec(),
+            protocol,
+        });
+    }
+}
+
+fn find_setting_for_drive(settings: &[VolumeSetting], drive_letter: u16) -> VolumeSetting {
+    let upper_drive = ascii_upper_u16(drive_letter);
+    let key = if upper_drive != 0 {
+        format!("{}:", char::from_u32(u32::from(upper_drive)).unwrap_or('C'))
+    } else {
+        String::new()
+    };
+    for s in settings {
+        if !key.is_empty() && s.key.eq_ignore_ascii_case(&key) {
+            return s.clone();
+        }
+    }
+    VolumeSetting {
+        key,
+        enabled: true,
+        rules: Vec::new(),
+    }
+}
+
+const fn ascii_upper_u16(ch: u16) -> u16 {
+    if ch >= b'a' as u16 && ch <= b'z' as u16 {
+        ch - 32
+    } else {
+        ch
+    }
+}
+
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use ff_protocol::records::MftRecordFixedV2;
+
+    use super::*;
+
+    #[test]
+    fn volume_session_manager_ordering_barrier_discards_batches_until_attempt_started() {
+        let conn = Arc::new(PrivilegedConnection::new());
+        let pipe_pipeline = Arc::new(IndexPipeline::new());
+        let temp_db = std::env::temp_dir().join(format!(
+            "ff_vsm_test_{}_{}.db",
+            std::process::id(),
+            current_unix_secs()
+        ));
+        assert!(pipe_pipeline.open(&temp_db.to_string_lossy(), None));
+
+        let mgr = VolumeSessionManager::new(conn, Arc::clone(&pipe_pipeline));
+        {
+            let mut guard = mgr.state.lock();
+            guard.running = true;
+            guard.connection_state = ConnectionState::Active;
+            guard.negotiated_version = ProtocolVersion { major: 3, minor: 0 };
+        }
+
+        let key = VolumeKey::new([7u8; 16], 0xDEAD_BEEF);
+        let row_id = pipe_pipeline.resolve_volume(&key);
+        assert!(row_id.0 > 0);
+
+        mgr.inject_volume_list_for_testing(
+            vec![VolumeInfo {
+                id: VolumeId(42),
+                drive_letter: b'Z' as u16,
+            }],
+            key,
+        );
+
+        let root_name: Vec<u16> = "Z:".encode_utf16().collect();
+        let stale_name: Vec<u16> = "stale.txt".encode_utf16().collect();
+        let fresh_name: Vec<u16> = "fresh.txt".encode_utf16().collect();
+
+        // Before ScanAttemptStarted, batches must be discarded by the ordering barrier.
+        mgr.on_scan_batch_v2(
+            VolumeId(42),
+            vec![1, 2, 3],
+            vec![
+                MftRecordV2 {
+                    fixed: MftRecordFixedV2 {
+                        file_reference_number: 5,
+                        parent_file_reference_number: 5,
+                        file_attributes: 0x10,
+                        file_name_length_chars: root_name.len() as u16,
+                        ..Default::default()
+                    },
+                    file_name: root_name.clone(),
+                },
+                MftRecordV2 {
+                    fixed: MftRecordFixedV2 {
+                        file_reference_number: 100,
+                        parent_file_reference_number: 5,
+                        file_attributes: 0x20,
+                        file_name_length_chars: stale_name.len() as u16,
+                        ..Default::default()
+                    },
+                    file_name: stale_name,
+                },
+            ],
+        );
+        assert!(!pipe_pipeline.has_indexed_entries());
+
+        // Deliver ScanAttemptStarted; subsequent batch is committed.
+        mgr.on_scan_attempt_started(VolumeId(42));
+        mgr.on_scan_batch_v2(
+            VolumeId(42),
+            vec![4, 5],
+            vec![
+                MftRecordV2 {
+                    fixed: MftRecordFixedV2 {
+                        file_reference_number: 5,
+                        parent_file_reference_number: 5,
+                        file_attributes: 0x10,
+                        file_name_length_chars: root_name.len() as u16,
+                        ..Default::default()
+                    },
+                    file_name: root_name,
+                },
+                MftRecordV2 {
+                    fixed: MftRecordFixedV2 {
+                        file_reference_number: 101,
+                        parent_file_reference_number: 5,
+                        file_attributes: 0x20,
+                        size_bytes: 128,
+                        allocated_size_bytes: 4096,
+                        creation_time: 10,
+                        last_modified_time: 20,
+                        last_access_time: 30,
+                        file_name_length_chars: fresh_name.len() as u16,
+                    },
+                    file_name: fresh_name,
+                },
+            ],
+        );
+        assert!(pipe_pipeline.has_indexed_entries());
+
+        pipe_pipeline.close();
+        let _ = std::fs::remove_file(&temp_db);
+        let _ = std::fs::remove_file(temp_db.with_extension("db-wal"));
+        let _ = std::fs::remove_file(temp_db.with_extension("db-shm"));
+    }
+}

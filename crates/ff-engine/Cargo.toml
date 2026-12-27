@@ -1,0 +1,46 @@
+[package]
+name = "ff-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "ff_engine"
+path = "src/lib.rs"
+doctest = false
+
+[[bin]]
+name = "FastFilesEngine"
+path = "src/main.rs"
+
+[dependencies]
+ff-protocol = { workspace = true }
+ff-ipc = { workspace = true }
+ff-setup = { workspace = true }
+ff-indexstore = { workspace = true }
+ff-search = { workspace = true }
+parking_lot = { workspace = true }
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Environment",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Pipes",
+    "Win32_System_Services",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[build-dependencies]
+winresource = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+ff-ipc = { workspace = true, features = ["ipc-testing"] }
+
+[lints]
+workspace = true

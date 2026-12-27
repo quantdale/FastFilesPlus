@@ -1,0 +1,6046 @@
+//! Top-level Windows 11 Fluent 2 Mica Alt shell (`WindowShell.*`).
+//!
+//! Coordinates the custom non-client frame (`native_chrome`), `D2DRenderer` +
+//! DirectComposition (`CreateTargetForHwnd(hwnd, false)`), live COM UIA bridge
+//! (`uia_bridge`), `OwnedMessageDrain` on `WM_DESTROY`, `EngineClient`, caches,
+//! tabs + dual-pane split view (`Ctrl+Shift+2`), live character-1 search,
+//! `HomeView` / `ThisPcView` / `GalleryView`, `ExplorerInspectorPane`, and
+//! `ff_ui::features` tools (`DiskMapView`, `StorageAnalysisView`, `FileOperations`,
+//! `PreviewHost`, `CommandPaletteHost`, `SettingsDialogHost`, `QuickLookWindow`,
+//! `ShellContextMenu`, `OleDragDrop`, `BatchRenameDialog`, `ConflictDialog`,
+//! `ArchiveWorker`, `ParallelStorageScanner`, `QuickActions`).
+
+use std::cell::RefCell;
+use std::collections::{HashSet, VecDeque};
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use ff_protocol::settings::{
+    BrowseViewMode, DensityPreference, Settings, ThemePreference, load_legacy_shortcut_settings,
+    load_settings, save_settings, shortcut_settings_path,
+};
+use ff_protocol::snapshot_format::{DirectoryEnumerationStatus, SnapshotDirectory};
+use ff_protocol::ui_protocol::{
+    DirectoryErrorReason, FolderAggregateStatus, IndexedSearchResponse, IndexedSearchStatus,
+};
+use ff_protocol::windows_path::windows_path_equal;
+use ff_ui_core::commands::{
+    CommandRegistry, KeyChord, KeyModifiers, ShortcutMap, ShortcutScope, noop_handler,
+    register_baseline_commands,
+};
+use ff_ui_core::explorer_types::{
+    EngineConnectionState, ExplorerFileItem, ExplorerSearchState, ExplorerShellRects,
+    ExplorerSortField, ExplorerStatusInfo, ExplorerTabInfo, ExplorerViewKind, FileDisplayMode,
+    InspectorPaneMode, SearchMatchTier,
+};
+use ff_ui_core::navigation::{
+    NavigationLocation, NavigationWorkspace, location_of, parent_navigation_path,
+    parse_navigation_path,
+};
+use ff_ui_core::seams::uia_identity::uia_hash_str;
+use ff_ui_core::storage::StorageTree;
+use ff_ui_core::ui_theme::{RectF, UiDensityProfile, get_ui_theme};
+use ff_ui_core::uia::{UiaEventKind, UiaEventNotification, UiaOwnerState};
+use ff_ui_win32::d2d_renderer::D2DRenderer;
+use ff_ui_win32::drive_info::{DriveMetadata, query_all_drive_metadata};
+use ff_ui_win32::extended_path::extended_length_path_wide;
+use ff_ui_win32::native_chrome::{
+    NcMaximizeButtonState, apply_immersive_dark_title_bar, apply_mica_alt_backdrop,
+    enable_native_dark_popup_menus, handle_wm_nccalcsize, handle_wm_nchittest,
+    handle_wm_nclbuttondown, handle_wm_nclbuttonup, handle_wm_ncmouseleave, handle_wm_ncmousemove,
+    system_high_contrast,
+};
+use ff_ui_win32::owned_message_drain::drain_owned_messages_on_destroy;
+use ff_ui_win32::ui_style::{sys_color_d2d, to_d2d_color, to_d2d_rect};
+use ff_ui_win32::uia_bridge::{
+    UiaActionBinding, UiaAdvisedEvents, UiaMutationChannel, UiaNodeDescriptor, UiaNodeKey,
+    UiaNodeMutationKind, UiaProviderModel, UiaQueuedMutation, UiaRootProvider, UiaSurfaceNamespace,
+    UiaTreeSnapshot, bind_uia_event_router, disconnect_uia_provider, handle_wm_getobject,
+};
+use ff_ui_win32::util::{dpi_scale_for_window, from_wide, to_wide_null};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, POINTL, RECT, WPARAM};
+use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D1_COLOR_F};
+use windows::Win32::Graphics::Direct2D::{ID2D1Brush, ID2D1DeviceContext};
+use windows::Win32::Graphics::Gdi::{
+    BLACK_BRUSH, BeginPaint, COLOR_WINDOW, ClientToScreen, EndPaint, FillRect, GetStockObject,
+    HBRUSH, HDC, InvalidateRect, PAINTSTRUCT, ScreenToClient,
+};
+use windows::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT,
+};
+use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Ole::{
+    DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, IDropTarget, RegisterDragDrop,
+    RevokeDragDrop,
+};
+use windows::Win32::UI::Accessibility::{
+    ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded, ExpandCollapseState_LeafNode,
+    IRawElementProviderSimple,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT,
+    TrackMouseEvent, VK_BACK, VK_CONTROL, VK_DELETE, VK_F2, VK_F4, VK_F5, VK_F6, VK_LEFT, VK_MENU,
+    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+};
+const K_WM_MOUSELEAVE: u32 = 0x02A3;
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CREATESTRUCTW, CS_DBLCLKS, CW_USEDEFAULT, CreatePopupMenu, CreateWindowExW,
+    DefWindowProcW, DestroyMenu, DestroyWindow, GWLP_USERDATA, GWLP_WNDPROC, GetClassNameW,
+    GetClientRect, GetCursorPos, GetWindowLongPtrW, IDC_ARROW, IsWindow, IsZoomed, KillTimer,
+    LoadCursorW, LoadIconW, MF_SEPARATOR, MF_STRING, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SHOW_WINDOW_CMD, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_LEFTALIGN,
+    TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenu, WINDOW_EX_STYLE, WM_ACTIVATE, WM_APP, WM_CHAR,
+    WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_GETOBJECT, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST,
+    WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN,
+    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE, WM_SYSKEYDOWN, WM_THEMECHANGED,
+    WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
+};
+use windows_core::{Interface, PCWSTR};
+
+use crate::features::archive_operations::{ArchiveOperationResult, ArchiveWorker};
+use crate::features::batch_rename_dialog::BatchRenameDialog;
+use crate::features::conflict_dialog::{
+    ConflictDialog, FileOperationConflictQuestion, set_conflict_dialog_dark_theme,
+};
+use crate::features::disk_map_view::DiskMapView;
+use crate::features::file_operations::{
+    FileOpPostedEvent, FileOperations, K_WM_APP_FILE_OPERATION_AVAILABILITY,
+    K_WM_APP_FILE_OPERATION_CONFLICT, K_WM_APP_FILE_OPERATION_EVENT,
+};
+use crate::features::parallel_storage_scanner::{ParallelStorageScanner, ScanOptions};
+use crate::features::quick_actions::{QuickActions, set_quick_actions_dark_theme};
+use crate::features::quick_look_window::QuickLookWindow;
+use crate::features::shell_context_menu::ShellContextMenu;
+use crate::features::storage_analysis_view::StorageAnalysisView;
+use crate::features::{
+    create_command_palette_host, create_preview_host, create_settings_dialog_host,
+};
+use crate::shell_bridge::{
+    BridgeCommandContext, BridgeDriveMetadata, BridgeFileOpEventKind, BridgeFileOpKind,
+    BridgeFileOpRequest, BridgeHwnd, BridgePoint, BridgePreMutationHook, BridgePreviewDescriptor,
+    BridgePreviewResult, BridgeRectF, CommandPaletteHost, DiskMapCallbacks, DiskMapHost,
+    EngineControlBridge, FileOpsHost, PreviewHost, SettingsDialogHost, StorageAnalysisCallbacks,
+    StorageAnalysisHost,
+};
+
+use super::engine_client::EngineClient;
+use super::engine_status_policy::get_engine_status_presentation;
+use super::explorer_chrome::{
+    ChromeCommandId, ExplorerChrome, ExplorerChromeCallbacks, K_WM_APP_CHROME_EDIT_ACTION,
+    ScreenPoint, SearchChipCategory,
+};
+use super::explorer_sidebar::{ExplorerSidebar, SidebarItemKind};
+use super::file_list_view::{FileListCallbacks, FileListView, K_WM_APP_RENAME_EDIT_ACTION};
+use super::helpers::{
+    UIA_CONTROL_BUTTON, UIA_CONTROL_LIST_ITEM, UiaSurfaceNodeDesc, default_system_drive_root,
+    describe_type_label, extract_extension_lower, file_name_of, format_display_name, format_size,
+    format_with_commas, is_directory_on_disk, join_path, normalize_folder_path,
+    path_exists_on_disk, resolve_effective_theme, snapshot_entry_to_explorer_item,
+    system_prefers_dark_mode,
+};
+use super::icon_cache::{IconCache, WM_APP_ICON_READY};
+use super::inspector_pane::{ExplorerInspectorPane, InspectorCallbacks};
+use super::special_views::{
+    GalleryView, GalleryViewCallbacks, HomeView, HomeViewCallbacks, ThisPcView,
+    ThisPcViewCallbacks, WM_APP_GALLERY_ITEMS_READY,
+};
+use super::thumbnail_cache::{ThumbnailCache, WM_APP_THUMBNAIL_READY};
+
+const K_SHELL_CLASS_NAME: &str = "FastFilesMainWindow";
+const K_WM_APP_ENGINE_SNAPSHOT_CHANGED: u32 = WM_APP + 50;
+const K_WM_APP_ENGINE_STATUS_CHANGED: u32 = WM_APP + 51;
+const K_WM_APP_ENGINE_SEARCH_READY: u32 = WM_APP + 52;
+const K_WM_APP_ENGINE_FOLDER_AGGREGATE: u32 = WM_APP + 53;
+const K_WM_APP_LOCAL_SEARCH_READY: u32 = WM_APP + 54;
+const K_WM_APP_PREVIEW_READY: u32 = WM_APP + 60;
+const K_WM_APP_UIA_MUTATION: u32 = WM_APP + 75;
+const K_WM_APP_SHELL_ACTION: u32 = WM_APP + 76;
+const K_WM_APP_STORAGE_SCAN_EVENT: u32 = WM_APP + 77;
+const K_WM_APP_ARCHIVE_DONE: u32 = WM_APP + 78;
+const K_WM_APP_QUERY_DROP_TARGET: u32 = WM_APP + 81;
+const K_WM_APP_UPDATE_DROP_FEEDBACK: u32 = WM_APP + 82;
+
+const K_TIMER_NOTICE_CLEAR: usize = 2;
+const K_TIMER_MARQUEE_SCROLL: usize = 3;
+const K_MK_CONTROL: usize = 0x0008;
+const K_MK_SHIFT: usize = 0x0004;
+
+const K_SPECIAL_DISK_MAP_PREFIX: &str = "Disk Map|";
+const K_SPECIAL_STORAGE_ANALYSIS_PREFIX: &str = "Storage Analysis|";
+
+static ACTIVE_WINDOW_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static LIVE_SHELL_HWNDS: RefCell<HashSet<isize>> = RefCell::new(HashSet::new());
+    static UNADOPTED_SHELL_PTRS: RefCell<HashSet<usize>> = RefCell::new(HashSet::new());
+}
+
+struct LocalSearchResultMsg {
+    pane_idx: usize,
+    generation: u64,
+    items: Vec<ExplorerFileItem>,
+    truncated: bool,
+    elapsed_ms: f64,
+    final_batch: bool,
+}
+
+struct DropQueryPayload {
+    pt: POINTL,
+    destination: String,
+}
+
+struct DropFeedbackPayload {
+    active: bool,
+    pt: POINTL,
+    effect: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FocusRegion {
+    Sidebar,
+    CenterView,
+    SplitRightView,
+    Inspector,
+}
+
+#[derive(Debug, Clone)]
+enum ShellAction {
+    Back,
+    Forward,
+    Up,
+    Refresh,
+    NavigatePath(String),
+    ShowBreadcrumbMenu(String, ScreenPoint),
+    SelectTab(usize),
+    CloseTab(usize),
+    NewTab(Option<String>),
+    ReorderTab(usize, usize),
+    TabContextMenu(usize, ScreenPoint),
+    Command(ChromeCommandId),
+    ExecuteCommandId(String),
+    ShowNewMenu(ScreenPoint),
+    ShowSortMenu(ScreenPoint),
+    ShowViewMenu(ScreenPoint),
+    ShowMoreMenu(ScreenPoint),
+    ToggleInspector,
+    ToggleSplitPane,
+    SearchTextChanged(String),
+    SearchSubmit,
+    SearchFocusResults,
+    SearchClear,
+    ToggleSearchScope(bool),
+    ToggleSearchChip(SearchChipCategory, String),
+    SetDisplayMode(FileDisplayMode),
+    IndexBadgeClick,
+    Minimize,
+    MaximizeRestore,
+    CloseWindow,
+    OpenItem(ExplorerFileItem),
+    OpenPath(String, bool),
+    OpenDiskMap(String),
+    OpenDiskMapExtension(String, u16),
+    OpenStorageAnalysis(String),
+    StartStorageScan(String),
+    CancelStorageScan,
+    StorageMetricChanged(bool),
+    PickStorageScope(ScreenPoint),
+    SelectionChanged,
+    SortChanged(ExplorerSortField, bool),
+    StartDrag(Vec<String>),
+    DropFiles {
+        sources: Vec<String>,
+        effect: u32,
+        destination: String,
+    },
+    FileContextMenu(Option<usize>, ScreenPoint, usize),
+    PathContextMenu(String, ScreenPoint),
+    RenameItem(ExplorerFileItem, String),
+    TogglePin(String, bool),
+    InspectorSetMode(InspectorPaneMode),
+    InspectorProperties(Vec<String>),
+    InspectorQuickLook(String),
+    InspectorDelete(Vec<String>),
+    CopyText(String),
+    RevealPath(String),
+    RequestRepaint,
+}
+
+struct StorageScanUpdate {
+    scan_id: u64,
+    scope_key: String,
+    scanning: bool,
+    files: u64,
+    folders: u64,
+    bytes: u64,
+    tree: Option<Arc<StorageTree>>,
+}
+
+struct FolderAggregateResultMsg {
+    folder_path: String,
+    found: bool,
+    logical_bytes: u64,
+    allocated_bytes: u64,
+    allocated_known: bool,
+    item_count: u64,
+}
+
+struct PaneViewState {
+    file_list: FileListView,
+    search_state: ExplorerSearchState,
+    last_search_request_id: u64,
+    search_started_at: Instant,
+    current_loaded_path: String,
+    is_partial_fallback: bool,
+}
+
+impl PaneViewState {
+    fn new(pane_index: usize, queue: Arc<Mutex<VecDeque<ShellAction>>>) -> Self {
+        let mut file_list = FileListView::new();
+
+        let q1 = Arc::clone(&queue);
+        let q2 = Arc::clone(&queue);
+        let q3 = Arc::clone(&queue);
+        let q4 = Arc::clone(&queue);
+        let q5 = Arc::clone(&queue);
+        let q6 = Arc::clone(&queue);
+        let q7 = Arc::clone(&queue);
+        let q8 = Arc::clone(&queue);
+        let q9 = Arc::clone(&queue);
+
+        file_list.callbacks = FileListCallbacks {
+            on_activate_item: Some(Box::new(move |item| {
+                if let Ok(mut q) = q1.lock() {
+                    q.push_back(ShellAction::OpenItem(item.clone()));
+                }
+            })),
+            on_selection_changed: Some(Box::new(move || {
+                if let Ok(mut q) = q2.lock() {
+                    q.push_back(ShellAction::SelectionChanged);
+                }
+            })),
+            on_sort_changed: Some(Box::new(move |field, asc| {
+                if let Ok(mut q) = q3.lock() {
+                    q.push_back(ShellAction::SortChanged(field, asc));
+                }
+            })),
+            on_start_drag: Some(Box::new(move |paths| {
+                if let Ok(mut q) = q4.lock() {
+                    q.push_back(ShellAction::StartDrag(paths.to_vec()));
+                }
+            })),
+            on_context_menu: Some(Box::new(move |idx, pt| {
+                if let Ok(mut q) = q5.lock() {
+                    q.push_back(ShellAction::FileContextMenu(idx, pt, pane_index));
+                }
+            })),
+            on_navigate_up: Some(Box::new(move || {
+                if let Ok(mut q) = q6.lock() {
+                    q.push_back(ShellAction::Up);
+                }
+            })),
+            on_rename_item: Some(Box::new(move |item, new_name| {
+                if let Ok(mut q) = q7.lock() {
+                    q.push_back(ShellAction::RenameItem(item.clone(), new_name.to_owned()));
+                }
+            })),
+            on_search_everywhere: Some(Box::new(move || {
+                if let Ok(mut q) = q8.lock() {
+                    q.push_back(ShellAction::ToggleSearchScope(true));
+                }
+            })),
+            on_request_repaint: Some(Box::new(move || {
+                if let Ok(mut q) = q9.lock() {
+                    q.push_back(ShellAction::RequestRepaint);
+                }
+            })),
+        };
+
+        Self {
+            file_list,
+            search_state: ExplorerSearchState::default(),
+            last_search_request_id: 0,
+            search_started_at: Instant::now(),
+            current_loaded_path: String::new(),
+            is_partial_fallback: false,
+        }
+    }
+}
+
+/// Primary desktop Explorer window hosting chrome, sidebar, file list/special views,
+/// storage analytics, inspector, engine IPC client, and COM UIA tree.
+pub struct WindowShell {
+    hwnd: HWND,
+    actions: Arc<Mutex<VecDeque<ShellAction>>>,
+    settings: Settings,
+    dark_theme: bool,
+    window_active: bool,
+    renderer: D2DRenderer,
+    nc_max_state: NcMaximizeButtonState,
+    tracking_mouse_leave: bool,
+    marquee_timer_active: bool,
+    shortcuts: ShortcutMap,
+    drop_target: Option<IDropTarget>,
+
+    // Services & caches
+    engine: Arc<EngineClient>,
+    engine_state: EngineConnectionState,
+    engine_has_coverage: bool,
+    local_search_gen: Arc<AtomicU64>,
+    icon_cache: Option<IconCache>,
+    thumbnail_cache: Option<ThumbnailCache>,
+    drives: Vec<DriveMetadata>,
+
+    // Navigation & Panes
+    workspace: NavigationWorkspace,
+    panes: [PaneViewState; 2],
+    sidebar_width_dip: f32,
+    inspector_width_dip: f32,
+    inspector_mode: InspectorPaneMode,
+    splitter_dragging: Option<u8>, // 1 = sidebar splitter, 2 = inspector splitter
+    focus_region: FocusRegion,
+
+    // Core UI surfaces
+    chrome: ExplorerChrome,
+    sidebar: ExplorerSidebar,
+    home_view: HomeView,
+    this_pc_view: ThisPcView,
+    gallery_view: GalleryView,
+    inspector: ExplorerInspectorPane,
+
+    // Feature hosts & tools (M3-D)
+    disk_map: DiskMapView,
+    storage_analysis: StorageAnalysisView,
+    scanner: ParallelStorageScanner,
+    storage_tree_cache: std::collections::HashMap<String, Arc<StorageTree>>,
+    active_storage_scan_scope: Option<String>,
+    active_storage_scan_id: u64,
+    displayed_storage_scope: String,
+    archive_worker: ArchiveWorker,
+    file_ops: Arc<FileOperations>,
+    preview_host: Arc<dyn PreviewHost>,
+    command_palette: Option<Box<dyn CommandPaletteHost>>,
+    settings_dialog: Option<Box<dyn SettingsDialogHost>>,
+    quick_look: QuickLookWindow,
+
+    // Status & transient notices
+    transient_status: String,
+    active_preview_req_id: u64,
+    active_preview_path: String,
+    current_rects: ExplorerShellRects,
+    content_rect: RectF,
+    left_pane_rect: RectF,
+    right_pane_rect: RectF,
+    sidebar_splitter_rect: RectF,
+    inspector_splitter_rect: RectF,
+
+    // UIA Bridge
+    uia_owner_state: Arc<UiaOwnerState>,
+    uia_snapshot: Arc<UiaTreeSnapshot>,
+    uia_channel: Arc<UiaMutationChannel>,
+    uia_advised: Arc<UiaAdvisedEvents>,
+    uia_root_simple: Option<IRawElementProviderSimple>,
+    uia_router: ff_ui_core::uia::UiaEventRouter,
+    uia_client_requested: bool,
+    uia_tree_dirty: bool,
+}
+
+impl WindowShell {
+    /// Creates and displays a new FastFiles shell window, optionally navigated to `initial_path`.
+    pub fn create(initial_path: Option<&str>, n_cmd_show: i32) -> Option<HWND> {
+        let class_name = to_wide_null(K_SHELL_CLASS_NAME);
+        // SAFETY: Querying process module handle for window class registration.
+        let instance: HINSTANCE = unsafe { GetModuleHandleW(None).unwrap_or_default().into() };
+
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_DBLCLKS,
+            lpfnWndProc: Some(Self::wnd_proc),
+            hInstance: instance,
+            // SAFETY: Loading application icon resource for window class.
+            hIcon: unsafe {
+                LoadIconW(Some(instance), PCWSTR(101 as *const u16)).unwrap_or_default()
+            },
+            // SAFETY: Loading default arrow cursor for window class.
+            hCursor: unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() },
+            lpszClassName: PCWSTR(class_name.as_ptr()),
+            ..Default::default()
+        };
+        // SAFETY: Class registration lasts for process lifetime.
+        unsafe {
+            let _ = RegisterClassExW(&wc);
+        }
+
+        let settings = load_settings(false);
+        let initial_dir = initial_path
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| settings.startup_location.clone());
+
+        let actions = Arc::new(Mutex::new(VecDeque::new()));
+        let uia_owner_state = Arc::new(UiaOwnerState::new());
+        let placeholder_hwnd = HWND::default();
+        let uia_snapshot = Arc::new(UiaTreeSnapshot::new(
+            placeholder_hwnd,
+            Arc::clone(&uia_owner_state),
+            1.0,
+        ));
+        let uia_channel = Arc::new(UiaMutationChannel::new(
+            placeholder_hwnd,
+            K_WM_APP_UIA_MUTATION,
+        ));
+        let uia_advised = Arc::new(UiaAdvisedEvents::new());
+        let mut uia_router = ff_ui_core::uia::UiaEventRouter::default();
+        bind_uia_event_router(
+            &mut uia_router,
+            Arc::clone(&uia_snapshot) as Arc<dyn UiaProviderModel>,
+            Arc::clone(&uia_channel),
+            Arc::clone(&uia_advised),
+        );
+
+        let dark_theme = resolve_dark_theme(&settings);
+        let mut workspace = NavigationWorkspace::new(default_system_drive_root());
+        if initial_dir.is_empty() || initial_dir.eq_ignore_ascii_case("home") {
+            workspace.navigate(NavigationLocation::home());
+        } else if initial_dir.eq_ignore_ascii_case("this pc") {
+            workspace.navigate_path("This PC");
+        } else if initial_dir.eq_ignore_ascii_case("gallery") {
+            workspace.navigate_path("Gallery");
+        } else {
+            let parsed = parse_navigation_path(&initial_dir);
+            if !parsed.path.is_empty() {
+                workspace.navigate_path(&parsed.path);
+            }
+        }
+
+        let file_ops = Arc::new(FileOperations::new());
+        let preview_host = create_preview_host(BridgeHwnd(0), K_WM_APP_PREVIEW_READY);
+
+        let shell = Box::new(Self {
+            hwnd: HWND::default(),
+            actions: Arc::clone(&actions),
+            settings,
+            dark_theme,
+            window_active: true,
+            renderer: D2DRenderer::new(),
+            nc_max_state: NcMaximizeButtonState::default(),
+            tracking_mouse_leave: false,
+            marquee_timer_active: false,
+            shortcuts: ShortcutMap::new(),
+            drop_target: None,
+            engine: Arc::new(EngineClient::new()),
+            engine_state: EngineConnectionState::Starting,
+            engine_has_coverage: false,
+            local_search_gen: Arc::new(AtomicU64::new(0)),
+            icon_cache: None,
+            thumbnail_cache: None,
+            drives: query_all_drive_metadata(),
+            workspace,
+            panes: [
+                PaneViewState::new(0, Arc::clone(&actions)),
+                PaneViewState::new(1, Arc::clone(&actions)),
+            ],
+            sidebar_width_dip: 240.0,
+            inspector_width_dip: 310.0,
+            inspector_mode: InspectorPaneMode::None,
+            splitter_dragging: None,
+            focus_region: FocusRegion::CenterView,
+            chrome: ExplorerChrome::new(),
+            sidebar: ExplorerSidebar::new(),
+            home_view: HomeView::new(),
+            this_pc_view: ThisPcView::new(),
+            gallery_view: GalleryView::new(0),
+            inspector: ExplorerInspectorPane::new(),
+            disk_map: DiskMapView::new(),
+            storage_analysis: StorageAnalysisView::new(),
+            scanner: ParallelStorageScanner::new(),
+            storage_tree_cache: std::collections::HashMap::new(),
+            active_storage_scan_scope: None,
+            active_storage_scan_id: 0,
+            displayed_storage_scope: String::new(),
+            archive_worker: ArchiveWorker::new(),
+            file_ops,
+            preview_host,
+            command_palette: None,
+            settings_dialog: None,
+            quick_look: QuickLookWindow::new(),
+            transient_status: String::new(),
+            active_preview_req_id: 0,
+            active_preview_path: String::new(),
+            current_rects: ExplorerShellRects::default(),
+            content_rect: RectF::default(),
+            left_pane_rect: RectF::default(),
+            right_pane_rect: RectF::default(),
+            sidebar_splitter_rect: RectF::default(),
+            inspector_splitter_rect: RectF::default(),
+            uia_owner_state,
+            uia_snapshot,
+            uia_channel,
+            uia_advised,
+            uia_root_simple: None,
+            uia_router,
+            uia_client_requested: false,
+            uia_tree_dirty: false,
+        });
+
+        let title = to_wide_null("FastFiles");
+        let raw_ptr = Box::into_raw(shell);
+        UNADOPTED_SHELL_PTRS.with(|set| {
+            set.borrow_mut().insert(raw_ptr as usize);
+        });
+        // SAFETY: `CreateWindowExW` uses `WINDOW_EX_STYLE(0)` (never `WS_EX_NOREDIRECTIONBITMAP`)
+        // and passes `raw_ptr` cleanly to `WM_NCCREATE`.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                PCWSTR(class_name.as_ptr()),
+                PCWSTR(title.as_ptr()),
+                WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                CW_USEDEFAULT,
+                CW_USEDEFAULT,
+                1320,
+                840,
+                None,
+                None,
+                Some(instance),
+                Some(raw_ptr.cast()),
+            )
+        };
+
+        let Ok(hwnd) = hwnd else {
+            // Reclaim `Box` ONLY if `WM_NCCREATE` never adopted `raw_ptr` (avoids double-free if `WM_NCDESTROY` already freed it).
+            let unadopted =
+                UNADOPTED_SHELL_PTRS.with(|set| set.borrow_mut().remove(&(raw_ptr as usize)));
+            if unadopted {
+                // SAFETY: Window creation failed before `WM_NCCREATE` adopted `raw_ptr`.
+                unsafe {
+                    drop(Box::from_raw(raw_ptr));
+                }
+            }
+            return None;
+        };
+        if hwnd.0.is_null() {
+            let unadopted =
+                UNADOPTED_SHELL_PTRS.with(|set| set.borrow_mut().remove(&(raw_ptr as usize)));
+            if unadopted {
+                // SAFETY: `raw_ptr` was never adopted by `WM_NCCREATE`.
+                unsafe {
+                    drop(Box::from_raw(raw_ptr));
+                }
+            }
+            return None;
+        }
+
+        // SAFETY: Force WM_NCCALCSIZE recalculation before showing so the custom title bar
+        // replaces the standard Win32 caption immediately, then show with caller's `SW_*` flag.
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            let _ = ShowWindow(hwnd, SHOW_WINDOW_CMD(n_cmd_show));
+        }
+        Some(hwnd)
+    }
+
+    /// Returns `true` iff `hwnd` is a live, valid [`WindowShell`] window on the UI thread.
+    #[must_use]
+    pub fn is_shell_window(hwnd: HWND) -> bool {
+        if hwnd.0.is_null() {
+            return false;
+        }
+        // SAFETY: Checking Win32 window validity before inspecting class name/wndproc.
+        if !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+            return false;
+        }
+        let in_live_set = LIVE_SHELL_HWNDS.with(|set| set.borrow().contains(&(hwnd.0 as isize)));
+        if !in_live_set {
+            return false;
+        }
+        let mut cls_buf = [0u16; 64];
+        // SAFETY: Querying window class name into stack buffer.
+        let len = unsafe { GetClassNameW(hwnd, &mut cls_buf) };
+        if len <= 0 || from_wide(&cls_buf[..len as usize]) != K_SHELL_CLASS_NAME {
+            return false;
+        }
+        // SAFETY: Verifying `GWLP_WNDPROC` matches `Self::wnd_proc`.
+        let proc_ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_WNDPROC) };
+        proc_ptr == (Self::wnd_proc as *const () as usize as isize)
+    }
+
+    /// Routes keyboard accelerators from the main message loop.
+    pub fn handle_message_filter(
+        hwnd: HWND,
+        msg: &windows::Win32::UI::WindowsAndMessaging::MSG,
+    ) -> bool {
+        if !Self::is_shell_window(hwnd) {
+            return false;
+        }
+        // SAFETY: `is_shell_window` verified `hwnd` owns a live `WindowShell` instance.
+        let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowShell;
+        if ptr.is_null() {
+            return false;
+        }
+        // SAFETY: Borrowed exclusively on the UI thread inside the message loop.
+        let shell = unsafe { &mut *ptr };
+        if let Some(palette) = shell.command_palette.as_mut()
+            && palette.is_visible()
+        {
+            return false;
+        }
+        // SAFETY: Checking current Win32 focus owner.
+        let focused = unsafe { GetFocus() };
+        let is_edit_focused = focused == shell.chrome.address_edit_hwnd()
+            || focused == shell.chrome.search_edit_hwnd()
+            || focused == shell.panes[0].file_list.rename_edit_hwnd()
+            || focused == shell.panes[1].file_list.rename_edit_hwnd();
+        if msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN {
+            let vk = msg.wParam.0 as u16;
+            if shell.handle_global_shortcut(vk, is_edit_focused) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn on_create(&mut self, hwnd: HWND) {
+        self.hwnd = hwnd;
+        ACTIVE_WINDOW_COUNT.fetch_add(1, Ordering::Relaxed);
+
+        let dpi_scale = dpi_scale_for_window(hwnd);
+        apply_immersive_dark_title_bar(hwnd, self.dark_theme);
+        let mica_ok = apply_mica_alt_backdrop(hwnd, self.dark_theme);
+        let _ = self.renderer.initialize(hwnd);
+        self.renderer.set_mica_active(mica_ok);
+        self.renderer.apply_dpi();
+        enable_native_dark_popup_menus(self.dark_theme);
+        set_conflict_dialog_dark_theme(self.dark_theme);
+        set_quick_actions_dark_theme(self.dark_theme);
+        self.reload_shortcuts_from_disk();
+
+        // Rebind UIA state with live HWND now that `hwnd` is known.
+        self.uia_snapshot = Arc::new(UiaTreeSnapshot::new(
+            hwnd,
+            Arc::clone(&self.uia_owner_state),
+            dpi_scale,
+        ));
+        self.uia_channel = Arc::new(UiaMutationChannel::new(hwnd, K_WM_APP_UIA_MUTATION));
+        let mut router = ff_ui_core::uia::UiaEventRouter::default();
+        bind_uia_event_router(
+            &mut router,
+            Arc::clone(&self.uia_snapshot) as Arc<dyn UiaProviderModel>,
+            Arc::clone(&self.uia_channel),
+            Arc::clone(&self.uia_advised),
+        );
+        self.uia_router = router;
+        let root_prov: IRawElementProviderSimple = UiaRootProvider::new(
+            Arc::clone(&self.uia_snapshot) as Arc<dyn UiaProviderModel>,
+            Arc::clone(&self.uia_channel),
+            Arc::clone(&self.uia_advised),
+        )
+        .into();
+        self.uia_root_simple = Some(root_prov);
+
+        // Initialize caches & child windows
+        self.icon_cache = Some(IconCache::new(hwnd));
+        self.thumbnail_cache = Some(ThumbnailCache::new(hwnd));
+        self.gallery_view.set_notify_hwnd(hwnd.0 as isize);
+        self.panes[0].file_list.attach_parent_hwnd(hwnd);
+        self.panes[1].file_list.attach_parent_hwnd(hwnd);
+
+        self.wire_callbacks();
+
+        self.chrome.initialize(hwnd);
+        self.chrome.apply_theme(self.dark_theme);
+
+        let drop_hwnd_val = hwnd.0 as usize;
+        let drop_q = Arc::clone(&self.actions);
+        let dt = crate::features::OleDragDrop::create_file_drop_target(
+            Box::new(move |pt| {
+                let target_hwnd = HWND(drop_hwnd_val as *mut c_void);
+                if !WindowShell::is_shell_window(target_hwnd) {
+                    return String::new();
+                }
+                let mut payload = DropQueryPayload {
+                    pt,
+                    destination: String::new(),
+                };
+                // SAFETY: Synchronous STA UI-thread query against live `WindowShell`.
+                unsafe {
+                    let _ = SendMessageW(
+                        target_hwnd,
+                        K_WM_APP_QUERY_DROP_TARGET,
+                        Some(WPARAM(0)),
+                        Some(LPARAM(&raw mut payload as isize)),
+                    );
+                }
+                payload.destination
+            }),
+            Box::new(move |sources, effect, destination| {
+                if let Ok(mut guard) = drop_q.lock() {
+                    guard.push_back(ShellAction::DropFiles {
+                        sources,
+                        effect,
+                        destination,
+                    });
+                }
+                let target_hwnd = HWND(drop_hwnd_val as *mut c_void);
+                // SAFETY: Waking UI thread to enqueue dropped file operation.
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(target_hwnd),
+                        K_WM_APP_SHELL_ACTION,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }),
+            Some(Box::new(move |active, pt, effect| {
+                let target_hwnd = HWND(drop_hwnd_val as *mut c_void);
+                if !WindowShell::is_shell_window(target_hwnd) {
+                    return;
+                }
+                let payload = DropFeedbackPayload { active, pt, effect };
+                // SAFETY: Synchronous STA UI-thread drop-target visual feedback update.
+                unsafe {
+                    let _ = SendMessageW(
+                        target_hwnd,
+                        K_WM_APP_UPDATE_DROP_FEEDBACK,
+                        Some(WPARAM(0)),
+                        Some(LPARAM(&raw const payload as isize)),
+                    );
+                }
+            })),
+        );
+        // SAFETY: Registering `IDropTarget` for this STA shell window (revoked in `on_destroy`).
+        if unsafe { RegisterDragDrop(hwnd, &dt) }.is_ok() {
+            self.drop_target = Some(dt);
+        }
+
+        // Recreate preview host targeting this live HWND and wire FileOperations pre-mutation hook.
+        let bridge_hwnd = BridgeHwnd(hwnd.0 as isize);
+        self.preview_host = create_preview_host(bridge_hwnd, K_WM_APP_PREVIEW_READY);
+        let q_exec = Arc::clone(&self.actions);
+        let wake_hwnd = hwnd.0 as usize;
+        self.command_palette = Some(create_command_palette_host(
+            bridge_hwnd,
+            Box::new(move |cmd_id| {
+                if let Ok(mut q) = q_exec.lock() {
+                    q.push_back(ShellAction::ExecuteCommandId(cmd_id.to_owned()));
+                }
+                // SAFETY: Waking UI window after command selection.
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(wake_hwnd as *mut c_void)),
+                        K_WM_APP_SHELL_ACTION,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }),
+        ));
+        let mut sd = create_settings_dialog_host(bridge_hwnd);
+        sd.set_engine_bridge(Some(
+            Arc::clone(&self.engine) as Arc<dyn EngineControlBridge>
+        ));
+        sd.set_dark_theme(self.dark_theme);
+        self.settings_dialog = Some(sd);
+
+        let preview_hook_ref = Arc::clone(&self.preview_host);
+        let engine_hook_ref = Arc::clone(&self.engine);
+        let pre_hook: BridgePreMutationHook = Arc::new(move |paths| {
+            preview_hook_ref.cancel_and_wait_for_paths(paths, 400);
+            let _ = engine_hook_ref.release_directory_watches(paths, 250);
+        });
+        self.file_ops.set_pre_mutation_hook(Some(pre_hook));
+        let _ = self.file_ops.start(bridge_hwnd);
+
+        // Start EngineClient
+        let raw_hwnd_val = hwnd.0 as usize;
+        let gen_hwnd = raw_hwnd_val;
+        let status_hwnd = raw_hwnd_val;
+        self.engine.start(
+            Arc::new(move |_gen| {
+                // SAFETY: Waking UI thread on snapshot generation transition.
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(gen_hwnd as *mut c_void)),
+                        K_WM_APP_ENGINE_SNAPSHOT_CHANGED,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }),
+            Arc::new(move |state, has_cov| {
+                let code = match state {
+                    EngineConnectionState::Starting => 0,
+                    EngineConnectionState::Connected => 1,
+                    EngineConnectionState::Unavailable => 2,
+                };
+                // SAFETY: Notifying UI thread of engine connection status change.
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(status_hwnd as *mut c_void)),
+                        K_WM_APP_ENGINE_STATUS_CHANGED,
+                        WPARAM(code),
+                        LPARAM(usize::from(has_cov) as isize),
+                    );
+                }
+            }),
+            Arc::new(move |_path, _reason: DirectoryErrorReason| {}),
+            None,
+        );
+
+        let pinned: Vec<String> = self
+            .workspace
+            .state()
+            .bookmarks
+            .iter()
+            .map(|b| b.path.clone())
+            .collect();
+        self.sidebar.set_drives(self.drives.clone());
+        self.sidebar.refresh(&pinned);
+        self.home_view
+            .populate_defaults(&pinned, &self.workspace.recent_folders_for_home(12), &[]);
+        self.this_pc_view.set_drives(self.drives.clone());
+
+        self.apply_settings_to_views();
+        self.recompute_layout();
+        self.sync_ui_to_active_context(true);
+    }
+
+    fn wire_callbacks(&mut self) {
+        let q = Arc::clone(&self.actions);
+        let push = |q: &Arc<Mutex<VecDeque<ShellAction>>>, act: ShellAction| {
+            if let Ok(mut guard) = q.lock() {
+                guard.push_back(act);
+            }
+        };
+
+        macro_rules! mk_cb {
+            ($e:expr) => {{
+                let qq = Arc::clone(&q);
+                Some(Box::new(move || {
+                    if let Ok(mut guard) = qq.lock() {
+                        guard.push_back($e);
+                    }
+                }))
+            }};
+        }
+
+        self.chrome.set_callbacks(ExplorerChromeCallbacks {
+            on_back: mk_cb!(ShellAction::Back),
+            on_forward: mk_cb!(ShellAction::Forward),
+            on_up: mk_cb!(ShellAction::Up),
+            on_refresh: mk_cb!(ShellAction::Refresh),
+            on_navigate_path: {
+                let qq = Arc::clone(&q);
+                Some(Box::new(move |p| {
+                    push(&qq, ShellAction::NavigatePath(p.to_owned()))
+                }))
+            },
+            on_show_breadcrumb_menu: {
+                let qq = Arc::clone(&q);
+                Some(Box::new(move |p, pt| {
+                    push(&qq, ShellAction::ShowBreadcrumbMenu(p.to_owned(), pt));
+                }))
+            },
+            on_select_tab: {
+                let qq = Arc::clone(&q);
+                Some(Box::new(move |idx| push(&qq, ShellAction::SelectTab(idx))))
+            },
+            on_close_tab: {
+                let qq = Arc::clone(&q);
+                Some(Box::new(move |idx| push(&qq, ShellAction::CloseTab(idx))))
+            },
+            on_new_tab: mk_cb!(ShellAction::NewTab(None)),
+            on_reorder_tab: {
+                let qq = Arc::clone(&q);
+                Some(Box::new(move |from, to| {
+                    push(&qq, ShellAction::ReorderTab(from, to));
+                }))
+            },
+            on_tab_context_menu: {
+                let qq = Arc::clone(&q);
+                Some(Box::new(move |idx, pt| {
+                    push(&qq, ShellAction::TabContextMenu(idx, pt));
+                }))
+            },
+            on_command: {
+                let qq = Arc::clone(&q);
+                Some(Box::new(move |cmd| push(&qq, ShellAction::Command(cmd))))
+            },
+            on_show_new_menu: {
+                let qq = Arc::clone(&q);
+                Some(Box::new(move |pt| push(&qq, ShellAction::ShowNewMenu(pt))))
+            },
+            on_show_sort_menu: {
+                let qq = Arc::clone(&q);
+                Some(Box::new(move |pt| push(&qq, ShellAction::ShowSortMenu(pt))))
+            },
+            on_show_view_menu: {
+                let qq = Arc::clone(&q);
+                Some(Box::new(move |pt| push(&qq, ShellAction::ShowViewMenu(pt))))
+            },
+            on_show_more_menu: {
+                let qq = Arc::clone(&q);
+                Some(Box::new(move |pt| push(&qq, ShellAction::ShowMoreMenu(pt))))
+            },
+            on_toggle_inspector: mk_cb!(ShellAction::ToggleInspector),
+            on_toggle_split_pane: mk_cb!(ShellAction::ToggleSplitPane),
+            on_search_text_changed: {
+                let qq = Arc::clone(&q);
+                Some(Box::new(move |text| {
+                    push(&qq, ShellAction::SearchTextChanged(text.to_owned()));
+                }))
+            },
+            on_search_submit: mk_cb!(ShellAction::SearchSubmit),
+            on_search_focus_results: mk_cb!(ShellAction::SearchFocusResults),
+            on_search_clear: mk_cb!(ShellAction::SearchClear),
+            on_toggle_search_scope: {
+                let qq = Arc::clone(&q);
+                Some(Box::new(move |ev| {
+                    push(&qq, ShellAction::ToggleSearchScope(ev))
+                }))
+            },
+            on_toggle_search_chip: {
+                let qq = Arc::clone(&q);
+                Some(Box::new(move |cat, val| {
+                    push(&qq, ShellAction::ToggleSearchChip(cat, val.to_owned()));
+                }))
+            },
+            on_set_display_mode: {
+                let qq = Arc::clone(&q);
+                Some(Box::new(move |m| push(&qq, ShellAction::SetDisplayMode(m))))
+            },
+            on_index_badge_click: mk_cb!(ShellAction::IndexBadgeClick),
+            on_minimize: mk_cb!(ShellAction::Minimize),
+            on_maximize_restore: mk_cb!(ShellAction::MaximizeRestore),
+            on_close: mk_cb!(ShellAction::CloseWindow),
+            on_request_repaint: mk_cb!(ShellAction::RequestRepaint),
+        });
+
+        self.sidebar.on_navigate = {
+            let qq = Arc::clone(&q);
+            Some(Box::new(move |item| {
+                let act = match item.kind {
+                    SidebarItemKind::Home => ShellAction::NavigatePath("Home".to_owned()),
+                    SidebarItemKind::Gallery => ShellAction::NavigatePath("Gallery".to_owned()),
+                    SidebarItemKind::ThisPc => ShellAction::NavigatePath("This PC".to_owned()),
+                    SidebarItemKind::DiskMap => ShellAction::OpenDiskMap(item.path.clone()),
+                    SidebarItemKind::StorageAnalysis => {
+                        ShellAction::OpenStorageAnalysis(item.path.clone())
+                    }
+                    _ => ShellAction::NavigatePath(item.path.clone()),
+                };
+                if let Ok(mut guard) = qq.lock() {
+                    guard.push_back(act);
+                }
+            }))
+        };
+        self.sidebar.on_open_in_new_tab = {
+            let qq = Arc::clone(&q);
+            Some(Box::new(move |item| {
+                let target = match item.kind {
+                    SidebarItemKind::Home => "Home".to_owned(),
+                    SidebarItemKind::Gallery => "Gallery".to_owned(),
+                    SidebarItemKind::ThisPc => "This PC".to_owned(),
+                    _ => item.path.clone(),
+                };
+                if let Ok(mut guard) = qq.lock() {
+                    guard.push_back(ShellAction::NewTab(Some(target)));
+                }
+            }))
+        };
+        self.sidebar.on_context_menu = {
+            let qq = Arc::clone(&q);
+            Some(Box::new(move |item, pt| {
+                if !item.path.is_empty()
+                    && let Ok(mut guard) = qq.lock()
+                {
+                    guard.push_back(ShellAction::PathContextMenu(item.path.clone(), pt));
+                }
+            }))
+        };
+
+        self.home_view.set_callbacks(HomeViewCallbacks {
+            on_open_folder: {
+                let qq = Arc::clone(&q);
+                Some(Box::new(move |p| {
+                    if let Ok(mut guard) = qq.lock() {
+                        guard.push_back(ShellAction::NavigatePath(p.to_owned()));
+                    }
+                }))
+            },
+            on_open_file: {
+                let qq = Arc::clone(&q);
+                Some(Box::new(move |p| {
+                    if let Ok(mut guard) = qq.lock() {
+                        guard.push_back(ShellAction::OpenPath(p.to_owned(), false));
+                    }
+                }))
+            },
+            on_selection_changed: {
+                let qq = Arc::clone(&q);
+                Some(Box::new(move |_| {
+                    if let Ok(mut guard) = qq.lock() {
+                        guard.push_back(ShellAction::SelectionChanged);
+                    }
+                }))
+            },
+            on_context_menu: {
+                let qq = Arc::clone(&q);
+                Some(Box::new(move |p, pt| {
+                    if let Ok(mut guard) = qq.lock() {
+                        guard.push_back(ShellAction::PathContextMenu(
+                            p.to_owned(),
+                            ScreenPoint { x: pt.x, y: pt.y },
+                        ));
+                    }
+                }))
+            },
+            on_toggle_pin: {
+                let qq = Arc::clone(&q);
+                Some(Box::new(move |p, pinned| {
+                    if let Ok(mut guard) = qq.lock() {
+                        guard.push_back(ShellAction::TogglePin(p.to_owned(), pinned));
+                    }
+                }))
+            },
+            on_request_repaint: mk_cb!(ShellAction::RequestRepaint),
+        });
+
+        self.this_pc_view.set_callbacks(ThisPcViewCallbacks {
+            on_open_path: {
+                let qq = Arc::clone(&q);
+                Some(Box::new(move |p| {
+                    if let Ok(mut guard) = qq.lock() {
+                        guard.push_back(ShellAction::NavigatePath(p.to_owned()));
+                    }
+                }))
+            },
+            on_open_disk_map: {
+                let qq = Arc::clone(&q);
+                Some(Box::new(move |drive| {
+                    if let Ok(mut guard) = qq.lock() {
+                        guard.push_back(ShellAction::OpenDiskMap(drive.to_owned()));
+                    }
+                }))
+            },
+            on_selection_changed: {
+                let qq = Arc::clone(&q);
+                Some(Box::new(move |_| {
+                    if let Ok(mut guard) = qq.lock() {
+                        guard.push_back(ShellAction::SelectionChanged);
+                    }
+                }))
+            },
+            on_context_menu: {
+                let qq = Arc::clone(&q);
+                Some(Box::new(move |p, pt| {
+                    if let Ok(mut guard) = qq.lock() {
+                        guard.push_back(ShellAction::PathContextMenu(
+                            p.to_owned(),
+                            ScreenPoint { x: pt.x, y: pt.y },
+                        ));
+                    }
+                }))
+            },
+            on_request_repaint: mk_cb!(ShellAction::RequestRepaint),
+        });
+
+        self.gallery_view.set_callbacks(GalleryViewCallbacks {
+            on_open_file: {
+                let qq = Arc::clone(&q);
+                Some(Box::new(move |p| {
+                    if let Ok(mut guard) = qq.lock() {
+                        guard.push_back(ShellAction::OpenPath(p.to_owned(), false));
+                    }
+                }))
+            },
+            on_selection_changed: {
+                let qq = Arc::clone(&q);
+                Some(Box::new(move |_| {
+                    if let Ok(mut guard) = qq.lock() {
+                        guard.push_back(ShellAction::SelectionChanged);
+                    }
+                }))
+            },
+            on_quick_look: {
+                let qq = Arc::clone(&q);
+                Some(Box::new(move |item| {
+                    if let Ok(mut guard) = qq.lock() {
+                        guard.push_back(ShellAction::InspectorQuickLook(item.full_path.clone()));
+                    }
+                }))
+            },
+            on_context_menu: {
+                let qq = Arc::clone(&q);
+                Some(Box::new(move |p, pt| {
+                    if let Ok(mut guard) = qq.lock() {
+                        guard.push_back(ShellAction::PathContextMenu(
+                            p.to_owned(),
+                            ScreenPoint { x: pt.x, y: pt.y },
+                        ));
+                    }
+                }))
+            },
+            on_request_repaint: mk_cb!(ShellAction::RequestRepaint),
+        });
+
+        self.inspector.callbacks = InspectorCallbacks {
+            on_set_mode: {
+                let qq = Arc::clone(&q);
+                Some(Box::new(move |m| {
+                    if let Ok(mut guard) = qq.lock() {
+                        guard.push_back(ShellAction::InspectorSetMode(m));
+                    }
+                }))
+            },
+            on_close: {
+                let qq = Arc::clone(&q);
+                Some(Box::new(move || {
+                    if let Ok(mut guard) = qq.lock() {
+                        guard.push_back(ShellAction::InspectorSetMode(InspectorPaneMode::None));
+                    }
+                }))
+            },
+            on_open_item: {
+                let qq = Arc::clone(&q);
+                Some(Box::new(move |p| {
+                    if let Ok(mut guard) = qq.lock() {
+                        guard.push_back(ShellAction::OpenPath(p.to_owned(), false));
+                    }
+                }))
+            },
+            on_copy_path: {
+                let qq = Arc::clone(&q);
+                Some(Box::new(move |p| {
+                    if let Ok(mut guard) = qq.lock() {
+                        guard.push_back(ShellAction::CopyText(p.to_owned()));
+                    }
+                }))
+            },
+            on_properties: {
+                let qq = Arc::clone(&q);
+                Some(Box::new(move |paths| {
+                    if let Ok(mut guard) = qq.lock() {
+                        guard.push_back(ShellAction::InspectorProperties(paths.to_vec()));
+                    }
+                }))
+            },
+            on_open_disk_map: {
+                let qq = Arc::clone(&q);
+                Some(Box::new(move |p| {
+                    if let Ok(mut guard) = qq.lock() {
+                        guard.push_back(ShellAction::OpenDiskMap(p.to_owned()));
+                    }
+                }))
+            },
+            on_navigate_location: {
+                let qq = Arc::clone(&q);
+                Some(Box::new(move |p| {
+                    if let Ok(mut guard) = qq.lock() {
+                        guard.push_back(ShellAction::NavigatePath(p.to_owned()));
+                    }
+                }))
+            },
+            on_quick_look: {
+                let qq = Arc::clone(&q);
+                Some(Box::new(move |p| {
+                    if let Ok(mut guard) = qq.lock() {
+                        guard.push_back(ShellAction::InspectorQuickLook(p.to_owned()));
+                    }
+                }))
+            },
+            on_delete_items: {
+                let qq = Arc::clone(&q);
+                Some(Box::new(move |paths| {
+                    if let Ok(mut guard) = qq.lock() {
+                        guard.push_back(ShellAction::InspectorDelete(paths.to_vec()));
+                    }
+                }))
+            },
+            on_copy_text: {
+                let qq = Arc::clone(&q);
+                Some(Box::new(move |txt| {
+                    if let Ok(mut guard) = qq.lock() {
+                        guard.push_back(ShellAction::CopyText(txt.to_owned()));
+                    }
+                }))
+            },
+        };
+
+        let bridge_hwnd = BridgeHwnd(self.hwnd.0 as isize);
+        self.disk_map.set_owner_hwnd(bridge_hwnd);
+        self.disk_map.set_callbacks(DiskMapCallbacks {
+            on_pick_drive: {
+                let qq = Arc::clone(&q);
+                Box::new(move |pt| {
+                    if let Ok(mut guard) = qq.lock() {
+                        guard.push_back(ShellAction::PickStorageScope(ScreenPoint {
+                            x: pt.x,
+                            y: pt.y,
+                        }));
+                    }
+                })
+            },
+            on_request_scan: {
+                let qq = Arc::clone(&q);
+                Box::new(move |scope| {
+                    if let Ok(mut guard) = qq.lock() {
+                        guard.push_back(ShellAction::StartStorageScan(scope.to_owned()));
+                    }
+                })
+            },
+            on_cancel_scan: {
+                let qq = Arc::clone(&q);
+                Box::new(move || {
+                    if let Ok(mut guard) = qq.lock() {
+                        guard.push_back(ShellAction::CancelStorageScan);
+                    }
+                })
+            },
+            on_open_path: {
+                let qq = Arc::clone(&q);
+                Box::new(move |p, is_dir| {
+                    if let Ok(mut guard) = qq.lock() {
+                        guard.push_back(ShellAction::OpenPath(p.to_owned(), is_dir));
+                    }
+                })
+            },
+            on_reveal_path: {
+                let qq = Arc::clone(&q);
+                Box::new(move |p, _| {
+                    if let Ok(mut guard) = qq.lock() {
+                        guard.push_back(ShellAction::RevealPath(p.to_owned()));
+                    }
+                })
+            },
+            on_context_menu: {
+                let qq = Arc::clone(&q);
+                Box::new(move |p, _, pt| {
+                    if let Ok(mut guard) = qq.lock() {
+                        guard.push_back(ShellAction::PathContextMenu(
+                            p.to_owned(),
+                            ScreenPoint { x: pt.x, y: pt.y },
+                        ));
+                    }
+                })
+            },
+            on_selection_changed: {
+                let qq = Arc::clone(&q);
+                Box::new(move |_| {
+                    if let Ok(mut guard) = qq.lock() {
+                        guard.push_back(ShellAction::SelectionChanged);
+                    }
+                })
+            },
+            on_metric_mode_changed: {
+                let qq = Arc::clone(&q);
+                Box::new(move |alloc| {
+                    if let Ok(mut guard) = qq.lock() {
+                        guard.push_back(ShellAction::StorageMetricChanged(alloc));
+                    }
+                })
+            },
+            on_request_repaint: {
+                let qq = Arc::clone(&q);
+                Box::new(move || {
+                    if let Ok(mut guard) = qq.lock() {
+                        guard.push_back(ShellAction::RequestRepaint);
+                    }
+                })
+            },
+        });
+
+        self.storage_analysis.set_owner_hwnd(bridge_hwnd);
+        self.storage_analysis
+            .set_callbacks(StorageAnalysisCallbacks {
+                on_pick_scope: {
+                    let qq = Arc::clone(&q);
+                    Box::new(move |pt| {
+                        if let Ok(mut guard) = qq.lock() {
+                            guard.push_back(ShellAction::PickStorageScope(ScreenPoint {
+                                x: pt.x,
+                                y: pt.y,
+                            }));
+                        }
+                    })
+                },
+                on_request_scan: {
+                    let qq = Arc::clone(&q);
+                    Box::new(move |scope| {
+                        if let Ok(mut guard) = qq.lock() {
+                            guard.push_back(ShellAction::StartStorageScan(scope.to_owned()));
+                        }
+                    })
+                },
+                on_cancel_scan: {
+                    let qq = Arc::clone(&q);
+                    Box::new(move || {
+                        if let Ok(mut guard) = qq.lock() {
+                            guard.push_back(ShellAction::CancelStorageScan);
+                        }
+                    })
+                },
+                on_open_disk_map: {
+                    let qq = Arc::clone(&q);
+                    Box::new(move |p| {
+                        if let Ok(mut guard) = qq.lock() {
+                            guard.push_back(ShellAction::OpenDiskMap(p.to_owned()));
+                        }
+                    })
+                },
+                on_open_disk_map_extension: {
+                    let qq = Arc::clone(&q);
+                    Box::new(move |p, ext_id| {
+                        if let Ok(mut guard) = qq.lock() {
+                            guard
+                                .push_back(ShellAction::OpenDiskMapExtension(p.to_owned(), ext_id));
+                        }
+                    })
+                },
+                on_open_path: {
+                    let qq = Arc::clone(&q);
+                    Box::new(move |p, is_dir| {
+                        if let Ok(mut guard) = qq.lock() {
+                            guard.push_back(ShellAction::OpenPath(p.to_owned(), is_dir));
+                        }
+                    })
+                },
+                on_reveal_path: {
+                    let qq = Arc::clone(&q);
+                    Box::new(move |p, _| {
+                        if let Ok(mut guard) = qq.lock() {
+                            guard.push_back(ShellAction::RevealPath(p.to_owned()));
+                        }
+                    })
+                },
+                on_context_menu: {
+                    let qq = Arc::clone(&q);
+                    Box::new(move |p, _, pt| {
+                        if let Ok(mut guard) = qq.lock() {
+                            guard.push_back(ShellAction::PathContextMenu(
+                                p.to_owned(),
+                                ScreenPoint { x: pt.x, y: pt.y },
+                            ));
+                        }
+                    })
+                },
+                on_selection_changed: {
+                    let qq = Arc::clone(&q);
+                    Box::new(move |_| {
+                        if let Ok(mut guard) = qq.lock() {
+                            guard.push_back(ShellAction::SelectionChanged);
+                        }
+                    })
+                },
+                on_metric_mode_changed: {
+                    let qq = Arc::clone(&q);
+                    Box::new(move |alloc| {
+                        if let Ok(mut guard) = qq.lock() {
+                            guard.push_back(ShellAction::StorageMetricChanged(alloc));
+                        }
+                    })
+                },
+                on_request_repaint: {
+                    let qq = Arc::clone(&q);
+                    Box::new(move || {
+                        if let Ok(mut guard) = qq.lock() {
+                            guard.push_back(ShellAction::RequestRepaint);
+                        }
+                    })
+                },
+            });
+    }
+
+    fn drain_actions(&mut self) {
+        loop {
+            let next = self.actions.lock().ok().and_then(|mut q| q.pop_front());
+            let Some(action) = next else {
+                break;
+            };
+            self.execute_action(action);
+        }
+    }
+
+    fn execute_action(&mut self, action: ShellAction) {
+        match action {
+            ShellAction::Back => {
+                self.clear_active_search();
+                if self.workspace.go_back() {
+                    self.sync_ui_to_active_context(true);
+                }
+            }
+            ShellAction::Forward => {
+                self.clear_active_search();
+                if self.workspace.go_forward() {
+                    self.sync_ui_to_active_context(true);
+                }
+            }
+            ShellAction::Up => {
+                self.clear_active_search();
+                let loc = location_of(self.workspace.active_context());
+                let vk = location_to_view_kind(&loc);
+                if vk == ExplorerViewKind::Folder {
+                    if let Some(parent) = parent_navigation_path(loc.path()) {
+                        self.workspace.navigate_path(parent);
+                    } else {
+                        self.workspace.navigate_path("This PC");
+                    }
+                } else if vk != ExplorerViewKind::Home {
+                    self.workspace.navigate(NavigationLocation::home());
+                }
+                self.sync_ui_to_active_context(true);
+            }
+            ShellAction::Refresh => {
+                self.drives = query_all_drive_metadata();
+                self.sidebar.set_drives(self.drives.clone());
+                self.this_pc_view.set_drives(self.drives.clone());
+                self.sync_ui_to_active_context(true);
+            }
+            ShellAction::NavigatePath(raw) => self.navigate_to_input(&raw),
+            ShellAction::ShowBreadcrumbMenu(path, pt) => self.show_breadcrumb_popup(&path, pt),
+            ShellAction::SelectTab(idx) => {
+                self.clear_active_search();
+                if self.workspace.switch_tab(idx) {
+                    self.sync_ui_to_active_context(true);
+                }
+            }
+            ShellAction::CloseTab(idx) => {
+                if self.workspace.tab_count() <= 1 {
+                    self.close_window();
+                    return;
+                }
+                self.clear_active_search();
+                if self.workspace.close_tab(idx) {
+                    self.sync_ui_to_active_context(true);
+                }
+            }
+            ShellAction::NewTab(opt_path) => {
+                self.clear_active_search();
+                match opt_path {
+                    Some(p) if !p.eq_ignore_ascii_case("home") => self.workspace.open_path_tab(p),
+                    _ => self.workspace.open_home_tab(),
+                }
+                self.sync_ui_to_active_context(true);
+            }
+            ShellAction::ReorderTab(_from, _to) => self.request_repaint(),
+            ShellAction::TabContextMenu(idx, pt) => self.show_tab_context_menu(idx, pt),
+            ShellAction::Command(cmd) => self.handle_chrome_command(cmd),
+            ShellAction::ExecuteCommandId(cmd_id) => self.execute_command_id(&cmd_id),
+            ShellAction::ShowNewMenu(pt) => self.show_new_popup_menu(pt),
+            ShellAction::ShowSortMenu(pt) => self.show_sort_popup_menu(pt),
+            ShellAction::ShowViewMenu(pt) => self.show_view_popup_menu(pt),
+            ShellAction::ShowMoreMenu(pt) => self.show_more_popup_menu(pt),
+            ShellAction::ToggleInspector => {
+                self.inspector_mode = match self.inspector_mode {
+                    InspectorPaneMode::None => InspectorPaneMode::Details,
+                    InspectorPaneMode::Details | InspectorPaneMode::Preview => {
+                        InspectorPaneMode::None
+                    }
+                };
+                self.recompute_layout();
+                self.update_inspector_selection();
+                self.request_repaint();
+            }
+            ShellAction::ToggleSplitPane => {
+                if self.workspace.is_dual_pane() {
+                    self.workspace.disable_dual_pane();
+                } else {
+                    self.workspace.enable_dual_pane();
+                }
+                self.recompute_layout();
+                self.sync_ui_to_active_context(true);
+            }
+            ShellAction::SearchTextChanged(text) => self.on_search_query_changed(&text),
+            ShellAction::SearchSubmit => self.on_search_submit(),
+            ShellAction::SearchFocusResults => {
+                self.focus_region = FocusRegion::CenterView;
+                // SAFETY: Moving focus from Search EDIT back to shell HWND.
+                unsafe {
+                    let _ = SetFocus(Some(self.hwnd));
+                }
+            }
+            ShellAction::SearchClear => {
+                self.chrome.set_search_text("", false);
+                self.on_search_query_changed("");
+                // SAFETY: Restoring focus to main window.
+                unsafe {
+                    let _ = SetFocus(Some(self.hwnd));
+                }
+            }
+            ShellAction::ToggleSearchScope(everywhere) => {
+                let pane_idx = self.workspace.active_pane_index().min(1);
+                self.panes[pane_idx].search_state.scope_everywhere = everywhere;
+                let q = self.chrome.search_text();
+                self.on_search_query_changed(&q);
+            }
+            ShellAction::ToggleSearchChip(cat, value) => {
+                let pane_idx = self.workspace.active_pane_index().min(1);
+                let ss = &mut self.panes[pane_idx].search_state;
+                match cat {
+                    SearchChipCategory::Type => {
+                        ss.type_chip = if ss.type_chip == value {
+                            String::new()
+                        } else {
+                            value
+                        };
+                    }
+                    SearchChipCategory::Date => {
+                        ss.date_chip = if ss.date_chip == value {
+                            String::new()
+                        } else {
+                            value
+                        };
+                    }
+                    SearchChipCategory::Size => {
+                        ss.size_chip = if ss.size_chip == value {
+                            String::new()
+                        } else {
+                            value
+                        };
+                    }
+                }
+                let q = self.chrome.search_text();
+                self.on_search_query_changed(&q);
+            }
+            ShellAction::SetDisplayMode(mode) => {
+                let pane_idx = self.workspace.active_pane_index().min(1);
+                self.panes[pane_idx].file_list.set_display_mode(mode);
+                self.request_repaint();
+            }
+            ShellAction::IndexBadgeClick => self.open_settings(),
+            ShellAction::Minimize => {
+                // SAFETY: Minimizing main window.
+                unsafe {
+                    let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
+                }
+            }
+            ShellAction::MaximizeRestore => {
+                // SAFETY: Toggling maximized/restored window state.
+                unsafe {
+                    let zoomed = IsZoomed(self.hwnd).as_bool();
+                    let _ = ShowWindow(self.hwnd, if zoomed { SW_RESTORE } else { SW_MAXIMIZE });
+                }
+            }
+            ShellAction::CloseWindow => self.close_window(),
+            ShellAction::OpenItem(item) => {
+                if item.is_directory {
+                    self.clear_active_search();
+                    self.workspace.navigate_path(&item.full_path);
+                    self.sync_ui_to_active_context(true);
+                } else {
+                    let _ = QuickActions::open_with_default_application(self.hwnd, &item.full_path);
+                }
+            }
+            ShellAction::OpenPath(path, is_dir) => {
+                if is_dir || is_directory_on_disk(&path) {
+                    self.clear_active_search();
+                    self.workspace.navigate_path(&path);
+                    self.sync_ui_to_active_context(true);
+                } else {
+                    let _ = QuickActions::open_with_default_application(self.hwnd, &path);
+                }
+            }
+            ShellAction::OpenDiskMap(scope) => self.open_disk_map(&scope, 0),
+            ShellAction::OpenDiskMapExtension(scope, ext_id) => self.open_disk_map(&scope, ext_id),
+            ShellAction::OpenStorageAnalysis(scope) => self.open_storage_analysis(&scope),
+            ShellAction::StartStorageScan(scope) => self.start_storage_scan(&scope),
+            ShellAction::CancelStorageScan => {
+                self.scanner.cancel();
+                self.active_storage_scan_id = self.active_storage_scan_id.wrapping_add(1);
+                self.active_storage_scan_scope = None;
+                self.disk_map.set_scan_progress(false, 0, 0, 0);
+                self.storage_analysis.set_scan_progress(false, 0, 0, 0);
+                self.request_repaint();
+            }
+            ShellAction::StorageMetricChanged(alloc) => {
+                self.disk_map.set_use_allocated(alloc);
+                self.storage_analysis.set_use_allocated(alloc);
+                self.request_repaint();
+            }
+            ShellAction::PickStorageScope(pt) => self.show_storage_scope_menu(pt),
+            ShellAction::SelectionChanged => {
+                self.update_inspector_selection();
+                self.refresh_uia_tree();
+                self.notify_uia_event(UiaEventKind::SelectionInvalidated);
+                self.request_repaint();
+            }
+            ShellAction::SortChanged(field, asc) => {
+                let pane_idx = self.workspace.active_pane_index().min(1);
+                let mut items: Vec<ExplorerFileItem> =
+                    self.panes[pane_idx].file_list.items().to_vec();
+                FileListView::sort_items(&mut items, field, asc);
+                self.panes[pane_idx].file_list.set_sort(field, asc);
+                self.panes[pane_idx].file_list.set_items(items, true);
+                self.refresh_uia_tree();
+                self.notify_uia_event(UiaEventKind::StructureChanged);
+                self.request_repaint();
+            }
+            ShellAction::StartDrag(paths) => {
+                if !paths.is_empty() {
+                    let mut state = 0u32;
+                    // SAFETY: Querying modifier key state for drag effect.
+                    unsafe {
+                        if GetKeyState(VK_CONTROL.0 as i32) < 0 {
+                            state |= K_MK_CONTROL as u32;
+                        }
+                        if GetKeyState(VK_SHIFT.0 as i32) < 0 {
+                            state |= K_MK_SHIFT as u32;
+                        }
+                    }
+                    let _ = crate::features::OleDragDrop::begin_file_drag(paths, state);
+                }
+            }
+            ShellAction::DropFiles {
+                sources,
+                effect,
+                destination,
+            } => {
+                self.sidebar.clear_drop_target();
+                self.panes[0].file_list.set_drop_target_index(None);
+                self.panes[1].file_list.set_drop_target_index(None);
+                let dest = if destination.is_empty() {
+                    self.active_directory_or_fallback()
+                } else {
+                    destination
+                };
+                if !sources.is_empty() && !dest.is_empty() && effect != 0 {
+                    let _ = DROPEFFECT_LINK;
+                    let kind = if (effect & DROPEFFECT_MOVE.0) != 0 {
+                        BridgeFileOpKind::Move
+                    } else {
+                        let _ = DROPEFFECT_COPY;
+                        BridgeFileOpKind::Copy
+                    };
+                    self.file_ops.enqueue(BridgeFileOpRequest {
+                        kind,
+                        sources,
+                        destination: dest,
+                        new_name: String::new(),
+                        recycle: true,
+                        record_history: true,
+                        clears_cut_clipboard: false,
+                        cut_clipboard_sequence: 0,
+                        undo_token: 0,
+                        batch_rename_pairs: Vec::new(),
+                    });
+                }
+                self.request_repaint();
+            }
+            ShellAction::FileContextMenu(hit_idx, pt, pane_idx) => {
+                let p_idx = pane_idx.min(1);
+                let paths = self.panes[p_idx].file_list.selected_paths();
+                if !paths.is_empty() {
+                    let _ = ShellContextMenu::show(self.hwnd, &paths, POINT { x: pt.x, y: pt.y });
+                } else if hit_idx.is_none() {
+                    let dir = self
+                        .workspace
+                        .pane_context(p_idx)
+                        .map(|c| location_of(c).path().to_owned())
+                        .unwrap_or_default();
+                    if !dir.is_empty() {
+                        let _ =
+                            ShellContextMenu::show(self.hwnd, &[dir], POINT { x: pt.x, y: pt.y });
+                    }
+                }
+            }
+            ShellAction::PathContextMenu(path, pt) => {
+                if !path.is_empty() {
+                    let _ = ShellContextMenu::show(self.hwnd, &[path], POINT { x: pt.x, y: pt.y });
+                }
+            }
+            ShellAction::RenameItem(item, new_name) => {
+                if !new_name.is_empty() && new_name != item.name {
+                    self.file_ops.enqueue(BridgeFileOpRequest {
+                        kind: BridgeFileOpKind::Rename,
+                        sources: vec![item.full_path],
+                        destination: String::new(),
+                        new_name,
+                        recycle: true,
+                        record_history: true,
+                        clears_cut_clipboard: false,
+                        cut_clipboard_sequence: 0,
+                        undo_token: 0,
+                        batch_rename_pairs: Vec::new(),
+                    });
+                }
+            }
+            ShellAction::TogglePin(path, pin) => {
+                if pin {
+                    self.workspace.add_bookmark(&path, &file_name_of(&path));
+                } else if let Some(idx) = self
+                    .workspace
+                    .state()
+                    .bookmarks
+                    .iter()
+                    .position(|b| windows_path_equal(&b.path, &path))
+                {
+                    let _ = self.workspace.remove_bookmark(idx);
+                }
+                let pinned: Vec<String> = self
+                    .workspace
+                    .state()
+                    .bookmarks
+                    .iter()
+                    .map(|b| b.path.clone())
+                    .collect();
+                self.sidebar.refresh(&pinned);
+                self.home_view.populate_defaults(
+                    &pinned,
+                    &self.workspace.recent_folders_for_home(12),
+                    &[],
+                );
+                self.request_repaint();
+            }
+            ShellAction::InspectorSetMode(mode) => {
+                self.inspector_mode = mode;
+                self.recompute_layout();
+                self.update_inspector_selection();
+                self.request_repaint();
+            }
+            ShellAction::InspectorProperties(paths) => {
+                if let Some(first) = paths.first() {
+                    show_shell_properties(self.hwnd, first);
+                }
+            }
+            ShellAction::InspectorQuickLook(path) => self.open_quick_look_for_path(Some(&path)),
+            ShellAction::InspectorDelete(paths) => self.delete_paths(paths, true),
+            ShellAction::CopyText(text) => {
+                let _ = QuickActions::copy_text_to_clipboard(self.hwnd, &text);
+                self.set_transient_status("Copied to clipboard");
+            }
+            ShellAction::RevealPath(path) => {
+                let _ = QuickActions::reveal_in_explorer(self.hwnd, &path);
+            }
+            ShellAction::RequestRepaint => self.request_repaint(),
+        }
+    }
+
+    fn clear_active_search(&mut self) {
+        let pane_idx = self.workspace.active_pane_index().min(1);
+        let was_active = self.panes[pane_idx].search_state.active
+            || !self.panes[pane_idx].search_state.query.is_empty();
+        if !was_active {
+            return;
+        }
+        self.local_search_gen.fetch_add(1, Ordering::AcqRel);
+        self.panes[pane_idx].search_state.active = false;
+        self.panes[pane_idx].search_state.searching = false;
+        self.panes[pane_idx].search_state.scope_everywhere = false;
+        self.panes[pane_idx].search_state.result_count = 0;
+        self.panes[pane_idx].search_state.truncated = false;
+        self.panes[pane_idx].search_state.query.clear();
+        self.panes[pane_idx]
+            .file_list
+            .set_search_mode(false, "", false);
+        self.panes[pane_idx].file_list.set_loading(false);
+        self.chrome.set_search_text("", false);
+        self.recompute_layout();
+    }
+
+    fn navigate_to_input(&mut self, raw: &str) {
+        self.clear_active_search();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("home") {
+            self.workspace.navigate(NavigationLocation::home());
+            self.sync_ui_to_active_context(true);
+            return;
+        }
+        if trimmed.eq_ignore_ascii_case("this pc") || trimmed.eq_ignore_ascii_case("computer") {
+            self.workspace.navigate_path("This PC");
+            self.sync_ui_to_active_context(true);
+            return;
+        }
+        if trimmed.eq_ignore_ascii_case("gallery") {
+            self.workspace.navigate_path("Gallery");
+            self.sync_ui_to_active_context(true);
+            return;
+        }
+        let parsed = parse_navigation_path(trimmed);
+        if parsed.path.is_empty() {
+            return;
+        }
+        if is_directory_on_disk(&parsed.path) {
+            self.workspace.navigate_path(&parsed.path);
+            self.sync_ui_to_active_context(true);
+        } else if path_exists_on_disk(&parsed.path) {
+            let _ = QuickActions::open_with_default_application(self.hwnd, &parsed.path);
+        } else {
+            self.set_transient_status(&format!("Path not found: {}", parsed.path));
+        }
+    }
+
+    fn sync_storage_views_for_scope(&mut self, scope: &str) {
+        let target = if scope.is_empty() {
+            default_system_drive_root()
+        } else {
+            normalize_folder_path(scope)
+        };
+        let scope_key = target.to_lowercase();
+
+        let bridge_drives: Vec<BridgeDriveMetadata> = self
+            .drives
+            .iter()
+            .map(|d| BridgeDriveMetadata {
+                root_path: d.root_path.clone(),
+                volume_label: d.volume_label.clone(),
+                file_system: d.file_system.clone(),
+                drive_type: d.drive_type,
+                total_bytes: d.total_bytes,
+                free_bytes: d.free_bytes,
+                used_bytes: d.used_bytes,
+                is_ntfs: d.is_ntfs(),
+                is_removable: d.is_removable(),
+                is_network: d.is_network(),
+                is_ready: d.space_known,
+            })
+            .collect();
+        self.storage_analysis.set_drives(bridge_drives);
+
+        let scope_changed = self.displayed_storage_scope != scope_key;
+        self.displayed_storage_scope = scope_key.clone();
+        self.disk_map.set_scope_path(&target);
+        self.storage_analysis.set_scope_path(&target);
+
+        let is_actively_scanning_this_scope = self
+            .active_storage_scan_scope
+            .as_deref()
+            .is_some_and(|s| s == scope_key);
+
+        if let Some(cached) = self.storage_tree_cache.get(&scope_key).cloned() {
+            let needs_apply = scope_changed || self.disk_map.tree().is_none();
+            if needs_apply {
+                self.disk_map.set_tree(Some(Arc::clone(&cached)));
+                self.storage_analysis.set_tree(Some(cached));
+            }
+            if !is_actively_scanning_this_scope {
+                self.disk_map.set_scan_progress(false, 0, 0, 0);
+                self.storage_analysis.set_scan_progress(false, 0, 0, 0);
+            }
+        } else if !is_actively_scanning_this_scope && scope_changed {
+            self.disk_map.set_tree(None);
+            self.storage_analysis.set_tree(None);
+            self.disk_map.set_scan_progress(false, 0, 0, 0);
+            self.storage_analysis.set_scan_progress(false, 0, 0, 0);
+        }
+    }
+
+    fn open_disk_map(&mut self, scope: &str, ext_id: u16) {
+        self.clear_active_search();
+        let target = if scope.is_empty() {
+            if !self.displayed_storage_scope.is_empty() {
+                self.storage_analysis_scope_or_default()
+            } else {
+                default_system_drive_root()
+            }
+        } else {
+            normalize_folder_path(scope)
+        };
+        self.workspace
+            .navigate_path(format!("{K_SPECIAL_DISK_MAP_PREFIX}{target}"));
+        self.sync_storage_views_for_scope(&target);
+        if ext_id != 0 {
+            self.disk_map.set_highlight_extension(ext_id);
+        }
+        self.sync_ui_to_active_context(true);
+    }
+
+    fn open_storage_analysis(&mut self, scope: &str) {
+        self.clear_active_search();
+        let target = if scope.is_empty() {
+            if !self.displayed_storage_scope.is_empty() {
+                self.storage_analysis_scope_or_default()
+            } else {
+                default_system_drive_root()
+            }
+        } else {
+            normalize_folder_path(scope)
+        };
+        self.workspace
+            .navigate_path(format!("{K_SPECIAL_STORAGE_ANALYSIS_PREFIX}{target}"));
+        self.sync_storage_views_for_scope(&target);
+        self.sync_ui_to_active_context(true);
+    }
+
+    fn storage_analysis_scope_or_default(&self) -> String {
+        let cur = self.storage_analysis.scope_path();
+        if cur.is_empty() {
+            default_system_drive_root()
+        } else {
+            cur.to_owned()
+        }
+    }
+
+    fn start_storage_scan(&mut self, scope: &str) {
+        self.scanner.cancel_and_wait();
+        let target = if scope.is_empty() {
+            default_system_drive_root()
+        } else {
+            normalize_folder_path(scope)
+        };
+        let scope_key = target.to_lowercase();
+        self.active_storage_scan_id = self.active_storage_scan_id.wrapping_add(1).max(1);
+        let scan_id = self.active_storage_scan_id;
+        self.active_storage_scan_scope = Some(scope_key.clone());
+        self.displayed_storage_scope = scope_key.clone();
+
+        self.disk_map.set_scope_path(&target);
+        self.storage_analysis.set_scope_path(&target);
+        self.disk_map.set_tree(None);
+        self.storage_analysis.set_tree(None);
+        self.disk_map.set_scan_progress(true, 0, 0, 0);
+        self.storage_analysis.set_scan_progress(true, 0, 0, 0);
+
+        let loc = location_of(self.workspace.active_context());
+        let vk = location_to_view_kind(&loc);
+        if vk == ExplorerViewKind::DiskMap || vk == ExplorerViewKind::StorageAnalysis {
+            let prefix = if vk == ExplorerViewKind::DiskMap {
+                K_SPECIAL_DISK_MAP_PREFIX
+            } else {
+                K_SPECIAL_STORAGE_ANALYSIS_PREFIX
+            };
+            let desired = format!("{prefix}{target}");
+            if !windows_path_equal(loc.path(), &desired) {
+                self.workspace.navigate_path(desired);
+            }
+        }
+
+        let hwnd_val = self.hwnd.0 as usize;
+        self.scanner.start_scan(
+            &target,
+            Some(Box::new(move |files, folders, bytes, tree| {
+                let done = tree.as_ref().is_some_and(|t| t.scan_complete);
+                let payload = Box::into_raw(Box::new(StorageScanUpdate {
+                    scan_id,
+                    scope_key: scope_key.clone(),
+                    scanning: !done,
+                    files,
+                    folders,
+                    bytes,
+                    tree,
+                }));
+                // SAFETY: Posting heap-owned `StorageScanUpdate` to main window; freed on failure.
+                if unsafe {
+                    PostMessageW(
+                        Some(HWND(hwnd_val as *mut c_void)),
+                        K_WM_APP_STORAGE_SCAN_EVENT,
+                        WPARAM(0),
+                        LPARAM(payload as isize),
+                    )
+                    .is_err()
+                } {
+                    // SAFETY: Reclaiming payload on failed `PostMessageW`.
+                    unsafe {
+                        drop(Box::from_raw(payload));
+                    }
+                }
+            })),
+            ScanOptions::default(),
+        );
+    }
+
+    fn sync_ui_to_active_context(&mut self, load_directory: bool) {
+        let pane_count = if self.workspace.is_dual_pane() { 2 } else { 1 };
+        for pane_idx in 0..pane_count {
+            let Some(ctx) = self.workspace.pane_context(pane_idx).cloned() else {
+                continue;
+            };
+            let loc = location_of(&ctx);
+            let vk = location_to_view_kind(&loc);
+            match vk {
+                ExplorerViewKind::Folder => {
+                    if load_directory {
+                        let path = loc.path().to_owned();
+                        self.load_directory_into_pane(pane_idx, &path);
+                    }
+                }
+                ExplorerViewKind::Home => {
+                    let pinned: Vec<String> = self
+                        .workspace
+                        .state()
+                        .bookmarks
+                        .iter()
+                        .map(|b| b.path.clone())
+                        .collect();
+                    self.home_view.populate_defaults(
+                        &pinned,
+                        &self.workspace.recent_folders_for_home(12),
+                        &[],
+                    );
+                }
+                ExplorerViewKind::ThisPc => self.this_pc_view.refresh_drives(),
+                ExplorerViewKind::Gallery => self.gallery_view.start_refresh(),
+                ExplorerViewKind::DiskMap | ExplorerViewKind::StorageAnalysis => {
+                    let target = display_path_for_location(&loc);
+                    self.sync_storage_views_for_scope(&target);
+                }
+                ExplorerViewKind::Search => {}
+            }
+        }
+
+        let active_loc = location_of(self.workspace.active_context());
+        let view_kind = location_to_view_kind(&active_loc);
+        let display_p = display_path_for_location(&active_loc);
+        self.sidebar.set_active_destination(view_kind, &display_p);
+        self.update_inspector_selection();
+        self.refresh_uia_tree();
+        self.notify_uia_event(UiaEventKind::StructureChanged);
+        self.request_repaint();
+    }
+
+    fn effective_active_view_kind(&self) -> ExplorerViewKind {
+        let pane_idx = self.workspace.active_pane_index().min(1);
+        if self.panes[pane_idx].search_state.active {
+            ExplorerViewKind::Search
+        } else {
+            let loc = location_of(self.workspace.active_context());
+            location_to_view_kind(&loc)
+        }
+    }
+
+    fn refresh_pane_from_snapshot(&mut self, pane_idx: usize, path: &str) {
+        let norm = normalize_folder_path(path);
+        if norm.is_empty() || self.panes[pane_idx].search_state.active {
+            return;
+        }
+        let show_hidden = self.settings.show_hidden_files;
+        if let Some(snap) = self.engine.read_snapshot_cached()
+            && let Some(dir) = snap.find_directory(&norm)
+        {
+            self.apply_snapshot_directory(pane_idx, &norm, dir, true, show_hidden);
+        }
+    }
+
+    fn load_directory_into_pane(&mut self, pane_idx: usize, path: &str) {
+        let norm = normalize_folder_path(path);
+        if norm.is_empty() {
+            return;
+        }
+        self.panes[pane_idx].current_loaded_path = norm.clone();
+        self.panes[pane_idx].search_state.active = false;
+        self.panes[pane_idx].search_state.query.clear();
+        self.panes[pane_idx]
+            .file_list
+            .set_search_mode(false, "", false);
+
+        let show_hidden = self.settings.show_hidden_files;
+        let mut agg_target: Option<(i64, u64, u64)> = None;
+        if let Some(snap) = self.engine.read_snapshot_cached()
+            && let Some(dir) = snap.find_directory(&norm)
+        {
+            if dir.volume_row_id != 0 {
+                agg_target = Some((
+                    dir.volume_row_id,
+                    dir.directory_id_low,
+                    dir.directory_id_high,
+                ));
+            }
+            self.apply_snapshot_directory(pane_idx, &norm, dir, true, show_hidden);
+        } else if let Some(fallback) = EngineClient::enum_directory_local_fallback(&norm) {
+            self.apply_snapshot_directory(pane_idx, &norm, &fallback, true, show_hidden);
+        } else {
+            self.panes[pane_idx].file_list.set_items(Vec::new(), false);
+        }
+
+        self.engine.request_directory(&norm);
+
+        if let Some((vol_id, frn_lo, frn_hi)) = agg_target {
+            let hwnd_val = self.hwnd.0 as usize;
+            let norm_cb = norm.clone();
+            self.engine.request_folder_aggregate(
+                vol_id,
+                frn_lo,
+                frn_hi,
+                Box::new(
+                    move |_req_id, status, logical, allocated, alloc_known, files, folders| {
+                        let msg = FolderAggregateResultMsg {
+                            folder_path: norm_cb,
+                            found: status == FolderAggregateStatus::Resolved,
+                            logical_bytes: logical,
+                            allocated_bytes: allocated,
+                            allocated_known: alloc_known != 0,
+                            item_count: files.saturating_add(folders),
+                        };
+                        let boxed = Box::into_raw(Box::new(msg));
+                        // SAFETY: Posting heap-owned aggregate response to shell window.
+                        if unsafe {
+                            PostMessageW(
+                                Some(HWND(hwnd_val as *mut c_void)),
+                                K_WM_APP_ENGINE_FOLDER_AGGREGATE,
+                                WPARAM(pane_idx),
+                                LPARAM(boxed as isize),
+                            )
+                            .is_err()
+                        } {
+                            // SAFETY: Reclaiming payload on post failure.
+                            unsafe {
+                                drop(Box::from_raw(boxed));
+                            }
+                        }
+                    },
+                ),
+            );
+        }
+    }
+
+    fn apply_snapshot_directory(
+        &mut self,
+        pane_idx: usize,
+        dir_path: &str,
+        dir: &SnapshotDirectory,
+        show_ext: bool,
+        show_hidden: bool,
+    ) {
+        let mut items = Vec::with_capacity(dir.entries.len());
+        for entry in &dir.entries {
+            if !show_hidden && (entry.attributes & FILE_ATTRIBUTE_HIDDEN.0) != 0 {
+                continue;
+            }
+            items.push(snapshot_entry_to_explorer_item(dir_path, entry, show_ext));
+        }
+        let sort_field = self.panes[pane_idx].file_list.sort_field();
+        let sort_asc = self.panes[pane_idx].file_list.sort_ascending();
+        FileListView::sort_items(&mut items, sort_field, sort_asc);
+        self.panes[pane_idx].is_partial_fallback =
+            dir.status != DirectoryEnumerationStatus::Success;
+        self.panes[pane_idx].file_list.set_items(items, false);
+    }
+
+    fn on_search_query_changed(&mut self, query: &str) {
+        let pane_idx = self.workspace.active_pane_index().min(1);
+        let trimmed = query.trim().to_owned();
+        if trimmed.is_empty() {
+            self.local_search_gen.fetch_add(1, Ordering::AcqRel);
+            self.panes[pane_idx].search_state.active = false;
+            self.panes[pane_idx].search_state.searching = false;
+            self.panes[pane_idx].search_state.result_count = 0;
+            self.panes[pane_idx].search_state.truncated = false;
+            self.panes[pane_idx].search_state.query.clear();
+            self.panes[pane_idx].file_list.set_loading(false);
+            let loc = location_of(self.workspace.active_context());
+            if location_to_view_kind(&loc) == ExplorerViewKind::Folder && !loc.path().is_empty() {
+                self.load_directory_into_pane(pane_idx, loc.path());
+            } else {
+                self.panes[pane_idx].file_list.set_items(Vec::new(), false);
+            }
+            self.recompute_layout();
+            self.request_repaint();
+            return;
+        }
+
+        // Character-1 instant live search
+        let loc = location_of(self.workspace.active_context());
+        let in_folder =
+            location_to_view_kind(&loc) == ExplorerViewKind::Folder && !loc.path().is_empty();
+        if !in_folder {
+            self.panes[pane_idx].search_state.scope_everywhere = true;
+        }
+        let everywhere = self.panes[pane_idx].search_state.scope_everywhere;
+        self.panes[pane_idx].search_state.active = true;
+        self.panes[pane_idx].search_state.searching = true;
+        self.panes[pane_idx].search_state.query = trimmed.clone();
+
+        let scope_path = if everywhere || !in_folder {
+            String::new()
+        } else {
+            loc.path().to_owned()
+        };
+        self.panes[pane_idx]
+            .file_list
+            .set_search_mode(true, &trimmed, everywhere);
+        self.panes[pane_idx].file_list.set_loading(true);
+
+        let mut effective_query = trimmed.clone();
+        let ss = &self.panes[pane_idx].search_state;
+        if !ss.type_chip.is_empty() {
+            let filter_tok = match ss.type_chip.as_str() {
+                "folders" => "is:folder",
+                "images" => "kind:image",
+                "videos" => "kind:video",
+                "docs" => "kind:document",
+                "code" => "kind:code",
+                "archives" => "kind:archive",
+                other => other,
+            };
+            effective_query.push(' ');
+            effective_query.push_str(filter_tok);
+        }
+        if !ss.size_chip.is_empty() {
+            effective_query.push_str(" size:");
+            effective_query.push_str(&ss.size_chip);
+        }
+        if !ss.date_chip.is_empty() {
+            effective_query.push_str(" modified:");
+            effective_query.push_str(&ss.date_chip);
+        }
+
+        // Cancel any prior local recursive fallback search or in-flight engine search.
+        self.local_search_gen.fetch_add(1, Ordering::AcqRel);
+        let prev_req = self.panes[pane_idx].last_search_request_id;
+        if prev_req != 0 {
+            self.engine.cancel_indexed_search(prev_req);
+        }
+        self.panes[pane_idx].search_started_at = Instant::now();
+
+        // 0ms instant in-memory filter of the current folder (character-1 responsiveness).
+        if in_folder && !everywhere {
+            let norm = normalize_folder_path(loc.path());
+            let dir_opt = self
+                .engine
+                .read_snapshot_cached()
+                .and_then(|snap| snap.find_directory(&norm).cloned())
+                .or_else(|| EngineClient::enum_directory_local_fallback(&norm));
+            if let Some(dir) = dir_opt {
+                let parsed = ff_search::query::parse_query(
+                    &effective_query,
+                    ff_search::query::FilterRegistry::with_defaults(),
+                );
+                let show_hidden = self.settings.show_hidden_files;
+                let q_lower = trimmed.to_lowercase();
+                let mut instant = Vec::new();
+                for entry in &dir.entries {
+                    if !show_hidden && (entry.attributes & FILE_ATTRIBUTE_HIDDEN.0) != 0 {
+                        continue;
+                    }
+                    let mut item = snapshot_entry_to_explorer_item(&norm, entry, true);
+                    let cand = ff_search::query::Candidate {
+                        name: item.name.clone(),
+                        folder: norm.clone(),
+                        size_bytes: item.size_bytes,
+                        modified_time: item.modified_time,
+                        created_time: item.created_time,
+                        is_directory: item.is_directory,
+                        allocated_size_bytes: item.allocated_size_bytes,
+                        allocated_size_known: item.allocated_size_known,
+                        ..Default::default()
+                    };
+                    if parsed.matches(&cand) {
+                        let name_lower = item.name.to_lowercase();
+                        item.match_tier = if name_lower == q_lower {
+                            SearchMatchTier::Exact
+                        } else if name_lower.starts_with(&q_lower) {
+                            SearchMatchTier::Prefix
+                        } else {
+                            SearchMatchTier::Substring
+                        };
+                        instant.push(item);
+                    }
+                }
+                let sort_field = self.panes[pane_idx].file_list.sort_field();
+                let sort_asc = self.panes[pane_idx].file_list.sort_ascending();
+                FileListView::sort_items(&mut instant, sort_field, sort_asc);
+                self.panes[pane_idx].search_state.result_count = instant.len();
+                self.panes[pane_idx].file_list.set_items(instant, false);
+            } else {
+                self.panes[pane_idx].search_state.result_count = 0;
+                self.panes[pane_idx].file_list.set_items(Vec::new(), false);
+            }
+        } else {
+            self.panes[pane_idx].search_state.result_count = 0;
+            self.panes[pane_idx].file_list.set_items(Vec::new(), false);
+        }
+
+        let hwnd_val = self.hwnd.0 as usize;
+        // Wire scope enum: 0=CurrentDirectory, 1=CurrentSubtree, 2=CurrentVolume, 3=AllIndexedLocations.
+        let scope_code = if everywhere || !in_folder { 3u8 } else { 1u8 };
+        let req_id = self.engine.request_indexed_search(
+            &effective_query,
+            scope_code,
+            &scope_path,
+            0,
+            false,
+            500,
+            Box::new(move |resp| {
+                let boxed = Box::into_raw(Box::new((pane_idx, resp)));
+                // SAFETY: Posting heap-owned `IndexedSearchResponse` to UI thread.
+                if unsafe {
+                    PostMessageW(
+                        Some(HWND(hwnd_val as *mut c_void)),
+                        K_WM_APP_ENGINE_SEARCH_READY,
+                        WPARAM(0),
+                        LPARAM(boxed as isize),
+                    )
+                    .is_err()
+                } {
+                    // SAFETY: Reclaiming payload on failed `PostMessageW`.
+                    unsafe {
+                        drop(Box::from_raw(boxed));
+                    }
+                }
+            }),
+        );
+        self.panes[pane_idx].last_search_request_id = req_id;
+        if req_id == 0 {
+            self.spawn_local_fallback_search(pane_idx, effective_query, scope_path, everywhere);
+        }
+        self.recompute_layout();
+        self.request_repaint();
+    }
+
+    fn spawn_local_fallback_search(
+        &mut self,
+        pane_idx: usize,
+        effective_query: String,
+        scope_path: String,
+        everywhere: bool,
+    ) {
+        let search_gen = self.local_search_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let gen_counter = Arc::clone(&self.local_search_gen);
+        let hwnd_val = self.hwnd.0 as usize;
+        let show_hidden = self.settings.show_hidden_files;
+        let snapshot = self.engine.read_snapshot_cached();
+        let query_lower = self.panes[pane_idx].search_state.query.to_lowercase();
+        let drive_roots: Vec<String> = self.drives.iter().map(|d| d.root_path.clone()).collect();
+
+        let _ = std::thread::Builder::new()
+            .name("ff-local-search".to_owned())
+            .spawn(move || {
+                const K_MAX_VISITED: usize = 25_000;
+                const K_MAX_MATCHES: usize = 400;
+                const K_TIME_BUDGET: Duration = Duration::from_millis(1400);
+
+                let start = Instant::now();
+                let mut last_post = start;
+                let mut posted_count = 0usize;
+                let post_batch =
+                    |items: Vec<ExplorerFileItem>, truncated: bool, final_batch: bool| {
+                        let msg = Box::into_raw(Box::new(LocalSearchResultMsg {
+                            pane_idx,
+                            generation: search_gen,
+                            items,
+                            truncated,
+                            elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+                            final_batch,
+                        }));
+                        // SAFETY: Posting heap-owned `LocalSearchResultMsg` to live UI window.
+                        if unsafe {
+                            PostMessageW(
+                                Some(HWND(hwnd_val as *mut c_void)),
+                                K_WM_APP_LOCAL_SEARCH_READY,
+                                WPARAM(0),
+                                LPARAM(msg as isize),
+                            )
+                            .is_err()
+                        } {
+                            // SAFETY: Reclaiming payload on failed `PostMessageW`.
+                            unsafe {
+                                drop(Box::from_raw(msg));
+                            }
+                        }
+                    };
+                let parsed = ff_search::query::parse_query(
+                    &effective_query,
+                    ff_search::query::FilterRegistry::with_defaults(),
+                );
+                let mut matches: Vec<ExplorerFileItem> = Vec::new();
+                let mut seen_paths: HashSet<String> = HashSet::new();
+                let mut truncated = false;
+
+                let try_match_entry =
+                    |dir_path: &str,
+                     entry: &ff_protocol::snapshot_format::SnapshotDirectoryEntry,
+                     matches: &mut Vec<ExplorerFileItem>,
+                     seen: &mut HashSet<String>| {
+                        if !show_hidden && (entry.attributes & FILE_ATTRIBUTE_HIDDEN.0) != 0 {
+                            return;
+                        }
+                        let mut item = snapshot_entry_to_explorer_item(dir_path, entry, true);
+                        let cand = ff_search::query::Candidate {
+                            name: item.name.clone(),
+                            folder: dir_path.to_owned(),
+                            size_bytes: item.size_bytes,
+                            modified_time: item.modified_time,
+                            created_time: item.created_time,
+                            is_directory: item.is_directory,
+                            allocated_size_bytes: item.allocated_size_bytes,
+                            allocated_size_known: item.allocated_size_known,
+                            ..Default::default()
+                        };
+                        if parsed.matches(&cand) && seen.insert(item.full_path.to_lowercase()) {
+                            let name_lower = item.name.to_lowercase();
+                            item.match_tier = if name_lower == query_lower {
+                                SearchMatchTier::Exact
+                            } else if name_lower.starts_with(&query_lower) {
+                                SearchMatchTier::Prefix
+                            } else {
+                                SearchMatchTier::Substring
+                            };
+                            matches.push(item);
+                        }
+                    };
+
+                // 1) Fast pass over already-cached snapshot directories when searching Everywhere.
+                if (everywhere || scope_path.is_empty())
+                    && let Some(snap) = snapshot.as_ref()
+                {
+                    for (dir_u16, dir) in &snap.directories {
+                        if gen_counter.load(Ordering::Acquire) != search_gen {
+                            return;
+                        }
+                        let dir_str = ff_ui_win32::util::from_wide(dir_u16);
+                        for entry in &dir.entries {
+                            try_match_entry(&dir_str, entry, &mut matches, &mut seen_paths);
+                            if matches.len() >= K_MAX_MATCHES {
+                                truncated = true;
+                                break;
+                            }
+                        }
+                        if truncated {
+                            break;
+                        }
+                    }
+                }
+
+                // 2) Bounded BFS filesystem walk (metadata-only, reparse-safe, no cloud hydration).
+                let mut queue: VecDeque<(String, usize)> = VecDeque::new();
+                let max_depth = if everywhere || scope_path.is_empty() {
+                    4usize
+                } else {
+                    8usize
+                };
+                if !everywhere && !scope_path.is_empty() {
+                    queue.push_back((normalize_folder_path(&scope_path), 0));
+                } else {
+                    if let Ok(profile) = std::env::var("USERPROFILE") {
+                        for sub in [
+                            "Desktop",
+                            "Downloads",
+                            "Documents",
+                            "Pictures",
+                            "Videos",
+                            "Music",
+                        ] {
+                            let p = join_path(&profile, sub);
+                            if is_directory_on_disk(&p) {
+                                queue.push_back((normalize_folder_path(&p), 0));
+                            }
+                        }
+                    }
+                    for root in drive_roots {
+                        if !root.is_empty() {
+                            queue.push_back((normalize_folder_path(&root), 1));
+                        }
+                    }
+                }
+
+                let mut visited_dirs: HashSet<String> = HashSet::new();
+                let mut visited_entries = 0usize;
+                while let Some((dir_path, depth)) = queue.pop_front() {
+                    if gen_counter.load(Ordering::Acquire) != search_gen {
+                        return;
+                    }
+                    if matches.len() >= K_MAX_MATCHES
+                        || visited_entries >= K_MAX_VISITED
+                        || start.elapsed() >= K_TIME_BUDGET
+                    {
+                        truncated = true;
+                        break;
+                    }
+                    if !visited_dirs.insert(dir_path.to_lowercase()) {
+                        continue;
+                    }
+                    let Some(dir) = EngineClient::enum_directory_local_fallback(&dir_path) else {
+                        continue;
+                    };
+                    for entry in &dir.entries {
+                        visited_entries += 1;
+                        try_match_entry(&dir_path, entry, &mut matches, &mut seen_paths);
+                        if matches.len() >= K_MAX_MATCHES {
+                            truncated = true;
+                            break;
+                        }
+                        if depth < max_depth
+                            && (entry.attributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0
+                            && (entry.attributes & FILE_ATTRIBUTE_REPARSE_POINT.0) == 0
+                        {
+                            let child_name = ff_ui_win32::util::from_wide(&entry.name);
+                            if !child_name.is_empty()
+                                && !child_name.eq_ignore_ascii_case("$Recycle.Bin")
+                                && !child_name.eq_ignore_ascii_case("System Volume Information")
+                                && !child_name.eq_ignore_ascii_case("Windows")
+                                && !child_name.eq_ignore_ascii_case("node_modules")
+                                && !child_name.eq_ignore_ascii_case(".git")
+                            {
+                                let child_path = join_path(&dir_path, &child_name);
+                                queue.push_back((child_path, depth + 1));
+                            }
+                        }
+                        if visited_entries >= K_MAX_VISITED {
+                            truncated = true;
+                            break;
+                        }
+                    }
+                    if matches.len() > posted_count
+                        && (matches.len() >= 25
+                            || last_post.elapsed() >= Duration::from_millis(120))
+                    {
+                        posted_count = matches.len();
+                        last_post = Instant::now();
+                        post_batch(matches.clone(), false, false);
+                    }
+                }
+
+                if gen_counter.load(Ordering::Acquire) != search_gen {
+                    return;
+                }
+
+                matches.sort_by(|a, b| {
+                    (a.match_tier as u8)
+                        .cmp(&(b.match_tier as u8))
+                        .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                });
+
+                post_batch(matches, truncated, true);
+            });
+    }
+
+    fn on_search_submit(&mut self) {
+        let pane_idx = self.workspace.active_pane_index().min(1);
+        if let Some(first) = self.panes[pane_idx]
+            .file_list
+            .selected_items()
+            .into_iter()
+            .next()
+            .cloned()
+        {
+            self.execute_action(ShellAction::OpenItem(first));
+        } else if let Some(first) = self.panes[pane_idx].file_list.items().first().cloned() {
+            self.execute_action(ShellAction::OpenItem(first));
+        }
+    }
+
+    fn handle_chrome_command(&mut self, cmd: ChromeCommandId) {
+        match cmd {
+            ChromeCommandId::Cut => self.copy_selection_to_clipboard(true),
+            ChromeCommandId::Copy => self.copy_selection_to_clipboard(false),
+            ChromeCommandId::Paste => self.paste_from_clipboard(),
+            ChromeCommandId::Rename => self.begin_rename_or_batch(),
+            ChromeCommandId::Share => self.copy_selected_paths_text(),
+            ChromeCommandId::Delete => {
+                // SAFETY: Querying Shift key to decide recycle vs permanent delete.
+                let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
+                let paths = self.active_selected_paths();
+                if !paths.is_empty() {
+                    self.delete_paths(paths, !shift);
+                }
+            }
+        }
+    }
+
+    fn execute_command_id(&mut self, id: &str) {
+        match id {
+            "nav.back" | "navigation.back" => self.execute_action(ShellAction::Back),
+            "nav.forward" | "navigation.forward" => self.execute_action(ShellAction::Forward),
+            "nav.up" | "navigation.up" => self.execute_action(ShellAction::Up),
+            "nav.refresh" | "navigation.refresh" => self.execute_action(ShellAction::Refresh),
+            "nav.home" | "navigation.home" => {
+                self.execute_action(ShellAction::NavigatePath("Home".to_owned()));
+            }
+            "nav.this_pc" => self.execute_action(ShellAction::NavigatePath("This PC".to_owned())),
+            "nav.gallery" => self.execute_action(ShellAction::NavigatePath("Gallery".to_owned())),
+            "nav.focus_address" | "navigation.focus-path" => {
+                let loc = location_of(self.workspace.active_context());
+                let p = display_path_for_location(&loc);
+                self.chrome.focus_address_bar(&p);
+            }
+            "nav.focus_search" | "search.focus" => self.chrome.focus_search_box(true),
+            "tabs.new" | "navigation.new-tab" => self.execute_action(ShellAction::NewTab(None)),
+            "tabs.close" | "navigation.close-tab" => {
+                let idx = self.workspace.active_tab_index();
+                self.execute_action(ShellAction::CloseTab(idx));
+            }
+            "navigation.next-tab" => {
+                let count = self.workspace.tab_count();
+                if count > 1 {
+                    let next = (self.workspace.active_tab_index() + 1) % count;
+                    self.execute_action(ShellAction::SelectTab(next));
+                }
+            }
+            "navigation.previous-tab" => {
+                let count = self.workspace.tab_count();
+                if count > 1 {
+                    let prev = (self.workspace.active_tab_index() + count - 1) % count;
+                    self.execute_action(ShellAction::SelectTab(prev));
+                }
+            }
+            "navigation.duplicate-tab" => {
+                let idx = self.workspace.active_tab_index();
+                if self.workspace.duplicate_tab(idx) {
+                    self.sync_ui_to_active_context(true);
+                }
+            }
+            "tabs.reopen" | "navigation.reopen-tab" => {
+                if self.workspace.reopen_closed_tab() {
+                    self.sync_ui_to_active_context(true);
+                }
+            }
+            "view.split_pane" | "view.toggle_split" | "navigation.toggle-dual-pane" => {
+                self.execute_action(ShellAction::ToggleSplitPane);
+            }
+            "view.details_pane" | "view.toggle_details_pane" | "view.toggle-details-pane" => {
+                self.execute_action(ShellAction::InspectorSetMode(
+                    if self.inspector_mode == InspectorPaneMode::Details {
+                        InspectorPaneMode::None
+                    } else {
+                        InspectorPaneMode::Details
+                    },
+                ));
+            }
+            "view.preview_pane" | "view.toggle_preview_pane" => {
+                self.execute_action(ShellAction::InspectorSetMode(
+                    if self.inspector_mode == InspectorPaneMode::Preview {
+                        InspectorPaneMode::None
+                    } else {
+                        InspectorPaneMode::Preview
+                    },
+                ));
+            }
+            "view.toggle-hidden" => {
+                self.settings.show_hidden_files = !self.settings.show_hidden_files;
+                let _ = save_settings(&self.settings);
+                self.execute_action(ShellAction::Refresh);
+            }
+            "edit.copy" | "file.copy" => self.copy_selection_to_clipboard(false),
+            "edit.cut" | "file.cut" => self.copy_selection_to_clipboard(true),
+            "edit.paste" | "file.paste" => self.paste_from_clipboard(),
+            "edit.rename" | "file.rename" => self.begin_rename_or_batch(),
+            "file.batch-rename" => {
+                let paths = self.active_selected_paths();
+                if paths.len() > 1 {
+                    let pairs = BatchRenameDialog::show(self.hwnd, &paths, self.dark_theme);
+                    if !pairs.is_empty() {
+                        self.file_ops.enqueue(BridgeFileOpRequest {
+                            kind: BridgeFileOpKind::BatchRename,
+                            sources: Vec::new(),
+                            destination: String::new(),
+                            new_name: String::new(),
+                            recycle: true,
+                            record_history: true,
+                            clears_cut_clipboard: false,
+                            cut_clipboard_sequence: 0,
+                            undo_token: 0,
+                            batch_rename_pairs: pairs,
+                        });
+                    }
+                }
+            }
+            "edit.delete" | "file.delete" => self.handle_chrome_command(ChromeCommandId::Delete),
+            "file.delete-permanently" => {
+                let paths = self.active_selected_paths();
+                if !paths.is_empty() {
+                    self.delete_paths(paths, false);
+                }
+            }
+            "edit.undo" | "file.undo" => {
+                if !self.file_ops.execute_undo() {
+                    self.set_transient_status("Nothing to undo");
+                }
+            }
+            "edit.redo" | "file.redo" => {
+                if !self.file_ops.execute_redo() {
+                    self.set_transient_status("Nothing to redo");
+                }
+            }
+            "edit.select_all" | "selection.select-all" => {
+                let pane_idx = self.workspace.active_pane_index().min(1);
+                self.panes[pane_idx].file_list.select_all();
+                self.update_inspector_selection();
+                self.request_repaint();
+            }
+            "file.new_folder" | "file.new-folder" => self.create_new_folder_prompt(),
+            "file.new_window" => {
+                let loc = location_of(self.workspace.active_context());
+                let opt = if loc.path().is_empty() {
+                    None
+                } else {
+                    Some(loc.path())
+                };
+                let _ = Self::create(opt, SW_SHOW.0);
+            }
+            "file.properties" | "item.properties" => {
+                let paths = self.active_selected_paths();
+                if let Some(first) = paths.first() {
+                    show_shell_properties(self.hwnd, first);
+                }
+            }
+            "item.open" => {
+                let pane_idx = self.workspace.active_pane_index().min(1);
+                if let Some(first) = self.panes[pane_idx]
+                    .file_list
+                    .selected_items()
+                    .into_iter()
+                    .next()
+                    .cloned()
+                {
+                    self.execute_action(ShellAction::OpenItem(first));
+                }
+            }
+            "item.copy-path" => self.copy_selected_paths_text(),
+            "file.quick_look" | "view.quick-look" => self.open_quick_look_for_path(None),
+            "file.open_terminal" | "item.open-terminal" => {
+                let dir = self.active_directory_or_fallback();
+                let _ = QuickActions::launch_terminal_here(self.hwnd, &dir, "");
+            }
+            "tools.disk_map" => {
+                let dir = self.active_directory_or_fallback();
+                self.open_disk_map(&dir, 0);
+            }
+            "tools.storage_analysis" | "storage.analyze" => {
+                let dir = self.active_directory_or_fallback();
+                self.open_storage_analysis(&dir);
+            }
+            "app.toggle-theme" => {
+                self.settings.theme = if self.dark_theme {
+                    ThemePreference::Light
+                } else {
+                    ThemePreference::Dark
+                };
+                let _ = save_settings(&self.settings);
+                self.apply_settings_to_views();
+                self.request_repaint();
+            }
+            "app.command-palette" => {
+                let ctx = self.build_command_context();
+                if let Some(pal) = self.command_palette.as_mut() {
+                    if pal.is_visible() {
+                        pal.hide();
+                    } else {
+                        pal.show(ctx);
+                    }
+                }
+            }
+            "tools.settings" | "app.settings" => self.open_settings(),
+            _ => {}
+        }
+    }
+
+    fn handle_global_shortcut(&mut self, vk: u16, is_edit_focused: bool) -> bool {
+        // SAFETY: Querying modifier key state on the UI thread.
+        let (ctrl, shift, alt) = unsafe {
+            (
+                GetKeyState(VK_CONTROL.0 as i32) < 0,
+                GetKeyState(VK_SHIFT.0 as i32) < 0,
+                GetKeyState(VK_MENU.0 as i32) < 0,
+            )
+        };
+
+        let mut mods = KeyModifiers::NONE;
+        if ctrl {
+            mods |= KeyModifiers::CONTROL;
+        }
+        if shift {
+            mods |= KeyModifiers::SHIFT;
+        }
+        if alt {
+            mods |= KeyModifiers::ALT;
+        }
+        let chord = KeyChord::new(vk, mods);
+        if let Some(binding) = self
+            .shortcuts
+            .find_by_chord(chord, ShortcutScope::Global)
+            .cloned()
+        {
+            self.execute_command_id(&binding.command_id);
+            return true;
+        }
+        if !is_edit_focused
+            && let Some(binding) = self
+                .shortcuts
+                .find_by_chord(chord, ShortcutScope::ActiveView)
+                .cloned()
+        {
+            if vk == VK_BACK.0
+                && self.panes[self.workspace.active_pane_index().min(1)]
+                    .file_list
+                    .has_active_type_ahead()
+            {
+                return false;
+            }
+            self.execute_command_id(&binding.command_id);
+            return true;
+        }
+
+        if ctrl && shift && vk == b'2' as u16 {
+            self.execute_action(ShellAction::ToggleSplitPane);
+            return true;
+        }
+        if (ctrl && vk == b'K' as u16) || (ctrl && shift && vk == b'P' as u16) {
+            let ctx = self.build_command_context();
+            if let Some(pal) = self.command_palette.as_mut() {
+                if pal.is_visible() {
+                    pal.hide();
+                } else {
+                    pal.show(ctx);
+                }
+            }
+            return true;
+        }
+        if ctrl && vk == 0xBC {
+            self.open_settings();
+            return true;
+        }
+        if ctrl && (vk == b'F' as u16 || vk == b'E' as u16) {
+            self.chrome.focus_search_box(true);
+            return true;
+        }
+        if (ctrl && vk == b'L' as u16) || (alt && vk == b'D' as u16) || vk == VK_F4.0 {
+            let loc = location_of(self.workspace.active_context());
+            let p = display_path_for_location(&loc);
+            self.chrome.focus_address_bar(&p);
+            return true;
+        }
+        if ctrl && vk == b'T' as u16 {
+            self.execute_action(ShellAction::NewTab(None));
+            return true;
+        }
+        if ctrl && vk == b'W' as u16 {
+            let idx = self.workspace.active_tab_index();
+            self.execute_action(ShellAction::CloseTab(idx));
+            return true;
+        }
+        if ctrl && shift && vk == b'T' as u16 {
+            self.execute_command_id("tabs.reopen");
+            return true;
+        }
+        if ctrl && vk == VK_TAB.0 {
+            let count = self.workspace.tab_count();
+            if count > 1 {
+                let cur = self.workspace.active_tab_index();
+                let next = if shift {
+                    (cur + count - 1) % count
+                } else {
+                    (cur + 1) % count
+                };
+                self.execute_action(ShellAction::SelectTab(next));
+            }
+            return true;
+        }
+        if ctrl && vk == b'N' as u16 {
+            if shift {
+                self.create_new_folder_prompt();
+            } else {
+                self.execute_command_id("file.new_window");
+            }
+            return true;
+        }
+        if vk == VK_F5.0 {
+            self.execute_action(ShellAction::Refresh);
+            return true;
+        }
+        if alt && vk == VK_LEFT.0 {
+            self.execute_action(ShellAction::Back);
+            return true;
+        }
+        if alt && vk == VK_RIGHT.0 {
+            self.execute_action(ShellAction::Forward);
+            return true;
+        }
+        if alt && vk == VK_UP.0 {
+            self.execute_action(ShellAction::Up);
+            return true;
+        }
+        if alt && vk == VK_RETURN.0 && !is_edit_focused {
+            self.execute_command_id("file.properties");
+            return true;
+        }
+        if vk == VK_F6.0 {
+            self.focus_region = match self.focus_region {
+                FocusRegion::Sidebar => FocusRegion::CenterView,
+                FocusRegion::CenterView => {
+                    if self.workspace.is_dual_pane() {
+                        FocusRegion::SplitRightView
+                    } else if self.inspector_mode != InspectorPaneMode::None {
+                        FocusRegion::Inspector
+                    } else {
+                        FocusRegion::Sidebar
+                    }
+                }
+                FocusRegion::SplitRightView => {
+                    if self.inspector_mode != InspectorPaneMode::None {
+                        FocusRegion::Inspector
+                    } else {
+                        FocusRegion::Sidebar
+                    }
+                }
+                FocusRegion::Inspector => FocusRegion::Sidebar,
+            };
+            self.request_repaint();
+            return true;
+        }
+
+        if is_edit_focused {
+            return false;
+        }
+
+        if vk == VK_SPACE.0 {
+            self.open_quick_look_for_path(None);
+            return true;
+        }
+        if vk == VK_F2.0 {
+            self.begin_rename_or_batch();
+            return true;
+        }
+        if vk == VK_DELETE.0 {
+            let paths = self.active_selected_paths();
+            if !paths.is_empty() {
+                self.delete_paths(paths, !shift);
+                return true;
+            }
+        }
+        if ctrl && vk == b'C' as u16 {
+            self.copy_selection_to_clipboard(false);
+            return true;
+        }
+        if ctrl && vk == b'X' as u16 {
+            self.copy_selection_to_clipboard(true);
+            return true;
+        }
+        if ctrl && vk == b'V' as u16 {
+            self.paste_from_clipboard();
+            return true;
+        }
+        if ctrl && vk == b'A' as u16 {
+            self.execute_command_id("edit.select_all");
+            return true;
+        }
+        if ctrl && vk == b'Z' as u16 {
+            self.execute_command_id("edit.undo");
+            return true;
+        }
+        if ctrl && vk == b'Y' as u16 {
+            self.execute_command_id("edit.redo");
+            return true;
+        }
+        if vk == VK_BACK.0
+            && !self.panes[self.workspace.active_pane_index().min(1)]
+                .file_list
+                .has_active_type_ahead()
+        {
+            self.execute_action(ShellAction::Back);
+            return true;
+        }
+        false
+    }
+
+    fn copy_selection_to_clipboard(&mut self, cut: bool) {
+        let paths = self.active_selected_paths();
+        if paths.is_empty() {
+            return;
+        }
+        if QuickActions::copy_files_to_clipboard(self.hwnd, &paths, cut) {
+            let verb = if cut { "Cut" } else { "Copied" };
+            self.set_transient_status(&format!("{verb} {} item(s)", paths.len()));
+        }
+    }
+
+    fn copy_selected_paths_text(&mut self) {
+        let paths = self.active_selected_paths();
+        if !paths.is_empty() && QuickActions::copy_paths_to_clipboard(self.hwnd, &paths) {
+            self.set_transient_status(&format!("Copied {} path(s)", paths.len()));
+        }
+    }
+
+    fn paste_from_clipboard(&mut self) {
+        let dest_dir = self.active_directory_or_fallback();
+        if dest_dir.is_empty() {
+            return;
+        }
+        let (sources, is_cut) = QuickActions::read_files_from_clipboard(self.hwnd);
+        if sources.is_empty() {
+            return;
+        }
+        // SAFETY: Querying Win32 clipboard sequence number on UI thread.
+        let seq = unsafe { GetClipboardSequenceNumber() };
+        self.file_ops.enqueue(BridgeFileOpRequest {
+            kind: if is_cut {
+                BridgeFileOpKind::Move
+            } else {
+                BridgeFileOpKind::Copy
+            },
+            sources,
+            destination: dest_dir,
+            new_name: String::new(),
+            recycle: true,
+            record_history: true,
+            clears_cut_clipboard: is_cut,
+            cut_clipboard_sequence: seq,
+            undo_token: 0,
+            batch_rename_pairs: Vec::new(),
+        });
+    }
+
+    fn delete_paths(&mut self, paths: Vec<String>, recycle: bool) {
+        if paths.is_empty() {
+            return;
+        }
+        self.file_ops.enqueue(BridgeFileOpRequest {
+            kind: BridgeFileOpKind::Delete,
+            sources: paths,
+            destination: String::new(),
+            new_name: String::new(),
+            recycle,
+            record_history: true,
+            clears_cut_clipboard: false,
+            cut_clipboard_sequence: 0,
+            undo_token: 0,
+            batch_rename_pairs: Vec::new(),
+        });
+    }
+
+    fn begin_rename_or_batch(&mut self) {
+        let pane_idx = self.workspace.active_pane_index().min(1);
+        let paths = self.panes[pane_idx].file_list.selected_paths();
+        if paths.len() > 1 {
+            let pairs = BatchRenameDialog::show(self.hwnd, &paths, self.dark_theme);
+            if !pairs.is_empty() {
+                self.file_ops.enqueue_batch_rename(pairs, true, 0);
+            }
+            return;
+        }
+        if paths.len() == 1 {
+            let rect = self.active_pane_rect(pane_idx);
+            let dpi_scale = self.renderer.dpi_scale();
+            let _ = self.panes[pane_idx].file_list.begin_inline_rename(
+                self.hwnd,
+                rect,
+                dpi_scale,
+                self.dark_theme,
+            );
+        }
+    }
+
+    fn create_new_folder_prompt(&mut self) {
+        let dir = self.active_directory_or_fallback();
+        if dir.is_empty() {
+            return;
+        }
+        if let Some(name) =
+            QuickActions::prompt_for_leaf_name(self.hwnd, "New folder", "New folder")
+            && !name.trim().is_empty()
+        {
+            self.file_ops.enqueue(BridgeFileOpRequest {
+                kind: BridgeFileOpKind::CreateFolder,
+                sources: Vec::new(),
+                destination: dir,
+                new_name: name.trim().to_owned(),
+                recycle: true,
+                record_history: true,
+                clears_cut_clipboard: false,
+                cut_clipboard_sequence: 0,
+                undo_token: 0,
+                batch_rename_pairs: Vec::new(),
+            });
+        }
+    }
+
+    fn open_quick_look_for_path(&mut self, override_path: Option<&str>) {
+        let pane_idx = self.workspace.active_pane_index().min(1);
+        let items = self.panes[pane_idx].file_list.items();
+        let files: Vec<String> = items
+            .iter()
+            .filter(|i| !i.is_directory)
+            .map(|i| i.full_path.clone())
+            .collect();
+        let target = override_path
+            .map(ToOwned::to_owned)
+            .or_else(|| self.active_selected_paths().into_iter().next())
+            .unwrap_or_default();
+        let list = if files.is_empty() && !target.is_empty() {
+            vec![target.clone()]
+        } else {
+            files
+        };
+        if list.is_empty() {
+            return;
+        }
+        let initial_idx = list
+            .iter()
+            .position(|p| windows_path_equal(p, &target))
+            .unwrap_or(0);
+        let limit = self.settings.max_auto_preview_bytes.max(1024 * 1024);
+        self.quick_look
+            .show(self.hwnd, list, initial_idx, self.dark_theme, limit);
+    }
+
+    fn open_settings(&mut self) {
+        if let Some(sd) = self.settings_dialog.as_mut() {
+            sd.set_dark_theme(self.dark_theme);
+            sd.set_engine_active(self.engine_state == EngineConnectionState::Connected);
+            sd.show();
+        }
+    }
+
+    fn update_inspector_selection(&mut self) {
+        let loc = location_of(self.workspace.active_context());
+        let vk = location_to_view_kind(&loc);
+        let mut selected = Vec::new();
+        let mut preview_candidate: Option<ExplorerFileItem> = None;
+
+        match vk {
+            ExplorerViewKind::Home => {
+                if let Some(item) = self.home_view.selected_item() {
+                    preview_candidate = Some(item.clone());
+                    selected.push(item);
+                }
+            }
+            ExplorerViewKind::ThisPc => {
+                if let Some(item) = self.this_pc_view.selected_item() {
+                    selected.push(item);
+                }
+            }
+            ExplorerViewKind::Gallery => {
+                if let Some(item) = self.gallery_view.selected_item() {
+                    preview_candidate = Some(item.clone());
+                    selected.push(item);
+                }
+            }
+            ExplorerViewKind::Folder | ExplorerViewKind::Search => {
+                let pane_idx = self.workspace.active_pane_index().min(1);
+                selected = self.panes[pane_idx]
+                    .file_list
+                    .selected_items()
+                    .into_iter()
+                    .cloned()
+                    .collect();
+                if selected.len() == 1 {
+                    preview_candidate = Some(selected[0].clone());
+                }
+            }
+            ExplorerViewKind::DiskMap | ExplorerViewKind::StorageAnalysis => {}
+        }
+
+        let pane_idx = self.workspace.active_pane_index().min(1);
+        let total_items = self.panes[pane_idx].file_list.items().len();
+        let total_bytes: u64 = self.panes[pane_idx]
+            .file_list
+            .items()
+            .iter()
+            .filter(|i| !i.is_directory)
+            .map(|i| i.size_bytes)
+            .sum();
+        let title = match vk {
+            ExplorerViewKind::Home => "Home".to_owned(),
+            ExplorerViewKind::ThisPc => "This PC".to_owned(),
+            ExplorerViewKind::Gallery => "Gallery".to_owned(),
+            _ => file_name_of(loc.path()),
+        };
+        self.inspector
+            .set_selection(selected, &title, total_items, total_bytes, true, loc.path());
+
+        if self.inspector_mode != InspectorPaneMode::Preview || preview_candidate.is_none() {
+            if !self.active_preview_path.is_empty() {
+                self.active_preview_path.clear();
+                self.active_preview_req_id = 0;
+                self.preview_host.clear();
+            }
+        } else if let Some(item) = preview_candidate
+            && !windows_path_equal(&item.full_path, &self.active_preview_path)
+        {
+            self.active_preview_path = item.full_path.clone();
+            let limit = self.settings.max_auto_preview_bytes.max(1024 * 1024);
+            self.active_preview_req_id = self.preview_host.request(BridgePreviewDescriptor {
+                path: item.full_path,
+                size_bytes: item.size_bytes,
+                allocated_size_bytes: item.allocated_size_bytes,
+                allocated_size_known: item.allocated_size_known,
+                max_bytes: limit,
+                attributes: item.attributes,
+                is_directory: item.is_directory,
+                file_id_low: item.frn,
+                file_id_high: 0,
+                volume_row_id: item.volume_row_id,
+            });
+        }
+    }
+
+    fn has_active_selection(&self) -> bool {
+        let loc = location_of(self.workspace.active_context());
+        match location_to_view_kind(&loc) {
+            ExplorerViewKind::Home => !self.home_view.selected_path().is_empty(),
+            ExplorerViewKind::ThisPc => !self.this_pc_view.selected_path().is_empty(),
+            ExplorerViewKind::Gallery => !self.gallery_view.selected_path().is_empty(),
+            _ => {
+                let pane_idx = self.workspace.active_pane_index().min(1);
+                self.panes[pane_idx].file_list.selected_count() > 0
+            }
+        }
+    }
+
+    fn active_selected_paths(&self) -> Vec<String> {
+        let loc = location_of(self.workspace.active_context());
+        match location_to_view_kind(&loc) {
+            ExplorerViewKind::Home => {
+                let p = self.home_view.selected_path();
+                if p.is_empty() { Vec::new() } else { vec![p] }
+            }
+            ExplorerViewKind::ThisPc => {
+                let p = self.this_pc_view.selected_path();
+                if p.is_empty() { Vec::new() } else { vec![p] }
+            }
+            ExplorerViewKind::Gallery => {
+                let p = self.gallery_view.selected_path();
+                if p.is_empty() { Vec::new() } else { vec![p] }
+            }
+            _ => {
+                let pane_idx = self.workspace.active_pane_index().min(1);
+                self.panes[pane_idx].file_list.selected_paths()
+            }
+        }
+    }
+
+    fn active_directory_or_fallback(&self) -> String {
+        let loc = location_of(self.workspace.active_context());
+        if location_to_view_kind(&loc) == ExplorerViewKind::Folder && !loc.path().is_empty() {
+            return loc.path().to_owned();
+        }
+        String::new()
+    }
+
+    fn active_pane_rect(&self, pane_idx: usize) -> RectF {
+        if self.workspace.is_dual_pane() && pane_idx == 1 {
+            self.right_pane_rect
+        } else {
+            self.left_pane_rect
+        }
+    }
+
+    fn build_command_context(&self) -> BridgeCommandContext {
+        let pane_idx = self.workspace.active_pane_index().min(1);
+        let selected = self.panes[pane_idx].file_list.selected_items();
+        let loc = location_of(self.workspace.active_context());
+        let vk = location_to_view_kind(&loc);
+        BridgeCommandContext {
+            has_selection: !selected.is_empty(),
+            selection_count: selected.len(),
+            is_directory: selected.len() == 1 && selected[0].is_directory,
+            in_folder_view: vk == ExplorerViewKind::Folder,
+            in_search_view: self.panes[pane_idx].search_state.active,
+            can_go_back: self.workspace.can_go_back(),
+            can_go_forward: self.workspace.can_go_forward(),
+            can_go_up: parent_navigation_path(loc.path()).is_some() || !loc.is_home(),
+            can_undo: self.file_ops.can_undo(),
+            can_redo: self.file_ops.can_redo(),
+            can_paste: QuickActions::has_files_on_clipboard(self.hwnd),
+            split_pane_active: self.workspace.is_dual_pane(),
+            current_path: loc.path().to_owned(),
+        }
+    }
+
+    fn apply_settings_to_views(&mut self) {
+        self.dark_theme = resolve_dark_theme(&self.settings);
+        let profile = match self.settings.density {
+            DensityPreference::Compact => UiDensityProfile::Compact,
+            DensityPreference::Comfortable => UiDensityProfile::Comfortable,
+        };
+
+        apply_immersive_dark_title_bar(self.hwnd, self.dark_theme);
+        let mica_ok = apply_mica_alt_backdrop(self.hwnd, self.dark_theme);
+        self.renderer.set_mica_active(mica_ok);
+        enable_native_dark_popup_menus(self.dark_theme);
+        set_conflict_dialog_dark_theme(self.dark_theme);
+        set_quick_actions_dark_theme(self.dark_theme);
+        self.reload_shortcuts_from_disk();
+
+        self.chrome.apply_theme(self.dark_theme);
+        if let Some(pal) = self.command_palette.as_mut() {
+            pal.set_dark_theme(self.dark_theme);
+        }
+        if let Some(sd) = self.settings_dialog.as_mut() {
+            sd.set_dark_theme(self.dark_theme);
+        }
+        self.quick_look.apply_theme(self.dark_theme);
+
+        if let Some(ic) = self.icon_cache.as_mut() {
+            ic.set_density_profile(profile);
+        }
+
+        let display_mode = match self.settings.default_view_mode {
+            BrowseViewMode::Columns | BrowseViewMode::Details => FileDisplayMode::Details,
+            BrowseViewMode::Grid => FileDisplayMode::LargeIcons,
+        };
+        let compact = profile == UiDensityProfile::Compact;
+        for p in &mut self.panes {
+            p.file_list.set_compact_mode(compact);
+            p.file_list.set_show_folder_size_bars(true);
+            p.file_list.set_display_mode(display_mode);
+        }
+    }
+
+    fn reload_shortcuts_from_disk(&mut self) {
+        let mut registry = CommandRegistry::new();
+        let _ = register_baseline_commands(&mut registry, &|_| noop_handler());
+        let mut map = ShortcutMap::new();
+        map.reset_defaults(&registry);
+
+        let mut loaded = false;
+        if let Some(path) = shortcut_settings_path()
+            && let Ok(json) = std::fs::read_to_string(path)
+        {
+            loaded = map.load_json_str(&json, &registry, |_| {});
+        }
+        if !loaded {
+            let legacy = load_legacy_shortcut_settings();
+            if !legacy.bindings.is_empty() {
+                let entries: Vec<(String, String)> = legacy.bindings.into_iter().collect();
+                let _ = map.import_legacy(&entries, &registry, |_| {});
+            }
+        }
+        self.shortcuts = map;
+    }
+
+    fn reload_settings_from_disk(&mut self) {
+        self.settings = load_settings(false);
+        self.apply_settings_to_views();
+        let pane_idx = self.workspace.active_pane_index().min(1);
+        let loc = location_of(self.workspace.active_context());
+        if location_to_view_kind(&loc) == ExplorerViewKind::Folder && !loc.path().is_empty() {
+            self.load_directory_into_pane(pane_idx, loc.path());
+        }
+        self.recompute_layout();
+        self.request_repaint();
+    }
+
+    fn recompute_layout(&mut self) {
+        if self.hwnd.0.is_null() {
+            return;
+        }
+        let mut cr = RECT::default();
+        // SAFETY: Reading client rect of live window.
+        unsafe {
+            let _ = GetClientRect(self.hwnd, &mut cr);
+        }
+        self.renderer.apply_dpi();
+        let dpi_scale = self.renderer.dpi_scale().max(1.0);
+
+        let dip_w = ((cr.right - cr.left) as f32 / dpi_scale).max(320.0);
+        let dip_h = ((cr.bottom - cr.top) as f32 / dpi_scale).max(240.0);
+
+        let tab_h = 40.0;
+        let nav_h = 44.0;
+        let cmd_h = 42.0;
+        let pane_idx = self.workspace.active_pane_index().min(1);
+        let search_active = self.panes[pane_idx].search_state.active;
+        let strip_h = if search_active { 36.0 } else { 0.0 };
+        let status_h = 26.0;
+
+        let top_chrome_h = tab_h + nav_h + cmd_h + strip_h;
+        let mid_top = top_chrome_h;
+        let mid_bot = (dip_h - status_h).max(mid_top + 60.0);
+
+        let sidebar_w = self
+            .sidebar_width_dip
+            .clamp(160.0, (dip_w * 0.35).max(160.0));
+        let inspector_w = if self.inspector_mode != InspectorPaneMode::None {
+            self.inspector_width_dip
+                .clamp(240.0, (dip_w * 0.40).max(240.0))
+        } else {
+            0.0
+        };
+
+        let sidebar_rect = RectF::new(0.0, mid_top, sidebar_w, mid_bot);
+        self.sidebar_splitter_rect = RectF::new(sidebar_w - 3.0, mid_top, sidebar_w + 3.0, mid_bot);
+
+        let inspector_rect = if inspector_w > 0.5 {
+            RectF::new(
+                (dip_w - inspector_w).max(sidebar_w + 180.0),
+                mid_top,
+                dip_w,
+                mid_bot,
+            )
+        } else {
+            RectF::default()
+        };
+        self.inspector_splitter_rect = if inspector_w > 0.5 {
+            RectF::new(
+                inspector_rect.left - 3.0,
+                mid_top,
+                inspector_rect.left + 3.0,
+                mid_bot,
+            )
+        } else {
+            RectF::default()
+        };
+
+        let center_right = if inspector_w > 0.5 {
+            inspector_rect.left
+        } else {
+            dip_w
+        };
+        self.content_rect = RectF::new(
+            sidebar_w,
+            mid_top,
+            center_right.max(sidebar_w + 120.0),
+            mid_bot,
+        );
+
+        if self.workspace.is_dual_pane() {
+            let mid_x = (self.content_rect.left + self.content_rect.right) * 0.5;
+            self.left_pane_rect = RectF::new(
+                self.content_rect.left,
+                self.content_rect.top,
+                (mid_x - 2.0).max(self.content_rect.left + 40.0),
+                self.content_rect.bottom,
+            );
+            self.right_pane_rect = RectF::new(
+                (mid_x + 2.0).min(self.content_rect.right - 40.0),
+                self.content_rect.top,
+                self.content_rect.right,
+                self.content_rect.bottom,
+            );
+        } else {
+            self.left_pane_rect = self.content_rect;
+            self.right_pane_rect = RectF::default();
+        }
+
+        self.current_rects = ExplorerShellRects {
+            window: RectF::new(0.0, 0.0, dip_w, dip_h),
+            tab_bar: RectF::new(0.0, 0.0, dip_w, tab_h),
+            nav_bar: RectF::new(0.0, tab_h, dip_w, tab_h + nav_h),
+            command_bar: RectF::new(0.0, tab_h + nav_h, dip_w, tab_h + nav_h + cmd_h),
+            search_strip: if strip_h > 0.0 {
+                RectF::new(0.0, tab_h + nav_h + cmd_h, dip_w, top_chrome_h)
+            } else {
+                RectF::default()
+            },
+            sidebar: sidebar_rect,
+            sidebar_splitter: self.sidebar_splitter_rect,
+            content: self.content_rect,
+            inspector_splitter: self.inspector_splitter_rect,
+            inspector: inspector_rect,
+            status_bar: RectF::new(0.0, mid_bot, dip_w, dip_h),
+        };
+
+        self.chrome.update_layout(&self.current_rects, dpi_scale);
+        self.home_view.set_bounds(self.content_rect);
+        self.this_pc_view.set_bounds(self.content_rect);
+        self.gallery_view.set_bounds(self.content_rect);
+        self.disk_map.set_bounds(BridgeRectF {
+            left: self.content_rect.left,
+            top: self.content_rect.top,
+            right: self.content_rect.right,
+            bottom: self.content_rect.bottom,
+        });
+        self.storage_analysis.set_bounds(BridgeRectF {
+            left: self.content_rect.left,
+            top: self.content_rect.top,
+            right: self.content_rect.right,
+            bottom: self.content_rect.bottom,
+        });
+        if self.panes[0].file_list.is_renaming() {
+            self.panes[0]
+                .file_list
+                .update_inline_rename_bounds(self.left_pane_rect, dpi_scale);
+        }
+        if self.panes[1].file_list.is_renaming() {
+            self.panes[1]
+                .file_list
+                .update_inline_rename_bounds(self.right_pane_rect, dpi_scale);
+        }
+    }
+
+    fn build_tab_infos(&self) -> Vec<ExplorerTabInfo> {
+        let count = self.workspace.tab_count();
+        let active = self.workspace.active_tab_index();
+        (0..count)
+            .map(|i| {
+                let loc = self.workspace.tab_location(i);
+                let vk = location_to_view_kind(&loc);
+                let path = display_path_for_location(&loc);
+                let title = match vk {
+                    ExplorerViewKind::Home => "Home".to_owned(),
+                    ExplorerViewKind::ThisPc => "This PC".to_owned(),
+                    ExplorerViewKind::Gallery => "Gallery".to_owned(),
+                    ExplorerViewKind::DiskMap => "Disk Map".to_owned(),
+                    ExplorerViewKind::StorageAnalysis => "Storage Analysis".to_owned(),
+                    _ => {
+                        let name = file_name_of(&path);
+                        if name.is_empty() { path.clone() } else { name }
+                    }
+                };
+                ExplorerTabInfo {
+                    id: (i as u64) + 1,
+                    view_kind: vk,
+                    title,
+                    path,
+                    active: i == active,
+                    loading: false,
+                }
+            })
+            .collect()
+    }
+
+    fn build_status_info(&self) -> ExplorerStatusInfo {
+        let pane_idx = self.workspace.active_pane_index().min(1);
+        let vk = self.effective_active_view_kind();
+        let item_count = match vk {
+            ExplorerViewKind::Home => self.home_view.total_item_count(),
+            ExplorerViewKind::ThisPc => self.this_pc_view.drives().len(),
+            ExplorerViewKind::Gallery => self.gallery_view.item_count(),
+            _ => self.panes[pane_idx].file_list.items().len(),
+        };
+        let (selected_count, selected_bytes, selected_bytes_known) = match vk {
+            ExplorerViewKind::Folder | ExplorerViewKind::Search => {
+                let sel = self.panes[pane_idx].file_list.selected_items();
+                let bytes: u64 = sel
+                    .iter()
+                    .filter(|i| !i.is_directory)
+                    .map(|i| i.size_bytes)
+                    .sum();
+                (sel.len(), bytes, !sel.is_empty())
+            }
+            _ => (0, 0, false),
+        };
+        let _presentation =
+            get_engine_status_presentation(self.engine_state, self.engine_has_coverage);
+        let badge_label = match (self.engine_state, self.engine_has_coverage) {
+            (EngineConnectionState::Connected, true) => "Live index",
+            (EngineConnectionState::Connected, false) => "Folder watch",
+            (EngineConnectionState::Starting, _) => "Connecting...",
+            _ => "Local mode",
+        };
+        ExplorerStatusInfo {
+            item_count,
+            selected_count,
+            selected_bytes,
+            selected_bytes_known,
+            engine_connected: self.engine_state == EngineConnectionState::Connected,
+            privileged_live_index: self.engine_has_coverage,
+            background_index_ready: self.engine_has_coverage,
+            index_badge_text: badge_label.to_owned(),
+            transient_notice: if self.transient_status.is_empty() {
+                if selected_count > 0 {
+                    format!(
+                        "{} item(s)  |  {} selected ({})",
+                        format_with_commas(item_count as u64),
+                        selected_count,
+                        format_size(selected_bytes)
+                    )
+                } else {
+                    String::new()
+                }
+            } else {
+                self.transient_status.clone()
+            },
+        }
+    }
+
+    fn render_frame(&mut self) {
+        let tabs = self.build_tab_infos();
+        let status = self.build_status_info();
+        let loc = location_of(self.workspace.active_context());
+        let view_kind = location_to_view_kind(&loc);
+        let display_p = display_path_for_location(&loc);
+        let pane_idx = self.workspace.active_pane_index().min(1);
+        let search_state = self.panes[pane_idx].search_state.clone();
+        let effective_view_kind = if search_state.active {
+            ExplorerViewKind::Search
+        } else {
+            view_kind
+        };
+        let theme = resolve_effective_theme(&get_ui_theme(self.dark_theme));
+        // SAFETY: Querying maximized state of live `hwnd`.
+        let is_zoomed = unsafe { IsZoomed(self.hwnd).as_bool() };
+        let can_back = self.workspace.can_go_back();
+        let can_fwd = self.workspace.can_go_forward();
+        let can_up = parent_navigation_path(loc.path()).is_some() || !loc.is_home();
+        let has_sel = self.has_active_selection();
+        let can_paste = QuickActions::has_files_on_clipboard(self.hwnd);
+        let split_active = self.workspace.is_dual_pane();
+
+        let Some(ctx_ref) = self.renderer.begin_frame() else {
+            return;
+        };
+        let ctx: ID2D1DeviceContext = ctx_ref.clone();
+
+        // Clear transparent over DWMSBT_TABBEDWINDOW Mica Alt when active;
+        // otherwise paint solid fallback / High Contrast COLOR_WINDOW.
+        let clear_color = if system_high_contrast() {
+            sys_color_d2d(COLOR_WINDOW)
+        } else if !self.renderer.mica_active() {
+            to_d2d_color(theme.mica_fallback)
+        } else {
+            D2D1_COLOR_F {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            }
+        };
+        // SAFETY: Clearing DirectComposition target before composing Fluent layers.
+        unsafe {
+            ctx.Clear(Some(&clear_color));
+        }
+
+        // Step 2: Paint main content layer backdrop (Rung 2) so active view is crisp and legible.
+        let content_bg = if self.renderer.mica_active() && !system_high_contrast() {
+            to_d2d_color(theme.content_layer)
+        } else {
+            to_d2d_color(theme.content_layer_opaque)
+        };
+        if self.current_rects.content.width() > 0.0
+            && self.current_rects.content.height() > 0.0
+            && let Some(cb) = self.renderer.solid_brush(content_bg)
+            && let Ok(br) = cb.cast::<ID2D1Brush>()
+        {
+            // SAFETY: Drawing content layer surface fill.
+            unsafe {
+                ctx.FillRectangle(&to_d2d_rect(self.current_rects.content), &br);
+            }
+        }
+
+        let mut icon_cache = self.icon_cache.take();
+        let mut thumb_cache = self.thumbnail_cache.take();
+        // Step 3: Left Navigation Sidebar (directly over translucent Mica Alt) + right hairline divider.
+        if self.current_rects.sidebar.width() > 0.0 {
+            self.sidebar.render(
+                &ctx,
+                &mut self.renderer,
+                &theme,
+                self.current_rects.sidebar,
+                icon_cache.as_mut(),
+            );
+            if let Some(div) = self
+                .renderer
+                .solid_brush(to_d2d_color(theme.divider_subtle))
+                && let Ok(br) = div.cast::<ID2D1Brush>()
+            {
+                let sb_div = D2D_RECT_F {
+                    left: self.current_rects.sidebar.right - 1.0,
+                    top: self.current_rects.sidebar.top,
+                    right: self.current_rects.sidebar.right,
+                    bottom: self.current_rects.sidebar.bottom,
+                };
+                // SAFETY: Drawing sidebar right-edge hairline divider.
+                unsafe {
+                    ctx.FillRectangle(&sb_div, &br);
+                }
+            }
+        }
+
+        match effective_view_kind {
+            ExplorerViewKind::Home => {
+                self.home_view
+                    .render(&ctx, &mut self.renderer, &theme, icon_cache.as_mut());
+            }
+            ExplorerViewKind::ThisPc => {
+                self.this_pc_view
+                    .render(&ctx, &mut self.renderer, &theme, icon_cache.as_mut());
+            }
+            ExplorerViewKind::Gallery => {
+                self.gallery_view.render(
+                    &ctx,
+                    &mut self.renderer,
+                    &theme,
+                    thumb_cache.as_mut(),
+                    icon_cache.as_mut(),
+                );
+            }
+            ExplorerViewKind::DiskMap => {
+                self.disk_map
+                    .render(&mut self.renderer, &theme, self.dark_theme);
+            }
+            ExplorerViewKind::StorageAnalysis => {
+                self.storage_analysis
+                    .render(&mut self.renderer, &theme, self.dark_theme);
+            }
+            ExplorerViewKind::Folder | ExplorerViewKind::Search => {
+                if split_active {
+                    self.panes[0].file_list.set_focused(pane_idx == 0);
+                    self.panes[1].file_list.set_focused(pane_idx == 1);
+                    self.panes[0].file_list.render(
+                        &mut self.renderer,
+                        &ctx,
+                        self.left_pane_rect,
+                        &theme,
+                        icon_cache.as_mut(),
+                        thumb_cache.as_mut(),
+                        self.dark_theme,
+                    );
+                    if let Some(div) = self
+                        .renderer
+                        .solid_brush(to_d2d_color(theme.divider_subtle))
+                        && let Ok(br) = div.cast::<ID2D1Brush>()
+                    {
+                        let mid_x = (self.left_pane_rect.right + self.right_pane_rect.left) * 0.5;
+                        let div_r = D2D_RECT_F {
+                            left: mid_x - 0.5,
+                            top: self.content_rect.top,
+                            right: mid_x + 1.0,
+                            bottom: self.content_rect.bottom,
+                        };
+                        // SAFETY: Drawing split-pane divider.
+                        unsafe {
+                            ctx.FillRectangle(&div_r, &br);
+                        }
+                    }
+                    self.panes[1].file_list.render(
+                        &mut self.renderer,
+                        &ctx,
+                        self.right_pane_rect,
+                        &theme,
+                        icon_cache.as_mut(),
+                        thumb_cache.as_mut(),
+                        self.dark_theme,
+                    );
+                } else {
+                    self.panes[0]
+                        .file_list
+                        .set_focused(self.focus_region == FocusRegion::CenterView);
+                    self.panes[0].file_list.render(
+                        &mut self.renderer,
+                        &ctx,
+                        self.left_pane_rect,
+                        &theme,
+                        icon_cache.as_mut(),
+                        thumb_cache.as_mut(),
+                        self.dark_theme,
+                    );
+                }
+            }
+        }
+
+        if self.inspector_mode != InspectorPaneMode::None {
+            self.inspector.render(
+                &ctx,
+                &mut self.renderer,
+                &theme,
+                self.current_rects.inspector,
+                self.inspector_mode,
+                icon_cache.as_mut(),
+                thumb_cache.as_mut(),
+            );
+        }
+
+        let active_p = self.workspace.active_pane_index().min(1);
+        let disp_mode = self.panes[active_p].file_list.display_mode();
+        self.chrome.render(
+            &mut self.renderer,
+            &ctx,
+            &theme,
+            &self.current_rects,
+            &tabs,
+            &display_p,
+            effective_view_kind,
+            &search_state,
+            &status,
+            can_back,
+            can_fwd,
+            can_up,
+            has_sel,
+            can_paste,
+            split_active,
+            self.inspector_mode,
+            disp_mode,
+            is_zoomed,
+            self.window_active,
+        );
+
+        self.icon_cache = icon_cache;
+        self.thumbnail_cache = thumb_cache;
+
+        self.renderer.end_frame();
+        if self.renderer.consume_device_recreated() {
+            if let Some(ic) = self.icon_cache.as_ref() {
+                ic.flush();
+            }
+            if let Some(tc) = self.thumbnail_cache.as_ref() {
+                tc.flush();
+            }
+            self.panes[0].file_list.on_device_lost();
+            self.panes[1].file_list.on_device_lost();
+            self.inspector.clear_preview_bitmap();
+            self.disk_map.clear_device_resources();
+            self.storage_analysis.clear_device_resources();
+            self.request_repaint();
+        }
+    }
+
+    fn refresh_uia_tree(&self) {
+        let dpi_scale = dpi_scale_for_window(self.hwnd);
+        let root_key = UiaNodeKey::root();
+        let mut nodes = Vec::new();
+        let tabs = self.build_tab_infos();
+        let status = self.build_status_info();
+
+        let chrome_key = self
+            .chrome
+            .collect_uia_nodes(root_key, &tabs, &status, &mut nodes);
+        let sidebar_key = self.sidebar.collect_uia_nodes(root_key, &mut nodes);
+
+        let loc = location_of(self.workspace.active_context());
+        let view_kind = self.effective_active_view_kind();
+        let pane_idx = self.workspace.active_pane_index().min(1);
+        let mut root_children = vec![chrome_key, sidebar_key];
+        let mut focus_key = None;
+
+        match view_kind {
+            ExplorerViewKind::Folder | ExplorerViewKind::Search => {
+                let list_key = self.panes[pane_idx].file_list.collect_uia_nodes(
+                    root_key,
+                    pane_idx as i32,
+                    loc.path(),
+                    &mut nodes,
+                );
+                root_children.push(list_key);
+                if let Some(sel) = self.panes[pane_idx].file_list.focused_index()
+                    && let Some(item) = self.panes[pane_idx].file_list.items().get(sel)
+                {
+                    let scope = uia_hash_str(if loc.path().is_empty() {
+                        "folder:list"
+                    } else {
+                        loc.path()
+                    });
+                    let item_hash = ff_ui_core::seams::uia_identity::uia_item_identity_hash(
+                        item.volume_row_id,
+                        item.frn,
+                        0,
+                        &item.full_path,
+                    );
+                    focus_key = Some(UiaNodeKey::new(
+                        UiaSurfaceNamespace::Browse,
+                        scope,
+                        item_hash,
+                    ));
+                }
+            }
+            ExplorerViewKind::Home | ExplorerViewKind::ThisPc | ExplorerViewKind::Gallery => {
+                let mut surf_nodes = Vec::new();
+                let mut fk = None;
+                match view_kind {
+                    ExplorerViewKind::Home => {
+                        self.home_view.collect_uia_nodes(&mut surf_nodes, &mut fk)
+                    }
+                    ExplorerViewKind::ThisPc => {
+                        self.this_pc_view
+                            .collect_uia_nodes(&mut surf_nodes, &mut fk);
+                    }
+                    ExplorerViewKind::Gallery => {
+                        self.gallery_view
+                            .collect_uia_nodes(&mut surf_nodes, &mut fk);
+                    }
+                    _ => {}
+                }
+                convert_surface_nodes(
+                    UiaSurfaceNamespace::Home,
+                    root_key,
+                    &surf_nodes,
+                    fk.as_deref(),
+                    &mut nodes,
+                    &mut root_children,
+                    &mut focus_key,
+                );
+            }
+            ExplorerViewKind::DiskMap | ExplorerViewKind::StorageAnalysis => {
+                let k = UiaNodeKey::new(
+                    UiaSurfaceNamespace::Treemap,
+                    uia_hash_str("storage:view"),
+                    0,
+                );
+                root_children.push(k);
+                nodes.push(UiaNodeDescriptor {
+                    key: k,
+                    control_type: 50033,
+                    name: if view_kind == ExplorerViewKind::DiskMap {
+                        "Disk Map".to_owned()
+                    } else {
+                        "Storage Analysis".to_owned()
+                    },
+                    automation_id: "StorageView".to_owned(),
+                    bounds_dip: self.content_rect,
+                    parent: Some(root_key),
+                    ..Default::default()
+                });
+            }
+        }
+
+        if self.inspector_mode != InspectorPaneMode::None {
+            let mut surf = Vec::new();
+            self.inspector
+                .collect_uia_nodes(&mut surf, self.inspector_mode);
+            let mut ignored = None;
+            convert_surface_nodes(
+                UiaSurfaceNamespace::Inspector,
+                root_key,
+                &surf,
+                None,
+                &mut nodes,
+                &mut root_children,
+                &mut ignored,
+            );
+        }
+
+        let root_desc = UiaNodeDescriptor {
+            key: root_key,
+            control_type: 50032,
+            name: "FastFiles".to_owned(),
+            automation_id: "FastFiles.Root".to_owned(),
+            bounds_dip: self.current_rects.window,
+            is_keyboard_focusable: true,
+            children: root_children,
+            ..Default::default()
+        };
+
+        self.uia_snapshot
+            .replace_tree(dpi_scale, root_desc, nodes, focus_key);
+    }
+
+    fn notify_uia_event(&self, kind: UiaEventKind) {
+        if !self.uia_router.has_sink() {
+            return;
+        }
+        let loc = location_of(self.workspace.active_context());
+        let vk = location_to_view_kind(&loc);
+        let pane_idx = self.workspace.active_pane_index().min(1);
+        let row = self.panes[pane_idx]
+            .file_list
+            .focused_index()
+            .map_or(-1, |i| i as i32);
+        self.uia_router.notify(&UiaEventNotification {
+            kind,
+            pane: pane_idx as i32,
+            row,
+            home: vk == ExplorerViewKind::Home,
+            search: self.panes[pane_idx].search_state.active,
+            treemap: matches!(
+                vk,
+                ExplorerViewKind::DiskMap | ExplorerViewKind::StorageAnalysis
+            ),
+            ..Default::default()
+        });
+    }
+
+    fn process_uia_mutations(&mut self) {
+        let muts = self.uia_channel.drain();
+        if muts.is_empty() {
+            return;
+        }
+        let tabs = self.build_tab_infos();
+        let mut any_changed = false;
+        let mut last_event: Option<UiaEventKind> = None;
+
+        for m in muts {
+            match m {
+                UiaQueuedMutation::Browse(req) => {
+                    let pane = (req.pane.max(0) as usize).min(1);
+                    let target_idx = self.panes[pane]
+                        .file_list
+                        .index_for_uia_identity(req.item_hash)
+                        .or_else(|| (req.row >= 0).then_some(req.row as usize));
+                    if let Some(idx) = target_idx {
+                        match req.kind {
+                            ff_ui_core::uia::UiaBrowseActionKind::Select => {
+                                self.panes[pane].file_list.select_index(idx, true);
+                                last_event = Some(UiaEventKind::SelectionInvalidated);
+                            }
+                            ff_ui_core::uia::UiaBrowseActionKind::AddSelection => {
+                                self.panes[pane].file_list.add_to_selection(idx);
+                                last_event = Some(UiaEventKind::ElementAddedToSelection);
+                            }
+                            ff_ui_core::uia::UiaBrowseActionKind::RemoveSelection => {
+                                self.panes[pane].file_list.remove_from_selection(idx);
+                                last_event = Some(UiaEventKind::ElementRemovedFromSelection);
+                            }
+                            ff_ui_core::uia::UiaBrowseActionKind::FocusItem => {
+                                self.focus_region = if pane == 1 {
+                                    FocusRegion::SplitRightView
+                                } else {
+                                    FocusRegion::CenterView
+                                };
+                                self.panes[pane].file_list.set_focus_index(idx);
+                                last_event = Some(UiaEventKind::FocusChanged);
+                            }
+                            ff_ui_core::uia::UiaBrowseActionKind::ScrollItem => {
+                                self.panes[pane].file_list.ensure_index_visible(idx);
+                            }
+                            ff_ui_core::uia::UiaBrowseActionKind::Invoke => {
+                                self.panes[pane].file_list.invoke_index(idx);
+                                last_event = Some(UiaEventKind::Invoked);
+                            }
+                            ff_ui_core::uia::UiaBrowseActionKind::FocusRoot
+                            | ff_ui_core::uia::UiaBrowseActionKind::FocusColumn
+                            | ff_ui_core::uia::UiaBrowseActionKind::FocusPane => {
+                                self.focus_region = if pane == 1 {
+                                    FocusRegion::SplitRightView
+                                } else {
+                                    FocusRegion::CenterView
+                                };
+                                last_event = Some(UiaEventKind::FocusChanged);
+                            }
+                        }
+                        any_changed = true;
+                    }
+                }
+                UiaQueuedMutation::Home(req) => match req.kind {
+                    ff_ui_core::uia::UiaHomeActionKind::InvokeItem => {
+                        if self
+                            .home_view
+                            .invoke_uia_item(req.section_kind, req.index_in_section)
+                        {
+                            last_event = Some(UiaEventKind::Invoked);
+                            any_changed = true;
+                        }
+                    }
+                    ff_ui_core::uia::UiaHomeActionKind::ClearSection => {
+                        any_changed = true;
+                    }
+                },
+                UiaQueuedMutation::List {
+                    index,
+                    identity,
+                    action,
+                } => {
+                    let pane_idx = self.workspace.active_pane_index().min(1);
+                    let target = self.panes[pane_idx]
+                        .file_list
+                        .index_for_uia_identity(identity)
+                        .or(Some(index));
+                    if let Some(idx) = target {
+                        match action {
+                            0 => {
+                                self.panes[pane_idx].file_list.select_index(idx, true);
+                                last_event = Some(UiaEventKind::SelectionInvalidated);
+                            }
+                            1 => {
+                                self.panes[pane_idx].file_list.remove_from_selection(idx);
+                                last_event = Some(UiaEventKind::ElementRemovedFromSelection);
+                            }
+                            2 => {
+                                self.panes[pane_idx].file_list.set_focus_index(idx);
+                                last_event = Some(UiaEventKind::FocusChanged);
+                            }
+                            3 => self.panes[pane_idx].file_list.ensure_index_visible(idx),
+                            _ => {
+                                self.panes[pane_idx].file_list.invoke_index(idx);
+                                last_event = Some(UiaEventKind::Invoked);
+                            }
+                        }
+                        any_changed = true;
+                    }
+                }
+                UiaQueuedMutation::ListHeader { index, .. } => {
+                    let pane_idx = self.workspace.active_pane_index().min(1);
+                    self.panes[pane_idx].file_list.sort_by_column_index(index);
+                    last_event = Some(UiaEventKind::Invoked);
+                    any_changed = true;
+                }
+                UiaQueuedMutation::Node { key, kind } => match key.namespace {
+                    UiaSurfaceNamespace::Root => {
+                        if kind == UiaNodeMutationKind::SetFocus && !self.hwnd.0.is_null() {
+                            // SAFETY: Focusing root window on UIA SetFocus.
+                            unsafe {
+                                let _ = SetFocus(Some(self.hwnd));
+                            }
+                            last_event = Some(UiaEventKind::FocusChanged);
+                            any_changed = true;
+                        }
+                    }
+                    UiaSurfaceNamespace::Chrome => {
+                        if self.chrome.handle_uia_action(key.item_hash, &tabs, kind) {
+                            last_event = Some(UiaEventKind::Invoked);
+                            any_changed = true;
+                        }
+                    }
+                    UiaSurfaceNamespace::Sidebar => {
+                        if kind == UiaNodeMutationKind::SetFocus {
+                            self.focus_region = FocusRegion::Sidebar;
+                        }
+                        if self.sidebar.handle_uia_action(key.item_hash, kind) {
+                            last_event = Some(match kind {
+                                UiaNodeMutationKind::Expand | UiaNodeMutationKind::Collapse => {
+                                    UiaEventKind::StructureChanged
+                                }
+                                UiaNodeMutationKind::SetFocus => UiaEventKind::FocusChanged,
+                                UiaNodeMutationKind::Select => UiaEventKind::SelectionInvalidated,
+                                _ => UiaEventKind::Invoked,
+                            });
+                            any_changed = true;
+                        }
+                    }
+                    UiaSurfaceNamespace::Browse => {
+                        let pane_idx = self.workspace.active_pane_index().min(1);
+                        if let Some(idx) = self.panes[pane_idx]
+                            .file_list
+                            .index_for_uia_identity(key.item_hash)
+                        {
+                            match kind {
+                                UiaNodeMutationKind::Select => {
+                                    self.panes[pane_idx].file_list.select_index(idx, true);
+                                    last_event = Some(UiaEventKind::SelectionInvalidated);
+                                }
+                                UiaNodeMutationKind::AddToSelection => {
+                                    self.panes[pane_idx].file_list.add_to_selection(idx);
+                                    last_event = Some(UiaEventKind::ElementAddedToSelection);
+                                }
+                                UiaNodeMutationKind::RemoveFromSelection => {
+                                    self.panes[pane_idx].file_list.remove_from_selection(idx);
+                                    last_event = Some(UiaEventKind::ElementRemovedFromSelection);
+                                }
+                                UiaNodeMutationKind::ScrollIntoView => {
+                                    self.panes[pane_idx].file_list.ensure_index_visible(idx);
+                                }
+                                UiaNodeMutationKind::SetFocus => {
+                                    self.panes[pane_idx].file_list.set_focus_index(idx);
+                                    last_event = Some(UiaEventKind::FocusChanged);
+                                }
+                                UiaNodeMutationKind::Invoke | UiaNodeMutationKind::Expand => {
+                                    self.panes[pane_idx].file_list.invoke_index(idx);
+                                    last_event = Some(UiaEventKind::Invoked);
+                                }
+                                UiaNodeMutationKind::Collapse => {}
+                            }
+                            any_changed = true;
+                        }
+                    }
+                    UiaSurfaceNamespace::Home => {
+                        let handled = self.home_view.handle_uia_action(key.scope_hash, kind)
+                            || self.this_pc_view.handle_uia_action(key.scope_hash, kind)
+                            || self.gallery_view.handle_uia_action(key.scope_hash, kind);
+                        if handled {
+                            last_event = Some(UiaEventKind::Invoked);
+                            any_changed = true;
+                        }
+                    }
+                    UiaSurfaceNamespace::Inspector => {
+                        if self.inspector.handle_uia_action(key.scope_hash, kind) {
+                            last_event = Some(UiaEventKind::Invoked);
+                            any_changed = true;
+                        }
+                    }
+                    UiaSurfaceNamespace::Treemap => {
+                        if kind == UiaNodeMutationKind::SetFocus {
+                            self.focus_region = FocusRegion::CenterView;
+                            last_event = Some(UiaEventKind::FocusChanged);
+                            any_changed = true;
+                        }
+                    }
+                },
+            }
+        }
+        self.drain_actions();
+        if any_changed {
+            self.refresh_uia_tree();
+            if let Some(ev) = last_event {
+                self.notify_uia_event(ev);
+            }
+            self.request_repaint();
+        }
+    }
+
+    fn request_repaint(&mut self) {
+        if !self.hwnd.0.is_null() {
+            // SAFETY: Invalidating client area to schedule `WM_PAINT`.
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), None, false);
+            }
+        }
+    }
+
+    fn set_transient_status(&mut self, msg: &str) {
+        self.transient_status = msg.to_owned();
+        if !self.hwnd.0.is_null() {
+            // SAFETY: Scheduling transient status banner clear after 3.5 seconds.
+            unsafe {
+                let _ = SetTimer(Some(self.hwnd), K_TIMER_NOTICE_CLEAR, 3500, None);
+            }
+        }
+        self.request_repaint();
+    }
+
+    fn close_window(&mut self) {
+        if !self.hwnd.0.is_null() {
+            // SAFETY: Closing top-level shell window.
+            unsafe {
+                let _ = DestroyWindow(self.hwnd);
+            }
+        }
+    }
+
+    fn on_destroy(&mut self) {
+        if !self.hwnd.0.is_null() {
+            // SAFETY: Revoking OLE drop target and timers on `WM_DESTROY`.
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), K_TIMER_NOTICE_CLEAR);
+                let _ = KillTimer(Some(self.hwnd), K_TIMER_MARQUEE_SCROLL);
+                let _ = RevokeDragDrop(self.hwnd);
+            }
+        }
+        self.marquee_timer_active = false;
+        self.drop_target = None;
+        self.preview_host.clear();
+        self.scanner.cancel_and_wait();
+        self.archive_worker.cancel_and_join();
+        self.gallery_view.stop_scan();
+        if let Some(ic) = self.icon_cache.as_ref() {
+            ic.flush();
+        }
+        if let Some(tc) = self.thumbnail_cache.as_ref() {
+            tc.flush();
+        }
+        self.icon_cache = None;
+        self.thumbnail_cache = None;
+        self.command_palette = None;
+        self.settings_dialog = None;
+        self.inspector.clear_preview_bitmap();
+        self.disk_map.clear_device_resources();
+        self.storage_analysis.clear_device_resources();
+        if let Some(ctx) = self.renderer.device_context() {
+            // SAFETY: Detaching D2D target bitmap and flushing GPU commands before renderer drop.
+            unsafe {
+                ctx.SetTarget(None);
+                let _ = ctx.Flush(None, None);
+            }
+        }
+        self.renderer.trim_memory();
+        self.renderer = D2DRenderer::new();
+        self.local_search_gen.fetch_add(1, Ordering::AcqRel);
+        self.chrome.shutdown();
+        self.file_ops.stop();
+        self.engine.stop();
+
+        disconnect_uia_provider(&self.uia_owner_state, self.uia_root_simple.as_ref());
+        self.uia_channel.clear();
+
+        drain_owned_messages_on_destroy(self.hwnd, K_WM_APP_PREVIEW_READY, |m| {
+            if m.lParam.0 != 0 {
+                // SAFETY: `PreviewController` boxed `(u64, BridgePreviewResult)` into `LPARAM`.
+                unsafe {
+                    drop(Box::from_raw(m.lParam.0 as *mut (u64, BridgePreviewResult)));
+                }
+            }
+        });
+        drain_owned_messages_on_destroy(self.hwnd, K_WM_APP_FILE_OPERATION_EVENT, |m| {
+            if m.lParam.0 != 0 {
+                // SAFETY: `FileOperations` boxed `FileOpPostedEvent` into `LPARAM`.
+                unsafe {
+                    drop(Box::from_raw(m.lParam.0 as *mut FileOpPostedEvent));
+                }
+            }
+        });
+        drain_owned_messages_on_destroy(self.hwnd, K_WM_APP_FILE_OPERATION_CONFLICT, |m| {
+            if m.lParam.0 != 0 {
+                // SAFETY: `FileOperations` boxed `Arc<FileOperationConflictQuestion>` into `LPARAM`.
+                unsafe {
+                    drop(Box::from_raw(
+                        m.lParam.0 as *mut Arc<FileOperationConflictQuestion>,
+                    ));
+                }
+            }
+        });
+        drain_owned_messages_on_destroy(self.hwnd, K_WM_APP_STORAGE_SCAN_EVENT, |m| {
+            if m.lParam.0 != 0 {
+                // SAFETY: `WindowShell` scan callback boxed `StorageScanUpdate` into `LPARAM`.
+                unsafe {
+                    drop(Box::from_raw(m.lParam.0 as *mut StorageScanUpdate));
+                }
+            }
+        });
+        drain_owned_messages_on_destroy(self.hwnd, K_WM_APP_ARCHIVE_DONE, |m| {
+            if m.lParam.0 != 0 {
+                // SAFETY: `ArchiveWorker` callback boxed `ArchiveOperationResult` into `LPARAM`.
+                unsafe {
+                    drop(Box::from_raw(m.lParam.0 as *mut ArchiveOperationResult));
+                }
+            }
+        });
+        drain_owned_messages_on_destroy(self.hwnd, K_WM_APP_ENGINE_SEARCH_READY, |m| {
+            if m.lParam.0 != 0 {
+                // SAFETY: Search callback boxed `(usize, IndexedSearchResponse)` into `LPARAM`.
+                unsafe {
+                    drop(Box::from_raw(
+                        m.lParam.0 as *mut (usize, IndexedSearchResponse),
+                    ));
+                }
+            }
+        });
+        drain_owned_messages_on_destroy(self.hwnd, K_WM_APP_LOCAL_SEARCH_READY, |m| {
+            if m.lParam.0 != 0 {
+                // SAFETY: Local fallback search boxed `LocalSearchResultMsg` into `LPARAM`.
+                unsafe {
+                    drop(Box::from_raw(m.lParam.0 as *mut LocalSearchResultMsg));
+                }
+            }
+        });
+        drain_owned_messages_on_destroy(self.hwnd, K_WM_APP_ENGINE_FOLDER_AGGREGATE, |m| {
+            if m.lParam.0 != 0 {
+                // SAFETY: Aggregate callback boxed `FolderAggregateResultMsg` into `LPARAM`.
+                unsafe {
+                    drop(Box::from_raw(m.lParam.0 as *mut FolderAggregateResultMsg));
+                }
+            }
+        });
+
+        let _ = save_settings(&self.settings);
+
+        let remaining = ACTIVE_WINDOW_COUNT
+            .fetch_sub(1, Ordering::AcqRel)
+            .saturating_sub(1);
+        if remaining == 0 {
+            // SAFETY: Last main shell window destroyed; terminate message loop.
+            unsafe {
+                PostQuitMessage(0);
+            }
+        }
+    }
+
+    fn dip_from_lparam(&self, lparam: LPARAM) -> (f32, f32) {
+        let px_x = ((lparam.0 as usize & 0xFFFF) as u16) as i16 as f32;
+        let px_y = (((lparam.0 as usize >> 16) & 0xFFFF) as u16) as i16 as f32;
+        let scale = self.renderer.dpi_scale().max(1.0);
+        (px_x / scale, px_y / scale)
+    }
+
+    fn screen_point_from_lparam(&self, lparam: LPARAM) -> ScreenPoint {
+        let px_x = ((lparam.0 as usize & 0xFFFF) as u16) as i16 as i32;
+        let px_y = (((lparam.0 as usize >> 16) & 0xFFFF) as u16) as i16 as i32;
+        let mut pt = POINT { x: px_x, y: px_y };
+        // SAFETY: Translating client mouse coordinates to screen coordinates for popup menus.
+        unsafe {
+            let _ = ClientToScreen(self.hwnd, &mut pt);
+        }
+        ScreenPoint { x: pt.x, y: pt.y }
+    }
+
+    fn show_new_popup_menu(&mut self, pt: ScreenPoint) {
+        self.show_simple_menu(
+            pt,
+            &[
+                (1, "New folder"),
+                (2, "New text document"),
+                (3, "Open terminal here"),
+            ],
+            |shell, id| match id {
+                1 => shell.create_new_folder_prompt(),
+                2 => {
+                    let dir = shell.active_directory_or_fallback();
+                    if !dir.is_empty() {
+                        let candidate = join_path(&dir, "New Text Document.txt");
+                        let _ = crate::features::NewFileWriter::write_bytes(&candidate, &[]);
+                        shell.execute_action(ShellAction::Refresh);
+                    }
+                }
+                3 => shell.execute_command_id("file.open_terminal"),
+                _ => {}
+            },
+        );
+    }
+
+    fn show_sort_popup_menu(&mut self, pt: ScreenPoint) {
+        self.show_simple_menu(
+            pt,
+            &[(1, "Name"), (2, "Date modified"), (3, "Type"), (4, "Size")],
+            |shell, id| {
+                let field = match id {
+                    1 => ExplorerSortField::Name,
+                    2 => ExplorerSortField::DateModified,
+                    3 => ExplorerSortField::Type,
+                    4 => ExplorerSortField::Size,
+                    _ => return,
+                };
+                let pane_idx = shell.workspace.active_pane_index().min(1);
+                let cur_field = shell.panes[pane_idx].file_list.sort_field();
+                let asc = if cur_field == field {
+                    !shell.panes[pane_idx].file_list.sort_ascending()
+                } else {
+                    true
+                };
+                shell.execute_action(ShellAction::SortChanged(field, asc));
+            },
+        );
+    }
+
+    fn show_view_popup_menu(&mut self, pt: ScreenPoint) {
+        self.show_simple_menu(
+            pt,
+            &[
+                (1, "Extra large icons"),
+                (2, "Large icons"),
+                (3, "Medium icons"),
+                (4, "Small icons"),
+                (5, "List"),
+                (6, "Details"),
+                (7, "Tiles"),
+            ],
+            |shell, id| {
+                let mode = match id {
+                    1 => FileDisplayMode::ExtraLargeIcons,
+                    2 => FileDisplayMode::LargeIcons,
+                    3 => FileDisplayMode::MediumIcons,
+                    4 => FileDisplayMode::SmallIcons,
+                    5 => FileDisplayMode::List,
+                    6 => FileDisplayMode::Details,
+                    7 => FileDisplayMode::Tiles,
+                    _ => return,
+                };
+                shell.execute_action(ShellAction::SetDisplayMode(mode));
+            },
+        );
+    }
+
+    fn show_more_popup_menu(&mut self, pt: ScreenPoint) {
+        self.show_simple_menu(
+            pt,
+            &[
+                (1, "Select all"),
+                (2, "Disk Map"),
+                (3, "Storage Analysis"),
+                (4, "Settings"),
+            ],
+            |shell, id| match id {
+                1 => shell.execute_command_id("edit.select_all"),
+                2 => shell.execute_command_id("tools.disk_map"),
+                3 => shell.execute_command_id("tools.storage_analysis"),
+                4 => shell.open_settings(),
+                _ => {}
+            },
+        );
+    }
+
+    fn show_tab_context_menu(&mut self, idx: usize, pt: ScreenPoint) {
+        self.show_simple_menu(
+            pt,
+            &[
+                (1, "Duplicate tab"),
+                (2, "Close tab"),
+                (3, "Close other tabs"),
+            ],
+            |shell, id| match id {
+                1 => {
+                    if shell.workspace.duplicate_tab(idx) {
+                        shell.sync_ui_to_active_context(true);
+                    }
+                }
+                2 => shell.execute_action(ShellAction::CloseTab(idx)),
+                3 if shell.workspace.close_other_tabs(idx) => {
+                    shell.sync_ui_to_active_context(true);
+                }
+                _ => {}
+            },
+        );
+    }
+
+    fn show_breadcrumb_popup(&mut self, path: &str, pt: ScreenPoint) {
+        let wide_pat = extended_length_path_wide(&join_path(path, "*"));
+        let mut ffd = windows::Win32::Storage::FileSystem::WIN32_FIND_DATAW::default();
+        let mut subdirs: Vec<(String, String)> = Vec::new();
+        // SAFETY: Reading immediate subdirectories for breadcrumb chevron menu.
+        if let Ok(h) = unsafe {
+            windows::Win32::Storage::FileSystem::FindFirstFileExW(
+                PCWSTR(wide_pat.as_ptr()),
+                windows::Win32::Storage::FileSystem::FindExInfoBasic,
+                (&raw mut ffd).cast(),
+                windows::Win32::Storage::FileSystem::FindExSearchLimitToDirectories,
+                None,
+                Default::default(),
+            )
+        } {
+            loop {
+                let name = ff_ui_win32::util::from_wide_null(&ffd.cFileName);
+                if name != "."
+                    && name != ".."
+                    && (ffd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0
+                    && (ffd.dwFileAttributes & FILE_ATTRIBUTE_HIDDEN.0) == 0
+                {
+                    subdirs.push((name.clone(), join_path(path, &name)));
+                    if subdirs.len() >= 40 {
+                        break;
+                    }
+                }
+                // SAFETY: Advancing valid directory search handle.
+                if unsafe { windows::Win32::Storage::FileSystem::FindNextFileW(h, &mut ffd) }
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            // SAFETY: Closing valid directory search handle.
+            unsafe {
+                let _ = windows::Win32::Storage::FileSystem::FindClose(h);
+            }
+        }
+        if subdirs.is_empty() {
+            return;
+        }
+        let labels: Vec<String> = subdirs.iter().map(|(n, _)| n.clone()).collect();
+        let targets: Vec<String> = subdirs.into_iter().map(|(_, p)| p).collect();
+        let entries: Vec<(u32, &str)> = labels
+            .iter()
+            .enumerate()
+            .map(|(i, name)| ((i + 1) as u32, name.as_str()))
+            .collect();
+        self.show_simple_menu(pt, &entries, |shell, id| {
+            if let Some(target) = targets.get((id as usize).saturating_sub(1)) {
+                shell.execute_action(ShellAction::NavigatePath(target.clone()));
+            }
+        });
+    }
+
+    fn show_storage_scope_menu(&mut self, pt: ScreenPoint) {
+        let entries: Vec<(u32, String)> = self
+            .drives
+            .iter()
+            .enumerate()
+            .map(|(i, d)| ((i + 1) as u32, d.display_name()))
+            .collect();
+        let borrowed: Vec<(u32, &str)> = entries.iter().map(|(id, s)| (*id, s.as_str())).collect();
+        let roots: Vec<String> = self.drives.iter().map(|d| d.root_path.clone()).collect();
+        self.show_simple_menu(pt, &borrowed, |shell, id| {
+            if let Some(root) = roots.get((id as usize).saturating_sub(1)) {
+                let loc = location_of(shell.workspace.active_context());
+                let vk = location_to_view_kind(&loc);
+                let prefix = if vk == ExplorerViewKind::DiskMap {
+                    K_SPECIAL_DISK_MAP_PREFIX
+                } else {
+                    K_SPECIAL_STORAGE_ANALYSIS_PREFIX
+                };
+                let norm = normalize_folder_path(root);
+                shell.workspace.navigate_path(format!("{prefix}{norm}"));
+                shell.sync_storage_views_for_scope(&norm);
+                shell.sync_ui_to_active_context(false);
+            }
+        });
+    }
+
+    fn show_simple_menu<F>(&mut self, pt: ScreenPoint, items: &[(u32, &str)], on_pick: F)
+    where
+        F: FnOnce(&mut Self, u32),
+    {
+        // SAFETY: Creating a transient Win32 popup menu destroyed immediately after `TrackPopupMenu`.
+        let Ok(hmenu) = (unsafe { CreatePopupMenu() }) else {
+            return;
+        };
+        for &(id, label) in items {
+            if label == "-" {
+                // SAFETY: Valid popup menu separator.
+                unsafe {
+                    let _ = AppendMenuW(hmenu, MF_SEPARATOR, 0, PCWSTR::null());
+                }
+            } else {
+                let w = to_wide_null(label);
+                // SAFETY: `w` is NUL-terminated UTF-16.
+                unsafe {
+                    let _ = AppendMenuW(hmenu, MF_STRING, id as usize, PCWSTR(w.as_ptr()));
+                }
+            }
+        }
+        // SAFETY: `TrackPopupMenu` blocks synchronously until user chooses or dismisses.
+        let picked = unsafe {
+            let _ = SetForegroundWindow(self.hwnd);
+            TrackPopupMenu(
+                hmenu,
+                TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD,
+                pt.x,
+                pt.y,
+                Some(0),
+                self.hwnd,
+                None,
+            )
+            .0 as u32
+        };
+        // SAFETY: Destroying transient popup menu.
+        unsafe {
+            let _ = DestroyMenu(hmenu);
+        }
+        if picked != 0 {
+            on_pick(self, picked);
+        }
+    }
+
+    unsafe extern "system" fn wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if msg == WM_NCCREATE {
+            let cs = lparam.0 as *const CREATESTRUCTW;
+            let raw_ptr = if !cs.is_null() {
+                // SAFETY: `lpCreateParams` holds `Box<WindowShell>` raw pointer passed from `CreateWindowExW`.
+                unsafe { (*cs).lpCreateParams as isize }
+            } else {
+                0
+            };
+            if raw_ptr != 0 {
+                UNADOPTED_SHELL_PTRS.with(|set| {
+                    set.borrow_mut().remove(&(raw_ptr as usize));
+                });
+                LIVE_SHELL_HWNDS.with(|set| {
+                    set.borrow_mut().insert(hwnd.0 as isize);
+                });
+                // SAFETY: Storing `WindowShell` pointer on the window instance.
+                unsafe {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw_ptr);
+                }
+            }
+            // SAFETY: Forwarding `WM_NCCREATE` to default proc.
+            let res = unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+            if res.0 == 0 && raw_ptr != 0 {
+                LIVE_SHELL_HWNDS.with(|set| {
+                    set.borrow_mut().remove(&(hwnd.0 as isize));
+                });
+                // SAFETY: `WM_NCCREATE` failed before `WM_NCDESTROY` will ever fire; reclaim `Box`.
+                unsafe {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    drop(Box::from_raw(raw_ptr as *mut WindowShell));
+                }
+            }
+            return res;
+        }
+
+        let in_live = LIVE_SHELL_HWNDS.with(|set| set.borrow().contains(&(hwnd.0 as isize)));
+        if !in_live {
+            // SAFETY: Window is not in `LIVE_SHELL_HWNDS` (already torn down or unowned).
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+
+        // SAFETY: Retrieving `WindowShell` pointer stored during `WM_NCCREATE`.
+        let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowShell;
+        if ptr.is_null() {
+            // SAFETY: No shell instance attached yet or already torn down.
+            return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+        }
+
+        // SAFETY: `ptr` lives until `WM_NCDESTROY` on the UI thread.
+        let shell = unsafe { &mut *ptr };
+
+        if msg == WM_NCDESTROY {
+            LIVE_SHELL_HWNDS.with(|set| {
+                set.borrow_mut().remove(&(hwnd.0 as isize));
+            });
+            // SAFETY: Clearing `GWLP_USERDATA` and reclaiming `Box<WindowShell>` once destroyed.
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                drop(Box::from_raw(ptr));
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
+        }
+
+        shell.handle_message(hwnd, msg, wparam, lparam)
+    }
+
+    fn handle_message(&mut self, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        if msg == WM_GETOBJECT
+            && let Some(root) = self.uia_root_simple.clone()
+        {
+            if !self.uia_client_requested || self.uia_tree_dirty {
+                self.uia_client_requested = true;
+                self.uia_tree_dirty = false;
+                self.refresh_uia_tree();
+            }
+            if let Some(res) =
+                handle_wm_getobject(hwnd, msg, wparam, lparam, &self.uia_owner_state, &root)
+            {
+                return res;
+            }
+        }
+
+        match msg {
+            WM_CREATE => {
+                self.on_create(hwnd);
+                LRESULT(0)
+            }
+            WM_NCCALCSIZE => {
+                if let Some(res) = handle_wm_nccalcsize(hwnd, wparam, lparam) {
+                    res
+                } else {
+                    // SAFETY: Forwarding standard non-client size calc.
+                    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+                }
+            }
+            WM_NCHITTEST => {
+                let dpi_scale = self.renderer.dpi_scale();
+                let dip_w = self.current_rects.window.width();
+                let chrome = &self.chrome;
+                let rects = &self.current_rects;
+                handle_wm_nchittest(hwnd, lparam, dpi_scale, dip_w, |x, y, is_max| {
+                    chrome.hit_test_non_client(x, y, rects, is_max)
+                })
+            }
+            WM_NCMOUSEMOVE => {
+                let out = handle_wm_ncmousemove(hwnd, wparam, lparam, &mut self.nc_max_state);
+                if out.needs_repaint {
+                    self.chrome.set_maximize_hovered(self.nc_max_state.hovered);
+                    self.chrome.set_maximize_pressed(self.nc_max_state.pressed);
+                    self.request_repaint();
+                }
+                out.lresult
+            }
+            WM_NCMOUSELEAVE => {
+                let out = handle_wm_ncmouseleave(&mut self.nc_max_state);
+                if out.needs_repaint {
+                    self.chrome.set_maximize_hovered(false);
+                    self.chrome.set_maximize_pressed(false);
+                    self.request_repaint();
+                }
+                out.lresult
+            }
+            WM_NCLBUTTONDOWN => {
+                let out = handle_wm_nclbuttondown(hwnd, wparam, lparam, &mut self.nc_max_state);
+                if out.needs_repaint {
+                    self.chrome.set_maximize_pressed(self.nc_max_state.pressed);
+                    self.request_repaint();
+                }
+                out.lresult
+            }
+            WM_NCLBUTTONUP => {
+                let out = handle_wm_nclbuttonup(hwnd, wparam, lparam, &mut self.nc_max_state);
+                if out.needs_repaint {
+                    self.chrome.set_maximize_pressed(self.nc_max_state.pressed);
+                    self.request_repaint();
+                }
+                out.lresult
+            }
+            WM_ERASEBKGND => {
+                if self.renderer.mica_active() && !system_high_contrast() && wparam.0 != 0 {
+                    let mut rc = RECT::default();
+                    // SAFETY: Painting GDI redirection surface black (alpha=0) for DWM Mica Alt.
+                    unsafe {
+                        let _ = GetClientRect(hwnd, &mut rc);
+                        let brush = HBRUSH(GetStockObject(BLACK_BRUSH).0);
+                        let _ = FillRect(HDC(wparam.0 as *mut c_void), &rc, brush);
+                    }
+                }
+                LRESULT(1)
+            }
+            WM_SIZE => {
+                let px_w = (lparam.0 as usize & 0xFFFF) as u32;
+                let px_h = ((lparam.0 as usize >> 16) & 0xFFFF) as u32;
+                if px_w > 0 && px_h > 0 {
+                    self.renderer.resize(px_w, px_h);
+                    self.recompute_layout();
+                    if self.uia_client_requested {
+                        self.uia_tree_dirty = false;
+                        self.refresh_uia_tree();
+                    } else {
+                        self.uia_tree_dirty = true;
+                    }
+                    self.request_repaint();
+                }
+                LRESULT(0)
+            }
+            WM_DPICHANGED => {
+                self.renderer.apply_dpi();
+                if lparam.0 != 0 {
+                    // SAFETY: `lparam` points to the Windows-suggested DPI rect.
+                    let suggested = unsafe { &*(lparam.0 as *const RECT) };
+                    // SAFETY: Applying Windows-suggested DPI bounds.
+                    unsafe {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            None,
+                            suggested.left,
+                            suggested.top,
+                            suggested.right - suggested.left,
+                            suggested.bottom - suggested.top,
+                            SWP_NOZORDER | SWP_NOACTIVATE,
+                        );
+                    }
+                }
+                if let Some(ic) = self.icon_cache.as_ref() {
+                    ic.flush();
+                }
+                if let Some(tc) = self.thumbnail_cache.as_ref() {
+                    tc.flush();
+                }
+                if let Some(pal) = self.command_palette.as_mut() {
+                    pal.on_dpi_changed();
+                }
+                if let Some(sd) = self.settings_dialog.as_mut() {
+                    sd.on_dpi_changed();
+                }
+                self.recompute_layout();
+                self.request_repaint();
+                LRESULT(0)
+            }
+            WM_THEMECHANGED | WM_SETTINGCHANGE | WM_SYSCOLORCHANGE => {
+                ff_ui_win32::ui_style::invalidate_system_high_contrast_cache();
+                self.apply_settings_to_views();
+                self.request_repaint();
+                LRESULT(0)
+            }
+            WM_ACTIVATE => {
+                let active = (wparam.0 & 0xFFFF) != 0;
+                self.window_active = active;
+                if !active {
+                    self.nc_max_state.hovered = false;
+                    self.nc_max_state.pressed = false;
+                    self.chrome.set_maximize_hovered(false);
+                    self.chrome.set_maximize_pressed(false);
+                } else if let Some(sd) = self.settings_dialog.as_ref()
+                    && !sd.is_visible()
+                {
+                    self.reload_settings_from_disk();
+                }
+                self.request_repaint();
+                // Return 0 directly (matching C++ WindowShell): forwarding WM_ACTIVATE to
+                // DefWindowProcW causes Windows to paint native caption buttons over our custom frame.
+                LRESULT(0)
+            }
+            WM_PAINT => {
+                let mut ps = PAINTSTRUCT::default();
+                // SAFETY: Painting GDI redirection surface black for Mica Alt and committing DirectComposition frame.
+                unsafe {
+                    let hdc = BeginPaint(hwnd, &mut ps);
+                    if self.renderer.mica_active() && !system_high_contrast() && !hdc.0.is_null() {
+                        let brush = HBRUSH(GetStockObject(BLACK_BRUSH).0);
+                        let _ = FillRect(hdc, &ps.rcPaint, brush);
+                    }
+                    self.render_frame();
+                    let _ = EndPaint(hwnd, &ps);
+                }
+                LRESULT(0)
+            }
+            WM_COMMAND => {
+                let handled_chrome = self.chrome.handle_command(wparam, lparam);
+                self.chrome.process_pending_edit_actions();
+                self.panes[0].file_list.process_pending_rename_actions();
+                self.panes[1].file_list.process_pending_rename_actions();
+                self.drain_actions();
+                if handled_chrome {
+                    LRESULT(0)
+                } else {
+                    // SAFETY: Forwarding unhandled `WM_COMMAND`.
+                    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+                }
+            }
+            WM_CTLCOLOREDIT => {
+                let ctrl = HWND(lparam.0 as *mut c_void);
+                let hdc = windows::Win32::Graphics::Gdi::HDC(wparam.0 as *mut c_void);
+                if let Some(br) = self.chrome.handle_ctl_color_edit(hdc, ctrl) {
+                    return LRESULT(br);
+                }
+                if let Some(br) =
+                    self.panes[0]
+                        .file_list
+                        .handle_ctl_color_edit(hdc, ctrl, self.dark_theme)
+                {
+                    return LRESULT(br);
+                }
+                if let Some(br) =
+                    self.panes[1]
+                        .file_list
+                        .handle_ctl_color_edit(hdc, ctrl, self.dark_theme)
+                {
+                    return LRESULT(br);
+                }
+                // SAFETY: Forwarding default `WM_CTLCOLOREDIT`.
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+            WM_MOUSEMOVE => {
+                if !self.tracking_mouse_leave {
+                    let mut tme = TRACKMOUSEEVENT {
+                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    // SAFETY: Registering mouse-leave tracking on `hwnd`.
+                    unsafe {
+                        let _ = TrackMouseEvent(&mut tme);
+                    }
+                    self.tracking_mouse_leave = true;
+                }
+                let (x, y) = self.dip_from_lparam(lparam);
+                let mut repaint = false;
+                if let Some(sp) = self.splitter_dragging {
+                    if sp == 1 {
+                        self.sidebar_width_dip =
+                            x.clamp(160.0, (self.current_rects.window.width() * 0.35).max(160.0));
+                    } else if sp == 2 {
+                        self.inspector_width_dip = (self.current_rects.window.right - x)
+                            .clamp(240.0, (self.current_rects.window.width() * 0.40).max(240.0));
+                    }
+                    self.recompute_layout();
+                    repaint = true;
+                } else {
+                    repaint |= self.chrome.on_mouse_move(x, y);
+                    repaint |= self.sidebar.on_mouse_move(x, y, self.current_rects.sidebar);
+                    match self.effective_active_view_kind() {
+                        ExplorerViewKind::Home => repaint |= self.home_view.on_mouse_move(x, y),
+                        ExplorerViewKind::ThisPc => {
+                            repaint |= self.this_pc_view.on_mouse_move(x, y);
+                        }
+                        ExplorerViewKind::Gallery => {
+                            repaint |= self.gallery_view.on_mouse_move(x, y);
+                        }
+                        ExplorerViewKind::DiskMap => repaint |= self.disk_map.on_mouse_move(x, y),
+                        ExplorerViewKind::StorageAnalysis => {
+                            repaint |= self.storage_analysis.on_mouse_move(x, y);
+                        }
+                        ExplorerViewKind::Folder | ExplorerViewKind::Search => {
+                            if self.workspace.is_dual_pane() {
+                                repaint |= self.panes[0].file_list.on_mouse_move(
+                                    x,
+                                    y,
+                                    self.left_pane_rect,
+                                    wparam.0,
+                                );
+                                repaint |= self.panes[1].file_list.on_mouse_move(
+                                    x,
+                                    y,
+                                    self.right_pane_rect,
+                                    wparam.0,
+                                );
+                            } else {
+                                repaint |= self.panes[0].file_list.on_mouse_move(
+                                    x,
+                                    y,
+                                    self.left_pane_rect,
+                                    wparam.0,
+                                );
+                            }
+                        }
+                    }
+                    if self.inspector_mode != InspectorPaneMode::None {
+                        repaint |= self
+                            .inspector
+                            .on_mouse_move(x, y, self.current_rects.inspector);
+                    }
+                }
+                let marquee_active = self.panes[0].file_list.is_marquee_or_scrollbar_dragging()
+                    || self.panes[1].file_list.is_marquee_or_scrollbar_dragging();
+                if marquee_active && !self.marquee_timer_active {
+                    // SAFETY: Starting periodic marquee auto-scroll timer while dragging.
+                    unsafe {
+                        let _ = SetTimer(Some(hwnd), K_TIMER_MARQUEE_SCROLL, 30, None);
+                    }
+                    self.marquee_timer_active = true;
+                }
+                self.drain_actions();
+                if repaint {
+                    self.request_repaint();
+                }
+                LRESULT(0)
+            }
+            K_WM_MOUSELEAVE => {
+                self.tracking_mouse_leave = false;
+                let mut repaint = self.chrome.on_mouse_leave();
+                self.sidebar.on_mouse_leave();
+                repaint |= self.home_view.on_mouse_leave();
+                repaint |= self.this_pc_view.on_mouse_leave();
+                repaint |= self.gallery_view.on_mouse_leave();
+                repaint |= self.disk_map.on_mouse_leave();
+                repaint |= self.storage_analysis.on_mouse_leave();
+                self.panes[0].file_list.on_mouse_leave();
+                self.panes[1].file_list.on_mouse_leave();
+                self.inspector.on_mouse_leave();
+                if repaint {
+                    self.request_repaint();
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONDOWN => {
+                // SAFETY: Capturing focus on shell window on click outside edit controls.
+                unsafe {
+                    let _ = SetFocus(Some(hwnd));
+                }
+                let (x, y) = self.dip_from_lparam(lparam);
+                let ctrl = (wparam.0 & K_MK_CONTROL) != 0;
+                let shift = (wparam.0 & K_MK_SHIFT) != 0;
+                let handled: bool;
+                if point_in_rect(self.sidebar_splitter_rect, x, y) {
+                    self.splitter_dragging = Some(1);
+                    handled = true;
+                } else if self.inspector_mode != InspectorPaneMode::None
+                    && point_in_rect(self.inspector_splitter_rect, x, y)
+                {
+                    self.splitter_dragging = Some(2);
+                    handled = true;
+                } else if self.chrome.on_lbutton_down(x, y) {
+                    handled = true;
+                } else if point_in_rect(self.current_rects.sidebar, x, y) {
+                    self.focus_region = FocusRegion::Sidebar;
+                    handled = self
+                        .sidebar
+                        .on_lbutton_down(x, y, self.current_rects.sidebar);
+                } else if self.inspector_mode != InspectorPaneMode::None
+                    && point_in_rect(self.current_rects.inspector, x, y)
+                {
+                    self.focus_region = FocusRegion::Inspector;
+                    handled = self
+                        .inspector
+                        .on_lbutton_down(x, y, self.current_rects.inspector);
+                } else {
+                    match self.effective_active_view_kind() {
+                        ExplorerViewKind::Home => {
+                            self.focus_region = FocusRegion::CenterView;
+                            handled = self.home_view.on_lbutton_down(x, y, ctrl, shift);
+                        }
+                        ExplorerViewKind::ThisPc => {
+                            self.focus_region = FocusRegion::CenterView;
+                            handled = self.this_pc_view.on_lbutton_down(x, y, ctrl, shift);
+                        }
+                        ExplorerViewKind::Gallery => {
+                            self.focus_region = FocusRegion::CenterView;
+                            handled = self.gallery_view.on_lbutton_down(x, y, ctrl, shift);
+                        }
+                        ExplorerViewKind::DiskMap => {
+                            self.focus_region = FocusRegion::CenterView;
+                            handled = self.disk_map.on_lbutton_down(x, y);
+                        }
+                        ExplorerViewKind::StorageAnalysis => {
+                            self.focus_region = FocusRegion::CenterView;
+                            handled = self.storage_analysis.on_lbutton_down(x, y);
+                        }
+                        ExplorerViewKind::Folder | ExplorerViewKind::Search => {
+                            if self.workspace.is_dual_pane()
+                                && point_in_rect(self.right_pane_rect, x, y)
+                            {
+                                self.workspace.activate_pane(1);
+                                self.focus_region = FocusRegion::SplitRightView;
+                                handled = self.panes[1].file_list.on_lbutton_down(
+                                    x,
+                                    y,
+                                    self.right_pane_rect,
+                                    ctrl,
+                                    shift,
+                                );
+                            } else {
+                                if self.workspace.is_dual_pane() {
+                                    self.workspace.activate_pane(0);
+                                }
+                                self.focus_region = FocusRegion::CenterView;
+                                handled = self.panes[0].file_list.on_lbutton_down(
+                                    x,
+                                    y,
+                                    self.left_pane_rect,
+                                    ctrl,
+                                    shift,
+                                );
+                            }
+                        }
+                    }
+                }
+                if self.splitter_dragging.is_some()
+                    || self.sidebar.is_dragging_scrollbar()
+                    || self.panes[0].file_list.is_marquee_or_scrollbar_dragging()
+                    || self.panes[1].file_list.is_marquee_or_scrollbar_dragging()
+                    || self.inspector.is_dragging_scrollbar()
+                {
+                    // SAFETY: Capturing pointer during active drag operation.
+                    unsafe {
+                        let _ = SetCapture(hwnd);
+                    }
+                }
+                self.drain_actions();
+                if handled {
+                    self.request_repaint();
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONUP => {
+                // SAFETY: Releasing pointer capture on mouse button release.
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+                if self.marquee_timer_active {
+                    // SAFETY: Stopping marquee auto-scroll timer on button release.
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), K_TIMER_MARQUEE_SCROLL);
+                    }
+                    self.marquee_timer_active = false;
+                }
+                self.splitter_dragging = None;
+                let (x, y) = self.dip_from_lparam(lparam);
+                let ctrl = (wparam.0 & K_MK_CONTROL) != 0;
+                let shift = (wparam.0 & K_MK_SHIFT) != 0;
+                let mut repaint = false;
+                repaint |= self.chrome.on_lbutton_up(x, y);
+                repaint |= self.sidebar.on_lbutton_up(x, y);
+                repaint |= self.home_view.on_lbutton_up(x, y);
+                repaint |= self.this_pc_view.on_lbutton_up(x, y);
+                repaint |= self.gallery_view.on_lbutton_up(x, y);
+                repaint |= self.disk_map.on_lbutton_up(x, y);
+                repaint |= self.storage_analysis.on_lbutton_up(x, y);
+                repaint |=
+                    self.panes[0]
+                        .file_list
+                        .on_lbutton_up(x, y, self.left_pane_rect, ctrl, shift);
+                repaint |=
+                    self.panes[1]
+                        .file_list
+                        .on_lbutton_up(x, y, self.right_pane_rect, ctrl, shift);
+                repaint |= self.inspector.on_lbutton_up(x, y);
+                self.drain_actions();
+                if repaint {
+                    self.request_repaint();
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONDBLCLK => {
+                let (x, y) = self.dip_from_lparam(lparam);
+                let mut repaint = self
+                    .sidebar
+                    .on_lbutton_dblclk(x, y, self.current_rects.sidebar);
+                match self.effective_active_view_kind() {
+                    ExplorerViewKind::Home => repaint |= self.home_view.on_lbutton_dblclk(x, y),
+                    ExplorerViewKind::ThisPc => {
+                        repaint |= self.this_pc_view.on_lbutton_dblclk(x, y);
+                    }
+                    ExplorerViewKind::Gallery => {
+                        repaint |= self.gallery_view.on_lbutton_dblclk(x, y);
+                    }
+                    ExplorerViewKind::DiskMap => repaint |= self.disk_map.on_lbutton_dblclk(x, y),
+                    ExplorerViewKind::StorageAnalysis => {
+                        repaint |= self.storage_analysis.on_lbutton_dblclk(x, y);
+                    }
+                    ExplorerViewKind::Folder | ExplorerViewKind::Search => {
+                        if self.workspace.is_dual_pane()
+                            && point_in_rect(self.right_pane_rect, x, y)
+                        {
+                            repaint |= self.panes[1].file_list.on_lbutton_dblclk(
+                                x,
+                                y,
+                                self.right_pane_rect,
+                            );
+                        } else {
+                            repaint |= self.panes[0].file_list.on_lbutton_dblclk(
+                                x,
+                                y,
+                                self.left_pane_rect,
+                            );
+                        }
+                    }
+                }
+                self.drain_actions();
+                if repaint {
+                    self.request_repaint();
+                }
+                LRESULT(0)
+            }
+            WM_MBUTTONUP => {
+                let (x, y) = self.dip_from_lparam(lparam);
+                let mut repaint = self.chrome.on_mbutton_up(x, y);
+                repaint |= self.sidebar.on_mbutton_up(x, y, self.current_rects.sidebar);
+                self.drain_actions();
+                if repaint {
+                    self.request_repaint();
+                }
+                LRESULT(0)
+            }
+            WM_RBUTTONDOWN => {
+                let (x, y) = self.dip_from_lparam(lparam);
+                match self.effective_active_view_kind() {
+                    ExplorerViewKind::DiskMap => {
+                        let _ = self.disk_map.on_rbutton_down(x, y);
+                    }
+                    ExplorerViewKind::StorageAnalysis => {
+                        let _ = self.storage_analysis.on_rbutton_down(x, y);
+                    }
+                    ExplorerViewKind::Folder | ExplorerViewKind::Search => {
+                        if self.workspace.is_dual_pane()
+                            && point_in_rect(self.right_pane_rect, x, y)
+                        {
+                            self.workspace.activate_pane(1);
+                            let _ =
+                                self.panes[1]
+                                    .file_list
+                                    .on_rbutton_down(x, y, self.right_pane_rect);
+                        } else {
+                            let _ =
+                                self.panes[0]
+                                    .file_list
+                                    .on_rbutton_down(x, y, self.left_pane_rect);
+                        }
+                    }
+                    _ => {}
+                }
+                self.request_repaint();
+                LRESULT(0)
+            }
+            WM_RBUTTONUP => {
+                let (x, y) = self.dip_from_lparam(lparam);
+                let sp = self.screen_point_from_lparam(lparam);
+                let raw_pt = POINT { x: sp.x, y: sp.y };
+                if self.chrome.on_rbutton_up(x, y) {
+                    self.drain_actions();
+                    return LRESULT(0);
+                }
+                if point_in_rect(self.current_rects.sidebar, x, y) {
+                    let _ = self
+                        .sidebar
+                        .on_rbutton_up(x, y, self.current_rects.sidebar, sp);
+                    self.drain_actions();
+                    return LRESULT(0);
+                }
+                match self.effective_active_view_kind() {
+                    ExplorerViewKind::Home => {
+                        let _ = self.home_view.on_rbutton_up(x, y, raw_pt);
+                    }
+                    ExplorerViewKind::ThisPc => {
+                        let _ = self.this_pc_view.on_rbutton_up(x, y, raw_pt);
+                    }
+                    ExplorerViewKind::Gallery => {
+                        let _ = self.gallery_view.on_rbutton_up(x, y, raw_pt);
+                    }
+                    ExplorerViewKind::DiskMap => {
+                        let _ = self
+                            .disk_map
+                            .on_rbutton_up(x, y, BridgePoint { x: sp.x, y: sp.y });
+                    }
+                    ExplorerViewKind::StorageAnalysis => {
+                        let _ = self.storage_analysis.on_rbutton_up(
+                            x,
+                            y,
+                            BridgePoint { x: sp.x, y: sp.y },
+                        );
+                    }
+                    ExplorerViewKind::Folder | ExplorerViewKind::Search => {
+                        if self.workspace.is_dual_pane()
+                            && point_in_rect(self.right_pane_rect, x, y)
+                        {
+                            let _ = self.panes[1].file_list.on_rbutton_up(
+                                x,
+                                y,
+                                self.right_pane_rect,
+                                sp,
+                            );
+                        } else {
+                            let _ = self.panes[0].file_list.on_rbutton_up(
+                                x,
+                                y,
+                                self.left_pane_rect,
+                                sp,
+                            );
+                        }
+                    }
+                }
+                self.drain_actions();
+                LRESULT(0)
+            }
+            WM_MOUSEWHEEL => {
+                let delta = (((wparam.0 >> 16) & 0xFFFF) as u16) as i16 as i32;
+                let mut pt = POINT::default();
+                // SAFETY: Reading cursor screen position for hit-testing hovered scrollable pane.
+                unsafe {
+                    let _ = GetCursorPos(&mut pt);
+                    let _ = ScreenToClient(hwnd, &mut pt);
+                }
+                let scale = self.renderer.dpi_scale().max(1.0);
+                let x = pt.x as f32 / scale;
+                let y = pt.y as f32 / scale;
+                let repaint: bool;
+                if point_in_rect(self.current_rects.sidebar, x, y) {
+                    repaint =
+                        self.sidebar
+                            .on_mouse_wheel(x, y, delta as f32, self.current_rects.sidebar);
+                } else if self.inspector_mode != InspectorPaneMode::None
+                    && point_in_rect(self.current_rects.inspector, x, y)
+                {
+                    repaint =
+                        self.inspector
+                            .on_mouse_wheel(x, y, delta, self.current_rects.inspector);
+                } else {
+                    match self.effective_active_view_kind() {
+                        ExplorerViewKind::Home => {
+                            repaint = self.home_view.on_mouse_wheel(x, y, delta);
+                        }
+                        ExplorerViewKind::ThisPc => {
+                            repaint = self.this_pc_view.on_mouse_wheel(x, y, delta);
+                        }
+                        ExplorerViewKind::Gallery => {
+                            repaint = self.gallery_view.on_mouse_wheel(x, y, delta);
+                        }
+                        ExplorerViewKind::DiskMap => {
+                            repaint = self.disk_map.on_mouse_wheel(x, y, delta);
+                        }
+                        ExplorerViewKind::StorageAnalysis => {
+                            repaint = self.storage_analysis.on_mouse_wheel(x, y, delta);
+                        }
+                        ExplorerViewKind::Folder | ExplorerViewKind::Search => {
+                            if self.workspace.is_dual_pane()
+                                && point_in_rect(self.right_pane_rect, x, y)
+                            {
+                                repaint = self.panes[1].file_list.on_mouse_wheel(
+                                    delta,
+                                    x,
+                                    y,
+                                    self.right_pane_rect,
+                                );
+                            } else {
+                                repaint = self.panes[0].file_list.on_mouse_wheel(
+                                    delta,
+                                    x,
+                                    y,
+                                    self.left_pane_rect,
+                                );
+                            }
+                        }
+                    }
+                }
+                if repaint {
+                    self.request_repaint();
+                }
+                LRESULT(0)
+            }
+            WM_KEYDOWN => {
+                let vk = wparam.0 as u16;
+                // SAFETY: Querying modifier key state on UI thread.
+                let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 };
+                // SAFETY: Querying shift key state on UI thread.
+                let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
+                let mut repaint = false;
+                if self.focus_region != FocusRegion::Sidebar {
+                    match self.effective_active_view_kind() {
+                        ExplorerViewKind::Home => repaint = self.home_view.on_key_down(vk),
+                        ExplorerViewKind::ThisPc => repaint = self.this_pc_view.on_key_down(vk),
+                        ExplorerViewKind::Gallery => repaint = self.gallery_view.on_key_down(vk),
+                        ExplorerViewKind::DiskMap => {
+                            repaint = self.disk_map.on_key_down(vk, ctrl, shift);
+                        }
+                        ExplorerViewKind::StorageAnalysis => {
+                            repaint = self.storage_analysis.on_key_down(vk, ctrl, shift);
+                        }
+                        ExplorerViewKind::Folder | ExplorerViewKind::Search => {
+                            let pane_idx = self.workspace.active_pane_index().min(1);
+                            repaint = self.panes[pane_idx].file_list.on_key_down(vk, ctrl, shift);
+                        }
+                    }
+                }
+                self.drain_actions();
+                if repaint {
+                    self.update_inspector_selection();
+                    self.request_repaint();
+                }
+                LRESULT(0)
+            }
+            WM_CHAR => {
+                let vk = self.effective_active_view_kind();
+                if self.focus_region != FocusRegion::Sidebar
+                    && (vk == ExplorerViewKind::Folder || vk == ExplorerViewKind::Search)
+                    && let Some(ch) = char::from_u32(wparam.0 as u32)
+                {
+                    let pane_idx = self.workspace.active_pane_index().min(1);
+                    if self.panes[pane_idx].file_list.on_char(ch) {
+                        self.update_inspector_selection();
+                        self.request_repaint();
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_TIMER => {
+                if wparam.0 == K_TIMER_NOTICE_CLEAR {
+                    self.transient_status.clear();
+                    self.request_repaint();
+                } else if wparam.0 == K_TIMER_MARQUEE_SCROLL {
+                    let pane_idx = self.workspace.active_pane_index().min(1);
+                    let bounds = self.active_pane_rect(pane_idx);
+                    if self.panes[pane_idx]
+                        .file_list
+                        .tick_marquee_auto_scroll(bounds)
+                    {
+                        self.update_inspector_selection();
+                        self.request_repaint();
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_APP_ICON_READY | WM_APP_THUMBNAIL_READY => {
+                self.request_repaint();
+                LRESULT(0)
+            }
+            WM_APP_GALLERY_ITEMS_READY => {
+                if self.gallery_view.consume_pending_results() {
+                    self.request_repaint();
+                }
+                LRESULT(0)
+            }
+            K_WM_APP_ENGINE_STATUS_CHANGED => {
+                self.engine_state = match wparam.0 {
+                    1 => EngineConnectionState::Connected,
+                    2 => EngineConnectionState::Unavailable,
+                    _ => EngineConnectionState::Starting,
+                };
+                self.engine_has_coverage = lparam.0 != 0;
+                if let Some(sd) = self.settings_dialog.as_mut() {
+                    sd.set_engine_active(self.engine_state == EngineConnectionState::Connected);
+                }
+                self.request_repaint();
+                LRESULT(0)
+            }
+            K_WM_APP_ENGINE_SNAPSHOT_CHANGED => {
+                let split_active = self.workspace.is_dual_pane();
+                let pane_count = if split_active { 2 } else { 1 };
+                for idx in 0..pane_count {
+                    let Some(ctx) = self.workspace.pane_context(idx) else {
+                        continue;
+                    };
+                    let loc = location_of(ctx);
+                    if location_to_view_kind(&loc) == ExplorerViewKind::Folder {
+                        self.refresh_pane_from_snapshot(idx, loc.path());
+                    }
+                }
+                self.request_repaint();
+                LRESULT(0)
+            }
+            K_WM_APP_ENGINE_SEARCH_READY => {
+                if lparam.0 != 0 {
+                    // SAFETY: Reclaiming boxed `(usize, IndexedSearchResponse)` from search callback.
+                    let boxed =
+                        unsafe { Box::from_raw(lparam.0 as *mut (usize, IndexedSearchResponse)) };
+                    let (pane_idx, resp) = *boxed;
+                    let idx = pane_idx.min(1);
+                    if resp.request_id == self.panes[idx].last_search_request_id
+                        && self.panes[idx].search_state.active
+                    {
+                        let everywhere = self.panes[idx].search_state.scope_everywhere;
+                        let needs_local_fallback = resp.status == IndexedSearchStatus::Unavailable
+                            || (resp.candidates.is_empty()
+                                && !everywhere
+                                && !self.engine_has_coverage);
+                        if needs_local_fallback {
+                            let loc = location_of(self.workspace.active_context());
+                            let scope_path = if everywhere
+                                || location_to_view_kind(&loc) != ExplorerViewKind::Folder
+                            {
+                                String::new()
+                            } else {
+                                loc.path().to_owned()
+                            };
+                            let mut effective_query = self.panes[idx].search_state.query.clone();
+                            let ss = &self.panes[idx].search_state;
+                            if !ss.type_chip.is_empty() {
+                                let filter_tok = match ss.type_chip.as_str() {
+                                    "folders" => "is:folder",
+                                    "images" => "kind:image",
+                                    "videos" => "kind:video",
+                                    "docs" => "kind:document",
+                                    "code" => "kind:code",
+                                    "archives" => "kind:archive",
+                                    other => other,
+                                };
+                                effective_query.push(' ');
+                                effective_query.push_str(filter_tok);
+                            }
+                            if !ss.size_chip.is_empty() {
+                                effective_query.push_str(" size:");
+                                effective_query.push_str(&ss.size_chip);
+                            }
+                            if !ss.date_chip.is_empty() {
+                                effective_query.push_str(" modified:");
+                                effective_query.push_str(&ss.date_chip);
+                            }
+                            self.spawn_local_fallback_search(
+                                idx,
+                                effective_query,
+                                scope_path,
+                                everywhere,
+                            );
+                            return LRESULT(0);
+                        }
+                        let persistent = resp.status == IndexedSearchStatus::Completed;
+                        let q_lower = self.panes[idx].search_state.query.to_lowercase();
+                        let mut items = Vec::with_capacity(resp.candidates.len());
+                        for m in resp.candidates {
+                            let name = ff_ui_win32::util::from_wide(&m.name);
+                            let folder = ff_ui_win32::util::from_wide(&m.folder);
+                            let full_path = join_path(&folder, &name);
+                            let ext = if m.is_directory {
+                                String::new()
+                            } else {
+                                extract_extension_lower(&name)
+                            };
+                            let name_lower = name.to_lowercase();
+                            let match_tier = if name_lower == q_lower {
+                                SearchMatchTier::Exact
+                            } else if name_lower.starts_with(&q_lower) {
+                                SearchMatchTier::Prefix
+                            } else {
+                                SearchMatchTier::Substring
+                            };
+                            items.push(ExplorerFileItem {
+                                name: format_display_name(&name, m.is_directory, &ext, true),
+                                full_path,
+                                parent_path: folder,
+                                type_label: describe_type_label(m.is_directory, &ext),
+                                extension: ext,
+                                size_bytes: m.size_bytes,
+                                allocated_size_bytes: m.allocated_size_bytes,
+                                allocated_size_known: m.allocated_size_known,
+                                modified_time: m.modified_time,
+                                created_time: m.created_time,
+                                attributes: 0,
+                                is_directory: m.is_directory,
+                                is_cloud_placeholder: false,
+                                is_hidden: false,
+                                folder_size_known: m.is_directory && m.size_bytes > 0,
+                                persistent_indexed: m.persistent_indexed,
+                                match_tier,
+                                volume_row_id: m.volume_id,
+                                frn: m.id,
+                                ..Default::default()
+                            });
+                        }
+                        self.panes[idx].search_state.searching = false;
+                        self.panes[idx].file_list.set_loading(false);
+                        self.panes[idx].search_state.result_count = items.len();
+                        self.panes[idx].search_state.truncated = resp.truncated;
+                        self.panes[idx].search_state.elapsed_ms =
+                            self.panes[idx].search_started_at.elapsed().as_secs_f64() * 1000.0;
+                        self.panes[idx].is_partial_fallback = !persistent || resp.truncated;
+                        self.panes[idx].file_list.set_items(items, false);
+                        self.refresh_uia_tree();
+                        self.request_repaint();
+                    }
+                }
+                LRESULT(0)
+            }
+            K_WM_APP_LOCAL_SEARCH_READY => {
+                if lparam.0 != 0 {
+                    // SAFETY: Reclaiming boxed `LocalSearchResultMsg` from local search worker.
+                    let msg = unsafe { Box::from_raw(lparam.0 as *mut LocalSearchResultMsg) };
+                    let idx = msg.pane_idx.min(1);
+                    if msg.generation == self.local_search_gen.load(Ordering::Acquire)
+                        && self.panes[idx].search_state.active
+                    {
+                        let mut items = msg.items;
+                        let sort_field = self.panes[idx].file_list.sort_field();
+                        let sort_asc = self.panes[idx].file_list.sort_ascending();
+                        FileListView::sort_items(&mut items, sort_field, sort_asc);
+                        self.panes[idx].search_state.searching = !msg.final_batch;
+                        self.panes[idx].file_list.set_loading(!msg.final_batch);
+                        self.panes[idx].search_state.result_count = items.len();
+                        self.panes[idx].search_state.truncated = msg.truncated;
+                        self.panes[idx].search_state.elapsed_ms = msg.elapsed_ms;
+                        self.panes[idx].is_partial_fallback = true;
+                        self.panes[idx].file_list.set_items(items, false);
+                        self.refresh_uia_tree();
+                        self.request_repaint();
+                    }
+                }
+                LRESULT(0)
+            }
+            K_WM_APP_ENGINE_FOLDER_AGGREGATE => {
+                if lparam.0 != 0 {
+                    // SAFETY: Reclaiming boxed `FolderAggregateResultMsg` from callback.
+                    let agg = unsafe { Box::from_raw(lparam.0 as *mut FolderAggregateResultMsg) };
+                    let idx = wparam.0.min(1);
+                    if agg.found {
+                        let _ = self.panes[idx].file_list.update_folder_size(
+                            &agg.folder_path,
+                            agg.logical_bytes,
+                            agg.item_count,
+                        );
+                        self.inspector.update_folder_aggregate(
+                            &agg.folder_path,
+                            agg.logical_bytes,
+                            agg.item_count,
+                            agg.allocated_bytes,
+                            agg.allocated_known,
+                        );
+                        self.request_repaint();
+                    }
+                }
+                LRESULT(0)
+            }
+            K_WM_APP_PREVIEW_READY => {
+                if lparam.0 != 0 {
+                    // SAFETY: Reclaiming boxed `(u64, BridgePreviewResult)` from `PreviewController`.
+                    let boxed =
+                        unsafe { Box::from_raw(lparam.0 as *mut (u64, BridgePreviewResult)) };
+                    let (req_id, res) = *boxed;
+                    if req_id == self.active_preview_req_id {
+                        self.inspector.set_preview_result(res);
+                        self.request_repaint();
+                    }
+                }
+                LRESULT(0)
+            }
+            K_WM_APP_FILE_OPERATION_EVENT => {
+                if lparam.0 != 0 {
+                    // SAFETY: Reclaiming boxed `FileOpPostedEvent` from `FileOperations`.
+                    let ev = unsafe { Box::from_raw(lparam.0 as *mut FileOpPostedEvent) };
+                    self.file_ops.record_completed_event(&ev);
+                    if let Some(tc) = self.thumbnail_cache.as_ref()
+                        && !ev.bridge.affected_paths.is_empty()
+                    {
+                        tc.release_matching_paths(&ev.bridge.affected_paths, 150);
+                    }
+                    if ev.bridge.kind == BridgeFileOpEventKind::Completed {
+                        if let Some(first_err) = ev.bridge.failures.first() {
+                            self.set_transient_status(&first_err.details);
+                        } else {
+                            self.execute_action(ShellAction::Refresh);
+                        }
+                    } else if !ev.bridge.current_item.is_empty() {
+                        self.set_transient_status(&format!(
+                            "{} ({}%)",
+                            ev.bridge.current_item, ev.bridge.percent
+                        ));
+                    }
+                }
+                LRESULT(0)
+            }
+            K_WM_APP_FILE_OPERATION_CONFLICT => {
+                if lparam.0 != 0 {
+                    // SAFETY: Reclaiming boxed `Arc<FileOperationConflictQuestion>`.
+                    let question = unsafe {
+                        Box::from_raw(lparam.0 as *mut Arc<FileOperationConflictQuestion>)
+                    };
+                    let decision =
+                        ConflictDialog::show(hwnd, &question.source, &question.destination);
+                    question.answer(decision);
+                }
+                LRESULT(0)
+            }
+            K_WM_APP_FILE_OPERATION_AVAILABILITY => {
+                self.request_repaint();
+                LRESULT(0)
+            }
+            K_WM_APP_STORAGE_SCAN_EVENT => {
+                if lparam.0 != 0 {
+                    // SAFETY: Reclaiming boxed `StorageScanUpdate`.
+                    let update = unsafe { Box::from_raw(lparam.0 as *mut StorageScanUpdate) };
+                    if update.scan_id == self.active_storage_scan_id {
+                        let scope_matches = self.displayed_storage_scope == update.scope_key;
+                        if let Some(tree) = update.tree {
+                            let is_final = !update.scanning;
+                            self.storage_tree_cache
+                                .insert(update.scope_key.clone(), Arc::clone(&tree));
+                            if is_final
+                                && self.active_storage_scan_scope.as_deref()
+                                    == Some(update.scope_key.as_str())
+                            {
+                                self.active_storage_scan_scope = None;
+                            }
+                            if scope_matches {
+                                self.disk_map.set_scan_progress(
+                                    update.scanning,
+                                    update.files,
+                                    update.folders,
+                                    update.bytes,
+                                );
+                                self.storage_analysis.set_scan_progress(
+                                    update.scanning,
+                                    update.files,
+                                    update.folders,
+                                    update.bytes,
+                                );
+                                self.disk_map.set_tree(Some(Arc::clone(&tree)));
+                                self.storage_analysis.set_tree(Some(tree));
+                            }
+                        } else if scope_matches {
+                            self.disk_map.set_scan_progress(
+                                update.scanning,
+                                update.files,
+                                update.folders,
+                                update.bytes,
+                            );
+                            self.storage_analysis.set_scan_progress(
+                                update.scanning,
+                                update.files,
+                                update.folders,
+                                update.bytes,
+                            );
+                        }
+                        self.request_repaint();
+                    }
+                }
+                LRESULT(0)
+            }
+            K_WM_APP_ARCHIVE_DONE => {
+                if lparam.0 != 0 {
+                    // SAFETY: Reclaiming boxed `ArchiveOperationResult`.
+                    let res = unsafe { Box::from_raw(lparam.0 as *mut ArchiveOperationResult) };
+                    self.set_transient_status(&res.summary);
+                    if res.succeeded {
+                        self.execute_action(ShellAction::Refresh);
+                    }
+                }
+                LRESULT(0)
+            }
+            K_WM_APP_UIA_MUTATION => {
+                self.process_uia_mutations();
+                LRESULT(0)
+            }
+            K_WM_APP_SHELL_ACTION => {
+                self.drain_actions();
+                LRESULT(0)
+            }
+            K_WM_APP_CHROME_EDIT_ACTION => {
+                self.chrome.process_pending_edit_actions();
+                self.drain_actions();
+                LRESULT(0)
+            }
+            K_WM_APP_RENAME_EDIT_ACTION => {
+                self.panes[0].file_list.process_pending_rename_actions();
+                self.panes[1].file_list.process_pending_rename_actions();
+                self.drain_actions();
+                LRESULT(0)
+            }
+            K_WM_APP_QUERY_DROP_TARGET => {
+                if lparam.0 != 0 {
+                    // SAFETY: Synchronous UI-thread pointer to `DropQueryPayload` on caller's stack.
+                    let payload = unsafe { &mut *(lparam.0 as *mut DropQueryPayload) };
+                    let mut pt = POINT {
+                        x: payload.pt.x,
+                        y: payload.pt.y,
+                    };
+                    // SAFETY: Translating screen drag point into client coordinates.
+                    unsafe {
+                        let _ = ScreenToClient(hwnd, &mut pt);
+                    }
+                    let scale = self.renderer.dpi_scale().max(1.0);
+                    let x = pt.x as f32 / scale;
+                    let y = pt.y as f32 / scale;
+                    if point_in_rect(self.current_rects.sidebar, x, y) {
+                        payload.destination =
+                            self.sidebar
+                                .hit_test_drop_path(x, y, self.current_rects.sidebar);
+                    } else if self.workspace.is_dual_pane()
+                        && point_in_rect(self.right_pane_rect, x, y)
+                    {
+                        payload.destination = self.panes[1]
+                            .file_list
+                            .hit_test_drop_folder(x, y, self.right_pane_rect)
+                            .and_then(|idx| {
+                                self.panes[1]
+                                    .file_list
+                                    .items()
+                                    .get(idx)
+                                    .map(|it| it.full_path.clone())
+                            })
+                            .unwrap_or_else(|| self.panes[1].current_loaded_path.clone());
+                    } else if point_in_rect(self.left_pane_rect, x, y) {
+                        payload.destination = self.panes[0]
+                            .file_list
+                            .hit_test_drop_folder(x, y, self.left_pane_rect)
+                            .and_then(|idx| {
+                                self.panes[0]
+                                    .file_list
+                                    .items()
+                                    .get(idx)
+                                    .map(|it| it.full_path.clone())
+                            })
+                            .unwrap_or_else(|| self.panes[0].current_loaded_path.clone());
+                    }
+                }
+                LRESULT(0)
+            }
+            K_WM_APP_UPDATE_DROP_FEEDBACK => {
+                if lparam.0 != 0 {
+                    // SAFETY: Synchronous UI-thread pointer to `DropFeedbackPayload` on caller's stack.
+                    let fb = unsafe { &*(lparam.0 as *const DropFeedbackPayload) };
+                    if !fb.active || fb.effect == 0 {
+                        self.sidebar.clear_drop_target();
+                        self.panes[0].file_list.set_drop_target_index(None);
+                        self.panes[1].file_list.set_drop_target_index(None);
+                    } else {
+                        let mut pt = POINT {
+                            x: fb.pt.x,
+                            y: fb.pt.y,
+                        };
+                        // SAFETY: Translating screen drag point into client coordinates.
+                        unsafe {
+                            let _ = ScreenToClient(hwnd, &mut pt);
+                        }
+                        let scale = self.renderer.dpi_scale().max(1.0);
+                        let x = pt.x as f32 / scale;
+                        let y = pt.y as f32 / scale;
+                        if point_in_rect(self.current_rects.sidebar, x, y) {
+                            let _ = self.sidebar.set_drop_target_point(
+                                x,
+                                y,
+                                self.current_rects.sidebar,
+                            );
+                            self.panes[0].file_list.set_drop_target_index(None);
+                            self.panes[1].file_list.set_drop_target_index(None);
+                        } else if self.workspace.is_dual_pane()
+                            && point_in_rect(self.right_pane_rect, x, y)
+                        {
+                            self.sidebar.clear_drop_target();
+                            self.panes[0].file_list.set_drop_target_index(None);
+                            let idx = self.panes[1].file_list.hit_test_drop_folder(
+                                x,
+                                y,
+                                self.right_pane_rect,
+                            );
+                            self.panes[1].file_list.set_drop_target_index(idx);
+                        } else if point_in_rect(self.left_pane_rect, x, y) {
+                            self.sidebar.clear_drop_target();
+                            self.panes[1].file_list.set_drop_target_index(None);
+                            let idx = self.panes[0].file_list.hit_test_drop_folder(
+                                x,
+                                y,
+                                self.left_pane_rect,
+                            );
+                            self.panes[0].file_list.set_drop_target_index(idx);
+                        } else {
+                            self.sidebar.clear_drop_target();
+                            self.panes[0].file_list.set_drop_target_index(None);
+                            self.panes[1].file_list.set_drop_target_index(None);
+                        }
+                    }
+                    self.request_repaint();
+                }
+                LRESULT(0)
+            }
+            WM_CLOSE => {
+                self.close_window();
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                self.on_destroy();
+                LRESULT(0)
+            }
+            _ => {
+                // SAFETY: Default window procedure for unhandled messages.
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+        }
+    }
+}
+
+fn resolve_dark_theme(settings: &Settings) -> bool {
+    match settings.theme {
+        ThemePreference::Dark => true,
+        ThemePreference::Light => false,
+        ThemePreference::FollowSystem => system_prefers_dark_mode(),
+    }
+}
+
+fn location_to_view_kind(loc: &NavigationLocation) -> ExplorerViewKind {
+    if loc.is_home() {
+        return ExplorerViewKind::Home;
+    }
+    let p = loc.path();
+    if p.eq_ignore_ascii_case("This PC") {
+        ExplorerViewKind::ThisPc
+    } else if p.eq_ignore_ascii_case("Gallery") {
+        ExplorerViewKind::Gallery
+    } else if p.starts_with(K_SPECIAL_DISK_MAP_PREFIX) {
+        ExplorerViewKind::DiskMap
+    } else if p.starts_with(K_SPECIAL_STORAGE_ANALYSIS_PREFIX) {
+        ExplorerViewKind::StorageAnalysis
+    } else {
+        ExplorerViewKind::Folder
+    }
+}
+
+fn display_path_for_location(loc: &NavigationLocation) -> String {
+    if loc.is_home() {
+        return String::new();
+    }
+    let p = loc.path();
+    if let Some(rest) = p.strip_prefix(K_SPECIAL_DISK_MAP_PREFIX) {
+        return rest.to_owned();
+    }
+    if let Some(rest) = p.strip_prefix(K_SPECIAL_STORAGE_ANALYSIS_PREFIX) {
+        return rest.to_owned();
+    }
+    p.to_owned()
+}
+
+fn point_in_rect(rect: RectF, x: f32, y: f32) -> bool {
+    x >= rect.left && x < rect.right && y >= rect.top && y < rect.bottom
+}
+
+fn convert_surface_nodes(
+    ns: UiaSurfaceNamespace,
+    root_key: UiaNodeKey,
+    surf_nodes: &[UiaSurfaceNodeDesc],
+    focus_str: Option<&str>,
+    out_nodes: &mut Vec<UiaNodeDescriptor>,
+    root_children: &mut Vec<UiaNodeKey>,
+    focus_key: &mut Option<UiaNodeKey>,
+) {
+    let mut children_map: std::collections::HashMap<String, Vec<UiaNodeKey>> =
+        std::collections::HashMap::new();
+    for n in surf_nodes {
+        let key = UiaNodeKey::new(ns, uia_hash_str(&n.key), 0);
+        if n.parent_key.is_empty() {
+            root_children.push(key);
+        } else {
+            children_map
+                .entry(n.parent_key.clone())
+                .or_default()
+                .push(key);
+        }
+    }
+    for n in surf_nodes {
+        let key = UiaNodeKey::new(ns, uia_hash_str(&n.key), 0);
+        let parent = if n.parent_key.is_empty() {
+            Some(root_key)
+        } else {
+            Some(UiaNodeKey::new(ns, uia_hash_str(&n.parent_key), 0))
+        };
+        if focus_str.is_some_and(|fs| fs == n.key) {
+            *focus_key = Some(key);
+        }
+        out_nodes.push(UiaNodeDescriptor {
+            key,
+            control_type: n.control_type,
+            name: n.name.clone(),
+            automation_id: n.automation_id.clone(),
+            bounds_dip: n.bounds_dip,
+            is_keyboard_focusable: true,
+            supports_selection_item: n.control_type == UIA_CONTROL_LIST_ITEM,
+            is_selected: n.selected,
+            supports_invoke: n.control_type == UIA_CONTROL_BUTTON
+                || n.control_type == UIA_CONTROL_LIST_ITEM,
+            supports_scroll_item: true,
+            supports_expand_collapse: n.has_expand_collapse,
+            expand_collapse_state: if !n.has_expand_collapse {
+                ExpandCollapseState_LeafNode
+            } else if n.expanded {
+                ExpandCollapseState_Expanded
+            } else {
+                ExpandCollapseState_Collapsed
+            },
+            parent,
+            children: children_map.remove(&n.key).unwrap_or_default(),
+            action_binding: UiaActionBinding::NodeOnly,
+            ..Default::default()
+        });
+    }
+}
+
+fn show_shell_properties(owner: HWND, path: &str) {
+    if path.is_empty() {
+        return;
+    }
+    let verb = to_wide_null("properties");
+    let file = to_wide_null(path);
+    // SAFETY: `verb` and `file` are NUL-terminated UTF-16 strings valid for `ShellExecuteW`.
+    unsafe {
+        let _ = ShellExecuteW(
+            Some(owner),
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(file.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOW,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::MSG;
+
+    #[test]
+    fn handle_filter_rejects_foreign_or_null_hwnd_without_crash() {
+        let msg = MSG::default();
+        assert!(!WindowShell::handle_message_filter(HWND::default(), &msg));
+        assert!(!WindowShell::is_shell_window(HWND::default()));
+        assert!(!WindowShell::handle_message_filter(
+            HWND(0xDEADusize as *mut c_void),
+            &msg
+        ));
+    }
+}

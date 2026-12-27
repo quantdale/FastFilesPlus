@@ -1,0 +1,20 @@
+[package]
+name = "ff-ui-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "ff_ui_core"
+path = "src/lib.rs"
+doctest = false
+
+[dependencies]
+ff-protocol = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+bitflags = { workspace = true }
+
+[lints]
+workspace = true

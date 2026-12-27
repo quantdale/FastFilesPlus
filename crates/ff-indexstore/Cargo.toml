@@ -1,0 +1,25 @@
+[package]
+name = "ff-indexstore"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "ff_indexstore"
+path = "src/lib.rs"
+doctest = false
+
+[dependencies]
+rusqlite = { workspace = true }
+bitflags = { workspace = true }
+windows-sys = { workspace = true, features = [
+    "Win32_Globalization",
+] }
+
+[dev-dependencies]
+parking_lot = { workspace = true }
+tempfile = { workspace = true }
+
+[lints]
+workspace = true
