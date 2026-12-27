@@ -155,7 +155,8 @@ fn trim_scope_trailing_slash(mut path: &str) -> &str {
     path
 }
 
-fn is_in_or_under_scope(folder: &str, scope_path: &str) -> bool {
+#[must_use]
+pub fn is_in_or_under_scope(folder: &str, scope_path: &str) -> bool {
     if scope_path.is_empty() || folder.is_empty() {
         return false;
     }

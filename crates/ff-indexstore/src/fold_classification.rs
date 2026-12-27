@@ -65,11 +65,14 @@ pub(crate) fn unit_may_fold_to_ascii(unit: u16) -> bool {
 }
 
 /// Returns `true` when the UTF-16 filename requires conservative inclusion in the
-/// candidate exception side-set.
+/// candidate exception side-set (either via host ordinal folding or Unicode simple
+/// case folding to ASCII used by case-insensitive regexes: `U+017F` `ſ` -> `s` and
+/// `U+212A` `K` -> `k`).
 #[inline]
 pub(crate) fn name_requires_candidate_side_set(name: &[u16]) -> bool {
-    name.iter()
-        .any(|&unit| unit > 0x7F && unit_may_fold_to_ascii(unit))
+    name.iter().any(|&unit| {
+        unit > 0x7F && (unit == 0x017F || unit == 0x212A || unit_may_fold_to_ascii(unit))
+    })
 }
 
 /// Exhaustive FNV-1a signature of every BMP unit's `CompareStringOrdinal`

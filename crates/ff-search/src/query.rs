@@ -1594,9 +1594,13 @@ pub fn extract_regex_prefilter_detailed(pattern: &str) -> RegexPrefilter {
 
     let chars: Vec<char> = pattern.chars().collect();
     let n = chars.len();
-    // Conservative guard: inline flag groups like `(?m)` can alter `^`/`$` semantics, so disable
-    // anchor specialization when any `(?` group is present (runs remain interior required literals).
-    let allow_anchors = !pattern.contains("(?");
+    // Conservative guard: any inline flag or group extension `(?...)` (e.g. `(?x)` extended mode
+    // with comments/ignored whitespace, `(?-i)`, `(?m)`, `(?s)`, `(?R)`) can alter literal,
+    // whitespace, comment, or anchor semantics. Bypass mandatory-term extraction completely so
+    // matcher, char-mask, and posting prefilters never drop valid matches.
+    if pattern.contains("(?") {
+        return prefilter;
+    }
 
     let mut runs: Vec<Run> = Vec::new();
     let mut current: Vec<u8> = Vec::new();
@@ -1631,7 +1635,7 @@ pub fn extract_regex_prefilter_detailed(pattern: &str) -> RegexPrefilter {
                 &mut current_starts_at_anchor,
                 false,
             );
-            if i == 0 && allow_anchors {
+            if i == 0 {
                 anchored_start = true;
             }
             i += 1;
@@ -1642,7 +1646,7 @@ pub fn extract_regex_prefilter_detailed(pattern: &str) -> RegexPrefilter {
                 &mut runs,
                 &mut current,
                 &mut current_starts_at_anchor,
-                allow_anchors && i + 1 == n,
+                i + 1 == n,
             );
             i += 1;
             continue;
@@ -1661,15 +1665,24 @@ pub fn extract_regex_prefilter_detailed(pattern: &str) -> RegexPrefilter {
             if i < n && chars[i] == ']' {
                 i += 1;
             }
+            let mut closed = false;
             while i < n {
                 if chars[i] == '\\' && i + 1 < n {
                     i += 2;
+                } else if chars[i] == '[' {
+                    // Nested character class or POSIX class (e.g. `[[a-z]&&[^c]]`, `[[:alpha:]]`):
+                    // conservatively disable prefilter extraction.
+                    return RegexPrefilter::default();
                 } else if chars[i] == ']' {
                     i += 1;
+                    closed = true;
                     break;
                 } else {
                     i += 1;
                 }
+            }
+            if !closed {
+                return RegexPrefilter::default();
             }
             i = skip_optional_quantifier(&chars, i);
             continue;
@@ -1694,15 +1707,22 @@ pub fn extract_regex_prefilter_detailed(pattern: &str) -> RegexPrefilter {
                     if i < n && chars[i] == ']' {
                         i += 1;
                     }
-                    while i < n && chars[i] != ']' {
+                    let mut class_closed = false;
+                    while i < n {
                         if chars[i] == '\\' && i + 1 < n {
                             i += 2;
+                        } else if chars[i] == '[' {
+                            return RegexPrefilter::default();
+                        } else if chars[i] == ']' {
+                            i += 1;
+                            class_closed = true;
+                            break;
                         } else {
                             i += 1;
                         }
                     }
-                    if i < n {
-                        i += 1;
+                    if !class_closed {
+                        return RegexPrefilter::default();
                     }
                 } else if chars[i] == '(' {
                     depth += 1;
@@ -1713,6 +1733,9 @@ pub fn extract_regex_prefilter_detailed(pattern: &str) -> RegexPrefilter {
                 } else {
                     i += 1;
                 }
+            }
+            if depth != 0 {
+                return RegexPrefilter::default();
             }
             i = skip_optional_quantifier(&chars, i);
             continue;
@@ -2207,13 +2230,20 @@ impl ExactAnchoredClassMatcher {
                         esc
                     } else {
                         let c = inner[i];
-                        if c == b'[' {
+                        if c == b'['
+                            || (i + 1 < n
+                                && inner[i + 1] == c
+                                && matches!(c, b'&' | b'-' | b'~' | b'|'))
+                        {
                             return None;
                         }
                         i += 1;
                         c
                     };
                     if i + 1 < n && inner[i] == b'-' && inner[i + 1] != b']' {
+                        if i + 2 < n && inner[i + 1] == b'-' {
+                            return None;
+                        }
                         i += 1; // skip '-'
                         let end_ch = if inner[i] == b'\\' {
                             if i + 1 >= n {
@@ -3912,5 +3942,123 @@ mod tests {
         )
         .expect("loose match");
         assert!(tight < loose, "tight={tight} should beat loose={loose}");
+    }
+
+    #[test]
+    fn s3_regex_prefilter_and_matcher_agree_with_unfiltered_oracle() {
+        let patterns = [
+            "(?x)foo#comment",
+            "(?x) foo bar # ignored whitespace and comment",
+            r"(?x)^file_[0-9]+\.rs$",
+            "(?-i)Foo",
+            "(?m)^foo",
+            "(?i:alpha|beta)",
+            "[[:alpha:]]foo",
+            "[[a-z]&&[^c]]foo",
+            "[a-z--[aeiou]]bar",
+            r"^file_[a-z--[aeiou]]+\.rs$",
+            r"foo\.bar",
+            r"a\+b",
+            r"x\[1\]",
+            r"foo\|bar",
+            r"a\\b",
+            "a*foo",
+            "a?foo",
+            "a{0,3}foo",
+            "a{2}foo",
+            "^foo+$",
+            "^foo?bar$",
+            "café",
+            "key",
+            "step",
+        ];
+
+        let filenames = [
+            "foo.txt",
+            "FOO.txt",
+            "Foo.txt",
+            "foo#comment.txt",
+            "foobar.txt",
+            "foo bar.txt",
+            "file_123.rs",
+            "file_bcdf.rs",
+            "file_aeiou.rs",
+            "alpha.log",
+            "beta.log",
+            "afoo.txt",
+            "cfoo.txt",
+            "bbar.txt",
+            "abar.txt",
+            "foo.bar",
+            "fooXbar",
+            "a+b.txt",
+            "x[1].txt",
+            "foo|bar.txt",
+            r"a\b.txt",
+            "aafoo.txt",
+            "fooo",
+            "fobar",
+            "café_report.txt",
+            "CAFÉ_report.txt",
+            "\u{212A}ey_file.txt", // Kelvin sign -> Unicode case-folds to 'k'
+            "\u{017F}tep.txt",     // Long s -> Unicode case-folds to 's'
+            "日本語_foo.txt",
+        ];
+
+        assert!(extract_regex_prefilter("(?x)foo#comment").is_empty());
+        assert!(extract_regex_prefilter("(?-i)Foo").is_empty());
+        assert!(extract_regex_prefilter("[[:alpha:]]foo").is_empty());
+        assert!(extract_regex_prefilter("[[a-z]&&[^c]]foo").is_empty());
+        assert!(extract_regex_prefilter("[a-z--[aeiou]]bar").is_empty());
+
+        for pat in patterns {
+            let oracle = RegexBuilder::new(pat)
+                .case_insensitive(true)
+                .build()
+                .unwrap_or_else(|e| panic!("oracle regex failed for {pat}: {e}"));
+            let compiled = CompiledRegexFilter::compile(pat)
+                .unwrap_or_else(|| panic!("CompiledRegexFilter failed for {pat}"));
+            let q_pos = parse_query(&format!("regex:\"{pat}\""), FilterRegistry::with_defaults());
+            let q_neg = parse_query(&format!("-regex:\"{pat}\""), FilterRegistry::with_defaults());
+
+            for name in filenames {
+                let expected = oracle.is_match(name);
+                let folded: Vec<u8> = name.bytes().map(|b| b.to_ascii_lowercase()).collect();
+                let u16_name: Vec<u16> = name.encode_utf16().collect();
+                let is_ascii = name.is_ascii();
+
+                assert_eq!(
+                    compiled.is_match_str(name),
+                    expected,
+                    "is_match_str mismatch for pat={pat:?} name={name:?}"
+                );
+                assert_eq!(
+                    compiled.is_match_folded_and_raw(&folded, name.as_bytes(), is_ascii),
+                    expected,
+                    "is_match_folded_and_raw mismatch for pat={pat:?} name={name:?}"
+                );
+                assert_eq!(
+                    compiled.is_match_u16(&u16_name, is_ascii),
+                    expected,
+                    "is_match_u16 mismatch for pat={pat:?} name={name:?}"
+                );
+
+                let cand = Candidate {
+                    name: name.to_owned(),
+                    folder: r"C:\Test".to_owned(),
+                    ..Default::default()
+                };
+                assert_eq!(
+                    q_pos.matches(&cand),
+                    expected,
+                    "positive query mismatch for pat={pat:?} name={name:?}"
+                );
+                assert_eq!(
+                    q_neg.matches(&cand),
+                    !expected,
+                    "negated query mismatch for pat={pat:?} name={name:?}"
+                );
+            }
+        }
     }
 }

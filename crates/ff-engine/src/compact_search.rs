@@ -20,13 +20,17 @@ use ff_protocol::ui_protocol::{
     IndexedSearchCandidate, IndexedSearchRequest, IndexedSearchResponse, IndexedSearchStatus,
     K_MAX_INDEXED_SEARCH_RESULT_COUNT,
 };
+use ff_search::needle::compare_ordinal;
 use ff_search::query::{
     Candidate, CandidateView, CompiledRegexFilter, DateFilter, FilterRegistry, Query, SizeFilter,
-    eval_date_filter, eval_size_filter, fuzzy_subsequence_score_bytes, kind_extensions_for,
+    eval_date_filter, eval_size_filter, fuzzy_subsequence_matches_bytes, kind_extensions_for,
     normalize_kind_name, parse_date_filter_value, parse_query, parse_size_filter_value,
     split_extensions,
 };
-use ff_search::search::{SearchScope, SortField};
+use ff_search::search::{
+    MatchTier, SearchScope, SortField, classify_match_view, folder_noise_penalty,
+    is_in_or_under_scope,
+};
 
 const K_MAX_TRIGRAM_CANDIDATES: usize = 65_536;
 const K_MAX_EXT_CANDIDATES: usize = 131_072;
@@ -1024,38 +1028,355 @@ fn has_ascii_extension_bytes(folded: &[u8], exts_lower: &[Vec<u8>]) -> bool {
     exts_lower.iter().any(|ext| tail == ext.as_slice())
 }
 
-// --- Hit scoring, top-K cutoff, and comparison ---
+// --- Hit scoring, lazy parent folder cache, top-K cutoff, and canonical comparison ---
 
 #[derive(Clone, Copy)]
 struct ScoredHit {
     rec_idx: u32,
     tier: u8,
-    name_u64: u64,
+    name_is_ascii: bool,
+    alloc_known: bool,
+    folder_is_ascii: bool,
+    folder_noise: u8,
+    out_of_scope: u8,
+    name_utf16_len: u32,
+    folder_utf16_len: u32,
+    /// Uppercase-folded first up-to-8 ASCII bytes of filename (matches Win32 `CompareStringOrdinal`).
+    name_upper_u64: u64,
+    /// Uppercase-folded first up-to-8 ASCII bytes of folder path (populated for `SortField::Path`).
+    folder_upper_u64: u64,
+    /// Primary numeric sort field value (`Size`, `Modified`, `Created`, `AllocatedSize`).
     sort_u64: u64,
 }
 
-/// Packs the first up-to-8 bytes of `folded` in big-endian order (zero-padded on the right).
-/// Since filenames contain no NUL bytes, `name_prefix_u64(a) > name_prefix_u64(b)` strictly implies
-/// `a > b` lexicographically, and `name_prefix_u64(a) < name_prefix_u64(b)` strictly implies `a < b`.
+/// Packs the first up-to-8 bytes of an ASCII string folded to UPPERCASE in big-endian order
+/// (zero-padded on the right). Matches Win32 `CompareStringOrdinal(..., TRUE)` on pure-ASCII
+/// strings (where `'A'..='Z'` (`0x41..=0x5A`) sorts before `'_'` (`0x5F`)).
 #[inline(always)]
-fn name_prefix_u64(folded: &[u8]) -> u64 {
-    let len = folded.len();
-    if len >= 8 {
-        return u64::from_be_bytes([
-            folded[0], folded[1], folded[2], folded[3], folded[4], folded[5], folded[6], folded[7],
-        ]);
-    }
+fn ascii_upper_prefix_u64(bytes: &[u8]) -> u64 {
+    let len = bytes.len().min(8);
     let mut buf = [0u8; 8];
-    buf[..len].copy_from_slice(folded);
+    let mut i = 0usize;
+    while i < len {
+        buf[i] = bytes[i].to_ascii_uppercase();
+        i += 1;
+    }
     u64::from_be_bytes(buf)
+}
+
+#[inline(always)]
+fn utf16_len_str(s: &str) -> u32 {
+    if s.is_ascii() {
+        s.len() as u32
+    } else {
+        s.encode_utf16().count() as u32
+    }
+}
+
+#[inline(always)]
+const fn parent_cache_key(rec: &CompactRecord) -> u64 {
+    ((rec.volume_idx as u64) << 32) | (rec.parent_idx as u64)
+}
+
+#[derive(Clone, Copy)]
+struct FastParentMetrics {
+    folder_noise: u8,
+    out_of_scope: u8,
+    folder_utf16_len: u32,
+    ends_with_slash: bool,
+}
+
+struct ParentFolderMeta {
+    folder: String,
+    folder_upper_u64: u64,
+    folder_is_ascii: bool,
+    noise_penalty: u8,
+    out_of_scope: u8,
+    folder_utf16_len: u32,
+}
+
+#[inline]
+fn is_noisy_dir_segment_folded(
+    index: &CompactSearchIndex,
+    dir_rec: &CompactRecord,
+) -> bool {
+    let seg = index.name_folded_bytes_at(dir_rec);
+    if matches!(
+        seg,
+        b"winsxs" | b"node_modules" | b".git" | b"$recycle.bin"
+    ) {
+        return true;
+    }
+    if seg == b"temp"
+        && let Some(parent) = index.records.get(dir_rec.parent_idx as usize)
+        && !parent.is_volume_root()
+        && index.name_folded_bytes_at(parent) == b"local"
+        && let Some(grand) = index.records.get(parent.parent_idx as usize)
+        && !grand.is_volume_root()
+        && index.name_folded_bytes_at(grand) == b"appdata"
+    {
+        return true;
+    }
+    false
+}
+
+/// Per-worker / per-merge lazy folder metadata cache keyed by `(volume_idx, parent_idx)` with a
+/// 1-entry MRU slot exploiting `CompactSearchIndex`'s DFS pre-order layout (contiguous siblings),
+/// plus zero-String-allocation incremental folder metrics for `SortField::Relevance`.
+struct ParentFolderMetaCache {
+    dir_cache: HashMap<u32, String>,
+    parents: HashMap<u64, ParentFolderMeta>,
+    fast_metrics: HashMap<u64, FastParentMetrics>,
+    last_fast_key: u64,
+    last_fast: FastParentMetrics,
+    last_path_key: u64,
+    last_path_is_ascii: bool,
+    last_path_upper_u64: u64,
+}
+
+impl ParentFolderMetaCache {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            dir_cache: HashMap::with_capacity(cap),
+            parents: HashMap::with_capacity(cap),
+            fast_metrics: HashMap::with_capacity(cap),
+            last_fast_key: u64::MAX,
+            last_fast: FastParentMetrics {
+                folder_noise: 0,
+                out_of_scope: 0,
+                folder_utf16_len: 0,
+                ends_with_slash: false,
+            },
+            last_path_key: u64::MAX,
+            last_path_is_ascii: false,
+            last_path_upper_u64: 0,
+        }
+    }
+
+    /// Computes `(folder_noise, out_of_scope, folder_utf16_len)` for `rec`'s parent directory
+    /// with O(1) DFS-sibling MRU hit and ZERO `String` allocation when `scope_path` is empty.
+    #[inline]
+    fn get_fast_metrics(
+        &mut self,
+        index: &CompactSearchIndex,
+        rec_idx: u32,
+        rec: &CompactRecord,
+        scope_path: &str,
+    ) -> FastParentMetrics {
+        let key = parent_cache_key(rec);
+        if key == self.last_fast_key {
+            return self.last_fast;
+        }
+        if let Some(&cached) = self.fast_metrics.get(&key) {
+            self.last_fast_key = key;
+            self.last_fast = cached;
+            return cached;
+        }
+        let metrics = if !scope_path.is_empty() {
+            let meta = self.get_or_insert(index, rec_idx, rec, scope_path);
+            FastParentMetrics {
+                folder_noise: meta.noise_penalty,
+                out_of_scope: meta.out_of_scope,
+                folder_utf16_len: meta.folder_utf16_len,
+                ends_with_slash: false,
+            }
+        } else {
+            self.compute_fast_metrics_no_scope(index, rec.volume_idx, rec.parent_idx)
+        };
+        self.fast_metrics.insert(key, metrics);
+        self.last_fast_key = key;
+        self.last_fast = metrics;
+        metrics
+    }
+
+    fn compute_fast_metrics_no_scope(
+        &mut self,
+        index: &CompactSearchIndex,
+        volume_idx: u16,
+        dir_idx: u32,
+    ) -> FastParentMetrics {
+        let root_metrics = |vol_idx: u16| -> FastParentMetrics {
+            let prefix = index
+                .volumes
+                .get(vol_idx as usize)
+                .map(|v| v.prefix.as_str())
+                .unwrap_or("");
+            let len = if prefix.is_empty() {
+                0
+            } else {
+                utf16_len_str(prefix) + 1 // `prefix + "\\"`
+            };
+            FastParentMetrics {
+                folder_noise: 0,
+                out_of_scope: 0,
+                folder_utf16_len: len,
+                ends_with_slash: len > 0,
+            }
+        };
+
+        if dir_idx == u32::MAX {
+            return root_metrics(volume_idx);
+        }
+
+        let mut chain: [u32; 64] = [0; 64];
+        let mut chain_len = 0usize;
+        let mut overflow: Vec<u32> = Vec::new();
+        let mut cur = dir_idx;
+        let mut base = root_metrics(volume_idx);
+        let mut steps = 0usize;
+
+        while cur != u32::MAX && steps < 512 {
+            let key = ((volume_idx as u64) << 32) | (cur as u64);
+            if let Some(&cached) = self.fast_metrics.get(&key) {
+                base = cached;
+                break;
+            }
+            let Some(rec) = index.records.get(cur as usize) else {
+                break;
+            };
+            if rec.is_volume_root() || rec.parent_idx == cur || rec.parent_idx == u32::MAX {
+                base = root_metrics(rec.volume_idx);
+                self.fast_metrics.insert(key, base);
+                break;
+            }
+            if chain_len < chain.len() {
+                chain[chain_len] = cur;
+                chain_len += 1;
+            } else {
+                overflow.push(cur);
+            }
+            cur = rec.parent_idx;
+            steps += 1;
+        }
+
+        let mut acc = base;
+        for &node_idx in overflow.iter().rev() {
+            let rec = &index.records[node_idx as usize];
+            let seg_len = if rec.name_is_ascii() {
+                rec.name_len as u32
+            } else {
+                utf16_len_str(index.name_utf8_at(rec))
+            };
+            let slash = u32::from(!acc.ends_with_slash && acc.folder_utf16_len > 0);
+            acc = FastParentMetrics {
+                folder_noise: acc.folder_noise | u8::from(is_noisy_dir_segment_folded(index, rec)),
+                out_of_scope: 0,
+                folder_utf16_len: acc.folder_utf16_len + slash + seg_len,
+                ends_with_slash: false,
+            };
+            let key = ((volume_idx as u64) << 32) | (node_idx as u64);
+            self.fast_metrics.insert(key, acc);
+        }
+        for i in (0..chain_len).rev() {
+            let node_idx = chain[i];
+            let rec = &index.records[node_idx as usize];
+            let seg_len = if rec.name_is_ascii() {
+                rec.name_len as u32
+            } else {
+                utf16_len_str(index.name_utf8_at(rec))
+            };
+            let slash = u32::from(!acc.ends_with_slash && acc.folder_utf16_len > 0);
+            acc = FastParentMetrics {
+                folder_noise: acc.folder_noise | u8::from(is_noisy_dir_segment_folded(index, rec)),
+                out_of_scope: 0,
+                folder_utf16_len: acc.folder_utf16_len + slash + seg_len,
+                ends_with_slash: false,
+            };
+            let key = ((volume_idx as u64) << 32) | (node_idx as u64);
+            self.fast_metrics.insert(key, acc);
+        }
+        acc
+    }
+
+    #[inline]
+    fn get_path_prefix(
+        &mut self,
+        index: &CompactSearchIndex,
+        rec_idx: u32,
+        rec: &CompactRecord,
+        scope_path: &str,
+    ) -> (bool, u64) {
+        let key = parent_cache_key(rec);
+        if key == self.last_path_key {
+            return (self.last_path_is_ascii, self.last_path_upper_u64);
+        }
+        let meta = self.get_or_insert(index, rec_idx, rec, scope_path);
+        let res = (meta.folder_is_ascii, meta.folder_upper_u64);
+        self.last_path_key = key;
+        self.last_path_is_ascii = res.0;
+        self.last_path_upper_u64 = res.1;
+        res
+    }
+
+    fn get_or_insert(
+        &mut self,
+        index: &CompactSearchIndex,
+        rec_idx: u32,
+        rec: &CompactRecord,
+        scope_path: &str,
+    ) -> &ParentFolderMeta {
+        let key = parent_cache_key(rec);
+        self.parents.entry(key).or_insert_with(|| {
+            let folder = index.resolve_folder_cached(rec_idx, &mut self.dir_cache);
+            let folder_is_ascii = folder.is_ascii();
+            let folder_upper_u64 = if folder_is_ascii {
+                ascii_upper_prefix_u64(folder.as_bytes())
+            } else {
+                0
+            };
+            let noise_penalty = folder_noise_penalty(&folder) as u8;
+            let out_of_scope = if scope_path.is_empty() {
+                0
+            } else {
+                u8::from(!is_in_or_under_scope(&folder, scope_path))
+            };
+            let folder_utf16_len = utf16_len_str(&folder);
+            ParentFolderMeta {
+                folder,
+                folder_upper_u64,
+                folder_is_ascii,
+                noise_penalty,
+                out_of_scope,
+                folder_utf16_len,
+            }
+        })
+    }
+
+    fn folder_str(
+        &mut self,
+        index: &CompactSearchIndex,
+        rec_idx: u32,
+        rec: &CompactRecord,
+        scope_path: &str,
+    ) -> &str {
+        &self.get_or_insert(index, rec_idx, rec, scope_path).folder
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PreFolderScore {
+    tier: u8,
+    name_is_ascii: bool,
+    alloc_known: bool,
+    name_utf16_len: u32,
+    name_upper_u64: u64,
+    sort_u64: u64,
 }
 
 #[derive(Clone, Copy)]
 struct WorkerCutoff {
     active: bool,
     worst_tier: u8,
-    worst_name_u64: u64,
+    worst_folder_noise: u8,
+    worst_out_of_scope: u8,
+    worst_name_utf16_len: u32,
+    worst_folder_utf16_len: u32,
+    worst_name_is_ascii: bool,
+    worst_name_upper_u64: u64,
+    worst_folder_is_ascii: bool,
+    worst_folder_upper_u64: u64,
     worst_sort_u64: u64,
+    worst_alloc_known: bool,
 }
 
 impl WorkerCutoff {
@@ -1063,8 +1384,16 @@ impl WorkerCutoff {
         Self {
             active: false,
             worst_tier: u8::MAX,
-            worst_name_u64: u64::MAX,
+            worst_folder_noise: u8::MAX,
+            worst_out_of_scope: u8::MAX,
+            worst_name_utf16_len: u32::MAX,
+            worst_folder_utf16_len: u32::MAX,
+            worst_name_is_ascii: false,
+            worst_name_upper_u64: u64::MAX,
+            worst_folder_is_ascii: false,
+            worst_folder_upper_u64: u64::MAX,
             worst_sort_u64: u64::MAX,
+            worst_alloc_known: false,
         }
     }
 
@@ -1072,50 +1401,20 @@ impl WorkerCutoff {
     fn update(&mut self, worst: ScoredHit) {
         self.active = true;
         self.worst_tier = worst.tier;
-        self.worst_name_u64 = worst.name_u64;
+        self.worst_folder_noise = worst.folder_noise;
+        self.worst_out_of_scope = worst.out_of_scope;
+        self.worst_name_utf16_len = worst.name_utf16_len;
+        self.worst_folder_utf16_len = worst.folder_utf16_len;
+        self.worst_name_is_ascii = worst.name_is_ascii;
+        self.worst_name_upper_u64 = worst.name_upper_u64;
+        self.worst_folder_is_ascii = worst.folder_is_ascii;
+        self.worst_folder_upper_u64 = worst.folder_upper_u64;
         self.worst_sort_u64 = worst.sort_u64;
-    }
-
-    /// Returns `true` iff a record with `(tier, name_u64, sort_u64)` is strictly worse than the
-    /// `max_results`-th hit already retained by this worker.
-    #[inline(always)]
-    fn rejects_hit(
-        &self,
-        tier: u8,
-        name_u64: u64,
-        sort_u64: u64,
-        sort_field: SortField,
-        descending: bool,
-    ) -> bool {
-        if !self.active {
-            return false;
-        }
-        match sort_field {
-            SortField::Relevance => {
-                tier > self.worst_tier
-                    || (tier == self.worst_tier && name_u64 > self.worst_name_u64)
-            }
-            SortField::Name | SortField::Path => {
-                if descending {
-                    name_u64 < self.worst_name_u64
-                } else {
-                    name_u64 > self.worst_name_u64
-                }
-            }
-            SortField::Size
-            | SortField::Modified
-            | SortField::Created
-            | SortField::AllocatedSize => {
-                if descending {
-                    sort_u64 < self.worst_sort_u64
-                } else {
-                    sort_u64 > self.worst_sort_u64
-                }
-            }
-        }
+        self.worst_alloc_known = worst.alloc_known;
     }
 
     /// Pre-name rejection using ONLY `CompactRecord` numeric sort fields (before touching names).
+    /// Guaranteed never to reject a hit that could beat or tie `worst` on primary sort key.
     #[inline(always)]
     fn rejects_record_before_name(
         &self,
@@ -1127,10 +1426,7 @@ impl WorkerCutoff {
             return false;
         }
         match sort_field {
-            SortField::Size
-            | SortField::Modified
-            | SortField::Created
-            | SortField::AllocatedSize => {
+            SortField::Size | SortField::Modified | SortField::Created => {
                 let s = sort_key_u64(rec, sort_field);
                 if descending {
                     s < self.worst_sort_u64
@@ -1138,7 +1434,148 @@ impl WorkerCutoff {
                     s > self.worst_sort_u64
                 }
             }
+            SortField::AllocatedSize => {
+                if !self.worst_alloc_known {
+                    return false;
+                }
+                if !rec.allocated_known() {
+                    // Known allocation ALWAYS beats unknown in both ascending and descending order.
+                    return true;
+                }
+                let s = rec.allocated_size_bytes;
+                if descending {
+                    s < self.worst_sort_u64
+                } else {
+                    s > self.worst_sort_u64
+                }
+            }
             SortField::Relevance | SortField::Name | SortField::Path => false,
+        }
+    }
+
+    /// Sound pre-folder rejection for `Relevance`, `Name`, and numeric tie-breakers.
+    #[inline(always)]
+    fn rejects_before_folder(
+        &self,
+        score: PreFolderScore,
+        sort_field: SortField,
+        descending: bool,
+    ) -> bool {
+        if !self.active {
+            return false;
+        }
+        match sort_field {
+            SortField::Relevance => {
+                if !descending {
+                    score.tier > self.worst_tier
+                        || (score.tier == self.worst_tier
+                            && self.worst_folder_noise == 0
+                            && score.name_utf16_len > self.worst_name_utf16_len)
+                } else {
+                    score.tier < self.worst_tier
+                        || (score.tier == self.worst_tier
+                            && self.worst_folder_noise >= 1
+                            && score.name_utf16_len < self.worst_name_utf16_len)
+                }
+            }
+            SortField::Name => {
+                if !self.worst_name_is_ascii || !score.name_is_ascii {
+                    return false;
+                }
+                if descending {
+                    score.name_upper_u64 < self.worst_name_upper_u64
+                } else {
+                    score.name_upper_u64 > self.worst_name_upper_u64
+                }
+            }
+            SortField::Path => false,
+            SortField::Size | SortField::Modified | SortField::Created => {
+                let primary_cmp = score.sort_u64.cmp(&self.worst_sort_u64);
+                let directed = if descending {
+                    primary_cmp.reverse()
+                } else {
+                    primary_cmp
+                };
+                match directed {
+                    std::cmp::Ordering::Greater => true,
+                    std::cmp::Ordering::Equal => {
+                        self.worst_name_is_ascii
+                            && score.name_is_ascii
+                            && score.name_upper_u64 > self.worst_name_upper_u64
+                    }
+                    std::cmp::Ordering::Less => false,
+                }
+            }
+            SortField::AllocatedSize => {
+                if score.alloc_known != self.worst_alloc_known {
+                    return !score.alloc_known;
+                }
+                if score.alloc_known {
+                    let primary_cmp = score.sort_u64.cmp(&self.worst_sort_u64);
+                    let directed = if descending {
+                        primary_cmp.reverse()
+                    } else {
+                        primary_cmp
+                    };
+                    match directed {
+                        std::cmp::Ordering::Greater => return true,
+                        std::cmp::Ordering::Less => return false,
+                        std::cmp::Ordering::Equal => {}
+                    }
+                }
+                self.worst_name_is_ascii
+                    && score.name_is_ascii
+                    && score.name_upper_u64 > self.worst_name_upper_u64
+            }
+        }
+    }
+
+    /// Sound post-folder rejection for `Relevance` and `Path` once `ParentFolderMeta` is cached.
+    #[inline(always)]
+    fn rejects_after_folder(
+        &self,
+        hit: &ScoredHit,
+        sort_field: SortField,
+        descending: bool,
+    ) -> bool {
+        if !self.active {
+            return false;
+        }
+        match sort_field {
+            SortField::Relevance => {
+                let primary = hit
+                    .tier
+                    .cmp(&self.worst_tier)
+                    .then_with(|| hit.folder_noise.cmp(&self.worst_folder_noise))
+                    .then_with(|| hit.name_utf16_len.cmp(&self.worst_name_utf16_len))
+                    .then_with(|| hit.out_of_scope.cmp(&self.worst_out_of_scope))
+                    .then_with(|| hit.folder_utf16_len.cmp(&self.worst_folder_utf16_len));
+                let directed = if descending {
+                    primary.reverse()
+                } else {
+                    primary
+                };
+                match directed {
+                    std::cmp::Ordering::Greater => true,
+                    std::cmp::Ordering::Equal => {
+                        self.worst_name_is_ascii
+                            && hit.name_is_ascii
+                            && hit.name_upper_u64 > self.worst_name_upper_u64
+                    }
+                    std::cmp::Ordering::Less => false,
+                }
+            }
+            SortField::Path => {
+                if !self.worst_folder_is_ascii || !hit.folder_is_ascii {
+                    return false;
+                }
+                if descending {
+                    hit.folder_upper_u64 < self.worst_folder_upper_u64
+                } else {
+                    hit.folder_upper_u64 > self.worst_folder_upper_u64
+                }
+            }
+            _ => false,
         }
     }
 }
@@ -1264,21 +1701,28 @@ pub fn search_compact_index(
         });
     }
 
+    let primary_term: String = match &plan {
+        Some(p) => String::from_utf8_lossy(&p.primary_lower_bytes).into_owned(),
+        None => parsed_if_no_plan.expect("parsed").primary_term.clone(),
+    };
     let primary_lower_bytes: Vec<u8> = match &plan {
         Some(p) => p.primary_lower_bytes.clone(),
-        None => parsed_if_no_plan
-            .expect("parsed")
-            .primary_term
-            .bytes()
-            .map(|b| b.to_ascii_lowercase())
-            .collect(),
+        None => {
+            if primary_term.is_ascii() {
+                primary_term.bytes().map(|b| b.to_ascii_lowercase()).collect()
+            } else {
+                Vec::new()
+            }
+        }
     };
 
     let eval_ctx = EvalContext {
         index,
         query_str,
+        scope_path_str,
         lazy_parsed: &lazy_parsed,
         plan: plan.as_ref(),
+        primary_term: &primary_term,
         primary_lower_bytes: &primary_lower_bytes,
         vol_mask,
         required_char_mask,
@@ -1296,13 +1740,13 @@ pub fn search_compact_index(
     let (mut hits, truncated) = match candidate_source {
         CandidateSource::Empty => (Vec::new(), false),
         CandidateSource::Slice(slice) => {
-            evaluate_candidate_list(&eval_ctx, slice, is_cancelled).ok()?
+            evaluate_partitioned(&eval_ctx, EvalInput::Slice(slice), is_cancelled).ok()?
         }
         CandidateSource::Owned(vec) => {
-            evaluate_candidate_list(&eval_ctx, &vec, is_cancelled).ok()?
+            evaluate_partitioned(&eval_ctx, EvalInput::Slice(&vec), is_cancelled).ok()?
         }
         CandidateSource::Range(start, end) => {
-            evaluate_record_range(&eval_ctx, start, end, is_cancelled).ok()?
+            evaluate_partitioned(&eval_ctx, EvalInput::Range(start, end), is_cancelled).ok()?
         }
     };
 
@@ -1317,25 +1761,42 @@ pub fn search_compact_index(
 
     let total_truncated = truncated || hits.len() > max_results;
 
-    // Sort/select top `max_results` BEFORE resolving any folder paths!
-    let cmp_hits = |a: &ScoredHit, b: &ScoredHit| -> std::cmp::Ordering {
-        compare_hits(index, a, b, sort_field, request.descending)
-    };
-
+    // Sort/select top `max_results` using canonical `ff_search::result_cmp` semantics,
+    // lazily populating & reusing `ParentFolderMetaCache` for final materialization.
+    let mut folder_cache = ParentFolderMetaCache::with_capacity(hits.len().min(256));
     if hits.len() > max_results {
-        hits.select_nth_unstable_by(max_results, cmp_hits);
+        hits.select_nth_unstable_by(max_results, |a, b| {
+            compare_hits(
+                index,
+                a,
+                b,
+                sort_field,
+                request.descending,
+                scope_path_str,
+                &mut folder_cache,
+            )
+        });
         hits.truncate(max_results);
     }
-    hits.sort_unstable_by(cmp_hits);
+    hits.sort_unstable_by(|a, b| {
+        compare_hits(
+            index,
+            a,
+            b,
+            sort_field,
+            request.descending,
+            scope_path_str,
+            &mut folder_cache,
+        )
+    });
 
-    // Lazy DirCache path materialization ONLY for the final <= max_results survivors!
-    let mut dir_cache: HashMap<u32, String> = HashMap::with_capacity(hits.len().min(256));
+    // Materialize final <= max_results survivors reusing the cached folder paths.
     let mut out = Vec::with_capacity(hits.len());
     for hit in hits {
         let rec = &index.records[hit.rec_idx as usize];
         let vol = &index.volumes[rec.volume_idx as usize];
         let name_str = index.name_utf8_at(rec);
-        let folder_str = index.resolve_folder_cached(hit.rec_idx, &mut dir_cache);
+        let folder_str = folder_cache.folder_str(index, hit.rec_idx, rec, scope_path_str);
         let parent_frn = if rec.parent_idx != u32::MAX {
             index
                 .records
@@ -1541,8 +2002,10 @@ fn select_candidates<'a>(
 struct EvalContext<'a> {
     index: &'a CompactSearchIndex,
     query_str: &'a str,
+    scope_path_str: &'a str,
     lazy_parsed: &'a OnceLock<Query>,
     plan: Option<&'a CompactQueryPlan>,
+    primary_term: &'a str,
     primary_lower_bytes: &'a [u8],
     vol_mask: u64,
     required_char_mask: u64,
@@ -1561,80 +2024,51 @@ impl EvalContext<'_> {
     }
 }
 
-fn evaluate_candidate_list(
-    ctx: &EvalContext<'_>,
-    candidates: &[u32],
-    is_cancelled: &dyn Fn() -> bool,
-) -> Result<(Vec<ScoredHit>, bool), SearchExecutionError> {
-    let n = candidates.len();
-    if n == 0 {
-        return Ok((Vec::new(), false));
-    }
-    let pool = SearchWorkerPool::global();
-    if n < K_PARALLEL_THRESHOLD || pool.worker_count() <= 1 {
-        let mut local = Vec::with_capacity(n.min(ctx.max_results.saturating_mul(2)).min(1024));
-        let mut local_truncated = false;
-        let mut cutoff = WorkerCutoff::inactive();
-        let prune_trigger = ctx
-            .max_results
-            .saturating_add((ctx.max_results / 4).max(64));
-        let mut u16_buf: Vec<u16> = Vec::new();
-        let mut dir_cache: HashMap<u32, String> = HashMap::new();
-        let worker_regexes: Option<&[(CompiledRegexFilter, bool)]> =
-            ctx.plan.map(|p| p.regexes.as_slice());
+#[derive(Clone, Copy)]
+enum EvalInput<'a> {
+    Slice(&'a [u32]),
+    Range(usize, usize),
+}
 
-        for (step, &rec_idx) in candidates.iter().enumerate() {
-            if (step & 1023) == 0 && is_cancelled() {
-                break;
-            }
-            let Some(rec) = ctx.index.records.get(rec_idx as usize) else {
-                continue;
-            };
-            if let Some(hit) = test_single_record(
-                ctx,
-                rec_idx,
-                rec,
-                &cutoff,
-                worker_regexes,
-                &mut u16_buf,
-                &mut dir_cache,
-            ) {
-                local.push(hit);
-                if local.len() >= prune_trigger {
-                    prune_and_tighten(ctx, &mut local, &mut cutoff);
-                    local_truncated = true;
-                }
-            }
+impl<'a> EvalInput<'a> {
+    #[inline]
+    fn len(self) -> usize {
+        match self {
+            Self::Slice(s) => s.len(),
+            Self::Range(start, end) => end.saturating_sub(start),
         }
-        return Ok((local, local_truncated));
     }
 
-    let num_workers = pool.worker_count();
-    let chunk_size = n.div_ceil(num_workers);
-    let active_workers = n.div_ceil(chunk_size).min(num_workers);
-    let cancel_flag = AtomicBool::new(false);
-    let results: Vec<Mutex<(Vec<ScoredHit>, bool)>> = (0..active_workers)
-        .map(|_| Mutex::new((Vec::new(), false)))
-        .collect();
-    let prune_trigger = ctx
-        .max_results
-        .saturating_add((ctx.max_results / 4).max(64));
+    #[inline]
+    fn subslice(self, offset: usize, end: usize) -> Self {
+        match self {
+            Self::Slice(s) => Self::Slice(&s[offset..end]),
+            Self::Range(start, _) => Self::Range(start + offset, start + end),
+        }
+    }
+}
 
-    pool.execute(
-        active_workers,
-        || {
-            let end = chunk_size.min(n);
-            let mut local = Vec::with_capacity(ctx.max_results.min(256));
-            let mut local_truncated = false;
-            let mut cutoff = WorkerCutoff::inactive();
-            let mut u16_buf: Vec<u16> = Vec::new();
-            let mut dir_cache: HashMap<u32, String> = HashMap::new();
-            let worker_regexes: Option<&[(CompiledRegexFilter, bool)]> =
-                ctx.plan.map(|p| p.regexes.as_slice());
+/// Shared evaluation core used identically by serial and parallel worker partitions across both
+/// posting slices and contiguous record ranges.
+fn eval_partition(
+    ctx: &EvalContext<'_>,
+    input: EvalInput<'_>,
+    worker_regexes: Option<&[(CompiledRegexFilter, bool)]>,
+    prune_trigger: usize,
+    final_prune: bool,
+    mut check_cancel: impl FnMut(usize) -> bool,
+) -> (Vec<ScoredHit>, bool) {
+    let n = input.len();
+    let mut local = Vec::with_capacity(n.min(ctx.max_results.saturating_mul(2)).min(512));
+    let mut local_truncated = false;
+    let mut cutoff = WorkerCutoff::inactive();
+    let mut u16_buf: Vec<u16> = Vec::new();
+    let mut folder_cache = ParentFolderMetaCache::with_capacity(0);
 
-            for (step, &rec_idx) in candidates[0..end].iter().enumerate() {
-                if (step & 2047) == 0 && is_cancelled() {
-                    cancel_flag.store(true, Ordering::Relaxed);
+    match input {
+        EvalInput::Slice(candidates) => {
+            for (step, &rec_idx) in candidates.iter().enumerate() {
+                if (step & 1023) == 0 && check_cancel(step) {
                     break;
                 }
                 let Some(rec) = ctx.index.records.get(rec_idx as usize) else {
@@ -1647,23 +2081,109 @@ fn evaluate_candidate_list(
                     &cutoff,
                     worker_regexes,
                     &mut u16_buf,
-                    &mut dir_cache,
+                    &mut folder_cache,
                 ) {
                     local.push(hit);
                     if local.len() >= prune_trigger {
-                        prune_and_tighten(ctx, &mut local, &mut cutoff);
+                        prune_and_tighten(ctx, &mut local, &mut cutoff, &mut folder_cache);
                         local_truncated = true;
                     }
                 }
             }
-            if local.len() > ctx.max_results {
-                prune_and_tighten(ctx, &mut local, &mut cutoff);
-                local_truncated = true;
+        }
+        EvalInput::Range(start, end) => {
+            for (step, rec_idx) in (start..end).enumerate() {
+                if (step & 4095) == 0 && check_cancel(step) {
+                    break;
+                }
+                let rec = &ctx.index.records[rec_idx];
+                if let Some(hit) = test_single_record(
+                    ctx,
+                    rec_idx as u32,
+                    rec,
+                    &cutoff,
+                    worker_regexes,
+                    &mut u16_buf,
+                    &mut folder_cache,
+                ) {
+                    local.push(hit);
+                    if local.len() >= prune_trigger {
+                        prune_and_tighten(ctx, &mut local, &mut cutoff, &mut folder_cache);
+                        local_truncated = true;
+                    }
+                }
             }
+        }
+    }
+
+    if final_prune && local.len() > ctx.max_results {
+        prune_and_tighten(ctx, &mut local, &mut cutoff, &mut folder_cache);
+        local_truncated = true;
+    }
+
+    (local, local_truncated)
+}
+
+fn evaluate_partitioned(
+    ctx: &EvalContext<'_>,
+    input: EvalInput<'_>,
+    is_cancelled: &dyn Fn() -> bool,
+) -> Result<(Vec<ScoredHit>, bool), SearchExecutionError> {
+    let n = input.len();
+    if n == 0 {
+        return Ok((Vec::new(), false));
+    }
+    let pool = SearchWorkerPool::global();
+    let prune_trigger = ctx
+        .max_results
+        .saturating_add((ctx.max_results / 4).max(64));
+
+    if n < K_PARALLEL_THRESHOLD || pool.worker_count() <= 1 {
+        let worker_regexes: Option<&[(CompiledRegexFilter, bool)]> =
+            ctx.plan.map(|p| p.regexes.as_slice());
+        return Ok(eval_partition(
+            ctx,
+            input,
+            worker_regexes,
+            prune_trigger,
+            false,
+            |_| is_cancelled(),
+        ));
+    }
+
+    let num_workers = pool.worker_count();
+    let chunk_size = n.div_ceil(num_workers);
+    let active_workers = n.div_ceil(chunk_size).min(num_workers);
+    let cancel_flag = AtomicBool::new(false);
+    let results: Vec<Mutex<(Vec<ScoredHit>, bool)>> = (0..active_workers)
+        .map(|_| Mutex::new((Vec::new(), false)))
+        .collect();
+
+    pool.execute(
+        active_workers,
+        || {
+            let end = chunk_size.min(n);
+            let worker_regexes: Option<&[(CompiledRegexFilter, bool)]> =
+                ctx.plan.map(|p| p.regexes.as_slice());
+            let batch = eval_partition(
+                ctx,
+                input.subslice(0, end),
+                worker_regexes,
+                prune_trigger,
+                true,
+                |_| {
+                    if is_cancelled() {
+                        cancel_flag.store(true, Ordering::Relaxed);
+                        true
+                    } else {
+                        false
+                    }
+                },
+            );
             let mut slot = results[0]
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *slot = (local, local_truncated);
+            *slot = batch;
         },
         &|w| {
             let start = w * chunk_size;
@@ -1671,11 +2191,6 @@ fn evaluate_candidate_list(
                 return;
             }
             let end = (start + chunk_size).min(n);
-            let mut local = Vec::with_capacity(ctx.max_results.min(256));
-            let mut local_truncated = false;
-            let mut cutoff = WorkerCutoff::inactive();
-            let mut u16_buf: Vec<u16> = Vec::new();
-            let mut dir_cache: HashMap<u32, String> = HashMap::new();
             let local_regexes: Vec<(CompiledRegexFilter, bool)> = ctx
                 .plan
                 .map(|p| {
@@ -1690,198 +2205,18 @@ fn evaluate_candidate_list(
             } else {
                 Some(local_regexes.as_slice())
             };
-
-            for (step, &rec_idx) in candidates[start..end].iter().enumerate() {
-                if (step & 2047) == 0 && cancel_flag.load(Ordering::Relaxed) {
-                    break;
-                }
-                let Some(rec) = ctx.index.records.get(rec_idx as usize) else {
-                    continue;
-                };
-                if let Some(hit) = test_single_record(
-                    ctx,
-                    rec_idx,
-                    rec,
-                    &cutoff,
-                    worker_regexes,
-                    &mut u16_buf,
-                    &mut dir_cache,
-                ) {
-                    local.push(hit);
-                    if local.len() >= prune_trigger {
-                        prune_and_tighten(ctx, &mut local, &mut cutoff);
-                        local_truncated = true;
-                    }
-                }
-            }
-            if local.len() > ctx.max_results {
-                prune_and_tighten(ctx, &mut local, &mut cutoff);
-                local_truncated = true;
-            }
-            let mut slot = results[w]
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *slot = (local, local_truncated);
-        },
-    )?;
-
-    Ok(merge_worker_batches(results))
-}
-
-fn evaluate_record_range(
-    ctx: &EvalContext<'_>,
-    range_start: usize,
-    range_end: usize,
-    is_cancelled: &dyn Fn() -> bool,
-) -> Result<(Vec<ScoredHit>, bool), SearchExecutionError> {
-    let n = range_end.saturating_sub(range_start);
-    if n == 0 {
-        return Ok((Vec::new(), false));
-    }
-    let pool = SearchWorkerPool::global();
-    let prune_trigger = ctx
-        .max_results
-        .saturating_add((ctx.max_results / 4).max(64));
-
-    if n < K_PARALLEL_THRESHOLD || pool.worker_count() <= 1 {
-        let mut local = Vec::with_capacity(n.min(ctx.max_results).min(512));
-        let mut local_truncated = false;
-        let mut cutoff = WorkerCutoff::inactive();
-        let mut u16_buf: Vec<u16> = Vec::new();
-        let mut dir_cache: HashMap<u32, String> = HashMap::new();
-        let worker_regexes: Option<&[(CompiledRegexFilter, bool)]> =
-            ctx.plan.map(|p| p.regexes.as_slice());
-
-        for rec_idx in range_start..range_end {
-            if (rec_idx & 4095) == 0 && is_cancelled() {
-                break;
-            }
-            let rec = &ctx.index.records[rec_idx];
-            if let Some(hit) = test_single_record(
+            let batch = eval_partition(
                 ctx,
-                rec_idx as u32,
-                rec,
-                &cutoff,
+                input.subslice(start, end),
                 worker_regexes,
-                &mut u16_buf,
-                &mut dir_cache,
-            ) {
-                local.push(hit);
-                if local.len() >= prune_trigger {
-                    prune_and_tighten(ctx, &mut local, &mut cutoff);
-                    local_truncated = true;
-                }
-            }
-        }
-        return Ok((local, local_truncated));
-    }
-
-    let num_workers = pool.worker_count();
-    let chunk_size = n.div_ceil(num_workers);
-    let active_workers = n.div_ceil(chunk_size).min(num_workers);
-    let cancel_flag = AtomicBool::new(false);
-    let results: Vec<Mutex<(Vec<ScoredHit>, bool)>> = (0..active_workers)
-        .map(|_| Mutex::new((Vec::new(), false)))
-        .collect();
-
-    pool.execute(
-        active_workers,
-        || {
-            let end = (range_start + chunk_size).min(range_end);
-            let mut local = Vec::with_capacity(ctx.max_results.min(256));
-            let mut local_truncated = false;
-            let mut cutoff = WorkerCutoff::inactive();
-            let mut u16_buf: Vec<u16> = Vec::new();
-            let mut dir_cache: HashMap<u32, String> = HashMap::new();
-            let worker_regexes: Option<&[(CompiledRegexFilter, bool)]> =
-                ctx.plan.map(|p| p.regexes.as_slice());
-
-            for rec_idx in range_start..end {
-                if (rec_idx & 4095) == 0 && is_cancelled() {
-                    cancel_flag.store(true, Ordering::Relaxed);
-                    break;
-                }
-                let rec = &ctx.index.records[rec_idx];
-                if let Some(hit) = test_single_record(
-                    ctx,
-                    rec_idx as u32,
-                    rec,
-                    &cutoff,
-                    worker_regexes,
-                    &mut u16_buf,
-                    &mut dir_cache,
-                ) {
-                    local.push(hit);
-                    if local.len() >= prune_trigger {
-                        prune_and_tighten(ctx, &mut local, &mut cutoff);
-                        local_truncated = true;
-                    }
-                }
-            }
-            if local.len() > ctx.max_results {
-                prune_and_tighten(ctx, &mut local, &mut cutoff);
-                local_truncated = true;
-            }
-            let mut slot = results[0]
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *slot = (local, local_truncated);
-        },
-        &|w| {
-            let start = range_start + w * chunk_size;
-            if start >= range_end {
-                return;
-            }
-            let end = (start + chunk_size).min(range_end);
-            let mut local = Vec::with_capacity(ctx.max_results.min(256));
-            let mut local_truncated = false;
-            let mut cutoff = WorkerCutoff::inactive();
-            let mut u16_buf: Vec<u16> = Vec::new();
-            let mut dir_cache: HashMap<u32, String> = HashMap::new();
-            let local_regexes: Vec<(CompiledRegexFilter, bool)> = ctx
-                .plan
-                .map(|p| {
-                    p.regexes
-                        .iter()
-                        .map(|(re, neg)| (re.clone_for_worker(), *neg))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let worker_regexes = if local_regexes.is_empty() {
-                None
-            } else {
-                Some(local_regexes.as_slice())
-            };
-
-            for rec_idx in start..end {
-                if (rec_idx & 4095) == 0 && cancel_flag.load(Ordering::Relaxed) {
-                    break;
-                }
-                let rec = &ctx.index.records[rec_idx];
-                if let Some(hit) = test_single_record(
-                    ctx,
-                    rec_idx as u32,
-                    rec,
-                    &cutoff,
-                    worker_regexes,
-                    &mut u16_buf,
-                    &mut dir_cache,
-                ) {
-                    local.push(hit);
-                    if local.len() >= prune_trigger {
-                        prune_and_tighten(ctx, &mut local, &mut cutoff);
-                        local_truncated = true;
-                    }
-                }
-            }
-            if local.len() > ctx.max_results {
-                prune_and_tighten(ctx, &mut local, &mut cutoff);
-                local_truncated = true;
-            }
+                prune_trigger,
+                true,
+                |_| cancel_flag.load(Ordering::Relaxed),
+            );
             let mut slot = results[w]
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *slot = (local, local_truncated);
+            *slot = batch;
         },
     )?;
 
@@ -1906,7 +2241,12 @@ fn merge_worker_batches(results: Vec<Mutex<(Vec<ScoredHit>, bool)>>) -> (Vec<Sco
 }
 
 #[inline]
-fn prune_and_tighten(ctx: &EvalContext<'_>, local: &mut Vec<ScoredHit>, cutoff: &mut WorkerCutoff) {
+fn prune_and_tighten(
+    ctx: &EvalContext<'_>,
+    local: &mut Vec<ScoredHit>,
+    cutoff: &mut WorkerCutoff,
+    folder_cache: &mut ParentFolderMetaCache,
+) {
     let keep = ctx.max_results;
     if local.len() <= keep {
         return;
@@ -1915,12 +2255,63 @@ fn prune_and_tighten(ctx: &EvalContext<'_>, local: &mut Vec<ScoredHit>, cutoff: 
     let index = ctx.index;
     let sf = ctx.sort_field;
     let desc = ctx.descending;
-    local.select_nth_unstable_by(idx, |a, b| compare_hits(index, a, b, sf, desc));
+    let sp = ctx.scope_path_str;
+    local.select_nth_unstable_by(idx, |a, b| {
+        compare_hits(index, a, b, sf, desc, sp, folder_cache)
+    });
     let worst = local[idx];
     local.truncate(keep);
     cutoff.update(worst);
 }
 
+#[inline]
+fn compare_names_ordinal(
+    index: &CompactSearchIndex,
+    a: &ScoredHit,
+    b: &ScoredHit,
+) -> std::cmp::Ordering {
+    if a.name_is_ascii && b.name_is_ascii {
+        let prefix = a.name_upper_u64.cmp(&b.name_upper_u64);
+        if prefix != std::cmp::Ordering::Equal {
+            return prefix;
+        }
+    }
+    let na = index.name_utf8_at(&index.records[a.rec_idx as usize]);
+    let nb = index.name_utf8_at(&index.records[b.rec_idx as usize]);
+    compare_ordinal(na, nb)
+}
+
+#[inline]
+fn compare_folders_ordinal(
+    index: &CompactSearchIndex,
+    a: &ScoredHit,
+    b: &ScoredHit,
+    scope_path: &str,
+    folder_cache: &mut ParentFolderMetaCache,
+) -> std::cmp::Ordering {
+    let rec_a = &index.records[a.rec_idx as usize];
+    let rec_b = &index.records[b.rec_idx as usize];
+    if parent_cache_key(rec_a) == parent_cache_key(rec_b) {
+        return std::cmp::Ordering::Equal;
+    }
+    if a.folder_is_ascii && b.folder_is_ascii {
+        let prefix = a.folder_upper_u64.cmp(&b.folder_upper_u64);
+        if prefix != std::cmp::Ordering::Equal {
+            return prefix;
+        }
+    }
+    let key_a = parent_cache_key(rec_a);
+    let key_b = parent_cache_key(rec_b);
+    let _ = folder_cache.get_or_insert(index, a.rec_idx, rec_a, scope_path);
+    let _ = folder_cache.get_or_insert(index, b.rec_idx, rec_b, scope_path);
+    let fa = &folder_cache.parents.get(&key_a).expect("cached a").folder;
+    let fb = &folder_cache.parents.get(&key_b).expect("cached b").folder;
+    compare_ordinal(fa, fb)
+}
+
+/// Canonical comparator matching [`ff_search::search::result_cmp`] across all seven sort fields,
+/// both directions (including descending `Relevance` and unknown `AllocatedSize` always last),
+/// and stable `(name, folder, volume_id, frn_low)` tie-breakers.
 #[inline]
 fn compare_hits(
     index: &CompactSearchIndex,
@@ -1928,32 +2319,131 @@ fn compare_hits(
     b: &ScoredHit,
     sort_field: SortField,
     descending: bool,
+    scope_path: &str,
+    folder_cache: &mut ParentFolderMetaCache,
 ) -> std::cmp::Ordering {
-    let ord = match sort_field {
+    let primary = match sort_field {
         SortField::Relevance => a
             .tier
             .cmp(&b.tier)
-            .then_with(|| a.name_u64.cmp(&b.name_u64))
+            .then_with(|| a.folder_noise.cmp(&b.folder_noise))
+            .then_with(|| a.name_utf16_len.cmp(&b.name_utf16_len))
             .then_with(|| {
-                let na = index.name_folded_bytes_at(&index.records[a.rec_idx as usize]);
-                let nb = index.name_folded_bytes_at(&index.records[b.rec_idx as usize]);
-                na.cmp(nb)
-            }),
-        SortField::Name | SortField::Path => a.name_u64.cmp(&b.name_u64).then_with(|| {
-            let na = index.name_folded_bytes_at(&index.records[a.rec_idx as usize]);
-            let nb = index.name_folded_bytes_at(&index.records[b.rec_idx as usize]);
-            na.cmp(nb)
-        }),
-        SortField::Size | SortField::Modified | SortField::Created | SortField::AllocatedSize => {
-            a.sort_u64.cmp(&b.sort_u64)
+                if scope_path.is_empty() {
+                    std::cmp::Ordering::Equal
+                } else {
+                    a.out_of_scope.cmp(&b.out_of_scope)
+                }
+            })
+            .then_with(|| a.folder_utf16_len.cmp(&b.folder_utf16_len)),
+        SortField::Name => compare_names_ordinal(index, a, b),
+        SortField::Path => compare_folders_ordinal(index, a, b, scope_path, folder_cache),
+        SortField::Size | SortField::Modified | SortField::Created => a.sort_u64.cmp(&b.sort_u64),
+        SortField::AllocatedSize => {
+            if a.alloc_known != b.alloc_known {
+                return if a.alloc_known {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Greater
+                };
+            }
+            if a.alloc_known {
+                a.sort_u64.cmp(&b.sort_u64)
+            } else {
+                std::cmp::Ordering::Equal
+            }
         }
     };
-    let directed = if descending && sort_field != SortField::Relevance {
-        ord.reverse()
+
+    if primary != std::cmp::Ordering::Equal {
+        return if descending {
+            primary.reverse()
+        } else {
+            primary
+        };
+    }
+
+    let by_name = if sort_field == SortField::Name {
+        std::cmp::Ordering::Equal
     } else {
-        ord
+        compare_names_ordinal(index, a, b)
     };
-    directed.then_with(|| a.rec_idx.cmp(&b.rec_idx))
+    if by_name != std::cmp::Ordering::Equal {
+        return by_name;
+    }
+
+    let by_folder = if sort_field == SortField::Path {
+        std::cmp::Ordering::Equal
+    } else {
+        compare_folders_ordinal(index, a, b, scope_path, folder_cache)
+    };
+    if by_folder != std::cmp::Ordering::Equal {
+        return by_folder;
+    }
+
+    let rec_a = &index.records[a.rec_idx as usize];
+    let rec_b = &index.records[b.rec_idx as usize];
+    let vol_a = index.volumes[rec_a.volume_idx as usize].row_id.0;
+    let vol_b = index.volumes[rec_b.volume_idx as usize].row_id.0;
+    let by_vol = vol_a.cmp(&vol_b);
+    if by_vol != std::cmp::Ordering::Equal {
+        return by_vol;
+    }
+    rec_a.frn_low.cmp(&rec_b.frn_low)
+}
+
+#[inline(always)]
+fn finalize_scored_hit(
+    ctx: &EvalContext<'_>,
+    rec_idx: u32,
+    rec: &CompactRecord,
+    score: PreFolderScore,
+    cutoff: &WorkerCutoff,
+    folder_cache: &mut ParentFolderMetaCache,
+) -> Option<ScoredHit> {
+    if cutoff.rejects_before_folder(score, ctx.sort_field, ctx.descending) {
+        return None;
+    }
+
+    let (folder_is_ascii, folder_upper_u64, folder_noise, out_of_scope, folder_utf16_len) =
+        match ctx.sort_field {
+            SortField::Relevance => {
+                let m = folder_cache.get_fast_metrics(ctx.index, rec_idx, rec, ctx.scope_path_str);
+                (
+                    false,
+                    0,
+                    m.folder_noise,
+                    m.out_of_scope,
+                    m.folder_utf16_len,
+                )
+            }
+            SortField::Path => {
+                let (is_ascii, upper) =
+                    folder_cache.get_path_prefix(ctx.index, rec_idx, rec, ctx.scope_path_str);
+                (is_ascii, upper, 0, 0, 0)
+            }
+            _ => (false, 0, 0, 0, 0),
+        };
+
+    let hit = ScoredHit {
+        rec_idx,
+        tier: score.tier,
+        name_is_ascii: score.name_is_ascii,
+        alloc_known: score.alloc_known,
+        folder_is_ascii,
+        folder_noise,
+        out_of_scope,
+        name_utf16_len: score.name_utf16_len,
+        folder_utf16_len,
+        name_upper_u64: score.name_upper_u64,
+        folder_upper_u64,
+        sort_u64: score.sort_u64,
+    };
+
+    if cutoff.rejects_after_folder(&hit, ctx.sort_field, ctx.descending) {
+        return None;
+    }
+    Some(hit)
 }
 
 #[inline(always)]
@@ -1964,7 +2454,7 @@ fn test_single_record(
     cutoff: &WorkerCutoff,
     worker_regexes: Option<&[(CompiledRegexFilter, bool)]>,
     u16_buf: &mut Vec<u16>,
-    dir_cache: &mut HashMap<u32, String>,
+    folder_cache: &mut ParentFolderMetaCache,
 ) -> Option<ScoredHit> {
     if rec.is_volume_root() || rec.name_len == 0 {
         return None;
@@ -2005,97 +2495,118 @@ fn test_single_record(
 
         let folded = ctx.index.name_folded_bytes_at(rec);
         let sort_u64 = sort_key_u64(rec, ctx.sort_field);
+        let name_is_ascii = rec.name_is_ascii();
+        let name_upper_u64 = if name_is_ascii {
+            ascii_upper_prefix_u64(folded)
+        } else {
+            0
+        };
+        let name_utf16_len = if name_is_ascii {
+            rec.name_len as u32
+        } else {
+            utf16_len_str(ctx.index.name_utf8_at(rec))
+        };
+        let make_score = |tier: u8| PreFolderScore {
+            tier,
+            name_is_ascii,
+            alloc_known: rec.allocated_known(),
+            name_utf16_len,
+            name_upper_u64,
+            sort_u64,
+        };
 
         // 3e. Metadata/extension-only fast path (e.g. `is:folder`, `size:>10mb`, `dm:...`, `ext:rs`, `kind:code`)
         if plan.metadata_only {
-            let name_u64 = name_prefix_u64(folded);
-            if cutoff.rejects_hit(2, name_u64, sort_u64, ctx.sort_field, ctx.descending) {
-                return None;
-            }
-            return Some(ScoredHit {
+            return finalize_scored_hit(
+                ctx,
                 rec_idx,
-                tier: 2,
-                name_u64,
-                sort_u64,
-            });
+                rec,
+                make_score(MatchTier::Substring as u8),
+                cutoff,
+                folder_cache,
+            );
         }
 
         // 3f. Single pure-ASCII literal fast path (e.g. "a", "rs", "car", "Cargo.toml")
         if let Some(ref needle) = plan.single_ascii_literal {
-            if rec.name_is_ascii() || !rec.is_exceptional_fold() {
+            if name_is_ascii {
+                let raw = raw_name_bytes(ctx.index, rec);
                 let tier = if folded.len() >= needle.len() && folded[..needle.len()] == *needle {
-                    if folded.len() == needle.len() {
-                        0u8
+                    if folded.len() == needle.len()
+                        || folded.iter().rposition(|&b| b == b'.') == Some(needle.len())
+                    {
+                        MatchTier::Exact as u8
                     } else {
-                        1u8
+                        MatchTier::Prefix as u8
                     }
                 } else {
-                    // Sound early reject: if worker already has `max_results` prefix/exact hits
-                    // (`worst_tier <= 1`), a substring match (`tier = 2`) can NEVER enter top-K!
+                    // Sound early reject: when ascending Relevance already has `max_results`
+                    // Exact/Prefix hits (`worst_tier <= Prefix`), no WordBoundary/Substring hit
+                    // (`tier >= 2`) can enter top-K.
                     if cutoff.active
                         && ctx.sort_field == SortField::Relevance
-                        && cutoff.worst_tier <= 1
+                        && !ctx.descending
+                        && cutoff.worst_tier <= MatchTier::Prefix as u8
                     {
                         return None;
                     }
-                    let name_u64 = name_prefix_u64(folded);
-                    if cutoff.rejects_hit(2, name_u64, sort_u64, ctx.sort_field, ctx.descending) {
-                        return None;
-                    }
-                    if find_subslice_bytes(folded, needle) {
-                        return Some(ScoredHit {
-                            rec_idx,
-                            tier: 2,
-                            name_u64,
-                            sort_u64,
-                        });
-                    }
-                    return None;
+                    classify_non_prefix_match_bytes(folded, raw, needle)? as u8
                 };
-                let name_u64 = name_prefix_u64(folded);
-                if cutoff.rejects_hit(tier, name_u64, sort_u64, ctx.sort_field, ctx.descending) {
+                return finalize_scored_hit(
+                    ctx,
+                    rec_idx,
+                    rec,
+                    make_score(tier),
+                    cutoff,
+                    folder_cache,
+                );
+            }
+            if !rec.is_exceptional_fold() {
+                if !find_subslice_bytes(folded, needle) {
                     return None;
                 }
-                return Some(ScoredHit {
-                    rec_idx,
-                    tier,
-                    name_u64,
-                    sort_u64,
-                });
-            }
-            let name_u64 = name_prefix_u64(folded);
-            // Fold-exceptional non-ASCII filename: verify via canonical `ParsedQuery`.
-            if !matches_parsed_query_view(ctx.index, rec_idx, rec, ctx.parsed(), u16_buf, dir_cache)
-            {
-                return None;
-            }
-            let tier = if folded == needle.as_slice() {
-                0u8
-            } else if folded.starts_with(needle) {
-                1u8
-            } else {
-                2u8
-            };
-            if cutoff.rejects_hit(tier, name_u64, sort_u64, ctx.sort_field, ctx.descending) {
-                return None;
-            }
-            return Some(ScoredHit {
+            } else if !matches_parsed_query_view(
+                ctx.index,
                 rec_idx,
-                tier,
-                name_u64,
-                sort_u64,
-            });
+                rec,
+                ctx.parsed(),
+                u16_buf,
+                &mut folder_cache.dir_cache,
+            ) {
+                return None;
+            }
+            let tier = classify_record_tier(ctx, rec, folded, u16_buf);
+            return finalize_scored_hit(ctx, rec_idx, rec, make_score(tier), cutoff, folder_cache);
         }
 
         // 3g. General byte-native compound plan (multi-token literals, ASCII globs, regex, fuzzy, negations)
-        let name_u64 = name_prefix_u64(folded);
-        // When there is no primary term and no positive fuzzy term, all hits have `tier = 2` ->
-        // check name cutoff BEFORE regex/glob!
-        if ctx.primary_lower_bytes.is_empty()
-            && plan.fuzzy_terms.is_empty()
-            && cutoff.rejects_hit(2, name_u64, sort_u64, ctx.sort_field, ctx.descending)
-        {
-            return None;
+        // When there is no primary term, all hits have `MatchTier::Substring` -> check both
+        // pre-folder and fast-parent Relevance/Path cutoffs BEFORE running regex/glob/fuzzy!
+        if ctx.primary_term.is_empty() && cutoff.active {
+            let sub_score = make_score(MatchTier::Substring as u8);
+            if cutoff.rejects_before_folder(sub_score, ctx.sort_field, ctx.descending) {
+                return None;
+            }
+            if ctx.sort_field == SortField::Relevance {
+                let m = folder_cache.get_fast_metrics(ctx.index, rec_idx, rec, ctx.scope_path_str);
+                let probe = ScoredHit {
+                    rec_idx,
+                    tier: MatchTier::Substring as u8,
+                    name_is_ascii,
+                    alloc_known: sub_score.alloc_known,
+                    folder_is_ascii: false,
+                    folder_noise: m.folder_noise,
+                    out_of_scope: m.out_of_scope,
+                    name_utf16_len,
+                    folder_utf16_len: m.folder_utf16_len,
+                    name_upper_u64,
+                    folder_upper_u64: 0,
+                    sort_u64,
+                };
+                if cutoff.rejects_after_folder(&probe, ctx.sort_field, ctx.descending) {
+                    return None;
+                }
+            }
         }
 
         // Evaluate literals
@@ -2107,20 +2618,19 @@ fn test_single_record(
                     rec,
                     ctx.parsed(),
                     u16_buf,
-                    dir_cache,
+                    &mut folder_cache.dir_cache,
                 ) {
                     return None;
                 }
-                let tier = classify_tier_bytes(folded, ctx.primary_lower_bytes);
-                if cutoff.rejects_hit(tier, name_u64, sort_u64, ctx.sort_field, ctx.descending) {
-                    return None;
-                }
-                return Some(ScoredHit {
+                let tier = classify_record_tier(ctx, rec, folded, u16_buf);
+                return finalize_scored_hit(
+                    ctx,
                     rec_idx,
-                    tier,
-                    name_u64,
-                    sort_u64,
-                });
+                    rec,
+                    make_score(tier),
+                    cutoff,
+                    folder_cache,
+                );
             }
             for (needle, neg) in &plan.literals {
                 if find_subslice_bytes(folded, needle) == *neg {
@@ -2131,27 +2641,26 @@ fn test_single_record(
 
         // Evaluate ASCII globs
         if !plan.globs.is_empty() {
-            if !rec.name_is_ascii() {
+            if !name_is_ascii {
                 if !matches_parsed_query_view(
                     ctx.index,
                     rec_idx,
                     rec,
                     ctx.parsed(),
                     u16_buf,
-                    dir_cache,
+                    &mut folder_cache.dir_cache,
                 ) {
                     return None;
                 }
-                let tier = classify_tier_bytes(folded, ctx.primary_lower_bytes);
-                if cutoff.rejects_hit(tier, name_u64, sort_u64, ctx.sort_field, ctx.descending) {
-                    return None;
-                }
-                return Some(ScoredHit {
+                let tier = classify_record_tier(ctx, rec, folded, u16_buf);
+                return finalize_scored_hit(
+                    ctx,
                     rec_idx,
-                    tier,
-                    name_u64,
-                    sort_u64,
-                });
+                    rec,
+                    make_score(tier),
+                    cutoff,
+                    folder_cache,
+                );
             }
             for (pat, neg) in &plan.globs {
                 if glob_matches_folded_bytes(folded, pat) == *neg {
@@ -2162,22 +2671,17 @@ fn test_single_record(
 
         // Evaluate compiled byte regexes directly on `names_utf8` using worker-private instances
         // (zero UTF-16, zero String alloc, zero cross-thread regex Pool contention!), pre-filtered
-        // by mandatory prefix/suffix/SWAR literals before invoking the regex engine.
+        // by conservative mandatory prefix/suffix/SWAR literals before invoking the regex engine.
         if let Some(regexes) = worker_regexes
             && !regexes.is_empty()
         {
-            let is_ascii = rec.name_is_ascii();
             let mut raw_utf8_opt: Option<&[u8]> = None;
             for (re, neg) in regexes {
-                let matched = if is_ascii && re.has_exact_folded_fast_path() {
+                let matched = if name_is_ascii && re.has_exact_folded_fast_path() {
                     re.is_match_folded_ascii_fast(folded)
                 } else {
-                    let raw_utf8 = *raw_utf8_opt.get_or_insert_with(|| {
-                        let start = rec.name_offset as usize;
-                        let end = start.saturating_add(rec.name_len as usize);
-                        ctx.index.names_utf8.get(start..end).unwrap_or(&[])
-                    });
-                    re.is_match_folded_and_raw(folded, raw_utf8, is_ascii)
+                    let raw_utf8 = *raw_utf8_opt.get_or_insert_with(|| raw_name_bytes(ctx.index, rec));
+                    re.is_match_folded_and_raw(folded, raw_utf8, name_is_ascii)
                 };
                 if matched == *neg {
                     return None;
@@ -2185,8 +2689,7 @@ fn test_single_record(
             }
         }
 
-        // Evaluate `fuzzy:<term>` ordered subsequence terms (already pre-pruned via `char_mask`).
-        let mut best_fuzzy_tier: Option<u8> = None;
+        // Evaluate `fuzzy:<term>` ordered subsequence terms (pre-pruned via `char_mask`).
         if !plan.fuzzy_terms.is_empty() {
             if rec.is_exceptional_fold() {
                 if !matches_parsed_query_view(
@@ -2195,42 +2698,21 @@ fn test_single_record(
                     rec,
                     ctx.parsed(),
                     u16_buf,
-                    dir_cache,
+                    &mut folder_cache.dir_cache,
                 ) {
                     return None;
                 }
             } else {
-                let start = rec.name_offset as usize;
-                let end = start.saturating_add(rec.name_len as usize);
-                let raw_utf8 = ctx.index.names_utf8.get(start..end).unwrap_or(&[]);
                 for (needle, neg) in &plan.fuzzy_terms {
-                    let score = fuzzy_subsequence_score_bytes(folded, raw_utf8, needle);
-                    if score.is_some() == *neg {
+                    if fuzzy_subsequence_matches_bytes(folded, needle) == *neg {
                         return None;
-                    }
-                    if !neg && let Some(s) = score {
-                        best_fuzzy_tier = Some(best_fuzzy_tier.map_or(s, |prev| prev.min(s)));
                     }
                 }
             }
         }
 
-        let tier = if ctx.primary_lower_bytes.is_empty()
-            && let Some(ft) = best_fuzzy_tier
-        {
-            ft
-        } else {
-            classify_tier_bytes(folded, ctx.primary_lower_bytes)
-        };
-        if cutoff.rejects_hit(tier, name_u64, sort_u64, ctx.sort_field, ctx.descending) {
-            return None;
-        }
-        return Some(ScoredHit {
-            rec_idx,
-            tier,
-            name_u64,
-            sort_u64,
-        });
+        let tier = classify_record_tier(ctx, rec, folded, u16_buf);
+        return finalize_scored_hit(ctx, rec_idx, rec, make_score(tier), cutoff, folder_cache);
     }
 
     // 4. Fallback path (OR branches, folder/path filters, non-ASCII literals)
@@ -2245,37 +2727,129 @@ fn test_single_record(
     {
         return None;
     }
-    if !matches_parsed_query_view(ctx.index, rec_idx, rec, ctx.parsed(), u16_buf, dir_cache) {
+    if !matches_parsed_query_view(
+        ctx.index,
+        rec_idx,
+        rec,
+        ctx.parsed(),
+        u16_buf,
+        &mut folder_cache.dir_cache,
+    ) {
         return None;
     }
 
     let folded = ctx.index.name_folded_bytes_at(rec);
-    let tier = classify_tier_bytes(folded, ctx.primary_lower_bytes);
-    let name_u64 = name_prefix_u64(folded);
+    let name_is_ascii = rec.name_is_ascii();
+    let name_upper_u64 = if name_is_ascii {
+        ascii_upper_prefix_u64(folded)
+    } else {
+        0
+    };
+    let name_utf16_len = if name_is_ascii {
+        rec.name_len as u32
+    } else {
+        utf16_len_str(ctx.index.name_utf8_at(rec))
+    };
+    let tier = classify_record_tier(ctx, rec, folded, u16_buf);
     let sort_u64 = sort_key_u64(rec, ctx.sort_field);
-    if cutoff.rejects_hit(tier, name_u64, sort_u64, ctx.sort_field, ctx.descending) {
-        return None;
-    }
-
-    Some(ScoredHit {
+    finalize_scored_hit(
+        ctx,
         rec_idx,
-        tier,
-        name_u64,
-        sort_u64,
-    })
+        rec,
+        PreFolderScore {
+            tier,
+            name_is_ascii,
+            alloc_known: rec.allocated_known(),
+            name_utf16_len,
+            name_upper_u64,
+            sort_u64,
+        },
+        cutoff,
+        folder_cache,
+    )
 }
 
 #[inline(always)]
-fn classify_tier_bytes(folded: &[u8], primary_lower_bytes: &[u8]) -> u8 {
-    if primary_lower_bytes.is_empty() {
-        2
-    } else if folded == primary_lower_bytes {
-        0
-    } else if folded.starts_with(primary_lower_bytes) {
-        1
-    } else {
-        2
+fn raw_name_bytes<'a>(index: &'a CompactSearchIndex, rec: &CompactRecord) -> &'a [u8] {
+    let start = rec.name_offset as usize;
+    let end = start.saturating_add(rec.name_len as usize);
+    index.names_utf8.get(start..end).unwrap_or(&[])
+}
+
+#[inline(always)]
+const fn is_word_boundary_ascii_bytes(prev: u8, curr: u8) -> bool {
+    matches!(prev, b' ' | b'-' | b'_' | b'.' | b'\\' | b'/')
+        || (prev.is_ascii_lowercase() && curr.is_ascii_uppercase())
+}
+
+/// Scans `folded[1..]` for `needle` and returns `Some(WordBoundary)` if any occurrence starts
+/// on a separator or camelCase boundary, `Some(Substring)` if any non-boundary occurrence exists,
+/// or `None` if `needle` does not appear at `pos >= 1`.
+#[inline]
+fn classify_non_prefix_match_bytes(
+    folded: &[u8],
+    raw: &[u8],
+    needle: &[u8],
+) -> Option<MatchTier> {
+    if needle.is_empty() {
+        return Some(MatchTier::Substring);
     }
+    if folded.len() <= needle.len() {
+        return None;
+    }
+    let mut pos = 1usize;
+    let mut found_any = false;
+    while pos + needle.len() <= folded.len() {
+        let Some(rel) = find_subslice_pos_bytes(&folded[pos..], needle) else {
+            break;
+        };
+        let match_pos = pos + rel;
+        if is_word_boundary_ascii_bytes(raw[match_pos - 1], raw[match_pos]) {
+            return Some(MatchTier::WordBoundary);
+        }
+        found_any = true;
+        pos = match_pos + 1;
+    }
+    if found_any {
+        Some(MatchTier::Substring)
+    } else {
+        None
+    }
+}
+
+/// Exact byte-native match-tier classifier matching [`ff_search::search::classify_match`] across
+/// all 5 [`MatchTier`] levels (`Exact` including stem-exact, `Prefix`, `WordBoundary` including
+/// separator & camelCase, `Substring`, `PathOnly`).
+#[inline]
+fn classify_record_tier(
+    ctx: &EvalContext<'_>,
+    rec: &CompactRecord,
+    folded: &[u8],
+    u16_buf: &mut Vec<u16>,
+) -> u8 {
+    if ctx.primary_term.is_empty() {
+        return MatchTier::Substring as u8;
+    }
+    if rec.name_is_ascii() && !ctx.primary_lower_bytes.is_empty() {
+        let needle = ctx.primary_lower_bytes;
+        let stem = match folded.iter().rposition(|&b| b == b'.') {
+            Some(dot) => &folded[..dot],
+            None => folded,
+        };
+        if stem == needle || folded == needle {
+            return MatchTier::Exact as u8;
+        }
+        if folded.len() >= needle.len() && &folded[..needle.len()] == needle {
+            return MatchTier::Prefix as u8;
+        }
+        let raw = raw_name_bytes(ctx.index, rec);
+        return classify_non_prefix_match_bytes(folded, raw, needle)
+            .unwrap_or(MatchTier::PathOnly) as u8;
+    }
+    let name_str = ctx.index.name_utf8_at(rec);
+    u16_buf.clear();
+    u16_buf.extend(name_str.encode_utf16());
+    classify_match_view(u16_buf.as_slice(), ctx.primary_term) as u8
 }
 
 fn matches_parsed_query_view(
@@ -2424,16 +2998,16 @@ const fn swar_eq_mask(word: u64, splat: u64) -> u64 {
     x.wrapping_sub(SWAR_LO) & !x & SWAR_HI
 }
 
-/// SWAR 8-bytes-at-a-time substring search on pre-folded byte slices.
+/// SWAR 8-bytes-at-a-time substring search returning the first matching byte offset.
 #[inline]
-fn find_subslice_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+fn find_subslice_pos_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     let nlen = needle.len();
     if nlen == 0 {
-        return true;
+        return Some(0);
     }
     let hlen = haystack.len();
     if hlen < nlen {
-        return false;
+        return None;
     }
 
     let first = needle[0];
@@ -2452,18 +3026,19 @@ fn find_subslice_bytes(haystack: &[u8], needle: &[u8]) -> bool {
                 haystack[i + 6],
                 haystack[i + 7],
             ]);
-            if swar_eq_mask(w, first_splat) != 0 {
-                return true;
+            let mask = swar_eq_mask(w, first_splat);
+            if mask != 0 {
+                return Some(i + (mask.trailing_zeros() >> 3) as usize);
             }
             i += 8;
         }
         while i < hlen {
             if haystack[i] == first {
-                return true;
+                return Some(i);
             }
             i += 1;
         }
-        return false;
+        return None;
     }
 
     let last = needle[nlen - 1];
@@ -2496,13 +3071,13 @@ fn find_subslice_bytes(haystack: &[u8], needle: &[u8]) -> bool {
         let mut mask = swar_eq_mask(w_first, first_splat) & swar_eq_mask(w_last, swar_splat(last));
         if mask != 0 {
             if nlen == 2 {
-                return true;
+                return Some(i + (mask.trailing_zeros() >> 3) as usize);
             }
             while mask != 0 {
                 let lane = (mask.trailing_zeros() >> 3) as usize;
                 let start = i + lane;
                 if haystack[start + 1..start + last_offset] == needle[1..last_offset] {
-                    return true;
+                    return Some(start);
                 }
                 mask &= mask - 1;
             }
@@ -2515,11 +3090,17 @@ fn find_subslice_bytes(haystack: &[u8], needle: &[u8]) -> bool {
             && haystack[i + last_offset] == last
             && (nlen == 2 || haystack[i + 1..i + last_offset] == needle[1..last_offset])
         {
-            return true;
+            return Some(i);
         }
         i += 1;
     }
-    false
+    None
+}
+
+/// SWAR 8-bytes-at-a-time substring search on pre-folded byte slices.
+#[inline]
+fn find_subslice_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    find_subslice_pos_bytes(haystack, needle).is_some()
 }
 
 #[inline]
@@ -2955,5 +3536,404 @@ mod tests {
         assert_eq!(fb_partial, Ok(()));
         let fb_counts: Vec<usize> = fb_slots.iter().map(|s| s.load(Ordering::Acquire)).collect();
         assert_eq!(fb_counts, vec![1, 1, 1, 1]);
+    }
+
+    /// Deterministic exhaustive oracle using `ff_search` without prefilters or cutoffs.
+    fn exhaustive_oracle(
+        index: &CompactSearchIndex,
+        query_str: &str,
+        scope: SearchScope,
+        scope_path: &str,
+        sort_field: SortField,
+        descending: bool,
+        max_results: usize,
+    ) -> (Vec<(i64, u64)>, bool) {
+        let parsed = parse_query(query_str, FilterRegistry::with_defaults());
+        let mut dir_cache = HashMap::new();
+        let mut matched: Vec<ff_search::search::SearchResult> = Vec::new();
+        for (rec_idx, rec) in index.records.iter().enumerate() {
+            if rec.is_volume_root() || rec.name_len == 0 {
+                continue;
+            }
+            let vol = &index.volumes[rec.volume_idx as usize];
+            if !vol.available || vol.prefix.is_empty() {
+                continue;
+            }
+            let folder = index.resolve_folder_cached(rec_idx as u32, &mut dir_cache);
+            let cand = Candidate {
+                name: index.name_utf8_at(rec).to_owned(),
+                folder,
+                size_bytes: rec.size_bytes,
+                modified_time: rec.modified_time,
+                is_directory: rec.is_dir(),
+                created_time: rec.created_time,
+                volume_id: vol.row_id.0,
+                id: rec.frn_low,
+                parent_id: 0,
+                persistent_indexed: true,
+                allocated_size_bytes: rec.allocated_size_bytes,
+                allocated_size_known: rec.allocated_known(),
+            };
+            if !ff_search::search::in_scope(&cand, scope, scope_path, false) {
+                continue;
+            }
+            if !parsed.matches(&cand) {
+                continue;
+            }
+            let tier = ff_search::search::classify_match(&cand, &parsed.primary_term);
+            matched.push(ff_search::search::SearchResult {
+                candidate: cand,
+                tier,
+            });
+        }
+        matched.sort_by(|a, b| {
+            ff_search::search::result_cmp(a, b, sort_field, descending, scope_path)
+        });
+        let truncated = matched.len() > max_results;
+        matched.truncate(max_results);
+        let ids = matched
+            .into_iter()
+            .map(|r| (r.candidate.volume_id, r.candidate.id))
+            .collect();
+        (ids, truncated)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_full_entry(
+        frn: u64,
+        parent: u64,
+        name: &str,
+        is_dir: bool,
+        size: u64,
+        alloc: u64,
+        alloc_known: bool,
+        modified: u64,
+        created: u64,
+    ) -> EntryRecord {
+        EntryRecord {
+            id: FileId::from_ntfs(frn),
+            parent_id: FileId::from_ntfs(parent),
+            name: name.encode_utf16().collect(),
+            size_bytes: size,
+            allocated_size_bytes: alloc,
+            allocated_size_known: alloc_known,
+            creation_time: created,
+            last_modified_time: modified,
+            last_access_time: modified,
+            attributes: if is_dir { 0x10 } else { 0x20 },
+        }
+    }
+
+    #[test]
+    fn s1_s2_s3_exhaustive_oracle_all_7_sorts_2_directions_and_limits() {
+        let mut proj = Projection::new();
+        let vol1 = VolumeRowId(1);
+        let vol2 = VolumeRowId(2);
+        let key1 = VolumeKey::new([0x11; 16], 11);
+        let key2 = VolumeKey::new([0x22; 16], 22);
+
+        // Volume 1 (C:) with clean folders, noise folders, Path-vs-Name conflicts,
+        // unknown allocations, word boundaries, underscores, and Unicode names.
+        proj.upsert(vol1, &make_full_entry(5, 5, "C:", true, 0, 0, true, 10, 10));
+        proj.upsert(vol1, &make_full_entry(10, 5, "A", true, 0, 0, true, 10, 10));
+        proj.upsert(vol1, &make_full_entry(11, 5, "Z", true, 0, 0, true, 10, 10));
+        proj.upsert(
+            vol1,
+            &make_full_entry(12, 5, "node_modules", true, 0, 0, true, 10, 10),
+        );
+        proj.upsert(
+            vol1,
+            &make_full_entry(13, 5, "Projects", true, 0, 0, true, 10, 10),
+        );
+
+        // Path conflicts with Name: C:\A\z.txt vs C:\Z\a.txt
+        proj.upsert(
+            vol1,
+            &make_full_entry(100, 10, "z.txt", false, 500, 4096, true, 300, 100),
+        );
+        proj.upsert(
+            vol1,
+            &make_full_entry(101, 11, "a.txt", false, 500, 0, false, 300, 100),
+        );
+        // Unknown allocation (0, known=false) vs positive known allocation (4096, known=true)
+        proj.upsert(
+            vol1,
+            &make_full_entry(102, 13, "foo.txt", false, 100, 0, false, 200, 150),
+        );
+        proj.upsert(
+            vol1,
+            &make_full_entry(103, 13, "foo_bar.txt", false, 100, 8192, true, 200, 150),
+        );
+        proj.upsert(
+            vol1,
+            &make_full_entry(104, 13, "myFooBar.txt", false, 200, 4096, true, 250, 120),
+        );
+        proj.upsert(
+            vol1,
+            &make_full_entry(105, 13, "my_foo_file.txt", false, 200, 4096, true, 250, 120),
+        );
+        proj.upsert(
+            vol1,
+            &make_full_entry(106, 13, "xfooy.txt", false, 200, 0, false, 250, 120),
+        );
+        proj.upsert(
+            vol1,
+            &make_full_entry(107, 12, "foo.txt", false, 100, 4096, true, 200, 150),
+        );
+        proj.upsert(
+            vol1,
+            &make_full_entry(108, 13, "_foo.txt", false, 100, 4096, true, 200, 150),
+        );
+        proj.upsert(
+            vol1,
+            &make_full_entry(109, 13, "FOO.log", false, 100, 4096, true, 200, 150),
+        );
+        proj.upsert(
+            vol1,
+            &make_full_entry(110, 13, "café_foo.txt", false, 150, 2048, true, 210, 110),
+        );
+        proj.upsert(
+            vol1,
+            &make_full_entry(111, 13, "\u{212A}ey_foo.txt", false, 150, 2048, true, 210, 110),
+        );
+
+        // Volume 2 (D:) with tied names and identical folder shapes for multi-volume tie-breaks
+        proj.upsert(vol2, &make_full_entry(5, 5, "D:", true, 0, 0, true, 10, 10));
+        proj.upsert(
+            vol2,
+            &make_full_entry(13, 5, "Projects", true, 0, 0, true, 10, 10),
+        );
+        proj.upsert(
+            vol2,
+            &make_full_entry(102, 13, "foo.txt", false, 100, 0, false, 200, 150),
+        );
+        proj.upsert(
+            vol2,
+            &make_full_entry(202, 13, "foo.txt", false, 100, 4096, true, 200, 150),
+        );
+
+        let idx = CompactSearchIndex::build_from_projection(
+            &proj,
+            &[
+                (vol1, key1, "C:".to_owned(), true),
+                (vol2, key2, "D:".to_owned(), true),
+            ],
+            0,
+            1,
+        );
+
+        // Explicit spec scenario 1: Path conflicts with Name (limit 1, asc & desc)
+        for (desc, expected_name) in [(false, "z.txt"), (true, "a.txt")] {
+            let req = IndexedSearchRequest {
+                request_id: 1,
+                scope: SearchScope::AllIndexedLocations as u8,
+                sort_field: SortField::Path as u8,
+                descending: desc,
+                max_results: 1,
+                query: "regex:^[az]\\.txt$".encode_utf16().collect(),
+                scope_path: Vec::new(),
+            };
+            let resp =
+                search_compact_index(&idx, &req, r"regex:^[az]\.txt$", "", &|| false).expect("ok");
+            assert!(resp.truncated);
+            assert_eq!(resp.candidates.len(), 1);
+            assert_eq!(
+                String::from_utf16_lossy(&resp.candidates[0].name),
+                expected_name
+            );
+        }
+
+        // Explicit spec scenario 2: Extended mode `(?x)foo#comment` positive & negated
+        let req_ext_pos = IndexedSearchRequest {
+            request_id: 2,
+            scope: SearchScope::AllIndexedLocations as u8,
+            sort_field: SortField::Relevance as u8,
+            descending: false,
+            max_results: 200,
+            query: "regex:(?x)foo#comment".encode_utf16().collect(),
+            scope_path: Vec::new(),
+        };
+        let resp_ext_pos =
+            search_compact_index(&idx, &req_ext_pos, "regex:(?x)foo#comment", "", &|| false)
+                .expect("ext pos");
+        assert!(
+            resp_ext_pos
+                .candidates
+                .iter()
+                .any(|c| String::from_utf16_lossy(&c.name) == "foo.txt"),
+            "positive (?x)foo#comment must include foo.txt"
+        );
+        let req_ext_neg = IndexedSearchRequest {
+            query: "-regex:(?x)foo#comment".encode_utf16().collect(),
+            ..req_ext_pos
+        };
+        let resp_ext_neg =
+            search_compact_index(&idx, &req_ext_neg, "-regex:(?x)foo#comment", "", &|| false)
+                .expect("ext neg");
+        assert!(
+            resp_ext_neg
+                .candidates
+                .iter()
+                .all(|c| String::from_utf16_lossy(&c.name) != "foo.txt"),
+            "negated (?x)foo#comment must exclude foo.txt"
+        );
+
+        // Full matrix across queries x 7 sort fields x 2 directions x limits 1, 2, 200
+        let queries = [
+            ("foo", SearchScope::AllIndexedLocations, ""),
+            ("foo", SearchScope::AllIndexedLocations, r"C:\Projects"),
+            (".txt", SearchScope::AllIndexedLocations, ""),
+            ("ext:txt", SearchScope::AllIndexedLocations, ""),
+            ("regex:(?x)foo#comment", SearchScope::AllIndexedLocations, ""),
+            ("-regex:(?x)foo#comment", SearchScope::AllIndexedLocations, ""),
+            ("regex:[[:alpha:]]foo", SearchScope::AllIndexedLocations, ""),
+            ("regex:key", SearchScope::AllIndexedLocations, ""),
+            ("fuzzy:fbr", SearchScope::AllIndexedLocations, ""),
+        ];
+        let sort_fields = [
+            SortField::Relevance,
+            SortField::Name,
+            SortField::Path,
+            SortField::Size,
+            SortField::Modified,
+            SortField::Created,
+            SortField::AllocatedSize,
+        ];
+
+        for &(q, scope, sp) in &queries {
+            for &sf in &sort_fields {
+                for desc in [false, true] {
+                    for limit in [1usize, 2, 200] {
+                        let req = IndexedSearchRequest {
+                            request_id: 10,
+                            scope: scope as u8,
+                            sort_field: sf as u8,
+                            descending: desc,
+                            max_results: limit as u32,
+                            query: q.encode_utf16().collect(),
+                            scope_path: sp.encode_utf16().collect(),
+                        };
+                        let resp = search_compact_index(&idx, &req, q, sp, &|| false)
+                            .expect("compact response");
+                        assert_eq!(resp.status, IndexedSearchStatus::Completed);
+                        let actual_ids: Vec<(i64, u64)> = resp
+                            .candidates
+                            .iter()
+                            .map(|c| (c.volume_id, c.id))
+                            .collect();
+                        let (expected_ids, expected_trunc) =
+                            exhaustive_oracle(&idx, q, scope, sp, sf, desc, limit);
+                        assert_eq!(
+                            actual_ids, expected_ids,
+                            "ordered ID mismatch q={q:?} sf={sf:?} desc={desc} limit={limit} sp={sp:?}"
+                        );
+                        assert_eq!(
+                            resp.truncated, expected_trunc,
+                            "truncation mismatch q={q:?} sf={sf:?} desc={desc} limit={limit}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn s1_s2_parallel_threshold_boundary_8191_8192_and_large_match_oracle() {
+        for total_files in [8_191u64, 8_192u64, 10_000u64] {
+            let mut proj = Projection::new();
+            let vol = VolumeRowId(1);
+            let key = VolumeKey::new([0x33; 16], 33);
+            proj.upsert(vol, &make_full_entry(5, 5, "C:", true, 0, 0, true, 1, 1));
+            proj.upsert(vol, &make_full_entry(10, 5, "DirA", true, 0, 0, true, 1, 1));
+            proj.upsert(vol, &make_full_entry(11, 5, "DirZ", true, 0, 0, true, 1, 1));
+            proj.upsert(
+                vol,
+                &make_full_entry(12, 5, "node_modules", true, 0, 0, true, 1, 1),
+            );
+
+            for i in 0..total_files {
+                let parent = match i % 3 {
+                    0 => 10,
+                    1 => 11,
+                    _ => 12,
+                };
+                let name = match i % 5 {
+                    0 => format!("item_foo_{i:05}.rs"),
+                    1 => format!("foo_{i:05}.rs"),
+                    2 => format!("myFoo{i:05}.rs"),
+                    3 => format!("_foo_{i:05}.rs"),
+                    _ => format!("xfoo{i:05}.rs"),
+                };
+                let alloc_known = i % 4 != 0;
+                let alloc = if alloc_known { (i % 97) * 4096 } else { 0 };
+                let size = (i % 53) * 128;
+                let mtime = 1_000 + (i % 41);
+                proj.upsert(
+                    vol,
+                    &make_full_entry(
+                        100 + i,
+                        parent,
+                        &name,
+                        false,
+                        size,
+                        alloc,
+                        alloc_known,
+                        mtime,
+                        mtime,
+                    ),
+                );
+            }
+
+            let idx = CompactSearchIndex::build_from_projection(
+                &proj,
+                &[(vol, key, "C:".to_owned(), true)],
+                0,
+                1,
+            );
+
+            // Test BOTH posting-driven (`foo` -> trigram postings >= 8191/8192) AND full-scan (`o` -> 1-char full scan)
+            for q in ["foo", "o", "ext:rs"] {
+                for sf in [
+                    SortField::Relevance,
+                    SortField::Name,
+                    SortField::Path,
+                    SortField::Size,
+                    SortField::AllocatedSize,
+                ] {
+                    for desc in [false, true] {
+                        let limit = 25usize;
+                        let req = IndexedSearchRequest {
+                            request_id: 99,
+                            scope: SearchScope::AllIndexedLocations as u8,
+                            sort_field: sf as u8,
+                            descending: desc,
+                            max_results: limit as u32,
+                            query: q.encode_utf16().collect(),
+                            scope_path: Vec::new(),
+                        };
+                        let resp = search_compact_index(&idx, &req, q, "", &|| false).expect("ok");
+                        let actual_ids: Vec<(i64, u64)> = resp
+                            .candidates
+                            .iter()
+                            .map(|c| (c.volume_id, c.id))
+                            .collect();
+                        let (expected_ids, expected_trunc) = exhaustive_oracle(
+                            &idx,
+                            q,
+                            SearchScope::AllIndexedLocations,
+                            "",
+                            sf,
+                            desc,
+                            limit,
+                        );
+                        assert_eq!(
+                            actual_ids, expected_ids,
+                            "mismatch total_files={total_files} q={q:?} sf={sf:?} desc={desc}"
+                        );
+                        assert_eq!(resp.truncated, expected_trunc);
+                    }
+                }
+            }
+        }
     }
 }

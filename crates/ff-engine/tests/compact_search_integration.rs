@@ -1417,6 +1417,234 @@ fn i4_disk_save_failure_retains_dirty_state_bounded_fake_clock_retry_and_restart
     assert_eq!(restart_resp.candidates.len(), 1);
 }
 
+/// Regression test for Change 7 (S1–S3):
+/// Verifies identical ordered `(volume_id, id)` results and `truncated` flags across:
+/// 1. Cold compact search (`fastfiles.ffidx`),
+/// 2. Live SQLite/Projection read plane (after a USN mutation marks compact index dirty), and
+/// 3. Refreshed compact search (after `rebuild_compact_index`)
+///
+/// Covers all 7 sort fields, both directions, Path-vs-Name conflicts, unknown allocations,
+/// word boundaries, and extended-mode regexes.
+#[test]
+fn s1_s2_s3_cold_compact_dirty_live_and_refreshed_compact_order_parity() {
+    let tmp = TempDir::new().expect("tempdir");
+    let db_path = tmp.path().join("parity.db");
+    let cache_path = tmp.path().join("parity.ffidx");
+
+    let pipe = IndexPipeline::new();
+    assert!(pipe.open(&db_path.to_string_lossy(), None));
+
+    let vol_a = pipe.resolve_volume(&VolumeKey::new([0xE1; 16], 501));
+    let vol_b = pipe.resolve_volume(&VolumeKey::new([0xE2; 16], 502));
+    assert!(pipe.set_volume_available(vol_a, true, 1));
+    assert!(pipe.set_volume_available(vol_b, true, 1));
+    pipe.set_volume_rules(
+        vol_a,
+        VolumeSetting {
+            key: r"C:\".to_owned(),
+            enabled: true,
+            rules: Vec::new(),
+        },
+    );
+    pipe.set_volume_rules(
+        vol_b,
+        VolumeSetting {
+            key: r"D:\".to_owned(),
+            enabled: true,
+            rules: Vec::new(),
+        },
+    );
+
+    let make_rec = |frn: u64, parent: u64, name: &str, size: u64, alloc: u64, mtime: u64, is_dir: bool| {
+        let u16_name: Vec<u16> = name.encode_utf16().collect();
+        MftRecordV2 {
+            fixed: MftRecordFixedV2 {
+                file_reference_number: frn,
+                parent_file_reference_number: parent,
+                creation_time: mtime,
+                last_modified_time: mtime,
+                last_access_time: mtime,
+                size_bytes: size,
+                allocated_size_bytes: alloc,
+                file_attributes: if is_dir {
+                    K_FILE_ATTRIBUTE_DIRECTORY
+                } else {
+                    K_FILE_ATTRIBUTE_ARCHIVE
+                },
+                file_name_length_chars: u16_name.len() as u16,
+            },
+            file_name: u16_name,
+        }
+    };
+
+    assert!(pipe.apply_mft_batch_v2(
+        vol_a,
+        &[
+            make_rec(5, 5, "C:", 0, 0, 10, true),
+            make_rec(10, 5, "A", 0, 0, 10, true),
+            make_rec(11, 5, "Z", 0, 0, 10, true),
+            make_rec(12, 5, "node_modules", 0, 0, 10, true),
+            make_rec(100, 10, "z_foo.txt", 500, 4096, 300, false),
+            make_rec(101, 11, "a_foo.txt", 500, 8192, 300, false),
+            make_rec(102, 10, "foo.txt", 100, 4096, 200, false),
+            make_rec(103, 12, "foo.txt", 100, 4096, 200, false),
+            make_rec(104, 10, "myFooBar.txt", 250, 4096, 250, false),
+            make_rec(105, 10, "_foo.txt", 100, 4096, 200, false),
+            make_rec(106, 10, "xfooy.txt", 250, 4096, 250, false),
+            make_rec(108, 10, "bar_non_foo.txt", 300, 4096, 260, false),
+            make_rec(109, 11, "alpha_non_foo.txt", 300, 8192, 260, false),
+        ],
+    ));
+    assert!(pipe.apply_mft_batch_v2(
+        vol_b,
+        &[
+            make_rec(5, 5, "D:", 0, 0, 10, true),
+            make_rec(10, 5, "A", 0, 0, 10, true),
+            make_rec(102, 10, "foo.txt", 100, 4096, 200, false),
+        ],
+    ));
+    // Add an entry via USN V2 (which leaves `allocated_size_known = false`).
+    assert!(pipe.apply_usn_batch_v2(
+        vol_a,
+        &[UsnDeltaV2 {
+            fixed: UsnDeltaFixedV2 {
+                file_reference_number: 107,
+                parent_file_reference_number: 10,
+                usn: 10,
+                reason: K_USN_REASON_FILE_CREATE,
+                field_mask: K_USN_FIELD_MASK_ALL,
+                size_bytes: 50,
+                creation_time: 180,
+                last_modified_time: 180,
+                last_access_time: 180,
+                file_attributes: K_FILE_ATTRIBUTE_ARCHIVE,
+                file_name_length_chars: "foo_unknown_alloc.txt".len() as u16,
+                ..Default::default()
+            },
+            file_name: "foo_unknown_alloc.txt".encode_utf16().collect(),
+        }],
+    ));
+
+    let settled = match pipe.prepare_settled_compact_snapshot_for_shutdown() {
+        ShutdownCompactSnapshot::Settled(s) => s,
+        _ => panic!("expected settled snapshot"),
+    };
+    pipe.close();
+    assert!(IndexPipeline::persist_compact_cache_settled(
+        &cache_path,
+        &db_path,
+        &settled
+    ));
+
+    // 1. Cold compact search (before opening SQLite)
+    let cold = IndexPipeline::new();
+    assert!(cold.load_compact_cache_if_fresh(&cache_path, &db_path));
+
+    // 2. Open SQLite and run live read plane (trigger dirty via unrelated file on vol_b)
+    let live = IndexPipeline::new();
+    assert!(live.open(&db_path.to_string_lossy(), None));
+    let live_va = live.resolve_volume(&VolumeKey::new([0xE1; 16], 501));
+    let live_vb = live.resolve_volume(&VolumeKey::new([0xE2; 16], 502));
+    live.set_volume_rules(
+        live_va,
+        VolumeSetting {
+            key: r"C:\".to_owned(),
+            enabled: true,
+            rules: Vec::new(),
+        },
+    );
+    live.set_volume_rules(
+        live_vb,
+        VolumeSetting {
+            key: r"D:\".to_owned(),
+            enabled: true,
+            rules: Vec::new(),
+        },
+    );
+    assert!(live.apply_usn_batch_v2(
+        live_vb,
+        &[UsnDeltaV2 {
+            fixed: UsnDeltaFixedV2 {
+                file_reference_number: 999,
+                parent_file_reference_number: 10,
+                usn: 20,
+                reason: K_USN_REASON_FILE_CREATE,
+                field_mask: K_USN_FIELD_MASK_ALL,
+                size_bytes: 12,
+                creation_time: 99,
+                last_modified_time: 99,
+                last_access_time: 99,
+                file_attributes: K_FILE_ATTRIBUTE_ARCHIVE,
+                file_name_length_chars: "unrelated_trigger.bin".len() as u16,
+                ..Default::default()
+            },
+            file_name: "unrelated_trigger.bin".encode_utf16().collect(),
+        }],
+    ));
+    assert!(live.compact_refresh_due(1));
+
+    let run_query = |p: &IndexPipeline, q: &str, sf: u8, desc: bool, limit: u32| {
+        let resp = p.search_indexed(
+            &IndexedSearchRequest {
+                request_id: 1,
+                scope: 3,
+                sort_field: sf,
+                descending: desc,
+                max_results: limit,
+                query: q.encode_utf16().collect(),
+                scope_path: Vec::new(),
+            },
+            None,
+            None,
+        );
+        assert_eq!(resp.status, IndexedSearchStatus::Completed);
+        let ids: Vec<(i64, u64)> = resp
+            .candidates
+            .iter()
+            .map(|c| (c.volume_id, c.id))
+            .collect();
+        (ids, resp.truncated)
+    };
+
+    let queries = [
+        "foo",
+        "regex:(?x)foo#comment",
+        "is:file -regex:(?x)foo#comment",
+    ];
+    let mut live_results = Vec::new();
+    for &q in &queries {
+        for sf in 0u8..=6u8 {
+            for desc in [false, true] {
+                for limit in [1u32, 2, 50] {
+                    let live_out = run_query(&live, q, sf, desc, limit);
+                    if !q.contains("-regex:") {
+                        // Positive queries exclude `unrelated_trigger.bin`, so cold compact MUST match live!
+                        let cold_out = run_query(&cold, q, sf, desc, limit);
+                        assert_eq!(
+                            cold_out, live_out,
+                            "cold compact vs dirty live mismatch q={q:?} sf={sf} desc={desc} limit={limit}"
+                        );
+                    }
+                    live_results.push((q, sf, desc, limit, live_out));
+                }
+            }
+        }
+    }
+
+    // 3. Rebuild compact index on `live` -> refreshed compact MUST match dirty live 100%!
+    assert!(live.rebuild_compact_index(Some(&cache_path)));
+    assert!(!live.compact_refresh_due(1));
+    for (q, sf, desc, limit, expected) in live_results {
+        let refreshed_out = run_query(&live, q, sf, desc, limit);
+        assert_eq!(
+            refreshed_out, expected,
+            "refreshed compact vs dirty live mismatch q={q:?} sf={sf} desc={desc} limit={limit}"
+        );
+    }
+
+    live.close();
+}
+
 /// Real-world benchmark against `%LOCALAPPDATA%\FastFiles\fastfiles.db` (run explicitly with
 /// `cargo test --profile release-test -p ff-engine --test compact_search_integration -- --ignored --nocapture`).
 #[test]
