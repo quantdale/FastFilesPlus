@@ -142,6 +142,7 @@ pub struct FileListCallbacks {
     pub on_navigate_up: Option<Box<dyn Fn()>>,
     pub on_rename_item: Option<Box<dyn Fn(&ExplorerFileItem, &str)>>,
     pub on_search_everywhere: Option<Box<dyn Fn()>>,
+    pub on_empty_action: Option<Box<dyn Fn()>>,
     pub on_request_repaint: Option<Box<dyn Fn()>>,
 }
 
@@ -630,6 +631,30 @@ impl FileListView {
     pub fn set_empty_state(&mut self, headline: &str, action_label: &str) {
         self.custom_empty_headline = headline.to_owned();
         self.custom_empty_action_label = action_label.to_owned();
+    }
+
+    #[must_use]
+    pub fn empty_state(&self) -> (&str, &str) {
+        (
+            self.custom_empty_headline.as_str(),
+            self.custom_empty_action_label.as_str(),
+        )
+    }
+
+    pub fn trigger_empty_action(&self) -> bool {
+        if self.custom_empty_action_label.is_empty() {
+            return false;
+        }
+        if self.search_mode {
+            if let Some(ref cb) = self.callbacks.on_search_everywhere {
+                cb();
+                return true;
+            }
+        } else if let Some(ref cb) = self.callbacks.on_empty_action {
+            cb();
+            return true;
+        }
+        false
     }
 
     #[must_use]
@@ -1525,10 +1550,8 @@ impl FileListView {
 
         if self.pressed_empty_action {
             self.pressed_empty_action = false;
-            if self.compute_empty_action_rect(bounds).contains(x, y)
-                && let Some(ref cb) = self.callbacks.on_search_everywhere
-            {
-                cb();
+            if self.compute_empty_action_rect(bounds).contains(x, y) {
+                let _ = self.trigger_empty_action();
             }
             return true;
         }

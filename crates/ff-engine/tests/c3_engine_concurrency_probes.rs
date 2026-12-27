@@ -1757,3 +1757,420 @@ fn l1_l2_stalled_peer_backpressure_fair_state_spawn_rollback_and_reader_reaping(
     publisher.stop();
     pipeline.close();
 }
+
+#[test]
+fn d3_release_during_registration_33_watch_eviction_and_degraded_to_indexed_races() {
+    use std::sync::Barrier;
+
+    use ff_engine::directory_watcher::K_MAX_WATCHED_ROOTS;
+    use ff_engine::ui_server::UiServerDirectoryHookPoint;
+    use ff_engine::volume_identity::resolve_volume_key_for_drive_letter;
+    use ff_protocol::settings::VolumeSetting;
+    use ff_protocol::snapshot_format::DirectoryEnumerationStatus;
+    use ff_protocol::ui_protocol::{
+        ReleaseDirectoryWatchesAckPayload, RequestDirectoryPayload, SubscribeAckPayload,
+        serialize_release_directory_watches_request,
+    };
+    use ff_protocol::windows_path::windows_path_equal_u16;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let db_utf8 = tmp
+        .path()
+        .join("d3_races.db")
+        .to_string_lossy()
+        .into_owned();
+    let dir_a = tmp.path().join("race_a");
+    let dir_b = tmp.path().join("race_b");
+    let dir_trans = tmp.path().join("trans_dir");
+    fs::create_dir_all(&dir_a).expect("dir_a");
+    fs::create_dir_all(&dir_b).expect("dir_b");
+    fs::create_dir_all(&dir_trans).expect("dir_trans");
+    fs::write(dir_a.join("a.txt"), b"a").expect("a.txt");
+    fs::write(dir_b.join("b.txt"), b"b").expect("b.txt");
+    fs::write(dir_trans.join("disk_old.txt"), b"old").expect("disk_old.txt");
+
+    let dir_a_u16 = to_u16(&dir_a.to_string_lossy());
+    let dir_b_u16 = to_u16(&dir_b.to_string_lossy());
+    let dir_trans_u16 = to_u16(&dir_trans.to_string_lossy());
+
+    let pipeline = Arc::new(IndexPipeline::new());
+    assert!(pipeline.open(&db_utf8, None));
+
+    let sid = current_session_id();
+    let tok = unique_token("d3_race");
+    let pipe_name = format!(r"\\.\pipe\FastFiles.D3Race.{tok}");
+    let snap_prefix = format!(r"Local\FastFiles.D3RaceSnap.{tok}");
+
+    let publisher = Arc::new(SnapshotPublisher::new());
+    assert!(publisher.start(sid, Some(&snap_prefix)));
+    let watcher = Arc::new(DirectoryWatcher::new());
+    let conn = Arc::new(PrivilegedConnection::new());
+    let vm = Arc::new(VolumeSessionManager::new(
+        Arc::clone(&conn),
+        Arc::clone(&pipeline),
+    ));
+    let crawler = Arc::new(BackgroundVolumeCrawler::new(
+        Arc::clone(&pipeline),
+        Arc::clone(&vm),
+    ));
+    let server = Arc::new(UiServer::new(
+        Arc::clone(&pipeline),
+        Arc::clone(&publisher),
+        Arc::clone(&watcher),
+        Arc::clone(&vm),
+        Arc::clone(&crawler),
+    ));
+    assert!(server.start(sid, Some(&pipe_name)));
+    server.publish_snapshot();
+
+    let client = connect_pipe_client(&pipe_name);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    assert!(PipeFraming::write_frame_overlapped(
+        &client,
+        UiMessageType::Subscribe.to_u16(),
+        &[],
+        None,
+        Some(deadline),
+    ));
+    let ack_frame = read_ui_frame_timeout(&client, Duration::from_secs(3)).expect("SubscribeAck");
+    let ack = SubscribeAckPayload::decode(&ack_frame.payload).expect("decode SubscribeAck");
+    let base_prefix = String::from_utf16_lossy(&ack.section_name);
+
+    let read_latest_snap = || {
+        let g = publisher.current_generation();
+        let sec = format!("{base_prefix}.{g}");
+        read_mapped_snapshot_section(&sec, g).expect("map snap")
+    };
+
+    // --- Part 1: Barrier between working-set insertion and watch registration + unaffected dir_b ---
+    let reg_enter = Arc::new(Barrier::new(2));
+    let reg_exit = Arc::new(Barrier::new(2));
+    let reg_fired = Arc::new(AtomicBool::new(false));
+    {
+        let dir_a_match = dir_a_u16.clone();
+        let enter_b = Arc::clone(&reg_enter);
+        let exit_b = Arc::clone(&reg_exit);
+        let fired = Arc::clone(&reg_fired);
+        server.set_directory_hook_for_testing(Some(Arc::new(move |point, path| {
+            if point == UiServerDirectoryHookPoint::AfterInsertBeforeWatchRegister
+                && windows_path_equal_u16(path, &dir_a_match)
+                && !fired.swap(true, Ordering::AcqRel)
+            {
+                enter_b.wait();
+                exit_b.wait();
+            }
+        })));
+    }
+
+    // Request dir_a (pauses right after insertion, before watch registration) and dir_b.
+    assert!(PipeFraming::write_frame_overlapped(
+        &client,
+        UiMessageType::RequestDirectory.to_u16(),
+        &RequestDirectoryPayload {
+            path: dir_a_u16.clone(),
+        }
+        .encode()
+        .unwrap(),
+        None,
+        Some(deadline),
+    ));
+    reg_enter.wait();
+
+    // Enqueue unrelated dir_b, then release ONLY dir_a while dir_a is mid-registration.
+    assert!(PipeFraming::write_frame_overlapped(
+        &client,
+        UiMessageType::RequestDirectory.to_u16(),
+        &RequestDirectoryPayload {
+            path: dir_b_u16.clone(),
+        }
+        .encode()
+        .unwrap(),
+        None,
+        Some(deadline),
+    ));
+    let rel_bytes =
+        serialize_release_directory_watches_request(77, std::slice::from_ref(&dir_a_u16)).unwrap();
+    assert!(PipeFraming::write_frame_overlapped(
+        &client,
+        UiMessageType::ReleaseDirectoryWatches.to_u16(),
+        &rel_bytes,
+        None,
+        Some(deadline),
+    ));
+
+    let mut got_rel_ack = false;
+    let ack_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < ack_deadline {
+        if let Some(frame) = read_ui_frame_timeout(&client, Duration::from_millis(500))
+            && frame.header.message_type == UiMessageType::ReleaseDirectoryWatchesAck.to_u16()
+        {
+            let dec = ReleaseDirectoryWatchesAckPayload::decode(&frame.payload).unwrap();
+            if dec.request_id == 77 {
+                got_rel_ack = true;
+                break;
+            }
+        }
+    }
+    assert!(got_rel_ack, "must receive ReleaseDirectoryWatchesAck");
+
+    // Let dir_a's worker continue into watch registration -> post-registration recheck MUST
+    // unwind its handle without recreating ownership, while dir_b completes normally.
+    reg_exit.wait();
+    server.set_directory_hook_for_testing(None);
+
+    let wait_b = Instant::now() + Duration::from_secs(5);
+    let mut b_ready = false;
+    while Instant::now() < wait_b {
+        let snap = read_latest_snap();
+        if snap
+            .iter()
+            .any(|(p, d)| windows_path_equal_u16(p, &dir_b_u16) && d.entries.len() == 1)
+            && !server.is_path_watched_for_testing(&dir_a_u16)
+        {
+            b_ready = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        b_ready,
+        "unrelated dir_b must complete while dir_a unwinds its late registration"
+    );
+    assert!(
+        server
+            .current_watch_owner_token_for_testing(&dir_a_u16)
+            .is_none(),
+        "late registration must not recreate ownership for released dir_a"
+    );
+    assert!(!server.is_path_watched_for_testing(&dir_a_u16));
+    assert!(server.is_path_watched_for_testing(&dir_b_u16));
+    // Verify OS directory handle was actually closed: dir_a can be removed immediately.
+    fs::remove_dir_all(&dir_a).expect("released dir_a must not hold an open watch handle");
+
+    // --- Part 2: 33 distinct watches -> bounded <= 32, evicted path invalidated & re-requestable ---
+    let mut watch_dirs = Vec::with_capacity(K_MAX_WATCHED_ROOTS + 1);
+    for i in 0..=(K_MAX_WATCHED_ROOTS) {
+        let d = tmp.path().join(format!("w_{i:02}"));
+        fs::create_dir_all(&d).expect("create watch dir");
+        fs::write(d.join(format!("f_{i:02}.txt")), b"1").expect("write marker");
+        let u16_p = to_u16(&d.to_string_lossy());
+        assert!(PipeFraming::write_frame_overlapped(
+            &client,
+            UiMessageType::RequestDirectory.to_u16(),
+            &RequestDirectoryPayload {
+                path: u16_p.clone(),
+            }
+            .encode()
+            .unwrap(),
+            None,
+            Some(deadline),
+        ));
+        // Wait for each watch to install sequentially so LRU order is deterministic.
+        let w_deadline = Instant::now() + Duration::from_secs(4);
+        while !server.is_path_watched_for_testing(&u16_p) && Instant::now() < w_deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            server.is_path_watched_for_testing(&u16_p),
+            "watch {i} must install"
+        );
+        watch_dirs.push((d, u16_p));
+    }
+    assert!(
+        server.active_watch_count_for_testing() <= K_MAX_WATCHED_ROOTS,
+        "active native watches must stay <= {K_MAX_WATCHED_ROOTS}"
+    );
+    // `dir_b` was watched before w_00..w_32, so `dir_b` and `w_00` must have been evicted.
+    let (ref w00_path, ref w00_u16) = watch_dirs[0];
+    assert!(
+        !server.is_path_watched_for_testing(w00_u16),
+        "oldest watch w_00 must be evicted after 33rd watch"
+    );
+    assert!(
+        server
+            .current_watch_owner_token_for_testing(w00_u16)
+            .is_none(),
+        "evicted degraded entry must be invalidated so cache capacity cannot imply coverage"
+    );
+    let snap_after_evict = read_latest_snap();
+    assert!(
+        !snap_after_evict
+            .iter()
+            .any(|(p, _)| windows_path_equal_u16(p, w00_u16)),
+        "evicted path must not remain published as a stale unmonitored Success listing"
+    );
+    // Mutate evicted w_00 on disk and re-request -> revalidates fresh rows and watch.
+    fs::write(w00_path.join("after_evict.txt"), b"fresh").expect("write after_evict.txt");
+    assert!(PipeFraming::write_frame_overlapped(
+        &client,
+        UiMessageType::RequestDirectory.to_u16(),
+        &RequestDirectoryPayload {
+            path: w00_u16.clone(),
+        }
+        .encode()
+        .unwrap(),
+        None,
+        Some(deadline),
+    ));
+    let wait_reval = Instant::now() + Duration::from_secs(5);
+    let mut revalidated = false;
+    while Instant::now() < wait_reval {
+        let snap = read_latest_snap();
+        if let Some((_, d)) = snap
+            .iter()
+            .find(|(p, _)| windows_path_equal_u16(p, w00_u16))
+            && d.status == DirectoryEnumerationStatus::Success
+            && d.entries.len() == 2
+        {
+            revalidated = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        revalidated,
+        "re-requesting evicted path must revalidate fresh rows"
+    );
+
+    // --- Part 3: Degraded-to-indexed transition + stale watch callback barrier ---
+    assert!(PipeFraming::write_frame_overlapped(
+        &client,
+        UiMessageType::RequestDirectory.to_u16(),
+        &RequestDirectoryPayload {
+            path: dir_trans_u16.clone(),
+        }
+        .encode()
+        .unwrap(),
+        None,
+        Some(deadline),
+    ));
+    let wait_trans = Instant::now() + Duration::from_secs(5);
+    let mut old_tok = None;
+    while Instant::now() < wait_trans {
+        if server.is_path_watched_for_testing(&dir_trans_u16) {
+            old_tok = server.current_watch_owner_token_for_testing(&dir_trans_u16);
+            if old_tok.is_some() {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    let old_tok = old_tok.expect("dir_trans must have degraded owner token");
+
+    let cb_enter = Arc::new(Barrier::new(2));
+    let cb_exit = Arc::new(Barrier::new(2));
+    {
+        let trans_match = dir_trans_u16.clone();
+        let enter_b = Arc::clone(&cb_enter);
+        let exit_b = Arc::clone(&cb_exit);
+        let fired = Arc::new(AtomicBool::new(false));
+        server.set_directory_hook_for_testing(Some(Arc::new(move |point, path| {
+            if point == UiServerDirectoryHookPoint::BeforeWatchCallbackApply
+                && windows_path_equal_u16(path, &trans_match)
+                && !fired.swap(true, Ordering::AcqRel)
+            {
+                enter_b.wait();
+                exit_b.wait();
+            }
+        })));
+    }
+
+    let srv_cb = Arc::clone(&server);
+    let trans_for_cb = dir_trans_u16.clone();
+    let stale_cb_thread = thread::spawn(move || {
+        srv_cb.simulate_watch_callback_for_testing(&trans_for_cb, old_tok, false);
+    });
+    cb_enter.wait();
+
+    // While the old degraded callback is paused mid-flight with `disk_old.txt`, populate
+    // the index for the real chain leading to `dir_trans` with `indexed_new.txt` and publish!
+    let trans_str = dir_trans.to_string_lossy().into_owned();
+    let drive_char = trans_str
+        .chars()
+        .next()
+        .filter(|c| c.is_ascii_alphabetic())
+        .unwrap_or('C')
+        .to_ascii_uppercase();
+    let vol_key = resolve_volume_key_for_drive_letter(drive_char as u16)
+        .expect("resolve volume key for temp drive");
+    let vol_id = pipeline.resolve_volume(&vol_key);
+    assert!(pipeline.set_volume_available(vol_id, true, 1));
+    pipeline.set_volume_rules(
+        vol_id,
+        VolumeSetting {
+            key: format!("{drive_char}:\\"),
+            enabled: true,
+            rules: Vec::new(),
+        },
+    );
+
+    const DIR_ATTR: u32 = 0x10;
+    const FILE_ATTR: u32 = 0x20;
+    let mut chain_records = vec![make_mft_v2(5, 5, &format!("{drive_char}:"), 0, 0, DIR_ATTR)];
+    let mut parent_frn = 5u64;
+    let mut next_frn = 5000u64;
+    let tail = trans_str
+        .get(2..)
+        .unwrap_or("")
+        .trim_start_matches(['\\', '/']);
+    for seg in tail.split(['\\', '/']).filter(|s| !s.is_empty()) {
+        let cur_frn = next_frn;
+        next_frn += 1;
+        chain_records.push(make_mft_v2(cur_frn, parent_frn, seg, 0, 0, DIR_ATTR));
+        parent_frn = cur_frn;
+    }
+    chain_records.push(make_mft_v2(
+        next_frn,
+        parent_frn,
+        "indexed_new.txt",
+        99,
+        4096,
+        FILE_ATTR,
+    ));
+    assert!(pipeline.apply_mft_batch_v2(vol_id, &chain_records));
+    server.publish_snapshot();
+
+    // Promotion must retire the old native watch and rotate owner_token.
+    assert!(
+        !server.is_path_watched_for_testing(&dir_trans_u16),
+        "degraded-to-indexed promotion must retire native watch"
+    );
+    assert_ne!(
+        server.current_watch_owner_token_for_testing(&dir_trans_u16),
+        Some(old_tok)
+    );
+
+    // Release the old callback -> it MUST be discarded and CANNOT overwrite `indexed_new.txt`.
+    cb_exit.wait();
+    stale_cb_thread.join().expect("stale callback thread join");
+    server.set_directory_hook_for_testing(None);
+
+    // After a quiet period, the snapshot MUST still show `indexed_new.txt`, never `disk_old.txt`.
+    thread::sleep(Duration::from_millis(60));
+    let snap_final = read_latest_snap();
+    let trans_entry = snap_final
+        .iter()
+        .find(|(p, _)| windows_path_equal_u16(p, &dir_trans_u16))
+        .map(|(_, d)| d)
+        .expect("dir_trans present in final snapshot");
+    let final_names: Vec<String> = trans_entry
+        .entries
+        .iter()
+        .map(|e| String::from_utf16_lossy(&e.name))
+        .collect();
+    assert_eq!(
+        final_names,
+        vec!["indexed_new.txt"],
+        "stale degraded callback must not replace newer indexed listing"
+    );
+
+    drop(client);
+    server.stop();
+    assert_eq!(
+        server.active_watch_count_for_testing(),
+        0,
+        "all native watch handles must recover to 0 on stop"
+    );
+    publisher.stop();
+    pipeline.close();
+}

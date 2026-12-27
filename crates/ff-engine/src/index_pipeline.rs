@@ -2298,6 +2298,25 @@ impl IndexPipeline {
     }
 
     #[must_use]
+    pub fn is_volume_indexing_enabled(&self, volume_id: VolumeRowId) -> bool {
+        let s = self.state.lock();
+        s.store.is_open() && s.volume_rules.get(&volume_id).is_none_or(|r| r.enabled)
+    }
+
+    #[must_use]
+    pub fn volume_snapshot_epoch(&self, volume_id: VolumeRowId) -> (u64, u64) {
+        let s = self.state.lock();
+        let lifecycle = self.counters.lifecycle_epoch.load(Ordering::Acquire);
+        let data_epoch = s.volume_data_epochs.get(&volume_id).copied().unwrap_or(0);
+        let cfg_epoch = s
+            .volume_configuration_epochs
+            .get(&volume_id)
+            .copied()
+            .unwrap_or(0);
+        (lifecycle, data_epoch.max(cfg_epoch))
+    }
+
+    #[must_use]
     pub fn has_indexed_entries(&self) -> bool {
         let s = self.state.lock();
         if s.projection.entry_count() > 0 {
@@ -3579,7 +3598,7 @@ impl IndexPipeline {
         scope_path: &[u16],
     ) -> Option<SnapshotDirectory> {
         let mut s = self.state.lock();
-        if !s.store.is_open() {
+        if !s.store.is_open() || s.volume_rules.get(&id).is_some_and(|r| !r.enabled) {
             return None;
         }
         if !s.projection.needs_reload(id) {

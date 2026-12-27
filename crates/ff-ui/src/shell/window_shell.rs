@@ -163,6 +163,7 @@ const K_WM_APP_ENGINE_STATUS_CHANGED: u32 = WM_APP + 51;
 const K_WM_APP_ENGINE_SEARCH_READY: u32 = WM_APP + 52;
 const K_WM_APP_ENGINE_FOLDER_AGGREGATE: u32 = WM_APP + 53;
 const K_WM_APP_LOCAL_SEARCH_READY: u32 = WM_APP + 54;
+const K_WM_APP_ENGINE_DIRECTORY_ERROR: u32 = WM_APP + 55;
 const K_WM_APP_PREVIEW_READY: u32 = WM_APP + 60;
 const K_WM_APP_UIA_MUTATION: u32 = WM_APP + 75;
 const K_WM_APP_SHELL_ACTION: u32 = WM_APP + 76;
@@ -285,6 +286,11 @@ struct FolderAggregateResultMsg {
     item_count: u64,
 }
 
+struct DirectoryErrorMsg {
+    path: String,
+    reason: DirectoryErrorReason,
+}
+
 struct PaneViewState {
     file_list: FileListView,
     search_state: ExplorerSearchState,
@@ -292,6 +298,7 @@ struct PaneViewState {
     search_started_at: Instant,
     current_loaded_path: String,
     is_partial_fallback: bool,
+    directory_status: DirectoryEnumerationStatus,
 }
 
 impl PaneViewState {
@@ -307,6 +314,7 @@ impl PaneViewState {
         let q7 = Arc::clone(&queue);
         let q8 = Arc::clone(&queue);
         let q9 = Arc::clone(&queue);
+        let q10 = Arc::clone(&queue);
 
         file_list.callbacks = FileListCallbacks {
             on_activate_item: Some(Box::new(move |item| {
@@ -349,6 +357,11 @@ impl PaneViewState {
                     q.push_back(ShellAction::ToggleSearchScope(true));
                 }
             })),
+            on_empty_action: Some(Box::new(move || {
+                if let Ok(mut q) = q10.lock() {
+                    q.push_back(ShellAction::Refresh);
+                }
+            })),
             on_request_repaint: Some(Box::new(move || {
                 if let Ok(mut q) = q9.lock() {
                     q.push_back(ShellAction::RequestRepaint);
@@ -363,6 +376,7 @@ impl PaneViewState {
             search_started_at: Instant::now(),
             current_loaded_path: String::new(),
             is_partial_fallback: false,
+            directory_status: DirectoryEnumerationStatus::Success,
         }
     }
 }
@@ -866,6 +880,7 @@ impl WindowShell {
         let raw_hwnd_val = hwnd.0 as usize;
         let gen_hwnd = raw_hwnd_val;
         let status_hwnd = raw_hwnd_val;
+        let dir_err_hwnd = raw_hwnd_val;
         self.engine.start(
             Arc::new(move |_gen| {
                 // SAFETY: Waking UI thread on snapshot generation transition.
@@ -894,7 +909,27 @@ impl WindowShell {
                     );
                 }
             }),
-            Arc::new(move |_path, _reason: DirectoryErrorReason| {}),
+            Arc::new(move |path, reason: DirectoryErrorReason| {
+                let boxed = Box::into_raw(Box::new(DirectoryErrorMsg {
+                    path: path.to_owned(),
+                    reason,
+                }));
+                // SAFETY: Posting heap-owned `DirectoryErrorMsg` to the shell window.
+                if unsafe {
+                    PostMessageW(
+                        Some(HWND(dir_err_hwnd as *mut c_void)),
+                        K_WM_APP_ENGINE_DIRECTORY_ERROR,
+                        WPARAM(0),
+                        LPARAM(boxed as isize),
+                    )
+                    .is_err()
+                } {
+                    // SAFETY: Reclaiming payload on post failure.
+                    unsafe {
+                        drop(Box::from_raw(boxed));
+                    }
+                }
+            }),
             None,
         );
 
@@ -2248,19 +2283,22 @@ impl WindowShell {
         show_ext: bool,
         show_hidden: bool,
     ) {
-        let mut items = Vec::with_capacity(dir.entries.len());
-        for entry in &dir.entries {
-            if !show_hidden && (entry.attributes & FILE_ATTRIBUTE_HIDDEN.0) != 0 {
-                continue;
-            }
-            items.push(snapshot_entry_to_explorer_item(dir_path, entry, show_ext));
-        }
-        let sort_field = self.panes[pane_idx].file_list.sort_field();
-        let sort_asc = self.panes[pane_idx].file_list.sort_ascending();
-        FileListView::sort_items(&mut items, sort_field, sort_asc);
-        self.panes[pane_idx].is_partial_fallback =
-            dir.status != DirectoryEnumerationStatus::Success;
-        self.panes[pane_idx].file_list.set_items(items, false);
+        let status = apply_directory_snapshot_to_file_list(
+            &mut self.panes[pane_idx].file_list,
+            dir_path,
+            dir,
+            show_ext,
+            show_hidden,
+        );
+        self.panes[pane_idx].directory_status = status;
+        self.panes[pane_idx].is_partial_fallback = status != DirectoryEnumerationStatus::Success;
+    }
+
+    fn apply_directory_error_to_pane(&mut self, pane_idx: usize, reason: DirectoryErrorReason) {
+        let status = directory_error_reason_to_status(reason);
+        apply_terminal_directory_error(&mut self.panes[pane_idx].file_list, status);
+        self.panes[pane_idx].directory_status = status;
+        self.panes[pane_idx].is_partial_fallback = true;
     }
 
     fn on_search_query_changed(&mut self, query: &str) {
@@ -4419,6 +4457,14 @@ impl WindowShell {
                 }
             }
         });
+        drain_owned_messages_on_destroy(self.hwnd, K_WM_APP_ENGINE_DIRECTORY_ERROR, |m| {
+            if m.lParam.0 != 0 {
+                // SAFETY: DirectoryError callback boxed `DirectoryErrorMsg` into `LPARAM`.
+                unsafe {
+                    drop(Box::from_raw(m.lParam.0 as *mut DirectoryErrorMsg));
+                }
+            }
+        });
 
         let _ = save_settings(&self.settings);
 
@@ -5520,7 +5566,41 @@ impl WindowShell {
                         self.refresh_pane_from_snapshot(idx, loc.path());
                     }
                 }
+                self.update_inspector_selection();
+                self.refresh_uia_tree();
                 self.request_repaint();
+                LRESULT(0)
+            }
+            K_WM_APP_ENGINE_DIRECTORY_ERROR => {
+                if lparam.0 != 0 {
+                    // SAFETY: Reclaiming boxed `DirectoryErrorMsg` from engine directory error callback.
+                    let msg = unsafe { Box::from_raw(lparam.0 as *mut DirectoryErrorMsg) };
+                    let err_norm = normalize_folder_path(&msg.path);
+                    let split_active = self.workspace.is_dual_pane();
+                    let pane_count = if split_active { 2 } else { 1 };
+                    let mut affected = false;
+                    for idx in 0..pane_count {
+                        if self.panes[idx].search_state.active {
+                            continue;
+                        }
+                        let Some(ctx) = self.workspace.pane_context(idx) else {
+                            continue;
+                        };
+                        let loc = location_of(ctx);
+                        if location_to_view_kind(&loc) == ExplorerViewKind::Folder {
+                            let pane_norm = normalize_folder_path(loc.path());
+                            if windows_path_equal(&pane_norm, &err_norm) {
+                                self.apply_directory_error_to_pane(idx, msg.reason);
+                                affected = true;
+                            }
+                        }
+                    }
+                    if affected {
+                        self.update_inspector_selection();
+                        self.refresh_uia_tree();
+                        self.request_repaint();
+                    }
+                }
                 LRESULT(0)
             }
             K_WM_APP_ENGINE_SEARCH_READY => {
@@ -5958,6 +6038,62 @@ impl WindowShell {
     }
 }
 
+fn directory_error_reason_to_status(reason: DirectoryErrorReason) -> DirectoryEnumerationStatus {
+    match reason {
+        DirectoryErrorReason::AccessDenied => DirectoryEnumerationStatus::AccessDenied,
+        DirectoryErrorReason::NoLongerAvailable => DirectoryEnumerationStatus::NotFound,
+        DirectoryErrorReason::PublishFailed | DirectoryErrorReason::EnumerationFailed => {
+            DirectoryEnumerationStatus::IoError
+        }
+    }
+}
+
+fn directory_error_headline(status: DirectoryEnumerationStatus) -> &'static str {
+    match status {
+        DirectoryEnumerationStatus::AccessDenied => "Access denied to this folder.",
+        DirectoryEnumerationStatus::NotFound => "This folder is no longer available.",
+        DirectoryEnumerationStatus::IoError => "Unable to read this folder.",
+        DirectoryEnumerationStatus::Success => "",
+    }
+}
+
+fn apply_terminal_directory_error(
+    file_list: &mut FileListView,
+    status: DirectoryEnumerationStatus,
+) {
+    // Terminal directory failures MUST clear all actionable rows and selection so
+    // stale targets cannot be selected or acted upon, while preserving a retry path.
+    file_list.set_items(Vec::new(), false);
+    file_list.set_empty_state(directory_error_headline(status), "Retry");
+}
+
+fn apply_directory_snapshot_to_file_list(
+    file_list: &mut FileListView,
+    dir_path: &str,
+    dir: &SnapshotDirectory,
+    show_ext: bool,
+    show_hidden: bool,
+) -> DirectoryEnumerationStatus {
+    if dir.status != DirectoryEnumerationStatus::Success {
+        apply_terminal_directory_error(file_list, dir.status);
+        return dir.status;
+    }
+
+    file_list.set_empty_state("", "");
+    let mut items = Vec::with_capacity(dir.entries.len());
+    for entry in &dir.entries {
+        if !show_hidden && (entry.attributes & FILE_ATTRIBUTE_HIDDEN.0) != 0 {
+            continue;
+        }
+        items.push(snapshot_entry_to_explorer_item(dir_path, entry, show_ext));
+    }
+    let sort_field = file_list.sort_field();
+    let sort_asc = file_list.sort_ascending();
+    FileListView::sort_items(&mut items, sort_field, sort_asc);
+    file_list.set_items(items, false);
+    DirectoryEnumerationStatus::Success
+}
+
 fn resolve_dark_theme(settings: &Settings) -> bool {
     match settings.theme {
         ThemePreference::Dark => true,
@@ -6083,7 +6219,11 @@ fn show_shell_properties(owner: HWND, path: &str) {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
+    use ff_protocol::snapshot_format::SnapshotDirectoryEntry;
+    use tempfile::TempDir;
     use windows::Win32::UI::WindowsAndMessaging::MSG;
 
     #[test]
@@ -6095,5 +6235,96 @@ mod tests {
             HWND(0xDEADusize as *mut c_void),
             &msg
         ));
+    }
+
+    #[test]
+    fn d2_shell_terminal_directory_error_clears_selection_and_restores_on_retry() {
+        let tmp = TempDir::new().expect("tempdir");
+        std::fs::write(tmp.path().join("alpha.txt"), b"a").expect("alpha");
+        std::fs::write(tmp.path().join("beta.txt"), b"bb").expect("beta");
+        let dir_str = tmp.path().to_string_lossy().into_owned();
+
+        let retry_hits = Arc::new(AtomicUsize::new(0));
+        let retry_hits_cb = Arc::clone(&retry_hits);
+        let mut file_list = FileListView::new();
+        file_list.callbacks.on_empty_action = Some(Box::new(move || {
+            retry_hits_cb.fetch_add(1, Ordering::AcqRel);
+        }));
+
+        // 1) Initial load from live enumeration populates rows and allows selection.
+        let initial_dir =
+            EngineClient::enum_directory_local_fallback(&dir_str).expect("initial local enum");
+        assert_eq!(initial_dir.status, DirectoryEnumerationStatus::Success);
+        let st = apply_directory_snapshot_to_file_list(
+            &mut file_list,
+            &dir_str,
+            &initial_dir,
+            true,
+            true,
+        );
+        assert_eq!(st, DirectoryEnumerationStatus::Success);
+        assert_eq!(file_list.item_count(), 2);
+        assert_eq!(file_list.empty_state(), ("", ""));
+        file_list.select_all();
+        assert_eq!(file_list.selected_paths().len(), 2);
+        assert_eq!(file_list.selected_items().len(), 2);
+
+        // 2) AccessDenied snapshot (even if carrying stale entries) MUST clear all rows &
+        // selection so commands have no stale targets, while offering Retry.
+        let denied_with_stale = SnapshotDirectory {
+            status: DirectoryEnumerationStatus::AccessDenied,
+            entries: vec![SnapshotDirectoryEntry {
+                name: "stale_target.txt".encode_utf16().collect(),
+                size_bytes: 42,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let st_denied = apply_directory_snapshot_to_file_list(
+            &mut file_list,
+            &dir_str,
+            &denied_with_stale,
+            true,
+            true,
+        );
+        assert_eq!(st_denied, DirectoryEnumerationStatus::AccessDenied);
+        assert_eq!(file_list.item_count(), 0);
+        assert!(file_list.selected_paths().is_empty());
+        assert!(file_list.selected_items().is_empty());
+        assert_eq!(
+            file_list.empty_state(),
+            ("Access denied to this folder.", "Retry")
+        );
+        assert!(file_list.trigger_empty_action());
+        assert_eq!(retry_hits.load(Ordering::Acquire), 1);
+
+        // 3) NotFound terminal error also leaves zero actionable targets.
+        apply_terminal_directory_error(&mut file_list, DirectoryEnumerationStatus::NotFound);
+        assert_eq!(file_list.item_count(), 0);
+        assert!(file_list.selected_paths().is_empty());
+        assert_eq!(
+            file_list.empty_state(),
+            ("This folder is no longer available.", "Retry")
+        );
+
+        // 4) Restore access / mutate folder on disk and compare restored rows against fresh enum.
+        std::fs::remove_file(tmp.path().join("alpha.txt")).expect("remove alpha");
+        std::fs::write(tmp.path().join("gamma.txt"), b"ggg").expect("gamma");
+        let fresh_dir =
+            EngineClient::enum_directory_local_fallback(&dir_str).expect("fresh local enum");
+        assert_eq!(fresh_dir.status, DirectoryEnumerationStatus::Success);
+        let st_restored =
+            apply_directory_snapshot_to_file_list(&mut file_list, &dir_str, &fresh_dir, true, true);
+        assert_eq!(st_restored, DirectoryEnumerationStatus::Success);
+        assert_eq!(file_list.empty_state(), ("", ""));
+        let names: Vec<String> = file_list.items().iter().map(|i| i.name.clone()).collect();
+        let mut expected: Vec<String> = fresh_dir
+            .entries
+            .iter()
+            .map(|e| String::from_utf16_lossy(&e.name))
+            .collect();
+        expected.sort();
+        assert_eq!(names, expected);
+        assert_eq!(names, vec!["beta.txt", "gamma.txt"]);
     }
 }

@@ -65,6 +65,7 @@ pub struct DirectoryChangeEvent {
 }
 
 pub type EventCallback = Arc<dyn Fn(&DirectoryChangeEvent) + Send + Sync>;
+pub type WatchEvictionCallback = Arc<dyn Fn(&[u16], u64) + Send + Sync>;
 
 #[derive(Clone, PartialEq, Eq)]
 struct PathKey(Vec<u16>);
@@ -91,10 +92,15 @@ struct WatchEntry {
     stop_event: Arc<EventGuard>,
     stop_requested: Arc<AtomicBool>,
     finished: Arc<AtomicBool>,
+    owner_slot: Arc<Mutex<(u64, EventCallback)>>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl WatchEntry {
+    fn current_token(&self) -> u64 {
+        self.owner_slot.lock().0
+    }
+
     fn stop(&mut self) {
         self.stop_requested.store(true, Ordering::Release);
         let _ = self.stop_event.set();
@@ -102,7 +108,9 @@ impl WatchEntry {
         unsafe {
             let _ = CancelIoEx(self.directory_handle.as_raw(), ptr::null());
         }
-        if let Some(handle) = self.thread.take() {
+        if let Some(handle) = self.thread.take()
+            && handle.thread().id() != thread::current().id()
+        {
             let _ = handle.join();
         }
     }
@@ -318,6 +326,7 @@ fn append_watch_diag(code: DiagnosticCode, path: &[u16], state: &str, error_code
 struct WatcherTables {
     watches: BTreeMap<PathKey, WatchEntry>,
     access_order: VecDeque<Vec<u16>>,
+    eviction_callback: Option<WatchEvictionCallback>,
 }
 
 /// Coalesced per-directory filesystem watcher bounded by [`K_MAX_WATCHED_ROOTS`] LRU.
@@ -344,8 +353,32 @@ impl DirectoryWatcher {
             tables: Mutex::new(WatcherTables {
                 watches: BTreeMap::new(),
                 access_order: VecDeque::new(),
+                eviction_callback: None,
             }),
         }
+    }
+
+    pub fn set_eviction_callback(&self, cb: Option<WatchEvictionCallback>) {
+        self.tables.lock().eviction_callback = cb;
+    }
+
+    #[must_use]
+    pub fn active_watch_count(&self) -> usize {
+        self.tables
+            .lock()
+            .watches
+            .values()
+            .filter(|e| !e.finished.load(Ordering::Acquire))
+            .count()
+    }
+
+    #[must_use]
+    pub fn is_watching(&self, path: &[u16]) -> bool {
+        self.tables
+            .lock()
+            .watches
+            .get(&PathKey(path.to_vec()))
+            .is_some_and(|e| !e.finished.load(Ordering::Acquire))
     }
 
     pub fn watch(
@@ -354,7 +387,18 @@ impl DirectoryWatcher {
         on_changed: EventCallback,
         invoke_callback_on_setup_failure: bool,
     ) -> bool {
+        self.watch_with_token(path, 0, on_changed, invoke_callback_on_setup_failure)
+    }
+
+    pub fn watch_with_token(
+        &self,
+        path: &[u16],
+        owner_token: u64,
+        on_changed: EventCallback,
+        invoke_callback_on_setup_failure: bool,
+    ) -> bool {
         let mut to_stop: Vec<WatchEntry> = Vec::new();
+        let mut evicted_notification: Option<(Vec<u16>, u64, WatchEvictionCallback)> = None;
         let mut startup_state: Option<Arc<WatchStartupState>> = None;
         let mut watch_installed = false;
         let mut final_refresh_required = false;
@@ -365,6 +409,7 @@ impl DirectoryWatcher {
             if let Some(existing) = tables.watches.get(&key)
                 && !existing.finished.load(Ordering::Acquire)
             {
+                *existing.owner_slot.lock() = (owner_token, on_changed);
                 if let Some(pos) = tables
                     .access_order
                     .iter()
@@ -438,6 +483,10 @@ impl DirectoryWatcher {
                 if let Some(victim_path) = tables.access_order.pop_front()
                     && let Some(victim_entry) = tables.watches.remove(&PathKey(victim_path.clone()))
                 {
+                    let victim_token = victim_entry.current_token();
+                    if let Some(cb) = tables.eviction_callback.clone() {
+                        evicted_notification = Some((victim_path.clone(), victim_token, cb));
+                    }
                     to_stop.push(victim_entry);
                     append_watch_diag(
                         DiagnosticCode::WatchEvicted,
@@ -468,6 +517,9 @@ impl DirectoryWatcher {
                     for mut entry in to_stop {
                         entry.stop();
                     }
+                    if let Some((victim_path, victim_token, cb)) = evicted_notification {
+                        cb(&victim_path, victim_token);
+                    }
                     if final_refresh_required && invoke_callback_on_setup_failure {
                         let rescan = DirectoryChangeEvent {
                             directory_path: path.to_vec(),
@@ -483,6 +535,7 @@ impl DirectoryWatcher {
             let dir_arc = Arc::new(dir_handle);
             let stop_requested = Arc::new(AtomicBool::new(false));
             let finished = Arc::new(AtomicBool::new(false));
+            let owner_slot = Arc::new(Mutex::new((owner_token, Arc::clone(&on_changed))));
             let startup = Arc::new(WatchStartupState {
                 mutex: Mutex::new((false, false)),
                 cv: Condvar::new(),
@@ -491,7 +544,7 @@ impl DirectoryWatcher {
             let dir_for_thread = Arc::clone(&dir_arc);
             let stop_ev_for_thread = Arc::clone(&stop_event);
             let path_for_thread = path.to_vec();
-            let cb_for_thread = Arc::clone(&on_changed);
+            let owner_slot_for_thread = Arc::clone(&owner_slot);
             let stop_req_for_thread = Arc::clone(&stop_requested);
             let fin_for_thread = Arc::clone(&finished);
             let startup_for_thread = Arc::clone(&startup);
@@ -503,7 +556,7 @@ impl DirectoryWatcher {
                         &dir_for_thread,
                         &stop_ev_for_thread,
                         &path_for_thread,
-                        &cb_for_thread,
+                        &owner_slot_for_thread,
                         &stop_req_for_thread,
                         &fin_for_thread,
                         &startup_for_thread,
@@ -517,6 +570,7 @@ impl DirectoryWatcher {
                         stop_event,
                         stop_requested,
                         finished,
+                        owner_slot,
                         thread: Some(thread),
                     },
                 );
@@ -528,6 +582,9 @@ impl DirectoryWatcher {
 
         for mut entry in to_stop {
             entry.stop();
+        }
+        if let Some((victim_path, victim_token, cb)) = evicted_notification {
+            cb(&victim_path, victim_token);
         }
 
         if let Some(startup) = startup_state {
@@ -546,6 +603,34 @@ impl DirectoryWatcher {
             on_changed(&rescan);
         }
         watch_installed
+    }
+
+    pub fn unwatch_if_token(&self, path: &[u16], expected_token: u64) -> bool {
+        let removed = {
+            let mut tables = self.tables.lock();
+            let key = PathKey(path.to_vec());
+            let matches = tables
+                .watches
+                .get(&key)
+                .is_some_and(|e| e.current_token() == expected_token);
+            if matches {
+                let entry = tables.watches.remove(&key);
+                if entry.is_some() {
+                    tables
+                        .access_order
+                        .retain(|p| !windows_path_equal_u16(p, path));
+                }
+                entry
+            } else {
+                None
+            }
+        };
+        if let Some(mut entry) = removed {
+            entry.stop();
+            true
+        } else {
+            false
+        }
     }
 
     pub fn unwatch(&self, path: &[u16]) {
@@ -611,11 +696,15 @@ fn watch_loop(
     directory_handle: &RawHandleGuard,
     stop_event: &EventGuard,
     path: &[u16],
-    callback: &EventCallback,
+    owner_slot: &Mutex<(u64, EventCallback)>,
     stop_requested: &AtomicBool,
     finished: &AtomicBool,
     startup_state: &WatchStartupState,
 ) {
+    let invoke_current_callback = |ev: &DirectoryChangeEvent| {
+        let cb = Arc::clone(&owner_slot.lock().1);
+        cb(ev);
+    };
     let mut startup_signaled = false;
     let mut signal_startup = |ready: bool| {
         if startup_signaled {
@@ -651,7 +740,7 @@ fn watch_loop(
                     overflow_or_rescan: true,
                     ..DirectoryChangeEvent::default()
                 };
-                callback(&rescan);
+                invoke_current_callback(&rescan);
             }
             finished.store(true, Ordering::Release);
             return;
@@ -679,14 +768,14 @@ fn watch_loop(
                 return;
             }
             if let Some(ev) = single_event {
-                callback(&ev);
+                invoke_current_callback(&ev);
             } else {
                 let rescan = DirectoryChangeEvent {
                     directory_path: path.to_vec(),
                     overflow_or_rescan: true,
                     ..DirectoryChangeEvent::default()
                 };
-                callback(&rescan);
+                invoke_current_callback(&rescan);
             }
             *last_dispatch = Some(Instant::now());
         };

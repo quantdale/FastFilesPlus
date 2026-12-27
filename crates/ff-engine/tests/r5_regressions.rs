@@ -2738,3 +2738,365 @@ fn j2_j3_backlog_split_batches_replacement_write_failure_filtered_tail_and_resta
     );
     verify_pipe.close();
 }
+
+// ---------------------------------------------------------------------------
+// D1 & D2 Regression: Authoritative shallow+deep indexed refresh, volume disable,
+// and watch enumeration failures (normal & overflow) without stale rows.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn d1_d2_indexed_shallow_deep_refresh_disable_and_watch_overflow_failures() {
+    use ff_engine::volume_identity::resolve_volume_key_for_drive_letter;
+    use ff_protocol::records::{K_USN_FIELD_MASK_ALL, UsnDeltaFixedV2, UsnDeltaV2};
+    use ff_protocol::settings::VolumeSetting;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let db_dir = tmp.path().join("db");
+    let watch_dir = tmp.path().join("watch_d2");
+    fs::create_dir_all(&db_dir).expect("db_dir");
+    fs::create_dir_all(&watch_dir).expect("watch_dir");
+    fs::write(watch_dir.join("alive.txt"), b"alive").expect("write alive.txt");
+
+    // Pick the real drive letter of our temp directory so `resolve_drive_letter_cached`
+    // resolves the volume key deterministically without mocking Win32 drive APIs.
+    let tmp_str = tmp.path().to_string_lossy().into_owned();
+    let drive_char = tmp_str
+        .chars()
+        .next()
+        .filter(|c| c.is_ascii_alphabetic())
+        .unwrap_or('C')
+        .to_ascii_uppercase();
+    let drive_u16 = drive_char as u16;
+    let vol_key = resolve_volume_key_for_drive_letter(drive_u16)
+        .expect("resolve real volume key for temp drive");
+
+    let db_utf8 = db_dir.join("d1_d2.db").to_string_lossy().into_owned();
+    let pipeline = Arc::new(IndexPipeline::new());
+    assert!(pipeline.open(&db_utf8, None));
+    let vol_id = pipeline.resolve_volume(&vol_key);
+    assert!(pipeline.set_volume_available(vol_id, true, 1));
+    pipeline.set_volume_rules(
+        vol_id,
+        VolumeSetting {
+            key: format!("{drive_char}:\\"),
+            enabled: true,
+            rules: Vec::new(),
+        },
+    );
+
+    const DIR_ATTR: u32 = 0x10;
+    const FILE_ATTR: u32 = 0x20;
+    const USN_REASON_RENAME_NEW_NAME: u32 = 0x0000_2000;
+    const USN_REASON_FILE_DELETE: u32 = 0x0000_0200;
+
+    // Seed: root + 140 shallow siblings (so our depth-5 directory falls outside the
+    // shallow pre-warm budget) + `D1Shallow` + `ZZZ_D1A\D1B\D1C\D1D\D1Deep`.
+    let mut initial_records = vec![make_mft_v2(5, 5, &format!("{drive_char}:"), 0, 0, DIR_ATTR)];
+    for i in 0..140u64 {
+        initial_records.push(make_mft_v2(
+            1000 + i,
+            5,
+            &format!("AAA_Pad_{i:03}"),
+            0,
+            0,
+            DIR_ATTR,
+        ));
+    }
+    initial_records.extend([
+        make_mft_v2(2000, 5, "D1Shallow", 0, 0, DIR_ATTR),
+        make_mft_v2(2001, 2000, "shallow_old.txt", 11, 4096, FILE_ATTR),
+        make_mft_v2(2002, 2000, "shallow_del.txt", 12, 4096, FILE_ATTR),
+        make_mft_v2(3001, 5, "ZZZ_D1A", 0, 0, DIR_ATTR),
+        make_mft_v2(3002, 3001, "D1B", 0, 0, DIR_ATTR),
+        make_mft_v2(3003, 3002, "D1C", 0, 0, DIR_ATTR),
+        make_mft_v2(3004, 3003, "D1D", 0, 0, DIR_ATTR),
+        make_mft_v2(3005, 3004, "D1Deep", 0, 0, DIR_ATTR),
+        make_mft_v2(3006, 3005, "deep_old.txt", 21, 4096, FILE_ATTR),
+        make_mft_v2(3007, 3005, "deep_del.txt", 22, 4096, FILE_ATTR),
+    ]);
+    assert!(pipeline.apply_mft_batch_v2(vol_id, &initial_records));
+
+    let sid = current_session_id();
+    let tok = unique_token("d1_d2");
+    let pipe_name = format!(r"\\.\pipe\FastFiles.D1D2.{tok}");
+    let snap_prefix = format!(r"Local\FastFiles.D1D2Snap.{tok}");
+
+    let snapshot_publisher = Arc::new(SnapshotPublisher::new());
+    assert!(snapshot_publisher.start(sid, Some(&snap_prefix)));
+    let watcher = Arc::new(DirectoryWatcher::new());
+    let conn = Arc::new(PrivilegedConnection::new());
+    let vm = Arc::new(VolumeSessionManager::new(
+        Arc::clone(&conn),
+        Arc::clone(&pipeline),
+    ));
+    let crawler = Arc::new(BackgroundVolumeCrawler::new(
+        Arc::clone(&pipeline),
+        Arc::clone(&vm),
+    ));
+    let server = Arc::new(UiServer::new(
+        Arc::clone(&pipeline),
+        Arc::clone(&snapshot_publisher),
+        Arc::clone(&watcher),
+        Arc::clone(&vm),
+        Arc::clone(&crawler),
+    ));
+    assert!(server.start(sid, Some(&pipe_name)));
+    server.publish_snapshot();
+
+    let client = connect_pipe_client(&pipe_name);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    assert!(PipeFraming::write_frame_overlapped(
+        &client,
+        UiMessageType::Subscribe.to_u16(),
+        &[],
+        None,
+        Some(deadline),
+    ));
+    let ack_frame = read_ui_frame_timeout(&client, Duration::from_secs(3)).expect("SubscribeAck");
+    assert_eq!(
+        ack_frame.header.message_type,
+        UiMessageType::SubscribeAck.to_u16()
+    );
+    let ack = SubscribeAckPayload::decode(&ack_frame.payload).expect("decode SubscribeAck");
+    let base_prefix = String::from_utf16_lossy(&ack.section_name);
+
+    let shallow_path = to_u16(&format!(r"{drive_char}:\D1Shallow"));
+    let deep_path = to_u16(&format!(r"{drive_char}:\ZZZ_D1A\D1B\D1C\D1D\D1Deep"));
+
+    let read_latest_snap = |pub_ref: &SnapshotPublisher, prefix: &str| {
+        let g = pub_ref.current_generation();
+        let sec = format!("{prefix}.{g}");
+        (g, read_mapped_snapshot_section(&sec, g).expect("map snap"))
+    };
+
+    // Request both shallow and deep indexed directories so both enter the working set.
+    for path in [&shallow_path, &deep_path] {
+        let req = RequestDirectoryPayload { path: path.clone() };
+        assert!(PipeFraming::write_frame_overlapped(
+            &client,
+            UiMessageType::RequestDirectory.to_u16(),
+            &req.encode().unwrap(),
+            None,
+            Some(deadline),
+        ));
+    }
+
+    let wait_cached = Instant::now() + Duration::from_secs(5);
+    let mut cached_both = false;
+    while Instant::now() < wait_cached {
+        let (_g, snap) = read_latest_snap(&snapshot_publisher, &base_prefix);
+        let has_shallow = snap
+            .iter()
+            .any(|(p, d)| windows_path_equal_u16(p, &shallow_path) && d.entries.len() == 2);
+        let has_deep = snap
+            .iter()
+            .any(|(p, d)| windows_path_equal_u16(p, &deep_path) && d.entries.len() == 2);
+        if has_shallow && has_deep {
+            cached_both = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        cached_both,
+        "both shallow and deep indexed directories must be cached in snapshot"
+    );
+
+    // Mutate BOTH shallow and deep directories via USN commit WITHOUT re-requesting them.
+    let make_usn = |usn: u64, frn: u64, parent: u64, name: &str, reason: u32, size: u64| {
+        let name_u16 = to_u16(name);
+        UsnDeltaV2 {
+            fixed: UsnDeltaFixedV2 {
+                usn,
+                file_reference_number: frn,
+                parent_file_reference_number: parent,
+                reason,
+                timestamp: 20,
+                creation_time: 10,
+                last_modified_time: 20,
+                last_access_time: 20,
+                size_bytes: size,
+                file_attributes: FILE_ATTR,
+                field_mask: K_USN_FIELD_MASK_ALL,
+                file_name_length_chars: name_u16.len() as u16,
+            },
+            file_name: name_u16,
+        }
+    };
+    let mutations = vec![
+        make_usn(
+            101,
+            2001,
+            2000,
+            "shallow_renamed.txt",
+            USN_REASON_RENAME_NEW_NAME,
+            11,
+        ),
+        make_usn(
+            102,
+            2002,
+            2000,
+            "shallow_del.txt",
+            USN_REASON_FILE_DELETE,
+            0,
+        ),
+        make_usn(
+            103,
+            3006,
+            3005,
+            "deep_renamed.txt",
+            USN_REASON_RENAME_NEW_NAME,
+            21,
+        ),
+        make_usn(104, 3007, 3005, "deep_del.txt", USN_REASON_FILE_DELETE, 0),
+    ];
+    assert!(pipeline.apply_usn_batch_v2(vol_id, &mutations));
+    let pre_gen = snapshot_publisher.current_generation();
+    server.publish_snapshot();
+    let (post_gen, snap_after) = read_latest_snap(&snapshot_publisher, &base_prefix);
+    assert!(post_gen > pre_gen);
+
+    let shallow_dir_after = snap_after
+        .iter()
+        .find(|(p, _)| windows_path_equal_u16(p, &shallow_path))
+        .map(|(_, d)| d)
+        .expect("shallow dir present after rename");
+    let shallow_names: Vec<String> = shallow_dir_after
+        .entries
+        .iter()
+        .map(|e| String::from_utf16_lossy(&e.name))
+        .collect();
+    assert_eq!(shallow_names, vec!["shallow_renamed.txt"]);
+
+    let deep_dir_after = snap_after
+        .iter()
+        .find(|(p, _)| windows_path_equal_u16(p, &deep_path))
+        .map(|(_, d)| d)
+        .expect("deep dir present after rename");
+    let deep_names: Vec<String> = deep_dir_after
+        .entries
+        .iter()
+        .map(|e| String::from_utf16_lossy(&e.name))
+        .collect();
+    assert_eq!(deep_names, vec!["deep_renamed.txt"]);
+
+    // Disable the volume -> stale indexed working-set entries MUST be invalidated and
+    // must NOT override subsequent fallback requests or unavailable state.
+    pipeline.set_volume_rules(
+        vol_id,
+        VolumeSetting {
+            key: format!("{drive_char}:\\"),
+            enabled: false,
+            rules: Vec::new(),
+        },
+    );
+    server.publish_snapshot();
+    let (_gen_disabled, snap_disabled) = read_latest_snap(&snapshot_publisher, &base_prefix);
+    assert!(
+        !snap_disabled
+            .iter()
+            .any(|(p, _)| windows_path_equal_u16(p, &shallow_path)
+                || windows_path_equal_u16(p, &deep_path)),
+        "disabled volume must invalidate cached indexed working-set entries"
+    );
+
+    // --- D2: Watch enumeration errors (normal AND overflow) must clear stale rows ---
+    let watch_u16 = to_u16(&watch_dir.to_string_lossy());
+    let req_watch = RequestDirectoryPayload {
+        path: watch_u16.clone(),
+    };
+    assert!(PipeFraming::write_frame_overlapped(
+        &client,
+        UiMessageType::RequestDirectory.to_u16(),
+        &req_watch.encode().unwrap(),
+        None,
+        Some(deadline),
+    ));
+
+    let wait_watch = Instant::now() + Duration::from_secs(5);
+    let mut owner_tok = None;
+    while Instant::now() < wait_watch {
+        let (_g, snap) = read_latest_snap(&snapshot_publisher, &base_prefix);
+        if let Some((_, d)) = snap
+            .iter()
+            .find(|(p, _)| windows_path_equal_u16(p, &watch_u16))
+            && d.status == DirectoryEnumerationStatus::Success
+            && d.entries.len() == 1
+        {
+            owner_tok = server.current_watch_owner_token_for_testing(&watch_u16);
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    let owner_tok = owner_tok.expect("watch_dir must be cached with owner token");
+
+    // 1) Normal watch notification fails with AccessDenied -> empty entries + AccessDenied status.
+    server.set_directory_enumerator_fault_injector_for_testing(Some(Arc::new(|_| {
+        Some(DirectoryEnumerationStatus::AccessDenied)
+    })));
+    server.simulate_watch_callback_for_testing(&watch_u16, owner_tok, false);
+    let (_g1, snap_denied) = read_latest_snap(&snapshot_publisher, &base_prefix);
+    let denied_dir = snap_denied
+        .iter()
+        .find(|(p, _)| windows_path_equal_u16(p, &watch_u16))
+        .map(|(_, d)| d)
+        .expect("watch_dir entry present on AccessDenied");
+    assert_eq!(denied_dir.status, DirectoryEnumerationStatus::AccessDenied);
+    assert!(
+        denied_dir.entries.is_empty(),
+        "AccessDenied watch failure must clear stale actionable entries"
+    );
+
+    // 2) Recovery restores live rows.
+    server.set_directory_enumerator_fault_injector_for_testing(None);
+    server.simulate_watch_callback_for_testing(&watch_u16, owner_tok, false);
+    let (_g2, snap_recovered) = read_latest_snap(&snapshot_publisher, &base_prefix);
+    let rec_dir = snap_recovered
+        .iter()
+        .find(|(p, _)| windows_path_equal_u16(p, &watch_u16))
+        .map(|(_, d)| d)
+        .expect("watch_dir recovered");
+    assert_eq!(rec_dir.status, DirectoryEnumerationStatus::Success);
+    assert_eq!(rec_dir.entries.len(), 1);
+    assert_eq!(rec_dir.entries[0].name, to_u16("alive.txt"));
+
+    // 3) Overflow rescan fails with NotFound -> MUST NOT skip update; clears stale rows!
+    server.set_directory_enumerator_fault_injector_for_testing(Some(Arc::new(|_| {
+        Some(DirectoryEnumerationStatus::NotFound)
+    })));
+    server.simulate_watch_callback_for_testing(&watch_u16, owner_tok, true);
+    let (_g3, snap_overflow_fail) = read_latest_snap(&snapshot_publisher, &base_prefix);
+    let ov_dir = snap_overflow_fail
+        .iter()
+        .find(|(p, _)| windows_path_equal_u16(p, &watch_u16))
+        .map(|(_, d)| d)
+        .expect("watch_dir entry present on overflow NotFound");
+    assert_eq!(ov_dir.status, DirectoryEnumerationStatus::NotFound);
+    assert!(
+        ov_dir.entries.is_empty(),
+        "overflow watch failure must clear stale actionable entries"
+    );
+
+    // 4) Clear fault, add second file, simulate refresh -> restores both current rows.
+    server.set_directory_enumerator_fault_injector_for_testing(None);
+    fs::write(watch_dir.join("restored.txt"), b"ok").expect("write restored.txt");
+    server.simulate_watch_callback_for_testing(&watch_u16, owner_tok, true);
+    let (_g4, snap_restored) = read_latest_snap(&snapshot_publisher, &base_prefix);
+    let rest_dir = snap_restored
+        .iter()
+        .find(|(p, _)| windows_path_equal_u16(p, &watch_u16))
+        .map(|(_, d)| d)
+        .expect("watch_dir restored");
+    assert_eq!(rest_dir.status, DirectoryEnumerationStatus::Success);
+    let rest_names: Vec<String> = rest_dir
+        .entries
+        .iter()
+        .map(|e| String::from_utf16_lossy(&e.name))
+        .collect();
+    assert_eq!(rest_names, vec!["alive.txt", "restored.txt"]);
+
+    drop(client);
+    server.stop();
+    snapshot_publisher.stop();
+    pipeline.close();
+}

@@ -88,6 +88,20 @@ pub enum UiServerWorkerKind {
 #[doc(hidden)]
 pub type UiServerSpawnFaultInjector = Arc<dyn Fn(UiServerWorkerKind) -> bool + Send + Sync>;
 
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiServerDirectoryHookPoint {
+    AfterInsertBeforeWatchRegister,
+    BeforeWatchCallbackApply,
+}
+
+#[doc(hidden)]
+pub type UiServerDirectoryHook = Arc<dyn Fn(UiServerDirectoryHookPoint, &[u16]) + Send + Sync>;
+
+#[doc(hidden)]
+pub type DirectoryEnumeratorFaultInjector =
+    Arc<dyn Fn(&[u16]) -> Option<DirectoryEnumerationStatus> + Send + Sync>;
+
 struct OutboundFrame {
     msg_type: UiMessageType,
     payload: Vec<u8>,
@@ -240,7 +254,7 @@ impl ClientSession {
 struct QueuedDirectoryWork {
     client_id: u64,
     path_u16: Vec<u16>,
-    epoch_at_enqueue: u64,
+    release_seq_at_enqueue: u64,
 }
 
 struct DirectoryQueueState {
@@ -420,31 +434,107 @@ impl SearchCoordinator {
     }
 }
 
+const K_MAX_TRACKED_RELEASE_EVENTS: usize = 256;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DegradedWatchState {
+    Registering,
+    Active,
+    Uncovered,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WatchSource {
+    Indexed {
+        volume_row_id: VolumeRowId,
+        source_epoch: (u64, u64),
+    },
+    Degraded {
+        watch_state: DegradedWatchState,
+    },
+}
+
+impl WatchSource {
+    const fn is_indexed(self) -> bool {
+        matches!(self, Self::Indexed { .. })
+    }
+}
+
 struct WatchedEntry {
     canonical_path: Vec<u16>,
     directory: SnapshotDirectory,
-    indexed_backed: bool,
+    source: WatchSource,
+    owner_token: u64,
     last_touch: u64,
 }
 
-#[derive(Default)]
 struct WorkingSetState {
     touch_seq: u64,
     revision: u64,
+    next_owner_token: u64,
     indexed_count: usize,
     degraded_count: usize,
     directories: HashMap<Vec<u16>, WatchedEntry>,
-    directory_watch_epoch: u64,
+    release_seq: u64,
+    min_tracked_release_seq: u64,
+    recent_releases: VecDeque<(u64, Vec<Vec<u16>>)>,
+}
+
+impl Default for WorkingSetState {
+    fn default() -> Self {
+        Self {
+            touch_seq: 0,
+            revision: 0,
+            next_owner_token: 1,
+            indexed_count: 0,
+            degraded_count: 0,
+            directories: HashMap::new(),
+            release_seq: 0,
+            min_tracked_release_seq: 0,
+            recent_releases: VecDeque::new(),
+        }
+    }
 }
 
 impl WorkingSetState {
+    fn allocate_owner_token(&mut self) -> u64 {
+        let tok = self.next_owner_token.max(1);
+        self.next_owner_token = tok.wrapping_add(1).max(1);
+        tok
+    }
+
+    fn record_release(&mut self, normalized_roots: Vec<Vec<u16>>) {
+        self.release_seq = self.release_seq.wrapping_add(1);
+        let seq = self.release_seq;
+        self.recent_releases.push_back((seq, normalized_roots));
+        while self.recent_releases.len() > K_MAX_TRACKED_RELEASE_EVENTS {
+            if let Some((dropped_seq, _)) = self.recent_releases.pop_front() {
+                self.min_tracked_release_seq = dropped_seq;
+            }
+        }
+    }
+
+    fn was_path_released_since(&self, canonical_path: &[u16], enqueue_release_seq: u64) -> bool {
+        if enqueue_release_seq < self.min_tracked_release_seq {
+            return true;
+        }
+        self.recent_releases.iter().any(|(seq, roots)| {
+            *seq > enqueue_release_seq
+                && roots
+                    .iter()
+                    .any(|root| is_same_or_descendant_windows_path_u16(canonical_path, root))
+        })
+    }
+
+    /// Inserts or updates `canonical_path` in the working set and returns
+    /// `(owner_token, watches_to_retire)` so all watch handle teardown happens
+    /// strictly outside the working-set lock.
     fn touch_or_insert(
         &mut self,
         canonical_path: Vec<u16>,
         directory: SnapshotDirectory,
-        indexed_backed: bool,
-        watcher: &DirectoryWatcher,
-    ) {
+        source: WatchSource,
+    ) -> (u64, Vec<(Vec<u16>, u64)>) {
         let key: Vec<u16> = normalize_path_u16(&canonical_path)
             .into_iter()
             .map(fold_ascii_char)
@@ -452,18 +542,27 @@ impl WorkingSetState {
         self.touch_seq += 1;
         self.revision = self.revision.wrapping_add(1);
         let seq = self.touch_seq;
+        let owner_token = self.allocate_owner_token();
+        let indexed_backed = source.is_indexed();
+        let is_error_dir = directory.status != DirectoryEnumerationStatus::Success;
+        let mut watches_to_retire: Vec<(Vec<u16>, u64)> = Vec::new();
 
         if let Some(prev) = self.directories.insert(
             key,
             WatchedEntry {
                 canonical_path,
                 directory,
-                indexed_backed,
+                source,
+                owner_token,
                 last_touch: seq,
             },
         ) {
-            if prev.indexed_backed != indexed_backed {
-                if prev.indexed_backed {
+            let prev_indexed = prev.source.is_indexed();
+            if !prev_indexed && (indexed_backed || is_error_dir) {
+                watches_to_retire.push((prev.canonical_path, prev.owner_token));
+            }
+            if prev_indexed != indexed_backed {
+                if prev_indexed {
                     self.indexed_count = self.indexed_count.saturating_sub(1);
                     self.degraded_count += 1;
                 } else {
@@ -476,7 +575,8 @@ impl WorkingSetState {
         } else {
             self.degraded_count += 1;
         }
-        self.evict_if_needed(indexed_backed, watcher);
+        self.evict_if_needed(indexed_backed, &mut watches_to_retire);
+        (owner_token, watches_to_retire)
     }
 
     fn clear_all(&mut self) {
@@ -488,7 +588,11 @@ impl WorkingSetState {
         }
     }
 
-    fn evict_if_needed(&mut self, indexed_backed: bool, watcher: &DirectoryWatcher) {
+    fn evict_if_needed(
+        &mut self,
+        indexed_backed: bool,
+        watches_to_retire: &mut Vec<(Vec<u16>, u64)>,
+    ) {
         let limit = if indexed_backed {
             K_MAX_INDEXED_WATCHED_DIRECTORIES
         } else {
@@ -503,19 +607,19 @@ impl WorkingSetState {
             let oldest_key = self
                 .directories
                 .iter()
-                .filter(|(_, d)| d.indexed_backed == indexed_backed)
+                .filter(|(_, d)| d.source.is_indexed() == indexed_backed)
                 .min_by_key(|(_, d)| d.last_touch)
-                .map(|(k, d)| (k.clone(), d.canonical_path.clone()));
-            if let Some((key, canonical)) = oldest_key {
+                .map(|(k, _)| k.clone());
+            if let Some(key) = oldest_key {
                 if let Some(removed) = self.directories.remove(&key) {
-                    if removed.indexed_backed {
+                    if removed.source.is_indexed() {
                         self.indexed_count = self.indexed_count.saturating_sub(1);
                     } else {
                         self.degraded_count = self.degraded_count.saturating_sub(1);
+                        watches_to_retire.push((removed.canonical_path, removed.owner_token));
                     }
                     self.revision = self.revision.wrapping_add(1);
                 }
-                watcher.unwatch(&canonical);
             } else {
                 break;
             }
@@ -552,6 +656,8 @@ pub struct UiServer {
     active_client_count_callback: Mutex<Option<ActiveClientCountCallback>>,
     outbound_limits: Mutex<(usize, usize, Duration)>,
     spawn_fault_injector: Mutex<Option<UiServerSpawnFaultInjector>>,
+    directory_hook: Mutex<Option<UiServerDirectoryHook>>,
+    dir_enum_fault_injector: Mutex<Option<DirectoryEnumeratorFaultInjector>>,
     peer_session_verification_enabled: AtomicBool,
     running: AtomicBool,
     publishes_since_rebalance: AtomicUsize,
@@ -603,6 +709,8 @@ impl UiServer {
                 K_PIPE_WRITE_TIMEOUT,
             )),
             spawn_fault_injector: Mutex::new(None),
+            directory_hook: Mutex::new(None),
+            dir_enum_fault_injector: Mutex::new(None),
             peer_session_verification_enabled: AtomicBool::new(true),
             running: AtomicBool::new(false),
             publishes_since_rebalance: AtomicUsize::new(0),
@@ -638,6 +746,57 @@ impl UiServer {
         injector: Option<UiServerSpawnFaultInjector>,
     ) {
         *self.spawn_fault_injector.lock() = injector;
+    }
+
+    #[doc(hidden)]
+    pub fn set_directory_hook_for_testing(&self, hook: Option<UiServerDirectoryHook>) {
+        *self.directory_hook.lock() = hook;
+    }
+
+    #[doc(hidden)]
+    pub fn set_directory_enumerator_fault_injector_for_testing(
+        &self,
+        injector: Option<DirectoryEnumeratorFaultInjector>,
+    ) {
+        *self.dir_enum_fault_injector.lock() = injector;
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn current_watch_owner_token_for_testing(&self, path_u16: &[u16]) -> Option<u64> {
+        let key: Vec<u16> = normalize_path_u16(path_u16)
+            .into_iter()
+            .map(fold_ascii_char)
+            .collect();
+        self.working_set
+            .lock()
+            .directories
+            .get(&key)
+            .map(|e| e.owner_token)
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn active_watch_count_for_testing(&self) -> usize {
+        self.watcher.active_watch_count()
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn is_path_watched_for_testing(&self, path_u16: &[u16]) -> bool {
+        let canonical = normalize_path_u16(path_u16);
+        self.watcher.is_watching(&canonical)
+    }
+
+    #[doc(hidden)]
+    pub fn simulate_watch_callback_for_testing(
+        &self,
+        path_u16: &[u16],
+        owner_token: u64,
+        overflow: bool,
+    ) {
+        let canonical = normalize_path_u16(path_u16);
+        self.on_watched_directory_changed(&canonical, owner_token, overflow);
     }
 
     #[doc(hidden)]
@@ -700,6 +859,12 @@ impl UiServer {
 
         self.search_coordinator.start(self);
 
+        let srv_for_evict = Arc::clone(self);
+        self.watcher
+            .set_eviction_callback(Some(Arc::new(move |evicted_path, evicted_token| {
+                srv_for_evict.on_watch_evicted(evicted_path, evicted_token);
+            })));
+
         let pipe_name = match pipe_name_override {
             Some(name) if !name.is_empty() => name.to_owned(),
             _ => ui_ctrl_pipe_name(session_id),
@@ -729,6 +894,7 @@ impl UiServer {
         }
 
         self.listener.stop();
+        self.watcher.set_eviction_callback(None);
         self.watcher.unwatch_all();
 
         {
@@ -785,19 +951,49 @@ impl UiServer {
     /// Exports bounded top-of-tree snapshot merged with active working-set
     /// directories, publishes a new kernel section, and broadcasts `NewGeneration`.
     pub fn publish_snapshot(&self) {
-        let publish_sig = (
-            self.pipeline.query_visible_epoch(),
-            self.working_set.lock().revision,
-        );
-        if *self.last_published_signature.lock() == Some(publish_sig) {
+        let pipeline_epoch = self.pipeline.query_visible_epoch();
+        let ws_rev_initial = self.working_set.lock().revision;
+        if *self.last_published_signature.lock() == Some((pipeline_epoch, ws_rev_initial)) {
             return;
         }
 
+        struct ActiveVolumeInfo {
+            volume_id: VolumeRowId,
+            prefix: Vec<u16>,
+            epoch: (u64, u64),
+        }
+        struct PendingIndexedRefresh {
+            key: Vec<u16>,
+            canonical_path: Vec<u16>,
+            volume_id: VolumeRowId,
+            prefix: Vec<u16>,
+            owner_token: u64,
+        }
+        struct RefreshedIndexedEntry {
+            key: Vec<u16>,
+            owner_token: u64,
+            volume_id: VolumeRowId,
+            pre_epoch: (u64, u64),
+            fresh: Option<SnapshotDirectory>,
+        }
+        struct PromotedDegradedEntry {
+            key: Vec<u16>,
+            old_token: u64,
+            volume_id: VolumeRowId,
+            pre_epoch: (u64, u64),
+            fresh: SnapshotDirectory,
+        }
+
         let mut pooled_map: BTreeMap<Vec<u16>, PooledSnapshotDirectory> = BTreeMap::new();
+        let mut active_vols_info: HashMap<VolumeRowId, ActiveVolumeInfo> = HashMap::new();
+        let mut active_drive_map: HashMap<u16, ActiveVolumeInfo> = HashMap::new();
 
         if self.pipeline.has_indexed_entries() {
             let vols = self.pipeline.get_all_volumes();
-            let active_vols: Vec<_> = vols.into_iter().filter(|v| v.available).collect();
+            let active_vols: Vec<_> = vols
+                .into_iter()
+                .filter(|v| v.available && self.pipeline.is_volume_indexing_enabled(v.row_id))
+                .collect();
             // Bound initial pre-warmed shared-memory directory export to the top 512 shallow
             // directories across active volumes (drive roots + top 2-3 levels, ~4-6 MiB) while
             // deeper directories remain durable and materialize on demand via RequestDirectory.
@@ -809,7 +1005,24 @@ impl UiServer {
             };
             for v in active_vols {
                 if let Some(drive) = self.resolve_drive_letter_cached(&v.key) {
-                    let prefix = [drive, b':' as u16];
+                    let prefix = vec![drive, b':' as u16];
+                    let vol_epoch = self.pipeline.volume_snapshot_epoch(v.row_id);
+                    active_vols_info.insert(
+                        v.row_id,
+                        ActiveVolumeInfo {
+                            volume_id: v.row_id,
+                            prefix: prefix.clone(),
+                            epoch: vol_epoch,
+                        },
+                    );
+                    active_drive_map.insert(
+                        fold_ascii_char(drive),
+                        ActiveVolumeInfo {
+                            volume_id: v.row_id,
+                            prefix: prefix.clone(),
+                            epoch: vol_epoch,
+                        },
+                    );
                     let vol_dirs = self.pipeline.export_directory_snapshot_bounded_pooled(
                         v.row_id,
                         &prefix,
@@ -822,21 +1035,229 @@ impl UiServer {
             }
         }
 
+        // Reconcile cached working-set entries against current source coverage and epochs
+        // before merging them into `pooled_map`, running all I/O outside `working_set` lock.
+        let mut stale_indexed: Vec<PendingIndexedRefresh> = Vec::new();
+        let mut lost_coverage_indexed: Vec<(Vec<u16>, u64)> = Vec::new();
+        let mut promotable_degraded: Vec<PendingIndexedRefresh> = Vec::new();
+        let mut uncovered_degraded: Vec<(Vec<u16>, Vec<u16>, u64)> = Vec::new();
+
         {
             let ws = self.working_set.lock();
-            for entry in ws.directories.values() {
-                pooled_map.insert(
-                    entry.canonical_path.clone(),
-                    snapshot_dir_to_pooled(&entry.directory),
-                );
+            for (key, entry) in &ws.directories {
+                match entry.source {
+                    WatchSource::Indexed {
+                        volume_row_id,
+                        source_epoch,
+                    } => {
+                        if let Some(info) = active_vols_info.get(&volume_row_id) {
+                            if source_epoch != info.epoch {
+                                stale_indexed.push(PendingIndexedRefresh {
+                                    key: key.clone(),
+                                    canonical_path: entry.canonical_path.clone(),
+                                    volume_id: volume_row_id,
+                                    prefix: info.prefix.clone(),
+                                    owner_token: entry.owner_token,
+                                });
+                            }
+                        } else {
+                            lost_coverage_indexed.push((key.clone(), entry.owner_token));
+                        }
+                    }
+                    WatchSource::Degraded { watch_state } => {
+                        if entry.canonical_path.len() >= 2
+                            && entry.canonical_path[1] == b':' as u16
+                            && let Some(info) =
+                                active_drive_map.get(&fold_ascii_char(entry.canonical_path[0]))
+                        {
+                            promotable_degraded.push(PendingIndexedRefresh {
+                                key: key.clone(),
+                                canonical_path: entry.canonical_path.clone(),
+                                volume_id: info.volume_id,
+                                prefix: info.prefix.clone(),
+                                owner_token: entry.owner_token,
+                            });
+                        } else if watch_state == DegradedWatchState::Uncovered {
+                            uncovered_degraded.push((
+                                key.clone(),
+                                entry.canonical_path.clone(),
+                                entry.owner_token,
+                            ));
+                        }
+                    }
+                }
             }
+        }
+
+        let mut refreshed_indexed: Vec<RefreshedIndexedEntry> =
+            Vec::with_capacity(stale_indexed.len());
+        for item in stale_indexed {
+            let pre_epoch = self.pipeline.volume_snapshot_epoch(item.volume_id);
+            let fresh = if self.pipeline.is_volume_indexing_enabled(item.volume_id) {
+                self.pipeline.export_single_directory_snapshot(
+                    item.volume_id,
+                    &item.prefix,
+                    &item.canonical_path,
+                )
+            } else {
+                None
+            };
+            refreshed_indexed.push(RefreshedIndexedEntry {
+                key: item.key,
+                owner_token: item.owner_token,
+                volume_id: item.volume_id,
+                pre_epoch,
+                fresh,
+            });
+        }
+
+        let mut promoted_results: Vec<PromotedDegradedEntry> = Vec::new();
+        for item in promotable_degraded {
+            let pre_epoch = self.pipeline.volume_snapshot_epoch(item.volume_id);
+            if self.pipeline.is_volume_indexing_enabled(item.volume_id)
+                && let Some(fresh) = self.pipeline.export_single_directory_snapshot(
+                    item.volume_id,
+                    &item.prefix,
+                    &item.canonical_path,
+                )
+            {
+                promoted_results.push(PromotedDegradedEntry {
+                    key: item.key,
+                    old_token: item.owner_token,
+                    volume_id: item.volume_id,
+                    pre_epoch,
+                    fresh,
+                });
+            }
+        }
+
+        let mut revalidated_degraded: Vec<(Vec<u16>, u64, SnapshotDirectory)> = Vec::new();
+        for (key, canonical_path, owner_token) in uncovered_degraded {
+            let (dir, _err) = self.enumerate_degraded_to_snapshot(&canonical_path);
+            revalidated_degraded.push((key, owner_token, dir));
+        }
+
+        let mut watches_to_retire: Vec<(Vec<u16>, u64)> = Vec::new();
+        let final_ws_rev = {
+            let mut ws = self.working_set.lock();
+
+            for (key, expected_token) in lost_coverage_indexed {
+                if ws
+                    .directories
+                    .get(&key)
+                    .is_some_and(|e| e.owner_token == expected_token && e.source.is_indexed())
+                    && ws.directories.remove(&key).is_some()
+                {
+                    ws.indexed_count = ws.indexed_count.saturating_sub(1);
+                    ws.revision = ws.revision.wrapping_add(1);
+                }
+            }
+
+            for item in refreshed_indexed {
+                if let Some(entry) = ws.directories.get_mut(&item.key)
+                    && entry.owner_token == item.owner_token
+                    && matches!(
+                        entry.source,
+                        WatchSource::Indexed { volume_row_id, .. } if volume_row_id == item.volume_id
+                    )
+                {
+                    if let Some(fresh_dir) = item.fresh {
+                        entry.directory = fresh_dir;
+                        entry.source = WatchSource::Indexed {
+                            volume_row_id: item.volume_id,
+                            source_epoch: item.pre_epoch,
+                        };
+                    } else if active_vols_info.contains_key(&item.volume_id) {
+                        // Directory itself was removed or excluded on an active indexed volume.
+                        entry.directory = SnapshotDirectory {
+                            status: DirectoryEnumerationStatus::NotFound,
+                            entries: Vec::new(),
+                            ..Default::default()
+                        };
+                        entry.source = WatchSource::Indexed {
+                            volume_row_id: item.volume_id,
+                            source_epoch: item.pre_epoch,
+                        };
+                    } else {
+                        ws.directories.remove(&item.key);
+                        ws.indexed_count = ws.indexed_count.saturating_sub(1);
+                    }
+                    ws.revision = ws.revision.wrapping_add(1);
+                }
+            }
+
+            for item in promoted_results {
+                let can_promote = ws.directories.get(&item.key).is_some_and(|e| {
+                    e.owner_token == item.old_token
+                        && matches!(e.source, WatchSource::Degraded { .. })
+                });
+                if can_promote {
+                    let new_token = ws.allocate_owner_token();
+                    if let Some(entry) = ws.directories.get_mut(&item.key) {
+                        watches_to_retire.push((entry.canonical_path.clone(), item.old_token));
+                        entry.directory = item.fresh;
+                        entry.source = WatchSource::Indexed {
+                            volume_row_id: item.volume_id,
+                            source_epoch: item.pre_epoch,
+                        };
+                        entry.owner_token = new_token;
+                        ws.degraded_count = ws.degraded_count.saturating_sub(1);
+                        ws.indexed_count += 1;
+                        ws.revision = ws.revision.wrapping_add(1);
+                    }
+                }
+            }
+
+            for (key, expected_token, fresh_dir) in revalidated_degraded {
+                if let Some(entry) = ws.directories.get_mut(&key)
+                    && entry.owner_token == expected_token
+                    && matches!(entry.source, WatchSource::Degraded { .. })
+                {
+                    entry.directory = fresh_dir;
+                    ws.revision = ws.revision.wrapping_add(1);
+                }
+            }
+
+            for entry in ws.directories.values() {
+                match entry.source {
+                    WatchSource::Indexed {
+                        volume_row_id,
+                        source_epoch,
+                    } => {
+                        let Some(info) = active_vols_info.get(&volume_row_id) else {
+                            continue;
+                        };
+                        if pooled_map.contains_key(&entry.canonical_path)
+                            && source_epoch <= info.epoch
+                            && entry.directory.status == DirectoryEnumerationStatus::Success
+                        {
+                            continue;
+                        }
+                        pooled_map.insert(
+                            entry.canonical_path.clone(),
+                            snapshot_dir_to_pooled(&entry.directory),
+                        );
+                    }
+                    WatchSource::Degraded { .. } => {
+                        pooled_map.insert(
+                            entry.canonical_path.clone(),
+                            snapshot_dir_to_pooled(&entry.directory),
+                        );
+                    }
+                }
+            }
+            ws.revision
+        };
+
+        for (path, old_token) in watches_to_retire {
+            let _ = self.watcher.unwatch_if_token(&path, old_token);
         }
 
         let refs: Vec<(&[u16], &PooledSnapshotDirectory)> =
             pooled_map.iter().map(|(p, d)| (p.as_slice(), d)).collect();
         let gen_id = self.snapshot_publisher.publish_pooled_slice(&refs, None);
         if gen_id > 0 {
-            *self.last_published_signature.lock() = Some(publish_sig);
+            *self.last_published_signature.lock() = Some((pipeline_epoch, final_ws_rev));
             self.broadcast_new_generation(gen_id);
         }
 
@@ -1182,13 +1603,24 @@ impl UiServer {
     fn enqueue_directory_request(&self, client_id: u64, path_u16: Vec<u16>) {
         let canonical = normalize_path_u16(&path_u16);
         let key: Vec<u16> = canonical.iter().map(|&c| fold_ascii_char(c)).collect();
-        let epoch = self.working_set.lock().directory_watch_epoch;
+        let release_seq = self.working_set.lock().release_seq;
 
         let mut guard = self.dir_queue_state.lock();
         if guard.stopping {
             return;
         }
         if guard.in_queue_keys.contains(&key) {
+            // Advance queued item's release sequence so a re-request after an earlier
+            // release is not dropped as stale.
+            for item in &mut guard.queue {
+                let item_key: Vec<u16> =
+                    item.path_u16.iter().map(|&c| fold_ascii_char(c)).collect();
+                if item_key == key {
+                    item.client_id = client_id;
+                    item.release_seq_at_enqueue = release_seq;
+                    break;
+                }
+            }
             return;
         }
         if guard.queue.len() >= K_MAX_QUEUED_DIRECTORY_REQUESTS
@@ -1205,7 +1637,7 @@ impl UiServer {
         guard.queue.push_back(QueuedDirectoryWork {
             client_id,
             path_u16: canonical,
-            epoch_at_enqueue: epoch,
+            release_seq_at_enqueue: release_seq,
         });
         self.dir_queue_cv.notify_one();
     }
@@ -1235,138 +1667,44 @@ impl UiServer {
         }
     }
 
-    fn process_directory_request(self: &Arc<Self>, work: QueuedDirectoryWork) {
-        let mut dir = SnapshotDirectory {
-            status: DirectoryEnumerationStatus::Success,
-            entries: Vec::new(),
-            ..Default::default()
-        };
-        let mut indexed_backed = false;
-
-        if self.pipeline.has_indexed_entries()
-            && let Some((vol_row_id, drive_prefix)) =
-                self.resolve_volume_and_prefix_for_path(&work.path_u16)
-            && let Some(matched_dir) = self.pipeline.export_single_directory_snapshot(
-                vol_row_id,
-                &drive_prefix,
-                &work.path_u16,
-            )
-        {
-            dir = matched_dir;
-            indexed_backed = true;
-        }
-
-        let mut error_reason: Option<DirectoryErrorReason> = None;
-        if !indexed_backed {
-            let degraded = enumerate_directory_degraded(&work.path_u16);
-            match degraded.status {
-                EnumerationStatus::Success => {
-                    dir.status = DirectoryEnumerationStatus::Success;
-                    dir.entries = degraded
-                        .entries
-                        .into_iter()
-                        .map(|e| SnapshotDirectoryEntry {
-                            name: e.name,
-                            is_directory: e.is_directory,
-                            size_bytes: e.size_bytes,
-                            allocated_size_bytes: e.allocated_size_bytes,
-                            allocated_size_known: e.allocated_size_known,
-                            attributes: e.attributes,
-                            creation_time: e.creation_time,
-                            last_modified_time: e.last_modified_time,
-                            ..Default::default()
-                        })
-                        .collect();
-                    dir.entries.sort_by(|a, b| {
-                        b.is_directory
-                            .cmp(&a.is_directory)
-                            .then_with(|| compare_windows_path_u16(&a.name, &b.name))
-                    });
+    fn enumerate_degraded_to_snapshot(
+        &self,
+        path_u16: &[u16],
+    ) -> (SnapshotDirectory, Option<DirectoryErrorReason>) {
+        let injected = self
+            .dir_enum_fault_injector
+            .lock()
+            .as_ref()
+            .and_then(|f| f(path_u16));
+        if let Some(status) = injected {
+            let reason = match status {
+                DirectoryEnumerationStatus::AccessDenied => {
+                    Some(DirectoryErrorReason::AccessDenied)
                 }
-                EnumerationStatus::AccessDenied => {
-                    dir.status = DirectoryEnumerationStatus::AccessDenied;
-                    error_reason = Some(DirectoryErrorReason::AccessDenied);
+                DirectoryEnumerationStatus::NotFound => {
+                    Some(DirectoryErrorReason::NoLongerAvailable)
                 }
-                EnumerationStatus::NotFound => {
-                    dir.status = DirectoryEnumerationStatus::NotFound;
-                    error_reason = Some(DirectoryErrorReason::NoLongerAvailable);
+                DirectoryEnumerationStatus::IoError => {
+                    Some(DirectoryErrorReason::EnumerationFailed)
                 }
-                EnumerationStatus::IoError => {
-                    dir.status = DirectoryEnumerationStatus::IoError;
-                    error_reason = Some(DirectoryErrorReason::EnumerationFailed);
-                }
-            }
-        }
-
-        // Epoch check before updating working set or registering directory watcher so
-        // a concurrent `ReleaseDirectoryWatches` invalidation is not undone.
-        let current_epoch = self.working_set.lock().directory_watch_epoch;
-        if work.epoch_at_enqueue != current_epoch {
-            return;
-        }
-
-        {
-            let mut ws = self.working_set.lock();
-            if ws.directory_watch_epoch != work.epoch_at_enqueue {
-                return;
-            }
-            ws.touch_or_insert(work.path_u16.clone(), dir, indexed_backed, &self.watcher);
-        }
-
-        if let Some(reason) = error_reason {
-            self.publish_snapshot();
-            self.send_directory_error(work.client_id, reason, &work.path_u16);
-            return;
-        }
-
-        if !indexed_backed {
-            let srv = Arc::clone(self);
-            let watched_path = work.path_u16.clone();
-            let _ = self.watcher.watch(
-                &work.path_u16,
-                Arc::new(move |evt| {
-                    srv.on_watched_directory_changed(&watched_path, evt.overflow_or_rescan);
-                }),
-                true,
-            );
-        }
-
-        self.publish_snapshot();
-    }
-
-    fn resolve_volume_and_prefix_for_path(&self, path: &[u16]) -> Option<(VolumeRowId, Vec<u16>)> {
-        if path.len() < 2 || path[1] != b':' as u16 {
-            return None;
-        }
-        let target_drive = fold_ascii_char(path[0]);
-        for vol in self.pipeline.get_all_volumes() {
-            if !vol.available {
-                continue;
-            }
-            if let Some(drive) = self.resolve_drive_letter_cached(&vol.key)
-                && fold_ascii_char(drive) == target_drive
-            {
-                return Some((vol.row_id, vec![drive, b':' as u16]));
-            }
-        }
-        None
-    }
-
-    fn on_watched_directory_changed(&self, path_u16: &[u16], overflow: bool) {
-        let degraded = enumerate_directory_degraded(path_u16);
-        let key: Vec<u16> = normalize_path_u16(path_u16)
-            .into_iter()
-            .map(fold_ascii_char)
-            .collect();
-
-        let updated = {
-            let mut ws = self.working_set.lock();
-            let Some(entry) = ws.directories.get_mut(&key) else {
-                return;
+                DirectoryEnumerationStatus::Success => None,
             };
-            if degraded.status == EnumerationStatus::Success {
-                entry.directory.status = DirectoryEnumerationStatus::Success;
-                entry.directory.entries = degraded
+            if reason.is_some() {
+                return (
+                    SnapshotDirectory {
+                        status,
+                        entries: Vec::new(),
+                        ..Default::default()
+                    },
+                    reason,
+                );
+            }
+        }
+
+        let degraded = enumerate_directory_degraded(path_u16);
+        match degraded.status {
+            EnumerationStatus::Success => {
+                let mut entries: Vec<SnapshotDirectoryEntry> = degraded
                     .entries
                     .into_iter()
                     .map(|e| SnapshotDirectoryEntry {
@@ -1381,32 +1719,255 @@ impl UiServer {
                         ..Default::default()
                     })
                     .collect();
-                entry.directory.entries.sort_by(|a, b| {
+                entries.sort_by(|a, b| {
                     b.is_directory
                         .cmp(&a.is_directory)
                         .then_with(|| compare_windows_path_u16(&a.name, &b.name))
                 });
-                true
-            } else if overflow {
-                false
-            } else {
-                entry.directory.status = match degraded.status {
-                    EnumerationStatus::AccessDenied => DirectoryEnumerationStatus::AccessDenied,
-                    EnumerationStatus::NotFound => DirectoryEnumerationStatus::NotFound,
-                    EnumerationStatus::IoError | EnumerationStatus::Success => {
-                        DirectoryEnumerationStatus::IoError
-                    }
-                };
-                true
+                (
+                    SnapshotDirectory {
+                        status: DirectoryEnumerationStatus::Success,
+                        entries,
+                        ..Default::default()
+                    },
+                    None,
+                )
             }
+            EnumerationStatus::AccessDenied => (
+                SnapshotDirectory {
+                    status: DirectoryEnumerationStatus::AccessDenied,
+                    entries: Vec::new(),
+                    ..Default::default()
+                },
+                Some(DirectoryErrorReason::AccessDenied),
+            ),
+            EnumerationStatus::NotFound => (
+                SnapshotDirectory {
+                    status: DirectoryEnumerationStatus::NotFound,
+                    entries: Vec::new(),
+                    ..Default::default()
+                },
+                Some(DirectoryErrorReason::NoLongerAvailable),
+            ),
+            EnumerationStatus::IoError => (
+                SnapshotDirectory {
+                    status: DirectoryEnumerationStatus::IoError,
+                    entries: Vec::new(),
+                    ..Default::default()
+                },
+                Some(DirectoryErrorReason::EnumerationFailed),
+            ),
+        }
+    }
+
+    fn invoke_directory_hook(&self, point: UiServerDirectoryHookPoint, path_u16: &[u16]) {
+        let hook = self.directory_hook.lock().clone();
+        if let Some(h) = hook {
+            h(point, path_u16);
+        }
+    }
+
+    fn process_directory_request(self: &Arc<Self>, work: QueuedDirectoryWork) {
+        let mut dir = SnapshotDirectory {
+            status: DirectoryEnumerationStatus::Success,
+            entries: Vec::new(),
+            ..Default::default()
+        };
+        let mut indexed_source: Option<(VolumeRowId, (u64, u64))> = None;
+
+        if self.pipeline.has_indexed_entries()
+            && let Some((vol_row_id, drive_prefix)) =
+                self.resolve_volume_and_prefix_for_path(&work.path_u16)
+        {
+            let pre_epoch = self.pipeline.volume_snapshot_epoch(vol_row_id);
+            if let Some(matched_dir) = self.pipeline.export_single_directory_snapshot(
+                vol_row_id,
+                &drive_prefix,
+                &work.path_u16,
+            ) {
+                dir = matched_dir;
+                indexed_source = Some((vol_row_id, pre_epoch));
+            }
+        }
+
+        let mut error_reason: Option<DirectoryErrorReason> = None;
+        if indexed_source.is_none() {
+            let (degraded_dir, reason) = self.enumerate_degraded_to_snapshot(&work.path_u16);
+            dir = degraded_dir;
+            error_reason = reason;
+        }
+
+        let source = match indexed_source {
+            Some((volume_row_id, source_epoch)) => WatchSource::Indexed {
+                volume_row_id,
+                source_epoch,
+            },
+            None => WatchSource::Degraded {
+                watch_state: if error_reason.is_some() {
+                    DegradedWatchState::Uncovered
+                } else {
+                    DegradedWatchState::Registering
+                },
+            },
+        };
+
+        // Per-path release check before inserting into working set so releasing an
+        // unrelated path never cancels this request, while releasing this path does.
+        let (owner_token, watches_to_retire) = {
+            let mut ws = self.working_set.lock();
+            if ws.was_path_released_since(&work.path_u16, work.release_seq_at_enqueue) {
+                return;
+            }
+            ws.touch_or_insert(work.path_u16.clone(), dir, source)
+        };
+
+        for (retire_path, retire_token) in watches_to_retire {
+            let _ = self.watcher.unwatch_if_token(&retire_path, retire_token);
+        }
+
+        if let Some(reason) = error_reason {
+            self.publish_snapshot();
+            self.send_directory_error(work.client_id, reason, &work.path_u16);
+            return;
+        }
+
+        if indexed_source.is_none() {
+            self.invoke_directory_hook(
+                UiServerDirectoryHookPoint::AfterInsertBeforeWatchRegister,
+                &work.path_u16,
+            );
+
+            let srv = Arc::clone(self);
+            let watched_path = work.path_u16.clone();
+            let installed = self.watcher.watch_with_token(
+                &work.path_u16,
+                owner_token,
+                Arc::new(move |evt| {
+                    srv.on_watched_directory_changed(
+                        &watched_path,
+                        owner_token,
+                        evt.overflow_or_rescan,
+                    );
+                }),
+                true,
+            );
+
+            // Recheck ownership after registration: if this path was released, evicted,
+            // replaced, or promoted to indexed while registering, unwind our watch
+            // handle outside the working-set lock without recreating ownership.
+            let key: Vec<u16> = work.path_u16.iter().map(|&c| fold_ascii_char(c)).collect();
+            let still_current_owner = {
+                let mut ws = self.working_set.lock();
+                if let Some(entry) = ws.directories.get_mut(&key)
+                    && entry.owner_token == owner_token
+                    && matches!(entry.source, WatchSource::Degraded { .. })
+                {
+                    entry.source = WatchSource::Degraded {
+                        watch_state: if installed {
+                            DegradedWatchState::Active
+                        } else {
+                            DegradedWatchState::Uncovered
+                        },
+                    };
+                    true
+                } else {
+                    false
+                }
+            };
+            if !still_current_owner {
+                let _ = self.watcher.unwatch_if_token(&work.path_u16, owner_token);
+                return;
+            }
+        }
+
+        self.publish_snapshot();
+    }
+
+    fn resolve_volume_and_prefix_for_path(&self, path: &[u16]) -> Option<(VolumeRowId, Vec<u16>)> {
+        if path.len() < 2 || path[1] != b':' as u16 {
+            return None;
+        }
+        let target_drive = fold_ascii_char(path[0]);
+        for vol in self.pipeline.get_all_volumes() {
+            if !vol.available || !self.pipeline.is_volume_indexing_enabled(vol.row_id) {
+                continue;
+            }
+            if let Some(drive) = self.resolve_drive_letter_cached(&vol.key)
+                && fold_ascii_char(drive) == target_drive
+            {
+                return Some((vol.row_id, vec![drive, b':' as u16]));
+            }
+        }
+        None
+    }
+
+    fn on_watch_evicted(&self, path_u16: &[u16], evicted_token: u64) {
+        let key: Vec<u16> = normalize_path_u16(path_u16)
+            .into_iter()
+            .map(fold_ascii_char)
+            .collect();
+        let mut ws = self.working_set.lock();
+        let should_evict = ws.directories.get(&key).is_some_and(|e| {
+            e.owner_token == evicted_token && matches!(e.source, WatchSource::Degraded { .. })
+        });
+        if should_evict && ws.directories.remove(&key).is_some() {
+            ws.degraded_count = ws.degraded_count.saturating_sub(1);
+            ws.revision = ws.revision.wrapping_add(1);
+        }
+    }
+
+    fn on_watched_directory_changed(
+        &self,
+        path_u16: &[u16],
+        expected_owner_token: u64,
+        _overflow: bool,
+    ) {
+        let canonical = normalize_path_u16(path_u16);
+        let key: Vec<u16> = canonical.iter().map(|&c| fold_ascii_char(c)).collect();
+
+        // Discard callbacks from evicted, released, replaced, or indexed-promoted owners
+        // before doing any disk enumeration.
+        {
+            let ws = self.working_set.lock();
+            let valid_owner = ws.directories.get(&key).is_some_and(|e| {
+                e.owner_token == expected_owner_token
+                    && matches!(e.source, WatchSource::Degraded { .. })
+            });
+            if !valid_owner {
+                return;
+            }
+        }
+
+        let (fresh_dir, error_reason) = self.enumerate_degraded_to_snapshot(&canonical);
+
+        self.invoke_directory_hook(
+            UiServerDirectoryHookPoint::BeforeWatchCallbackApply,
+            &canonical,
+        );
+
+        let updated = {
+            let mut ws = self.working_set.lock();
+            let Some(entry) = ws.directories.get_mut(&key) else {
+                return;
+            };
+            if entry.owner_token != expected_owner_token
+                || !matches!(entry.source, WatchSource::Degraded { .. })
+            {
+                return;
+            }
+            // Both normal notifications and overflow rescans publish fresh entries on
+            // success, or a terminal failure status with empty entries (no stale rows)
+            // on failure.
+            entry.directory = fresh_dir;
+            ws.revision = ws.revision.wrapping_add(1);
+            true
         };
 
         if updated {
-            {
-                let mut ws = self.working_set.lock();
-                ws.revision = ws.revision.wrapping_add(1);
-            }
             self.publish_snapshot();
+            if let Some(reason) = error_reason {
+                self.broadcast_directory_error(reason, &canonical);
+            }
         }
     }
 
@@ -1415,7 +1976,7 @@ impl UiServer {
 
         let removed_count = {
             let mut ws = self.working_set.lock();
-            ws.directory_watch_epoch = ws.directory_watch_epoch.wrapping_add(1);
+            ws.record_release(normalized_roots.clone());
             let before = ws.directories.len();
             let mut removed_indexed = 0usize;
             let mut removed_degraded = 0usize;
@@ -1424,7 +1985,7 @@ impl UiServer {
                     is_same_or_descendant_windows_path_u16(&entry.canonical_path, root)
                 });
                 if drop_entry {
-                    if entry.indexed_backed {
+                    if entry.source.is_indexed() {
                         removed_indexed += 1;
                     } else {
                         removed_degraded += 1;
@@ -1526,6 +2087,20 @@ impl UiServer {
         };
         if let Some(encoded) = payload.encode() {
             client.enqueue_discrete(UiMessageType::DirectoryError, encoded);
+        }
+    }
+
+    fn broadcast_directory_error(&self, reason: DirectoryErrorReason, path_u16: &[u16]) {
+        let payload = DirectoryErrorPayload {
+            reason,
+            path: path_u16.to_vec(),
+        };
+        let Some(encoded) = payload.encode() else {
+            return;
+        };
+        let clients: Vec<Arc<ClientSession>> = self.clients.lock().values().cloned().collect();
+        for c in clients {
+            c.enqueue_discrete(UiMessageType::DirectoryError, encoded.clone());
         }
     }
 
@@ -1831,21 +2406,28 @@ mod tests {
 
     #[test]
     fn working_set_bounds_degraded_eviction_to_1024() {
-        let watcher = DirectoryWatcher::new();
         let mut ws = WorkingSetState::default();
+        let mut retired_total = 0usize;
         for i in 0..(K_MAX_DEGRADED_WATCHED_DIRECTORIES + 5) {
             let p: Vec<u16> = format!(r"C:\Temp\Dir_{i}").encode_utf16().collect();
-            ws.touch_or_insert(p, SnapshotDirectory::default(), false, &watcher);
+            let (_tok, retired) = ws.touch_or_insert(
+                p,
+                SnapshotDirectory::default(),
+                WatchSource::Degraded {
+                    watch_state: DegradedWatchState::Active,
+                },
+            );
+            retired_total += retired.len();
         }
         let degraded_count = ws
             .directories
             .values()
-            .filter(|d| !d.indexed_backed)
+            .filter(|d| !d.source.is_indexed())
             .count();
         assert_eq!(degraded_count, K_MAX_DEGRADED_WATCHED_DIRECTORIES);
         assert_eq!(ws.degraded_count, K_MAX_DEGRADED_WATCHED_DIRECTORIES);
         assert_eq!(ws.indexed_count, 0);
-        watcher.unwatch_all();
+        assert_eq!(retired_total, 5);
     }
 
     #[test]
@@ -1881,11 +2463,12 @@ mod tests {
         // Touching working set bumps revision and triggers a fresh generation publish.
         {
             let mut ws = server.working_set.lock();
-            ws.touch_or_insert(
+            let _ = ws.touch_or_insert(
                 r"C:\Temp".encode_utf16().collect(),
                 SnapshotDirectory::default(),
-                false,
-                &server.watcher,
+                WatchSource::Degraded {
+                    watch_state: DegradedWatchState::Active,
+                },
             );
         }
         server.publish_snapshot();
