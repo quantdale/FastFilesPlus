@@ -20,6 +20,7 @@
    ```powershell
    .\dev.ps1 install-local-service -Elevate
    .\dev.ps1 verify-live-service
+   .\dev.ps1 uninstall-local-service -Elevate   # Remove service later if desired
    ```
 
 ## Developer Commands
@@ -29,5 +30,5 @@
 .\dev.ps1 test                         # Full workspace test suite (including IPC, UIA, SIMD diff, golden wire tests)
 .\dev.ps1 bench                        # Release-test performance benchmarks
 .\dev.ps1 build -Profile release-test  # Optimized unsigned daily-driver build
-.\dev.ps1 deploy-desktop               # Stage clean daily-driver bundle to Desktop\FastFilesPlus
+.\dev.ps1 deploy-desktop               # Stage signed/release FastFilesPlus.exe directly on Desktop
 ```
