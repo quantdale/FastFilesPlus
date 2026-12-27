@@ -9,12 +9,15 @@ use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::win32_io::{
-    append_atomic_log_line, current_process_id, current_thread_id, file_api_path,
+    append_atomic_log_line_with_rotation, current_process_id, current_thread_id, file_api_path,
     get_environment_variable,
 };
 
 const K_MAXIMUM_RECORD_BYTES: usize = 1024 * 1024;
 const K_MAX_EXPORT_LOG_BYTES: u64 = 32 * 1024 * 1024;
+/// Maximum size of the active diagnostic log file before atomic rotation to `<log>.1`
+/// (at most 1 backup retained => total on-disk footprint stays `<= 20 MiB`).
+pub const K_MAX_DIAGNOSTIC_LOG_BYTES: u64 = 10 * 1024 * 1024;
 
 static LOG_MUTEX: Mutex<()> = Mutex::new(());
 
@@ -368,6 +371,18 @@ pub fn append_diagnostic_to_path(
     event: &DiagnosticEvent,
     format: DiagnosticFormat,
 ) -> bool {
+    append_diagnostic_to_path_with_max_bytes(path, event, format, K_MAX_DIAGNOSTIC_LOG_BYTES)
+}
+
+/// Appends one diagnostic record atomically to `path`, rotating `path` to `<path>.1`
+/// (overwriting any prior `.1` backup) whenever appending would exceed `max_bytes`.
+#[must_use]
+pub fn append_diagnostic_to_path_with_max_bytes(
+    path: &str,
+    event: &DiagnosticEvent,
+    format: DiagnosticFormat,
+    max_bytes: u64,
+) -> bool {
     if let Some(parent) = Path::new(path).parent()
         && std::fs::create_dir_all(parent).is_err()
     {
@@ -380,7 +395,7 @@ pub fn append_diagnostic_to_path(
         return false;
     }
     let _guard = LOG_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-    append_atomic_log_line(path, bytes)
+    append_atomic_log_line_with_rotation(path, bytes, max_bytes)
 }
 
 #[must_use]
@@ -790,5 +805,102 @@ mod tests {
         let literal_text = std::fs::read_to_string(&bundle_literal).unwrap();
         assert!(literal_text.contains(r"C:\Users\Alice\Private Folder\file.txt"));
         assert!(literal_text.contains(r"D:\\Secret\\db.sqlite"));
+    }
+
+    #[test]
+    fn log_rotation_caps_size_overwrites_single_backup_and_handles_concurrency() {
+        let dir = TempDir::new().unwrap();
+        let log_path = dir.path().join("diagnostics.log");
+        let backup_path = dir.path().join("diagnostics.log.1");
+        let log_str = log_path.to_string_lossy().into_owned();
+        let max_bytes: u64 = 1024;
+
+        // Phase 1: Write enough records to trigger multiple rotations; verify single `.1` backup
+        // gets overwritten and total footprint stays <= 2 * max_bytes.
+        for i in 0..40u32 {
+            let ev = DiagnosticEvent::new(
+                DiagnosticCategory::UiInteraction,
+                DiagnosticCode::EngineConnectSucceeded,
+                format!(r"C:\Test\Path_{i:04}"),
+                "C:",
+                format!("gen-{i:04}"),
+                0,
+                u64::from(i),
+            );
+            assert!(append_diagnostic_to_path_with_max_bytes(
+                &log_str,
+                &ev,
+                DiagnosticFormat::Text,
+                max_bytes,
+            ));
+        }
+
+        assert!(log_path.exists(), "active log must exist after rotation");
+        assert!(
+            backup_path.exists(),
+            "single .1 backup must exist after rotation"
+        );
+        assert!(
+            !dir.path().join("diagnostics.log.2").exists(),
+            "at most 1 backup file may be retained"
+        );
+        let active_len = std::fs::metadata(&log_path).unwrap().len();
+        let backup_len = std::fs::metadata(&backup_path).unwrap().len();
+        assert!(
+            active_len <= max_bytes,
+            "active log {active_len} exceeded cap {max_bytes}"
+        );
+        assert!(
+            backup_len <= max_bytes,
+            "backup log {backup_len} exceeded cap {max_bytes}"
+        );
+        // Latest record must be present in active log; earliest record must have been rotated out.
+        let active_text = std::fs::read_to_string(&log_path).unwrap();
+        let backup_text = std::fs::read_to_string(&backup_path).unwrap();
+        assert!(active_text.contains("gen-0039"));
+        assert!(
+            !active_text.contains("gen-0000") && !backup_text.contains("gen-0000"),
+            "oldest rotated backup must be overwritten on subsequent rotations"
+        );
+
+        // Phase 2: Multi-threaded concurrent appends under tight rotation threshold.
+        let conc_path = dir.path().join("concurrent.log");
+        let conc_backup = dir.path().join("concurrent.log.1");
+        let conc_str = conc_path.to_string_lossy().into_owned();
+        std::thread::scope(|scope| {
+            for worker in 0..4u32 {
+                let p = conc_str.clone();
+                scope.spawn(move || {
+                    for seq in 0..25u32 {
+                        let ev = DiagnosticEvent::new(
+                            DiagnosticCategory::VolumeStateTransition,
+                            DiagnosticCode::EngineStatusChanged,
+                            format!(r"C:\Worker{worker}\Item{seq}"),
+                            "C:",
+                            "concurrent-rotation",
+                            0,
+                            u64::from(seq),
+                        );
+                        assert!(append_diagnostic_to_path_with_max_bytes(
+                            &p,
+                            &ev,
+                            DiagnosticFormat::Text,
+                            2048,
+                        ));
+                    }
+                });
+            }
+        });
+
+        let c_active = std::fs::metadata(&conc_path).unwrap().len();
+        let c_backup = std::fs::metadata(&conc_backup).unwrap().len();
+        assert!(c_active <= 2048, "concurrent active log {c_active} > 2048");
+        assert!(c_backup <= 2048, "concurrent backup log {c_backup} > 2048");
+        for line in std::fs::read_to_string(&conc_path).unwrap().lines() {
+            assert!(
+                line.contains("FFDIAG_ENGINE_STATUS_CHANGED"),
+                "corrupted/torn line detected after concurrent rotation: {line}"
+            );
+        }
     }
 }

@@ -13,12 +13,12 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Globalization::{CSTR_EQUAL, CSTR_LESS_THAN, CompareStringOrdinal};
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, CREATE_NEW, DeleteFileW, FILE_APPEND_DATA,
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    FlushFileBuffers, GetDriveTypeW, GetFileAttributesW, GetFileInformationByHandle,
-    GetLogicalDrives, INVALID_FILE_ATTRIBUTES, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-    MoveFileExW, OPEN_ALWAYS,
+    BY_HANDLE_FILE_INFORMATION, CREATE_NEW, DELETE, DeleteFileW, FILE_APPEND_DATA,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FlushFileBuffers, GetDriveTypeW,
+    GetFileAttributesW, GetFileInformationByHandle, GetLogicalDrives, INVALID_FILE_ATTRIBUTES,
+    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_ALWAYS,
 };
 use windows_sys::Win32::System::Environment::GetEnvironmentVariableW;
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
@@ -260,11 +260,106 @@ pub(crate) fn write_bytes_atomically(path: &str, bytes: &[u8]) -> bool {
     false
 }
 
+fn regular_file_size(path: &str) -> Option<u64> {
+    let api = file_api_path(path);
+    let meta = std::fs::symlink_metadata(&api).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    Some(meta.len())
+}
+
+fn is_directory_or_reparse_point(path: &str) -> bool {
+    let wide = to_wide_nul(&file_api_path(path));
+    // SAFETY: `wide` is a valid NUL-terminated UTF-16 path.
+    let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
+    if attrs == INVALID_FILE_ATTRIBUTES {
+        return false;
+    }
+    (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0
+}
+
+fn try_rotate_log_file(path: &str, incoming_bytes: u64, max_bytes: u64) {
+    let lock_path = file_api_path(&format!("{path}.rotlock"));
+    let lock_wide = to_wide_nul(&lock_path);
+
+    // Coordinate multi-process rotation with an exclusive auto-deleting lock file so two
+    // processes observing size >= max_bytes simultaneously never double-rotate a fresh log.
+    let mut lock_guard: Option<OwnedHandle> = None;
+    for attempt in 0..8u32 {
+        // SAFETY: `lock_wide` is NUL-terminated; exclusive `share_mode = 0` with
+        // `FILE_FLAG_DELETE_ON_CLOSE` and `FILE_FLAG_OPEN_REPARSE_POINT` prevents symlink
+        // traversal and auto-cleans even on abnormal process exit.
+        let raw = unsafe {
+            CreateFileW(
+                lock_wide.as_ptr(),
+                GENERIC_WRITE | DELETE,
+                0,
+                ptr::null(),
+                OPEN_ALWAYS,
+                FILE_ATTRIBUTE_HIDDEN | FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OPEN_REPARSE_POINT,
+                ptr::null_mut(),
+            )
+        };
+        if raw != INVALID_HANDLE_VALUE {
+            lock_guard = Some(OwnedHandle(raw));
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(u64::from(attempt + 1) * 2));
+    }
+    let Some(_lock) = lock_guard else {
+        return;
+    };
+
+    // Re-check size after acquiring lock in case a peer process already rotated the log.
+    let Some(cur_size) = regular_file_size(path) else {
+        return;
+    };
+    if cur_size == 0 || cur_size.saturating_add(incoming_bytes) <= max_bytes {
+        return;
+    }
+    if is_directory_or_reparse_point(path) {
+        return;
+    }
+
+    let backup_path = format!("{path}.1");
+    if is_directory_or_reparse_point(&backup_path) {
+        return;
+    }
+
+    let src_wide = to_wide_nul(&file_api_path(path));
+    let dst_wide = to_wide_nul(&file_api_path(&backup_path));
+    // SAFETY: Both `src_wide` and `dst_wide` are NUL-terminated UTF-16 paths; all log writers
+    // open with `FILE_SHARE_DELETE`, allowing atomic rename while in-flight appends finish.
+    unsafe {
+        let _ = MoveFileExW(
+            src_wide.as_ptr(),
+            dst_wide.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING,
+        );
+    }
+}
+
+pub(crate) fn append_atomic_log_line_with_rotation(
+    path: &str,
+    bytes: &[u8],
+    max_bytes: u64,
+) -> bool {
+    if max_bytes > 0
+        && let Some(cur_size) = regular_file_size(path)
+        && cur_size > 0
+        && cur_size.saturating_add(bytes.len() as u64) > max_bytes
+    {
+        try_rotate_log_file(path, bytes.len() as u64, max_bytes);
+    }
+    append_atomic_log_line(path, bytes)
+}
+
 pub(crate) fn append_atomic_log_line(path: &str, bytes: &[u8]) -> bool {
     let Ok(write_len) = u32::try_from(bytes.len()) else {
         return false;
     };
-    let wide_path = to_wide_nul(path);
+    let wide_path = to_wide_nul(&file_api_path(path));
     // SAFETY: `wide_path` is NUL-terminated; `FILE_APPEND_DATA` (without `FILE_WRITE_DATA`)
     // delegates offset selection to the filesystem atomically across processes, and
     // `FILE_FLAG_OPEN_REPARSE_POINT` prevents traversing symlinks/junctions.
