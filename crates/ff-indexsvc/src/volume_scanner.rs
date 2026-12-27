@@ -293,6 +293,43 @@ struct ScanOutput<'a> {
     transport_failed: Option<&'a AtomicBool>,
     write_failed: bool,
     write_error: u32,
+    last_safe_file_reference: u64,
+}
+
+/// Splits `records` into protocol-bounded frames paired with safe resume cursors:
+/// every intermediate subframe keeps `prev_safe_ref` so an interrupted split delivery
+/// never advances past an undelivered suffix, and only the final subframe advances to
+/// `next_file_reference`.
+fn plan_split_batch_frames<'a>(
+    records: &'a [MftRecordV2],
+    negotiated_version: ProtocolVersion,
+    prev_safe_ref: u64,
+    next_file_reference: u64,
+) -> Vec<(&'a [MftRecordV2], u64)> {
+    if records.is_empty() {
+        return vec![(records, next_file_reference)];
+    }
+
+    let max_records_bytes = max_scan_batch_records_bytes(negotiated_version);
+    let mut frames: Vec<(&'a [MftRecordV2], u64)> = Vec::new();
+    let mut start = 0usize;
+    let mut chunk_bytes = 0usize;
+
+    for (i, rec) in records.iter().enumerate() {
+        let rec_bytes = record_wire_size_bytes(rec, negotiated_version);
+        let chunk_len = i - start;
+        if chunk_len > 0
+            && (chunk_len >= K_MAX_BATCH_RECORD_COUNT as usize
+                || rec_bytes > max_records_bytes.saturating_sub(chunk_bytes))
+        {
+            frames.push((&records[start..i], prev_safe_ref));
+            start = i;
+            chunk_bytes = 0;
+        }
+        chunk_bytes += rec_bytes;
+    }
+    frames.push((&records[start..], next_file_reference));
+    frames
 }
 
 impl<'a> ScanOutput<'a> {
@@ -303,6 +340,7 @@ impl<'a> ScanOutput<'a> {
         negotiated_version: ProtocolVersion,
         should_stop: &'a AtomicBool,
         transport_failed: Option<&'a AtomicBool>,
+        initial_safe_file_reference: u64,
     ) -> Self {
         Self {
             pipe,
@@ -313,51 +351,23 @@ impl<'a> ScanOutput<'a> {
             transport_failed,
             write_failed: false,
             write_error: ERROR_SUCCESS,
+            last_safe_file_reference: initial_safe_file_reference,
         }
     }
 
     fn send_batch(&mut self, records: &[MftRecordV2], next_file_reference: u64) -> bool {
-        if records.is_empty() {
-            return self.send_single_frame(records, next_file_reference);
-        }
-
-        let max_records_bytes = max_scan_batch_records_bytes(self.negotiated_version);
-        let mut total_wire_bytes = 0usize;
-        let mut needs_split = records.len() > K_MAX_BATCH_RECORD_COUNT as usize;
-        if !needs_split {
-            for rec in records {
-                let rec_bytes = record_wire_size_bytes(rec, self.negotiated_version);
-                if rec_bytes > max_records_bytes.saturating_sub(total_wire_bytes) {
-                    needs_split = true;
-                    break;
-                }
-                total_wire_bytes += rec_bytes;
+        let frames = plan_split_batch_frames(
+            records,
+            self.negotiated_version,
+            self.last_safe_file_reference,
+            next_file_reference,
+        );
+        for (chunk, frame_cursor) in frames {
+            if !self.send_single_frame(chunk, frame_cursor) {
+                return false;
             }
         }
-        if !needs_split {
-            return self.send_single_frame(records, next_file_reference);
-        }
-
-        let mut chunk = Vec::with_capacity(K_BATCH_SIZE);
-        let mut chunk_bytes = 0usize;
-        for rec in records {
-            let rec_bytes = record_wire_size_bytes(rec, self.negotiated_version);
-            if !chunk.is_empty()
-                && (chunk.len() >= K_MAX_BATCH_RECORD_COUNT as usize
-                    || rec_bytes > max_records_bytes.saturating_sub(chunk_bytes))
-            {
-                if !self.send_single_frame(&chunk, next_file_reference) {
-                    return false;
-                }
-                chunk.clear();
-                chunk_bytes = 0;
-            }
-            chunk.push(rec.clone());
-            chunk_bytes += rec_bytes;
-        }
-        if !chunk.is_empty() && !self.send_single_frame(&chunk, next_file_reference) {
-            return false;
-        }
+        self.last_safe_file_reference = next_file_reference;
         true
     }
 
@@ -1057,6 +1067,7 @@ pub fn run_volume_scan(
     let mut output_buffer = vec![0u8; out_buf_size];
     let mut record_scratch = vec![0u8; record_size as usize];
 
+    let mut next_file_reference = decode_cursor(resume_cursor);
     let mut scan_output = ScanOutput::new(
         pipe,
         write_mutex,
@@ -1064,9 +1075,8 @@ pub fn run_volume_scan(
         negotiated_version,
         should_stop,
         transport_failed,
+        next_file_reference,
     );
-
-    let mut next_file_reference = decode_cursor(resume_cursor);
     if next_file_reference == 0
         && !should_stop.load(Ordering::Acquire)
         && let Some(seq_result) = try_run_sequential_mft_scan(
@@ -1311,4 +1321,71 @@ pub fn run_volume_scan(
 
     drop(volume_handle);
     scan_output.finish(enumeration_failed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synthetic_record(frn: u64, name_len: usize) -> MftRecordV2 {
+        let name: Vec<u16> = std::iter::repeat_n(b'a' as u16, name_len).collect();
+        MftRecordV2 {
+            fixed: MftRecordFixedV2 {
+                file_reference_number: frn,
+                parent_file_reference_number: 5,
+                creation_time: 1,
+                last_modified_time: 2,
+                last_access_time: 3,
+                size_bytes: 64,
+                allocated_size_bytes: 4096,
+                file_attributes: 0x20,
+                file_name_length_chars: name.len() as u16,
+            },
+            file_name: name,
+        }
+    }
+
+    #[test]
+    fn split_batch_keeps_prev_safe_cursor_on_intermediate_frames_for_v1_and_v2() {
+        for version in [
+            ProtocolVersion { major: 2, minor: 0 },
+            ProtocolVersion { major: 2, minor: 3 },
+        ] {
+            // 1. Force byte-budget split with long filenames (> 1 MiB total across records).
+            let long_records: Vec<MftRecordV2> = (10..2600u64)
+                .map(|frn| synthetic_record(frn, 240))
+                .collect();
+            let frames = plan_split_batch_frames(&long_records, version, 500, 900);
+            assert!(
+                frames.len() >= 2,
+                "expected multi-frame split for version={version:?}, got {}",
+                frames.len()
+            );
+            let max_bytes = max_scan_batch_records_bytes(version);
+            let mut total_records = 0usize;
+            for (idx, (chunk, cursor)) in frames.iter().enumerate() {
+                let chunk_bytes: usize = chunk
+                    .iter()
+                    .map(|r| record_wire_size_bytes(r, version))
+                    .sum();
+                assert!(chunk.len() <= K_MAX_BATCH_RECORD_COUNT as usize);
+                assert!(chunk_bytes <= max_bytes);
+                total_records += chunk.len();
+                if idx + 1 < frames.len() {
+                    // Intermediate frame MUST retain `prev_safe_ref` (500) so mid-split disconnect
+                    // resumes before the undelivered suffix.
+                    assert_eq!(*cursor, 500, "intermediate frame {idx} advanced cursor!");
+                } else {
+                    assert_eq!(*cursor, 900, "final frame must advance to next_ref");
+                }
+            }
+            assert_eq!(total_records, long_records.len());
+
+            // 2. Single non-split batch advances directly to `next_ref`.
+            let small = vec![synthetic_record(10, 8), synthetic_record(11, 8)];
+            let single = plan_split_batch_frames(&small, version, 500, 900);
+            assert_eq!(single.len(), 1);
+            assert_eq!(single[0].1, 900);
+        }
+    }
 }

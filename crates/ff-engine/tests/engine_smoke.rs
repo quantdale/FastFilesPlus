@@ -522,7 +522,10 @@ fn smoke_sqlite_wal_pipeline_persist_rebuild_cold_search_aggregate_reconcile_and
                 ),
             ],
         ));
-        pipeline.finish_reconciliation_pass(vol_id);
+        assert_eq!(
+            pipeline.finish_reconciliation_pass(vol_id),
+            ff_engine::index_pipeline::ReconciliationPassOutcome::Completed
+        );
 
         let stale_req = IndexedSearchRequest {
             request_id: 2,

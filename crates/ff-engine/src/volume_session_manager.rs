@@ -35,7 +35,7 @@ use ff_protocol::version::{
 };
 use parking_lot::{Condvar, Mutex};
 
-use crate::index_pipeline::IndexPipeline;
+use crate::index_pipeline::{IndexPipeline, ReconciliationPassOutcome};
 use crate::privileged_connection::{ConnectionState, PrivilegedConnection, UnavailableReason};
 use crate::volume_identity::{
     resolve_drive_letter_for_volume_key, resolve_volume_key_for_drive_letter,
@@ -88,6 +88,7 @@ struct VolumeSession {
     last_usn: u64,
     last_reconciliation_time: u64,
     scan_active: bool,
+    attempt_id: u64,
     awaiting_attempt_start: bool,
     scan_batch_failed: bool,
     reconciling: bool,
@@ -137,6 +138,7 @@ struct ManagerState {
     settings_cache: Vec<VolumeSetting>,
     last_emitted_statuses: Vec<VolumeStatusRecord>,
     idle_drop_pending: bool,
+    retry_interval: Duration,
 }
 
 impl ManagerState {
@@ -158,6 +160,7 @@ impl ManagerState {
             settings_cache: Vec::new(),
             last_emitted_statuses: Vec::new(),
             idle_drop_pending: false,
+            retry_interval: K_FAILED_SCAN_RETRY_INTERVAL,
         }
     }
 
@@ -385,6 +388,7 @@ impl VolumeSessionManager {
                         session.batch_count = 0;
                         session.total_records_received = 0;
                         attempt_seq = attempt_seq.wrapping_add(1);
+                        session.attempt_id = attempt_seq;
                         began_reconcile_rows.push(session.volume_row_id);
                         commands.push(OutboundCommand::StartScan {
                             ephemeral_id: session.ephemeral_id,
@@ -611,6 +615,7 @@ impl VolumeSessionManager {
                 session.batch_count = 0;
                 session.total_records_received = 0;
                 attempt_seq = attempt_seq.wrapping_add(1);
+                session.attempt_id = attempt_seq;
                 let ephemeral_id = session.ephemeral_id;
 
                 self.pipeline
@@ -890,6 +895,7 @@ impl VolumeSessionManager {
                         .as_ref()
                         .map_or(0, |m| m.last_reconciliation_time),
                     scan_active: false,
+                    attempt_id: 0,
                     awaiting_attempt_start: false,
                     scan_batch_failed: false,
                     reconciling: false,
@@ -947,86 +953,70 @@ impl VolumeSessionManager {
     }
 
     fn on_scan_batch(&self, ephemeral_id: VolumeId, cursor: Vec<u8>, records: Vec<MftRecordV1>) {
-        let row_id = {
-            let mut guard = self.state.lock();
-            let Some(session) = guard.sessions_by_ephemeral.get_mut(&ephemeral_id.0) else {
-                return;
-            };
-            if session.awaiting_attempt_start || !session.scan_active {
-                // Ordering barrier: discard stale frames from a superseded scan attempt.
-                return;
-            }
-            session.batch_count += 1;
-            session.total_records_received += records.len() as u64;
-            session.volume_row_id
-        };
-
-        if !self.pipeline.apply_mft_batch(row_id, &records) {
-            if let Some(session) = self
-                .state
-                .lock()
-                .sessions_by_ephemeral
-                .get_mut(&ephemeral_id.0)
-            {
-                session.scan_batch_failed = true;
-            }
-            return;
-        }
-        if !cursor.is_empty() {
-            let _ = self.pipeline.set_scan_cursor(row_id, &cursor);
-        }
-
-        let publish_now = {
-            let mut guard = self.state.lock();
-            if let Some(session) = guard.sessions_by_ephemeral.get_mut(&ephemeral_id.0) {
-                session.scan_cursor = cursor;
-            }
-            let now = Instant::now();
-            if now.duration_since(guard.last_snapshot_publish) >= K_BATCH_PUBLISH_INTERVAL {
-                guard.last_snapshot_publish = now;
-                true
-            } else {
-                false
-            }
-        };
-
-        if publish_now {
-            self.publish_snapshot();
-        }
+        self.handle_decoded_scan_batch(ephemeral_id, cursor, records.len(), |row_id| {
+            self.pipeline.apply_mft_batch(row_id, &records)
+        });
     }
 
     fn on_scan_batch_v2(&self, ephemeral_id: VolumeId, cursor: Vec<u8>, records: Vec<MftRecordV2>) {
-        let row_id = {
+        self.handle_decoded_scan_batch(ephemeral_id, cursor, records.len(), |row_id| {
+            self.pipeline.apply_mft_batch_v2(row_id, &records)
+        });
+    }
+
+    fn handle_decoded_scan_batch(
+        &self,
+        ephemeral_id: VolumeId,
+        cursor: Vec<u8>,
+        record_count: usize,
+        apply_fn: impl FnOnce(VolumeRowId) -> bool,
+    ) {
+        let (row_id, attempt_id) = {
             let mut guard = self.state.lock();
             let Some(session) = guard.sessions_by_ephemeral.get_mut(&ephemeral_id.0) else {
                 return;
             };
-            if session.awaiting_attempt_start || !session.scan_active {
+            // Ordering barrier + contiguous-prefix guard: discard stale frames and drain any
+            // subsequent batches in an attempt once an earlier batch or checkpoint failed so
+            // neither cursor ever advances past an uncommitted gap.
+            if session.awaiting_attempt_start || !session.scan_active || session.scan_batch_failed {
                 return;
             }
             session.batch_count += 1;
-            session.total_records_received += records.len() as u64;
-            session.volume_row_id
+            session.total_records_received += record_count as u64;
+            (session.volume_row_id, session.attempt_id)
         };
 
-        if !self.pipeline.apply_mft_batch_v2(row_id, &records) {
-            if let Some(session) = self
-                .state
-                .lock()
-                .sessions_by_ephemeral
-                .get_mut(&ephemeral_id.0)
+        if !apply_fn(row_id) {
+            let mut guard = self.state.lock();
+            if let Some(session) = guard.sessions_by_ephemeral.get_mut(&ephemeral_id.0)
+                && session.attempt_id == attempt_id
+                && session.scan_active
             {
                 session.scan_batch_failed = true;
             }
             return;
         }
-        if !cursor.is_empty() {
-            let _ = self.pipeline.set_scan_cursor(row_id, &cursor);
+
+        if !cursor.is_empty() && !self.pipeline.set_scan_cursor(row_id, &cursor) {
+            let mut guard = self.state.lock();
+            if let Some(session) = guard.sessions_by_ephemeral.get_mut(&ephemeral_id.0)
+                && session.attempt_id == attempt_id
+                && session.scan_active
+            {
+                session.scan_batch_failed = true;
+            }
+            return;
         }
 
         let publish_now = {
             let mut guard = self.state.lock();
-            if let Some(session) = guard.sessions_by_ephemeral.get_mut(&ephemeral_id.0) {
+            if let Some(session) = guard.sessions_by_ephemeral.get_mut(&ephemeral_id.0)
+                && session.attempt_id == attempt_id
+                && session.scan_active
+                && !session.scan_batch_failed
+                && !cursor.is_empty()
+            {
                 session.scan_cursor = cursor;
             }
             let now = Instant::now();
@@ -1044,15 +1034,8 @@ impl VolumeSessionManager {
     }
 
     fn on_scan_complete(&self, ephemeral_id: VolumeId) {
-        let mut commands = Vec::new();
-        let mut finished_reconcile_row = None;
-        let mut aborted_reconcile_row = None;
-        let mut mark_complete_row = None;
-
-        {
+        let (row_id, attempt_id, batch_failed, reconciling) = {
             let mut guard = self.state.lock();
-            let paused = guard.globally_paused;
-            let paused_drives = guard.paused_drives.clone();
             let Some(session) = guard.sessions_by_ephemeral.get_mut(&ephemeral_id.0) else {
                 return;
             };
@@ -1060,81 +1043,105 @@ impl VolumeSessionManager {
                 return;
             }
             session.scan_active = false;
+            let failed = session.scan_batch_failed;
+            session.scan_batch_failed = false;
+            let rec = session.reconciling;
+            (session.volume_row_id, session.attempt_id, failed, rec)
+        };
 
-            if session.scan_batch_failed {
-                session.scan_batch_failed = false;
-                if session.reconciling {
+        let mut commands = Vec::new();
+
+        if batch_failed {
+            if reconciling {
+                self.pipeline.abort_reconciliation_pass(row_id);
+                let _ = append_diagnostic(
+                    &DiagnosticEvent {
+                        category: DiagnosticCategory::IndexingError,
+                        code: DiagnosticCode::ScanBatchApplyFailed,
+                        volume_id: ephemeral_id.0.to_string(),
+                        ..Default::default()
+                    },
+                    DiagnosticFormat::Text,
+                );
+            }
+            let mut guard = self.state.lock();
+            let retry_interval = guard.retry_interval;
+            if let Some(session) = guard.sessions_by_ephemeral.get_mut(&ephemeral_id.0)
+                && session.attempt_id == attempt_id
+            {
+                if reconciling {
                     session.reconciling = false;
                     session.reconcile_failed = true;
-                    aborted_reconcile_row = Some(session.volume_row_id);
                 } else {
                     session.scan_complete = false;
-                    if session.retry.phase != RetryPhase::AwaitingIdleDrop {
-                        if session.retry.attempt_count < K_MAX_FAILED_SCAN_RETRIES {
-                            session.retry.phase = RetryPhase::Immediate;
-                            session.retry.attempt_count += 1;
-                            session.retry.next_retry_at =
-                                Some(Instant::now() + K_FAILED_SCAN_RETRY_INTERVAL);
-                        } else {
-                            session.retry.phase = RetryPhase::Scheduler;
-                            session.retry.next_retry_at =
-                                Some(Instant::now() + K_SCHEDULER_INTERVAL);
-                        }
-                    }
                 }
-            } else {
-                session.scan_complete = true;
-                session.retry = RetryState::default();
+                schedule_retry_locked(session, retry_interval);
+            }
+            guard.last_snapshot_publish = Instant::now();
+        } else if reconciling {
+            let outcome = self.pipeline.finish_reconciliation_pass(row_id);
+            let now_secs = current_unix_secs();
+            let durable_ok = outcome == ReconciliationPassOutcome::Completed
+                && self.pipeline.set_last_reconciliation_time(row_id, now_secs);
 
-                if session.reconciling {
-                    session.reconciling = false;
+            let mut guard = self.state.lock();
+            let paused = guard.globally_paused;
+            let paused_drives = guard.paused_drives.clone();
+            let retry_interval = guard.retry_interval;
+            if let Some(session) = guard.sessions_by_ephemeral.get_mut(&ephemeral_id.0)
+                && session.attempt_id == attempt_id
+            {
+                session.reconciling = false;
+                if durable_ok {
                     session.reconcile_failed = false;
-                    finished_reconcile_row = Some(session.volume_row_id);
+                    session.scan_complete = true;
+                    session.retry = RetryState::default();
+                    session.last_reconciliation_time = now_secs;
+                    if !paused
+                        && !paused_drives.contains(&ascii_upper_u16(session.drive_letter))
+                        && session.setting.enabled
+                        && !session.journal_active
+                    {
+                        commands.push(OutboundCommand::OpenJournal {
+                            ephemeral_id,
+                            resume_usn: session.last_usn,
+                        });
+                    }
                 } else {
-                    mark_complete_row = Some(session.volume_row_id);
-                }
-
-                if !paused
-                    && !paused_drives.contains(&ascii_upper_u16(session.drive_letter))
-                    && session.setting.enabled
-                    && !session.journal_active
-                {
-                    commands.push(OutboundCommand::OpenJournal {
-                        ephemeral_id,
-                        resume_usn: session.last_usn,
-                    });
+                    session.reconcile_failed = true;
+                    schedule_retry_locked(session, retry_interval);
                 }
             }
             guard.last_snapshot_publish = Instant::now();
-        }
-
-        if let Some(row_id) = aborted_reconcile_row {
-            self.pipeline.abort_reconciliation_pass(row_id);
-            let _ = append_diagnostic(
-                &DiagnosticEvent {
-                    category: DiagnosticCategory::IndexingError,
-                    code: DiagnosticCode::ScanBatchApplyFailed,
-                    volume_id: ephemeral_id.0.to_string(),
-                    ..Default::default()
-                },
-                DiagnosticFormat::Text,
-            );
-        }
-        if let Some(row_id) = mark_complete_row {
-            let _ = self.pipeline.mark_scan_complete(row_id);
-        }
-        if let Some(row_id) = finished_reconcile_row {
-            self.pipeline.finish_reconciliation_pass(row_id);
-            let now_secs = current_unix_secs();
-            let _ = self.pipeline.set_last_reconciliation_time(row_id, now_secs);
-            if let Some(session) = self
-                .state
-                .lock()
-                .sessions_by_ephemeral
-                .get_mut(&ephemeral_id.0)
+        } else {
+            let marked_ok = self.pipeline.mark_scan_complete(row_id);
+            let mut guard = self.state.lock();
+            let paused = guard.globally_paused;
+            let paused_drives = guard.paused_drives.clone();
+            let retry_interval = guard.retry_interval;
+            if let Some(session) = guard.sessions_by_ephemeral.get_mut(&ephemeral_id.0)
+                && session.attempt_id == attempt_id
             {
-                session.last_reconciliation_time = now_secs;
+                if marked_ok {
+                    session.scan_complete = true;
+                    session.scan_cursor.clear();
+                    session.retry = RetryState::default();
+                    if !paused
+                        && !paused_drives.contains(&ascii_upper_u16(session.drive_letter))
+                        && session.setting.enabled
+                        && !session.journal_active
+                    {
+                        commands.push(OutboundCommand::OpenJournal {
+                            ephemeral_id,
+                            resume_usn: session.last_usn,
+                        });
+                    }
+                } else {
+                    session.scan_complete = false;
+                    schedule_retry_locked(session, retry_interval);
+                }
             }
+            guard.last_snapshot_publish = Instant::now();
         }
 
         self.update_bulk_scan_flag();
@@ -1149,6 +1156,7 @@ impl VolumeSessionManager {
 
         {
             let mut guard = self.state.lock();
+            let retry_interval = guard.retry_interval;
             let Some(session) = guard.sessions_by_ephemeral.get_mut(&ephemeral_id.0) else {
                 return;
             };
@@ -1156,20 +1164,14 @@ impl VolumeSessionManager {
                 return;
             }
             session.scan_active = false;
+            session.scan_batch_failed = false;
             if session.reconciling {
                 session.reconciling = false;
                 session.reconcile_failed = true;
                 aborted_reconcile_row = Some(session.volume_row_id);
-            } else if session.retry.phase != RetryPhase::AwaitingIdleDrop {
-                if session.retry.attempt_count < K_MAX_FAILED_SCAN_RETRIES {
-                    session.retry.phase = RetryPhase::Immediate;
-                    session.retry.attempt_count += 1;
-                    session.retry.next_retry_at =
-                        Some(Instant::now() + K_FAILED_SCAN_RETRY_INTERVAL);
-                } else {
-                    session.retry.phase = RetryPhase::Scheduler;
-                    session.retry.next_retry_at = Some(Instant::now() + K_SCHEDULER_INTERVAL);
-                }
+                schedule_retry_locked(session, retry_interval);
+            } else {
+                schedule_retry_locked(session, retry_interval);
             }
         }
 
@@ -1227,6 +1229,7 @@ impl VolumeSessionManager {
                     session.scan_batch_failed = false;
                     session.awaiting_attempt_start = supports_scan_attempt_started(protocol);
                     attempt_seq = attempt_seq.wrapping_add(1);
+                    session.attempt_id = attempt_seq;
                     commands.push(OutboundCommand::StartScan {
                         ephemeral_id,
                         flags: K_START_VOLUME_SCAN_LOW_PRIORITY,
@@ -1352,6 +1355,7 @@ impl VolumeSessionManager {
                 session.scan_batch_failed = false;
                 session.awaiting_attempt_start = supports_scan_attempt_started(protocol);
                 attempt_seq = attempt_seq.wrapping_add(1);
+                session.attempt_id = attempt_seq;
                 commands.push(OutboundCommand::StartScan {
                     ephemeral_id,
                     flags: K_START_VOLUME_SCAN_LOW_PRIORITY,
@@ -1419,8 +1423,10 @@ impl VolumeSessionManager {
                 let paused_drives = guard.paused_drives.clone();
                 let protocol = guard.negotiated_version;
                 let now_unix = current_unix_secs();
+                let mut attempt_seq = guard.scan_attempt_seq;
 
                 if active && !globally_paused {
+                    let mut retry_wait: Option<Duration> = None;
                     for session in guard.sessions_by_ephemeral.values_mut() {
                         if paused_drives.contains(&ascii_upper_u16(session.drive_letter))
                             || !session.setting.enabled
@@ -1432,22 +1438,42 @@ impl VolumeSessionManager {
                                 session.retry.phase,
                                 RetryPhase::Immediate | RetryPhase::Scheduler
                             )
-                            && session.retry.next_retry_at.is_some_and(|t| now >= t)
+                            && let Some(due) = session.retry.next_retry_at
                         {
-                            session.retry.phase = RetryPhase::None;
-                            session.retry.next_retry_at = None;
-                            session.scan_active = true;
-                            session.scan_batch_failed = false;
-                            session.awaiting_attempt_start =
-                                supports_scan_attempt_started(protocol);
-                            let cursor_len = session.scan_cursor.len().min(K_SCAN_CURSOR_CAPACITY);
-                            commands.push(OutboundCommand::StartScan {
-                                ephemeral_id: session.ephemeral_id,
-                                flags: K_START_VOLUME_SCAN_LOW_PRIORITY,
-                                cursor: session.scan_cursor[..cursor_len].to_vec(),
-                                protocol,
-                            });
-                            status_changed = true;
+                            if now >= due {
+                                session.retry.phase = RetryPhase::None;
+                                session.retry.next_retry_at = None;
+                                session.scan_active = true;
+                                session.scan_batch_failed = false;
+                                session.awaiting_attempt_start =
+                                    supports_scan_attempt_started(protocol);
+                                attempt_seq = attempt_seq.wrapping_add(1);
+                                session.attempt_id = attempt_seq;
+                                let cursor = if session.reconcile_failed {
+                                    session.reconciling = true;
+                                    session.reconcile_failed = false;
+                                    self.pipeline
+                                        .begin_reconciliation_pass(session.volume_row_id);
+                                    Vec::new()
+                                } else {
+                                    let cursor_len =
+                                        session.scan_cursor.len().min(K_SCAN_CURSOR_CAPACITY);
+                                    session.scan_cursor[..cursor_len].to_vec()
+                                };
+                                commands.push(OutboundCommand::StartScan {
+                                    ephemeral_id: session.ephemeral_id,
+                                    flags: K_START_VOLUME_SCAN_LOW_PRIORITY,
+                                    cursor,
+                                    protocol,
+                                });
+                                status_changed = true;
+                            } else {
+                                let rem = due.saturating_duration_since(now);
+                                retry_wait = Some(match retry_wait {
+                                    Some(cur) => cur.min(rem),
+                                    None => rem,
+                                });
+                            }
                         }
                     }
 
@@ -1472,6 +1498,8 @@ impl VolumeSessionManager {
                                 session.scan_batch_failed = false;
                                 session.awaiting_attempt_start =
                                     supports_scan_attempt_started(protocol);
+                                attempt_seq = attempt_seq.wrapping_add(1);
+                                session.attempt_id = attempt_seq;
                                 self.pipeline
                                     .begin_reconciliation_pass(session.volume_row_id);
                                 commands.push(OutboundCommand::StartScan {
@@ -1484,9 +1512,15 @@ impl VolumeSessionManager {
                             }
                         }
                     }
-                }
+                    guard.scan_attempt_seq = attempt_seq;
 
-                if commands.is_empty() && !run_maintenance && guard.running {
+                    if commands.is_empty() && !run_maintenance && guard.running {
+                        let wait_dur = retry_wait
+                            .map(|d| d.min(Duration::from_secs(1)))
+                            .unwrap_or(Duration::from_secs(1));
+                        let _ = self.wake_cv.wait_for(&mut guard, wait_dur);
+                    }
+                } else if commands.is_empty() && !run_maintenance && guard.running {
                     let _ = self.wake_cv.wait_for(&mut guard, Duration::from_secs(1));
                 }
             }
@@ -1630,6 +1664,25 @@ impl VolumeSessionManager {
             }
         }
     }
+
+    #[doc(hidden)]
+    pub fn set_retry_interval_for_testing(&self, interval: Duration) {
+        self.state.lock().retry_interval = interval;
+        self.wake_cv.notify_all();
+    }
+}
+
+fn schedule_retry_locked(session: &mut VolumeSession, retry_interval: Duration) {
+    if session.retry.phase != RetryPhase::AwaitingIdleDrop {
+        if session.retry.attempt_count < K_MAX_FAILED_SCAN_RETRIES {
+            session.retry.phase = RetryPhase::Immediate;
+            session.retry.attempt_count += 1;
+            session.retry.next_retry_at = Some(Instant::now() + retry_interval);
+        } else {
+            session.retry.phase = RetryPhase::Scheduler;
+            session.retry.next_retry_at = Some(Instant::now() + K_SCHEDULER_INTERVAL);
+        }
+    }
 }
 
 fn enqueue_session_activation(
@@ -1653,6 +1706,7 @@ fn enqueue_session_activation(
         session.scan_batch_failed = false;
         session.awaiting_attempt_start = supports_scan_attempt_started(protocol);
         *scan_attempt_seq = scan_attempt_seq.wrapping_add(1);
+        session.attempt_id = *scan_attempt_seq;
         let cursor_len = session.scan_cursor.len().min(K_SCAN_CURSOR_CAPACITY);
         commands.push(OutboundCommand::StartScan {
             ephemeral_id: session.ephemeral_id,

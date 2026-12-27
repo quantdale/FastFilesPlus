@@ -15,7 +15,9 @@ use std::time::{Duration, Instant};
 
 use ff_engine::background_crawler::BackgroundVolumeCrawler;
 use ff_engine::directory_watcher::DirectoryWatcher;
-use ff_engine::index_pipeline::{IndexPipeline, SecondaryPruningBoundary};
+use ff_engine::index_pipeline::{
+    IndexPipeline, ReconciliationPassOutcome, SecondaryPruningBoundary, VolumeWriteFaultBoundary,
+};
 use ff_engine::privileged_connection::PrivilegedConnection;
 use ff_engine::snapshot_publisher::SnapshotPublisher;
 use ff_engine::ui_server::UiServer;
@@ -28,11 +30,11 @@ use ff_ipc::pipe_listener::PipeListener;
 use ff_protocol::commands::{
     CloseUsnJournalRequest, HandshakeAckPayload, HandshakeRequest, JournalId, MessageType,
     OpenUsnJournalRequest, ScanAttemptStartedPayload, ScanCompletePayload, ScanFailedPayload,
-    ScanRecordBatchV2Header, StartVolumeScanRequest, UsnJournalOpenedPayload, VolumeId, VolumeInfo,
-    VolumeList,
+    ScanRecordBatchHeader, ScanRecordBatchV2Header, StartVolumeScanRequest,
+    UsnJournalOpenedPayload, VolumeId, VolumeInfo, VolumeList,
 };
 use ff_protocol::frame::validate_frame;
-use ff_protocol::records::{MftRecordFixedV2, MftRecordV2};
+use ff_protocol::records::{MftRecordFixedV1, MftRecordFixedV2, MftRecordV1, MftRecordV2};
 use ff_protocol::settings::{DirectoryRule, VolumeSetting};
 use ff_protocol::snapshot_format::{
     DirectoryEnumerationStatus, SnapshotDirectory, SnapshotSharedHeader,
@@ -989,4 +991,741 @@ fn r5_uiserver_not_found_or_access_denied_clears_stale_success_snapshot_entries(
     watcher.unwatch_all();
     snapshot_publisher.stop();
     pipeline.close();
+}
+
+fn encode_scan_batch_v2_with_cursor(
+    vol_id: VolumeId,
+    cursor: &[u8],
+    records: &[MftRecordV2],
+) -> Vec<u8> {
+    let hdr = ScanRecordBatchV2Header {
+        volume_id: vol_id,
+        record_count: records.len() as u32,
+        resume_cursor_len: cursor.len() as u16,
+        record_format_version: 2,
+    };
+    let mut payload = hdr.to_le_bytes().to_vec();
+    payload.extend_from_slice(cursor);
+    payload.extend_from_slice(&serialize_mft_batch_v2(records));
+    payload
+}
+
+fn encode_scan_batch_v1_with_cursor(
+    vol_id: VolumeId,
+    cursor: &[u8],
+    records: &[MftRecordV2],
+) -> Vec<u8> {
+    let hdr = ScanRecordBatchHeader {
+        volume_id: vol_id,
+        record_count: records.len() as u32,
+        resume_cursor_len: cursor.len() as u16,
+    };
+    let mut payload = hdr.to_le_bytes().to_vec();
+    payload.extend_from_slice(cursor);
+    for rec in records {
+        let v1 = MftRecordV1 {
+            fixed: MftRecordFixedV1 {
+                file_reference_number: rec.fixed.file_reference_number,
+                parent_file_reference_number: rec.fixed.parent_file_reference_number,
+                creation_time: rec.fixed.creation_time,
+                last_modified_time: rec.fixed.last_modified_time,
+                last_access_time: rec.fixed.last_access_time,
+                size_bytes: rec.fixed.size_bytes,
+                file_attributes: rec.fixed.file_attributes,
+                file_name_length_chars: rec.fixed.file_name_length_chars,
+            },
+            file_name: rec.file_name.clone(),
+        };
+        payload.extend_from_slice(&v1.fixed.to_le_bytes());
+        for &unit in &v1.file_name {
+            payload.extend_from_slice(&unit.to_le_bytes());
+        }
+    }
+    payload
+}
+
+// ---------------------------------------------------------------------------
+// V1 Regression: Middle batch failure freezes both cursors for V1 & V2,
+// drains trailing C, resumes at A's safe cursor, and replays cleanly across restart.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn v1_middle_batch_failure_preserves_safe_cursor_for_v1_and_v2_through_restart() {
+    use std::sync::atomic::AtomicUsize;
+
+    for (tag, version) in [
+        ("v1", ProtocolVersion { major: 2, minor: 0 }),
+        ("v2", ProtocolVersion { major: 2, minor: 3 }),
+    ] {
+        let tmp = TempDir::new().expect("tempdir");
+        let db_utf8 = tmp
+            .path()
+            .join(format!("v1_retry_{tag}.db"))
+            .to_string_lossy()
+            .into_owned();
+        let pipeline = Arc::new(IndexPipeline::new());
+        assert!(pipeline.open(&db_utf8, None));
+
+        let c_key = resolve_volume_key_for_drive_letter(b'C' as u16)
+            .unwrap_or_else(|| VolumeKey::new([0x55; 16], 0x1122_3344));
+        let expected_row = pipeline.resolve_volume(&c_key);
+        assert_ne!(expected_row.0, 0);
+
+        // Fail ONLY the 2nd apply_mft_batch call (batch B).
+        let apply_calls = Arc::new(AtomicUsize::new(0));
+        let apply_calls_inj = Arc::clone(&apply_calls);
+        pipeline.set_volume_write_fault_injector(Some(Arc::new(move |boundary, _| {
+            if boundary == VolumeWriteFaultBoundary::ApplyMftBatch {
+                let n = apply_calls_inj.fetch_add(1, Ordering::AcqRel);
+                return n == 1;
+            }
+            false
+        })));
+
+        let cursor_a = 100u64.to_le_bytes().to_vec();
+        let cursor_b = 200u64.to_le_bytes().to_vec();
+        let cursor_c = 300u64.to_le_bytes().to_vec();
+
+        let batch_a = vec![
+            make_mft_v2(5, 5, "C:", 0, 0, K_FILE_ATTRIBUTE_DIRECTORY),
+            make_mft_v2(10, 5, "BatchDir", 0, 0, K_FILE_ATTRIBUTE_DIRECTORY),
+            make_mft_v2(
+                11,
+                10,
+                "batch_a_file.txt",
+                10,
+                4096,
+                K_FILE_ATTRIBUTE_ARCHIVE,
+            ),
+        ];
+        let batch_b = vec![make_mft_v2(
+            12,
+            10,
+            "batch_b_file.txt",
+            20,
+            4096,
+            K_FILE_ATTRIBUTE_ARCHIVE,
+        )];
+        let batch_c = vec![make_mft_v2(
+            13,
+            10,
+            "batch_c_file.txt",
+            30,
+            4096,
+            K_FILE_ATTRIBUTE_ARCHIVE,
+        )];
+
+        let retry_cursor_seen = Arc::new(parking_lot::Mutex::new(Vec::<u8>::new()));
+        let retry_cursor_srv = Arc::clone(&retry_cursor_seen);
+        let done_flag = Arc::new(AtomicBool::new(false));
+        let done_srv = Arc::clone(&done_flag);
+
+        let pipe_name = format!(r"\\.\pipe\FastFiles.V1Retry.{tag}.{}", unique_token(tag));
+        let sd = build_current_user_pipe_security_descriptor().expect("pipe SD");
+        let sa = sd.as_security_attributes();
+
+        let cur_a = cursor_a.clone();
+        let cur_b = cursor_b.clone();
+        let cur_c = cursor_c.clone();
+        let ba = batch_a.clone();
+        let bb = batch_b.clone();
+        let bc = batch_c.clone();
+        let use_v2 = version.minor >= 3;
+        let send_attempt_started = version.minor >= 3;
+
+        let listener = PipeListener::new();
+        listener
+            .start_with_shutdown(&pipe_name, Some(&sa), 4, move |server_pipe, shutdown| {
+                let deadline = Instant::now() + Duration::from_secs(6);
+                let hs = read_svc_frame(&server_pipe, &shutdown, deadline);
+                assert_eq!(hs.header.message_type, MessageType::Handshake.to_u16());
+                assert!(PipeFraming::write_frame_overlapped(
+                    &server_pipe,
+                    MessageType::HandshakeAck.to_u16(),
+                    &HandshakeAckPayload {
+                        negotiated_version: version,
+                    }
+                    .to_le_bytes(),
+                    Some(shutdown.as_ref()),
+                    Some(deadline),
+                ));
+
+                let ev = read_svc_frame(&server_pipe, &shutdown, deadline);
+                assert_eq!(
+                    ev.header.message_type,
+                    MessageType::EnumerateVolumes.to_u16()
+                );
+                let vlist = VolumeList {
+                    volumes: vec![VolumeInfo {
+                        id: VolumeId(1),
+                        drive_letter: b'C' as u16,
+                    }],
+                };
+                assert!(PipeFraming::write_frame_overlapped(
+                    &server_pipe,
+                    MessageType::VolumeList.to_u16(),
+                    &vlist.encode().unwrap(),
+                    Some(shutdown.as_ref()),
+                    Some(deadline),
+                ));
+
+                let send_batch = |cur: &[u8], recs: &[MftRecordV2]| {
+                    let (msg_type, payload) = if use_v2 {
+                        (
+                            MessageType::ScanRecordBatchV2.to_u16(),
+                            encode_scan_batch_v2_with_cursor(VolumeId(1), cur, recs),
+                        )
+                    } else {
+                        (
+                            MessageType::ScanRecordBatch.to_u16(),
+                            encode_scan_batch_v1_with_cursor(VolumeId(1), cur, recs),
+                        )
+                    };
+                    assert!(PipeFraming::write_frame_overlapped(
+                        &server_pipe,
+                        msg_type,
+                        &payload,
+                        Some(shutdown.as_ref()),
+                        Some(deadline),
+                    ));
+                };
+
+                // Attempt 1: initial StartVolumeScan with empty cursor.
+                let start1 = read_svc_frame(&server_pipe, &shutdown, deadline);
+                assert_eq!(
+                    start1.header.message_type,
+                    MessageType::StartVolumeScan.to_u16()
+                );
+                let req1 = StartVolumeScanRequest::decode(&start1.payload).unwrap();
+                assert!(req1.resume_cursor.is_empty());
+                if send_attempt_started {
+                    assert!(PipeFraming::write_frame_overlapped(
+                        &server_pipe,
+                        MessageType::ScanAttemptStarted.to_u16(),
+                        &ScanAttemptStartedPayload {
+                            volume_id: VolumeId(1),
+                        }
+                        .to_le_bytes(),
+                        Some(shutdown.as_ref()),
+                        Some(deadline),
+                    ));
+                }
+                // Send A (commits), B (fails), C (must be drained without advancing cursor!).
+                send_batch(&cur_a, &ba);
+                send_batch(&cur_b, &bb);
+                send_batch(&cur_c, &bc);
+                assert!(PipeFraming::write_frame_overlapped(
+                    &server_pipe,
+                    MessageType::ScanComplete.to_u16(),
+                    &ScanCompletePayload {
+                        volume_id: VolumeId(1),
+                    }
+                    .to_le_bytes(),
+                    Some(shutdown.as_ref()),
+                    Some(deadline),
+                ));
+
+                // Attempt 2 (retry): MUST start from cursor A (100), NEVER cursor C (300)!
+                let start2 = read_svc_frame(&server_pipe, &shutdown, deadline);
+                assert_eq!(
+                    start2.header.message_type,
+                    MessageType::StartVolumeScan.to_u16()
+                );
+                let req2 = StartVolumeScanRequest::decode(&start2.payload).unwrap();
+                *retry_cursor_srv.lock() = req2.resume_cursor.clone();
+                if send_attempt_started {
+                    assert!(PipeFraming::write_frame_overlapped(
+                        &server_pipe,
+                        MessageType::ScanAttemptStarted.to_u16(),
+                        &ScanAttemptStartedPayload {
+                            volume_id: VolumeId(1),
+                        }
+                        .to_le_bytes(),
+                        Some(shutdown.as_ref()),
+                        Some(deadline),
+                    ));
+                }
+                // Replay A (idempotent upsert) + B + C and complete cleanly.
+                send_batch(&cur_a, &ba);
+                send_batch(&cur_b, &bb);
+                send_batch(&cur_c, &bc);
+                assert!(PipeFraming::write_frame_overlapped(
+                    &server_pipe,
+                    MessageType::ScanComplete.to_u16(),
+                    &ScanCompletePayload {
+                        volume_id: VolumeId(1),
+                    }
+                    .to_le_bytes(),
+                    Some(shutdown.as_ref()),
+                    Some(deadline),
+                ));
+
+                let open_usn = read_svc_frame(&server_pipe, &shutdown, deadline);
+                assert_eq!(
+                    open_usn.header.message_type,
+                    MessageType::OpenUsnJournal.to_u16()
+                );
+                done_srv.store(true, Ordering::Release);
+
+                drain_service_pipe_until_close(&server_pipe, &shutdown);
+                // SAFETY: `server_pipe` is open and owned here.
+                unsafe {
+                    let _ = FlushFileBuffers(server_pipe.as_raw());
+                    let _ = DisconnectNamedPipe(server_pipe.as_raw());
+                }
+            })
+            .expect("start mock service");
+
+        let conn = Arc::new(PrivilegedConnection::new());
+        conn.set_control_pipe_name_for_testing(pipe_name);
+        conn.set_service_identity_verifier_for_testing(Arc::new(|_| true));
+        let vm = Arc::new(VolumeSessionManager::new(
+            Arc::clone(&conn),
+            Arc::clone(&pipeline),
+        ));
+        vm.set_retry_interval_for_testing(Duration::from_millis(50));
+        vm.start(tmp.path().to_path_buf());
+
+        let wait_until = Instant::now() + Duration::from_secs(6);
+        while !done_flag.load(Ordering::Acquire) && Instant::now() < wait_until {
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            done_flag.load(Ordering::Acquire),
+            "retry scan did not complete for {tag}"
+        );
+        assert_eq!(
+            *retry_cursor_seen.lock(),
+            cursor_a,
+            "{tag}: retry MUST resume at cursor A, not cursor C!"
+        );
+
+        vm.stop();
+        listener.stop();
+        pipeline.close();
+
+        // Reopen fresh IndexPipeline from disk (process restart) and verify all 3 files exist
+        // with zero duplicate rows and scan_complete == true.
+        let restarted = IndexPipeline::new();
+        assert!(restarted.open(&db_utf8, None));
+        let row2 = restarted.resolve_volume(&c_key);
+        let meta = restarted
+            .get_volume_metadata(row2)
+            .expect("restarted volume meta");
+        assert!(meta.scan_complete, "{tag}: scan_complete after restart");
+        for fname in ["batch_a_file.txt", "batch_b_file.txt", "batch_c_file.txt"] {
+            let resp = restarted.search_indexed(
+                &IndexedSearchRequest {
+                    request_id: 1,
+                    scope: 3,
+                    sort_field: 0,
+                    descending: false,
+                    max_results: 16,
+                    query: to_u16(fname),
+                    scope_path: Vec::new(),
+                },
+                None,
+                None,
+            );
+            assert_eq!(resp.status, IndexedSearchStatus::Completed);
+            assert_eq!(
+                resp.candidates.len(),
+                1,
+                "{tag}: expected exactly 1 entry for {fname}, got {}",
+                resp.candidates.len()
+            );
+        }
+        restarted.close();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// V1/V2 Regressions: Cursor write failure, completion write refused, and
+// partial reconciliation failures (enumeration + chunk removal).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn v1_v2_cursor_write_failure_completion_refusal_and_partial_reconciliation() {
+    use std::sync::atomic::AtomicUsize;
+
+    // Part A: Completion write refused prevents scan_complete & OpenUsnJournal until retry succeeds.
+    {
+        let tmp = TempDir::new().expect("tempdir");
+        let db_utf8 = tmp
+            .path()
+            .join("v2_complete_refused.db")
+            .to_string_lossy()
+            .into_owned();
+        let pipeline = Arc::new(IndexPipeline::new());
+        assert!(pipeline.open(&db_utf8, None));
+
+        let c_key = resolve_volume_key_for_drive_letter(b'C' as u16)
+            .unwrap_or_else(|| VolumeKey::new([0x66; 16], 0x5566_7788));
+        let expected_row = pipeline.resolve_volume(&c_key);
+
+        // Fail first MarkScanComplete AND fail second SetScanCursor (batch B) to exercise both!
+        let cursor_calls = Arc::new(AtomicUsize::new(0));
+        let complete_calls = Arc::new(AtomicUsize::new(0));
+        let cc_inj = Arc::clone(&cursor_calls);
+        let mc_inj = Arc::clone(&complete_calls);
+        pipeline.set_volume_write_fault_injector(Some(Arc::new(
+            move |boundary, _| match boundary {
+                VolumeWriteFaultBoundary::SetScanCursor => {
+                    cc_inj.fetch_add(1, Ordering::AcqRel) == 1
+                }
+                VolumeWriteFaultBoundary::MarkScanComplete => {
+                    mc_inj.fetch_add(1, Ordering::AcqRel) == 0
+                }
+                _ => false,
+            },
+        )));
+
+        let cursor_a = 10u64.to_le_bytes().to_vec();
+        let cursor_b = 20u64.to_le_bytes().to_vec();
+        let cursor_a_srv = cursor_a.clone();
+        let cursor_b_srv = cursor_b.clone();
+
+        let retry_cursors = Arc::new(parking_lot::Mutex::new(Vec::<Vec<u8>>::new()));
+        let rc_srv = Arc::clone(&retry_cursors);
+        let completed_ok = Arc::new(AtomicBool::new(false));
+        let ok_srv = Arc::clone(&completed_ok);
+
+        let pipe_name = format!(r"\\.\pipe\FastFiles.V2Refuse.{}", unique_token("refuse"));
+        let sd = build_current_user_pipe_security_descriptor().expect("pipe SD");
+        let sa = sd.as_security_attributes();
+
+        let listener = PipeListener::new();
+        listener
+            .start_with_shutdown(&pipe_name, Some(&sa), 4, move |server_pipe, shutdown| {
+                let deadline = Instant::now() + Duration::from_secs(8);
+                let _ = read_svc_frame(&server_pipe, &shutdown, deadline);
+                assert!(PipeFraming::write_frame_overlapped(
+                    &server_pipe,
+                    MessageType::HandshakeAck.to_u16(),
+                    &HandshakeAckPayload {
+                        negotiated_version: ProtocolVersion { major: 2, minor: 3 },
+                    }
+                    .to_le_bytes(),
+                    Some(shutdown.as_ref()),
+                    Some(deadline),
+                ));
+                let _ = read_svc_frame(&server_pipe, &shutdown, deadline);
+                let vlist = VolumeList {
+                    volumes: vec![VolumeInfo {
+                        id: VolumeId(1),
+                        drive_letter: b'C' as u16,
+                    }],
+                };
+                assert!(PipeFraming::write_frame_overlapped(
+                    &server_pipe,
+                    MessageType::VolumeList.to_u16(),
+                    &vlist.encode().unwrap(),
+                    Some(shutdown.as_ref()),
+                    Some(deadline),
+                ));
+
+                // Attempt 1: A (cursor 10 ok), B (cursor 20 write fails -> freezes at 10) -> ScanComplete.
+                let s1 = read_svc_frame(&server_pipe, &shutdown, deadline);
+                assert_eq!(
+                    s1.header.message_type,
+                    MessageType::StartVolumeScan.to_u16()
+                );
+                assert!(PipeFraming::write_frame_overlapped(
+                    &server_pipe,
+                    MessageType::ScanAttemptStarted.to_u16(),
+                    &ScanAttemptStartedPayload {
+                        volume_id: VolumeId(1),
+                    }
+                    .to_le_bytes(),
+                    Some(shutdown.as_ref()),
+                    Some(deadline),
+                ));
+                let ba = encode_scan_batch_v2_with_cursor(
+                    VolumeId(1),
+                    &cursor_a_srv,
+                    &[
+                        make_mft_v2(5, 5, "C:", 0, 0, K_FILE_ATTRIBUTE_DIRECTORY),
+                        make_mft_v2(10, 5, "Dir", 0, 0, K_FILE_ATTRIBUTE_DIRECTORY),
+                        make_mft_v2(11, 10, "a.txt", 10, 4096, K_FILE_ATTRIBUTE_ARCHIVE),
+                    ],
+                );
+                let bb = encode_scan_batch_v2_with_cursor(
+                    VolumeId(1),
+                    &cursor_b_srv,
+                    &[make_mft_v2(
+                        12,
+                        10,
+                        "b.txt",
+                        20,
+                        4096,
+                        K_FILE_ATTRIBUTE_ARCHIVE,
+                    )],
+                );
+                assert!(PipeFraming::write_frame_overlapped(
+                    &server_pipe,
+                    MessageType::ScanRecordBatchV2.to_u16(),
+                    &ba,
+                    Some(shutdown.as_ref()),
+                    Some(deadline),
+                ));
+                assert!(PipeFraming::write_frame_overlapped(
+                    &server_pipe,
+                    MessageType::ScanRecordBatchV2.to_u16(),
+                    &bb,
+                    Some(shutdown.as_ref()),
+                    Some(deadline),
+                ));
+                assert!(PipeFraming::write_frame_overlapped(
+                    &server_pipe,
+                    MessageType::ScanComplete.to_u16(),
+                    &ScanCompletePayload {
+                        volume_id: VolumeId(1),
+                    }
+                    .to_le_bytes(),
+                    Some(shutdown.as_ref()),
+                    Some(deadline),
+                ));
+
+                // Attempt 2: MUST be StartVolumeScan (NOT OpenUsnJournal!) resuming at cursor 10.
+                // On attempt 2, batches succeed, then ScanComplete hits MarkScanComplete refusal!
+                let s2 = read_svc_frame(&server_pipe, &shutdown, deadline);
+                assert_eq!(
+                    s2.header.message_type,
+                    MessageType::StartVolumeScan.to_u16()
+                );
+                rc_srv.lock().push(
+                    StartVolumeScanRequest::decode(&s2.payload)
+                        .unwrap()
+                        .resume_cursor,
+                );
+                assert!(PipeFraming::write_frame_overlapped(
+                    &server_pipe,
+                    MessageType::ScanAttemptStarted.to_u16(),
+                    &ScanAttemptStartedPayload {
+                        volume_id: VolumeId(1),
+                    }
+                    .to_le_bytes(),
+                    Some(shutdown.as_ref()),
+                    Some(deadline),
+                ));
+                assert!(PipeFraming::write_frame_overlapped(
+                    &server_pipe,
+                    MessageType::ScanRecordBatchV2.to_u16(),
+                    &bb,
+                    Some(shutdown.as_ref()),
+                    Some(deadline),
+                ));
+                assert!(PipeFraming::write_frame_overlapped(
+                    &server_pipe,
+                    MessageType::ScanComplete.to_u16(),
+                    &ScanCompletePayload {
+                        volume_id: VolumeId(1),
+                    }
+                    .to_le_bytes(),
+                    Some(shutdown.as_ref()),
+                    Some(deadline),
+                ));
+
+                // Attempt 3: Because MarkScanComplete failed on Attempt 2, next frame MUST be
+                // StartVolumeScan (recovery), NOT OpenUsnJournal!
+                let s3 = read_svc_frame(&server_pipe, &shutdown, deadline);
+                assert_eq!(
+                    s3.header.message_type,
+                    MessageType::StartVolumeScan.to_u16(),
+                    "refused MarkScanComplete must schedule recovery instead of OpenUsnJournal"
+                );
+                assert!(PipeFraming::write_frame_overlapped(
+                    &server_pipe,
+                    MessageType::ScanAttemptStarted.to_u16(),
+                    &ScanAttemptStartedPayload {
+                        volume_id: VolumeId(1),
+                    }
+                    .to_le_bytes(),
+                    Some(shutdown.as_ref()),
+                    Some(deadline),
+                ));
+                assert!(PipeFraming::write_frame_overlapped(
+                    &server_pipe,
+                    MessageType::ScanComplete.to_u16(),
+                    &ScanCompletePayload {
+                        volume_id: VolumeId(1),
+                    }
+                    .to_le_bytes(),
+                    Some(shutdown.as_ref()),
+                    Some(deadline),
+                ));
+
+                // NOW MarkScanComplete succeeds -> OpenUsnJournal is finally sent!
+                let open_usn = read_svc_frame(&server_pipe, &shutdown, deadline);
+                assert_eq!(
+                    open_usn.header.message_type,
+                    MessageType::OpenUsnJournal.to_u16()
+                );
+                ok_srv.store(true, Ordering::Release);
+
+                drain_service_pipe_until_close(&server_pipe, &shutdown);
+                // SAFETY: `server_pipe` is owned here.
+                unsafe {
+                    let _ = FlushFileBuffers(server_pipe.as_raw());
+                    let _ = DisconnectNamedPipe(server_pipe.as_raw());
+                }
+            })
+            .expect("start mock service");
+
+        let conn = Arc::new(PrivilegedConnection::new());
+        conn.set_control_pipe_name_for_testing(pipe_name);
+        conn.set_service_identity_verifier_for_testing(Arc::new(|_| true));
+        let vm = Arc::new(VolumeSessionManager::new(
+            Arc::clone(&conn),
+            Arc::clone(&pipeline),
+        ));
+        vm.set_retry_interval_for_testing(Duration::from_millis(40));
+        vm.start(tmp.path().to_path_buf());
+
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !completed_ok.load(Ordering::Acquire) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(completed_ok.load(Ordering::Acquire));
+        assert_eq!(retry_cursors.lock()[0], cursor_a);
+        assert!(
+            pipeline
+                .get_volume_metadata(expected_row)
+                .unwrap()
+                .scan_complete
+        );
+
+        vm.stop();
+        listener.stop();
+        pipeline.close();
+    }
+
+    // Part B: Partial reconciliation (enumeration failure & chunk removal failure) leaves
+    // last_reconciliation_time unchanged, clears active pass, and next full pass converges.
+    {
+        let tmp = TempDir::new().expect("tempdir");
+        let db_utf8 = tmp
+            .path()
+            .join("v2_partial_reconcile.db")
+            .to_string_lossy()
+            .into_owned();
+        let pipeline = IndexPipeline::new();
+        assert!(pipeline.open(&db_utf8, None));
+        let key = VolumeKey::new([0x77; 16], 0x9988_7766);
+        let vol_id = pipeline.resolve_volume(&key);
+        assert!(pipeline.set_volume_available(vol_id, true, 1));
+        pipeline.set_volume_rules(
+            vol_id,
+            VolumeSetting {
+                key: r"C:\".to_owned(),
+                enabled: true,
+                rules: Vec::new(),
+            },
+        );
+        assert!(pipeline.set_last_reconciliation_time(vol_id, 12_345));
+
+        let mut initial = vec![
+            make_mft_v2(5, 5, "C:", 0, 0, K_FILE_ATTRIBUTE_DIRECTORY),
+            make_mft_v2(10, 5, "KeepDir", 0, 0, K_FILE_ATTRIBUTE_DIRECTORY),
+            make_mft_v2(
+                11,
+                10,
+                "keep_alive.txt",
+                100,
+                4096,
+                K_FILE_ATTRIBUTE_ARCHIVE,
+            ),
+        ];
+        // Add 25 stale files (and keep `keep_alive.txt`).
+        for i in 0..25u64 {
+            initial.push(make_mft_v2(
+                100 + i,
+                10,
+                &format!("stale_{i:02}.txt"),
+                50,
+                4096,
+                K_FILE_ATTRIBUTE_ARCHIVE,
+            ));
+        }
+        assert!(pipeline.apply_mft_batch_v2(vol_id, &initial));
+        assert!(pipeline.mark_scan_complete(vol_id));
+
+        // 1. Enumeration failure returns EnumerationFailed, clears active pass, leaves timestamp unchanged.
+        pipeline.begin_reconciliation_pass(vol_id);
+        assert!(pipeline.apply_mft_batch_v2(vol_id, &initial[..3]));
+        pipeline.set_volume_write_fault_injector(Some(Arc::new(|b, _| {
+            b == VolumeWriteFaultBoundary::ReconciliationEnumIds
+        })));
+        assert_eq!(
+            pipeline.finish_reconciliation_pass(vol_id),
+            ReconciliationPassOutcome::EnumerationFailed
+        );
+        assert!(!pipeline.is_reconciliation_pass_active(vol_id));
+        assert_eq!(
+            pipeline
+                .get_volume_metadata(vol_id)
+                .unwrap()
+                .last_reconciliation_time,
+            12_345
+        );
+
+        // 2. Removal chunk failure returns RemovalFailed, leaves untouched entries intact and timestamp unchanged.
+        pipeline.set_volume_write_fault_injector(Some(Arc::new(|b, _| {
+            b == VolumeWriteFaultBoundary::ReconciliationRemoveChunk { chunk_index: 0 }
+        })));
+        pipeline.begin_reconciliation_pass(vol_id);
+        assert!(pipeline.apply_mft_batch_v2(vol_id, &initial[..3]));
+        assert_eq!(
+            pipeline.finish_reconciliation_pass(vol_id),
+            ReconciliationPassOutcome::RemovalFailed {
+                committed_removals: 0
+            }
+        );
+        assert!(!pipeline.is_reconciliation_pass_active(vol_id));
+        assert_eq!(
+            pipeline
+                .get_volume_metadata(vol_id)
+                .unwrap()
+                .last_reconciliation_time,
+            12_345
+        );
+
+        // 3. Next complete pass converges cleanly and removes all 25 stale files while keeping keep_alive.txt.
+        pipeline.set_volume_write_fault_injector(None);
+        pipeline.begin_reconciliation_pass(vol_id);
+        assert!(pipeline.apply_mft_batch_v2(vol_id, &initial[..3]));
+        assert_eq!(
+            pipeline.finish_reconciliation_pass(vol_id),
+            ReconciliationPassOutcome::Completed
+        );
+        let stale_resp = pipeline.search_indexed(
+            &IndexedSearchRequest {
+                request_id: 1,
+                scope: 3,
+                sort_field: 0,
+                descending: false,
+                max_results: 32,
+                query: to_u16("stale_"),
+                scope_path: Vec::new(),
+            },
+            None,
+            None,
+        );
+        assert!(stale_resp.candidates.is_empty());
+        let keep_resp = pipeline.search_indexed(
+            &IndexedSearchRequest {
+                request_id: 2,
+                scope: 3,
+                sort_field: 0,
+                descending: false,
+                max_results: 32,
+                query: to_u16("keep_alive.txt"),
+                scope_path: Vec::new(),
+            },
+            None,
+            None,
+        );
+        assert_eq!(keep_resp.candidates.len(), 1);
+        pipeline.close();
+    }
 }

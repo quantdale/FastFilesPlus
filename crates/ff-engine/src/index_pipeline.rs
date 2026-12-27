@@ -119,6 +119,29 @@ pub type VolumeReconciliationCallback = Arc<dyn Fn(VolumeRowId) + Send + Sync>;
 pub type ReadSessionFaultCallback = Arc<dyn Fn(ReadSessionFaultPoint) -> bool + Send + Sync>;
 pub type SecondaryPruningFaultInjector =
     Arc<dyn Fn(SecondaryPruningBoundary, VolumeRowId, &[EntryChange]) -> bool + Send + Sync>;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VolumeWriteFaultBoundary {
+    ApplyMftBatch,
+    SetScanCursor,
+    MarkScanComplete,
+    ReconciliationEnumIds,
+    ReconciliationRemoveChunk { chunk_index: usize },
+    SetLastReconciliationTime,
+}
+
+pub type VolumeWriteFaultInjector =
+    Arc<dyn Fn(VolumeWriteFaultBoundary, VolumeRowId) -> bool + Send + Sync>;
+
+/// Explicit outcome of `IndexPipeline::finish_reconciliation_pass`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReconciliationPassOutcome {
+    Completed,
+    NotActive,
+    Incomplete,
+    EnumerationFailed,
+    RemovalFailed { committed_removals: usize },
+}
+
 pub type ProjectionAllocFaultInjector =
     Arc<dyn Fn(ProjectionAllocBoundary, VolumeRowId) -> bool + Send + Sync>;
 
@@ -525,6 +548,7 @@ struct PipelineState {
     on_volume_reconciliation_needed: Option<VolumeReconciliationCallback>,
     secondary_pruning_fault_injector: Option<SecondaryPruningFaultInjector>,
     projection_alloc_fault_injector: Option<ProjectionAllocFaultInjector>,
+    volume_write_fault_injector: Option<VolumeWriteFaultInjector>,
     cached_volume_prefixes: HashMap<VolumeRowId, Vec<u16>>,
     cached_volume_root_frns: HashMap<VolumeRowId, FileId>,
     volume_data_epochs: HashMap<VolumeRowId, u64>,
@@ -620,6 +644,7 @@ impl IndexPipeline {
                 on_volume_reconciliation_needed: None,
                 secondary_pruning_fault_injector: None,
                 projection_alloc_fault_injector: None,
+                volume_write_fault_injector: None,
                 cached_volume_prefixes: HashMap::new(),
                 cached_volume_root_frns: HashMap::new(),
                 volume_data_epochs: HashMap::new(),
@@ -1082,6 +1107,11 @@ impl IndexPipeline {
         self.state.lock().projection_alloc_fault_injector = injector;
     }
 
+    #[doc(hidden)]
+    pub fn set_volume_write_fault_injector(&self, injector: Option<VolumeWriteFaultInjector>) {
+        self.state.lock().volume_write_fault_injector = injector;
+    }
+
     #[must_use]
     pub fn query_visible_epoch(&self) -> u64 {
         self.counters.query_visible_epoch.load(Ordering::Acquire)
@@ -1444,6 +1474,12 @@ impl IndexPipeline {
 
     fn apply_mft_batch_changes(&self, volume_id: VolumeRowId, changes: &[EntryChange]) -> bool {
         let mut s = self.state.lock();
+        if s.volume_write_fault_injector
+            .as_ref()
+            .is_some_and(|f| f(VolumeWriteFaultBoundary::ApplyMftBatch, volume_id))
+        {
+            return false;
+        }
         if !s.store.apply_batch(volume_id, changes) {
             return false;
         }
@@ -1929,6 +1965,12 @@ impl IndexPipeline {
 
     pub fn set_scan_cursor(&self, id: VolumeRowId, cursor: &[u8]) -> bool {
         let s = self.state.lock();
+        if s.volume_write_fault_injector
+            .as_ref()
+            .is_some_and(|f| f(VolumeWriteFaultBoundary::SetScanCursor, id))
+        {
+            return false;
+        }
         let ok = s.store.set_scan_cursor(id, cursor);
         if ok {
             record_metadata_only_update(&self.counters);
@@ -1938,6 +1980,12 @@ impl IndexPipeline {
 
     pub fn mark_scan_complete(&self, id: VolumeRowId) -> bool {
         let s = self.state.lock();
+        if s.volume_write_fault_injector
+            .as_ref()
+            .is_some_and(|f| f(VolumeWriteFaultBoundary::MarkScanComplete, id))
+        {
+            return false;
+        }
         let ok = s.store.mark_scan_complete(id);
         if ok {
             record_metadata_only_update(&self.counters);
@@ -1956,6 +2004,12 @@ impl IndexPipeline {
 
     pub fn set_last_reconciliation_time(&self, id: VolumeRowId, now_timestamp: u64) -> bool {
         let s = self.state.lock();
+        if s.volume_write_fault_injector
+            .as_ref()
+            .is_some_and(|f| f(VolumeWriteFaultBoundary::SetLastReconciliationTime, id))
+        {
+            return false;
+        }
         let ok = s.store.set_last_reconciliation_time(id, now_timestamp);
         if ok {
             record_metadata_only_update(&self.counters);
@@ -2004,20 +2058,31 @@ impl IndexPipeline {
         }
     }
 
-    pub fn finish_reconciliation_pass(&self, id: VolumeRowId) {
+    #[must_use]
+    pub fn finish_reconciliation_pass(&self, id: VolumeRowId) -> ReconciliationPassOutcome {
         let mut s = self.state.lock();
         let Some(pass) = s.reconciliation_seen.get(&id) else {
-            return;
+            return ReconciliationPassOutcome::NotActive;
         };
         if pass.incomplete {
+            s.reconciliation_seen.remove(&id);
             record_metadata_only_update(&self.counters);
-            return;
+            return ReconciliationPassOutcome::Incomplete;
         }
 
-        let (existing_ids, enum_ok) = s.store.list_entry_ids(id);
+        let injected_enum_fail = s
+            .volume_write_fault_injector
+            .as_ref()
+            .is_some_and(|f| f(VolumeWriteFaultBoundary::ReconciliationEnumIds, id));
+        let (existing_ids, enum_ok) = if injected_enum_fail {
+            (Vec::new(), false)
+        } else {
+            s.store.list_entry_ids(id)
+        };
         if !enum_ok {
+            s.reconciliation_seen.remove(&id);
             record_metadata_only_update(&self.counters);
-            return;
+            return ReconciliationPassOutcome::EnumerationFailed;
         }
 
         let mut removals = Vec::new();
@@ -2061,8 +2126,17 @@ impl IndexPipeline {
                 secondary_applied = false;
             } else {
                 let mut committed_ids = Vec::with_capacity(removals.len());
-                for chunk in removals.chunks(K_RECONCILIATION_REMOVAL_CHUNK_ROWS) {
-                    if !s.store.apply_batch(id, chunk) {
+                for (chunk_index, chunk) in removals
+                    .chunks(K_RECONCILIATION_REMOVAL_CHUNK_ROWS)
+                    .enumerate()
+                {
+                    let chunk_fault = s.volume_write_fault_injector.as_ref().is_some_and(|f| {
+                        f(
+                            VolumeWriteFaultBoundary::ReconciliationRemoveChunk { chunk_index },
+                            id,
+                        )
+                    });
+                    if chunk_fault || !s.store.apply_batch(id, chunk) {
                         secondary_applied = false;
                         break;
                     }
@@ -2082,11 +2156,9 @@ impl IndexPipeline {
             }
         }
 
-        if secondary_applied || removals.is_empty() {
-            s.reconciliation_seen.remove(&id);
-        } else if committed_removals == 0 {
-            searchable_mutation = false;
-        }
+        // Always clear `reconciliation_seen` once finished/aborted so a partial failure forces
+        // the next recovery pass to rebuild full `seen` coverage without pruning untouched entries.
+        s.reconciliation_seen.remove(&id);
 
         if searchable_mutation {
             advance_query_visible_epoch_locked(
@@ -2098,6 +2170,12 @@ impl IndexPipeline {
             );
         } else {
             record_metadata_only_update(&self.counters);
+        }
+
+        if secondary_applied || removals.is_empty() {
+            ReconciliationPassOutcome::Completed
+        } else {
+            ReconciliationPassOutcome::RemovalFailed { committed_removals }
         }
     }
 
@@ -5781,7 +5859,10 @@ mod tests {
                 make_mft_v2(11, 10, "report_alpha.pdf", 0x20, 1234),
             ],
         ));
-        pipeline.finish_reconciliation_pass(vol_id);
+        assert_eq!(
+            pipeline.finish_reconciliation_pass(vol_id),
+            ReconciliationPassOutcome::Completed
+        );
 
         let notes_req = IndexedSearchRequest {
             request_id: 2,
