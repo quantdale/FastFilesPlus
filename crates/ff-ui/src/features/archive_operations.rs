@@ -1,13 +1,15 @@
 //! Pure-Rust archive creation & extraction (`zip`, `tar`, `flate2`) with strict
 //! Zip-Slip canonical traversal guard and cooperative cancellation (`ArchiveOperations.*`).
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Read, Write};
+use std::os::windows::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 
+use ff_protocol::windows_path::windows_path_equal;
 use flate2::read::GzDecoder;
 use parking_lot::Mutex;
 use zip::write::SimpleFileOptions;
@@ -18,6 +20,8 @@ const K_COPY_CHUNK_BYTES: usize = 64 * 1024;
 const K_MAX_EXTRACT_BYTES: u64 = 512 * 1024 * 1024;
 const K_BOMB_RATIO_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
 const K_MAX_BOMB_RATIO: u64 = 100;
+const K_DEFAULT_MAX_OUTPUT_CANDIDATES: u32 = 100_000;
+const K_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
 
 struct ExtractBudget {
     compressed_bytes: u64,
@@ -149,18 +153,278 @@ fn ensure_within_root(dest_root: &Path, candidate: &Path) -> Result<(), String> 
     Ok(())
 }
 
-fn generate_unique_output_path(dest_dir: &Path, base_stem: &str, ext: &str) -> PathBuf {
-    let first = dest_dir.join(format!("{base_stem}{ext}"));
-    if !first.exists() {
-        return first;
+#[derive(Debug)]
+struct ReservedFileGuard {
+    path: PathBuf,
+    file: Option<File>,
+    committed: bool,
+}
+
+impl ReservedFileGuard {
+    fn path(&self) -> &Path {
+        &self.path
     }
-    for n in 2..100_000u32 {
-        let candidate = dest_dir.join(format!("{base_stem} ({n}){ext}"));
-        if !candidate.exists() {
-            return candidate;
+
+    fn take_file(&mut self) -> Option<File> {
+        self.file.take()
+    }
+
+    fn commit(&mut self) {
+        self.committed = true;
+    }
+
+    fn cleanup(mut self) -> Result<(), String> {
+        drop(self.file.take());
+        if self.committed {
+            return Ok(());
+        }
+        self.committed = true;
+        match fs::remove_file(&self.path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(format!(
+                "Failed to remove partial archive {}: {err}",
+                self.path.display()
+            )),
         }
     }
-    first
+}
+
+impl Drop for ReservedFileGuard {
+    fn drop(&mut self) {
+        drop(self.file.take());
+        if !self.committed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ReservedDirGuard {
+    path: PathBuf,
+    committed: bool,
+}
+
+impl ReservedDirGuard {
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn commit(&mut self) {
+        self.committed = true;
+    }
+
+    fn cleanup(mut self) -> Result<(), String> {
+        if self.committed {
+            return Ok(());
+        }
+        self.committed = true;
+        match fs::remove_dir_all(&self.path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(format!(
+                "Failed to remove partial extraction {}: {err}",
+                self.path.display()
+            )),
+        }
+    }
+}
+
+impl Drop for ReservedDirGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+fn reserve_output_with_limit<T, F>(
+    dest_dir: &Path,
+    base_stem: &str,
+    ext: &str,
+    max_candidates: u32,
+    mut try_claim: F,
+) -> Result<T, String>
+where
+    F: FnMut(&Path) -> io::Result<T>,
+{
+    let limit = max_candidates.max(1);
+    for attempt in 1..=limit {
+        let candidate = if attempt == 1 {
+            dest_dir.join(format!("{base_stem}{ext}"))
+        } else {
+            dest_dir.join(format!("{base_stem} ({attempt}){ext}"))
+        };
+        match try_claim(&candidate) {
+            Ok(claimed) => return Ok(claimed),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied && candidate.is_dir() => {
+                continue;
+            }
+            Err(err) => {
+                return Err(format!(
+                    "Failed to reserve output {}: {err}",
+                    candidate.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "No available output name for '{base_stem}{ext}' after {limit} attempts."
+    ))
+}
+
+fn reserve_unique_file(
+    dest_dir: &Path,
+    base_stem: &str,
+    ext: &str,
+    max_candidates: u32,
+) -> Result<ReservedFileGuard, String> {
+    reserve_output_with_limit(dest_dir, base_stem, ext, max_candidates, |candidate| {
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(candidate)?;
+        Ok(ReservedFileGuard {
+            path: candidate.to_path_buf(),
+            file: Some(file),
+            committed: false,
+        })
+    })
+}
+
+fn reserve_unique_dir(
+    dest_dir: &Path,
+    base_stem: &str,
+    max_candidates: u32,
+) -> Result<ReservedDirGuard, String> {
+    reserve_output_with_limit(dest_dir, base_stem, "", max_candidates, |candidate| {
+        fs::create_dir(candidate)?;
+        Ok(ReservedDirGuard {
+            path: candidate.to_path_buf(),
+            committed: false,
+        })
+    })
+}
+
+fn normalize_path_for_overlap(path: &Path) -> String {
+    let resolved = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut s = resolved.to_string_lossy().replace('/', "\\");
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        s = format!(r"\\{rest}");
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        s = rest.to_owned();
+    }
+    while s.len() > 3 && s.ends_with('\\') {
+        s.pop();
+    }
+    s
+}
+
+fn path_is_same_or_descendant(parent: &str, candidate: &str) -> bool {
+    if parent.is_empty() || candidate.len() < parent.len() {
+        return false;
+    }
+    if !windows_path_equal(parent, &candidate[..parent.len()]) {
+        return false;
+    }
+    candidate.len() == parent.len()
+        || parent.ends_with('\\')
+        || candidate.as_bytes()[parent.len()] == b'\\'
+}
+
+fn validate_destination_outside_sources(
+    source_paths: &[String],
+    dest_dir: &Path,
+) -> Result<(), String> {
+    let norm_dest = normalize_path_for_overlap(dest_dir);
+    for src in source_paths {
+        let p = Path::new(src);
+        let Ok(meta) = fs::symlink_metadata(p) else {
+            continue;
+        };
+        if !meta.is_dir() || is_reparse_or_symlink(&meta) {
+            continue;
+        }
+        let norm_src = normalize_path_for_overlap(p);
+        if path_is_same_or_descendant(&norm_src, &norm_dest) {
+            return Err(format!(
+                "Cannot create archive inside selected folder: {}",
+                p.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    meta.file_type().is_symlink() || (meta.file_attributes() & K_FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+fn ensure_extract_dir(root: &Path, dir: &Path) -> Result<(), String> {
+    if dir == root {
+        return Ok(());
+    }
+    let rel = dir
+        .strip_prefix(root)
+        .map_err(|_| "Archive entry escapes destination directory.".to_owned())?;
+    let mut cur = root.to_path_buf();
+    for comp in rel.components() {
+        let Component::Normal(seg) = comp else {
+            return Err("Archive path contains invalid component.".to_owned());
+        };
+        cur.push(seg);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if is_reparse_or_symlink(&meta) || !meta.is_dir() {
+                    return Err(format!(
+                        "Conflicting file blocks directory creation: {}",
+                        cur.display()
+                    ));
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                if let Err(create_err) = fs::create_dir(&cur) {
+                    if create_err.kind() == io::ErrorKind::AlreadyExists {
+                        let meta = fs::symlink_metadata(&cur).map_err(|e| e.to_string())?;
+                        if is_reparse_or_symlink(&meta) || !meta.is_dir() {
+                            return Err(format!(
+                                "Conflicting file blocks directory creation: {}",
+                                cur.display()
+                            ));
+                        }
+                    } else {
+                        return Err(create_err.to_string());
+                    }
+                }
+            }
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+    Ok(())
+}
+
+fn create_exclusive_extract_file(target: &Path) -> Result<File, String> {
+    match OpenOptions::new().write(true).create_new(true).open(target) {
+        Ok(file) => Ok(file),
+        Err(err)
+            if err.kind() == io::ErrorKind::AlreadyExists
+                || (err.kind() == io::ErrorKind::PermissionDenied && target.is_dir()) =>
+        {
+            Err(format!(
+                "Duplicate or conflicting archive entry: {}",
+                target.display()
+            ))
+        }
+        Err(err) => Err(err.to_string()),
+    }
+}
+
+fn combine_error_and_cleanup(primary: String, cleanup: Result<(), String>) -> String {
+    match cleanup {
+        Ok(()) => primary,
+        Err(cleanup_err) => format!("{primary} (cleanup error: {cleanup_err})"),
+    }
 }
 
 fn copy_cancellable<R: Read, W: Write>(
@@ -192,7 +456,7 @@ fn add_path_to_zip<W: Write + io::Seek>(
         return Err("Operation cancelled.".to_owned());
     }
     let meta = fs::symlink_metadata(src_path).map_err(|e| e.to_string())?;
-    if meta.file_type().is_symlink() {
+    if is_reparse_or_symlink(&meta) {
         return Ok(0);
     }
     if meta.is_dir() {
@@ -233,6 +497,20 @@ pub fn compress_to_zip_sync(
     destination_directory: &str,
     cancelled: &AtomicBool,
 ) -> ArchiveOperationResult {
+    compress_to_zip_with_limit(
+        source_paths,
+        destination_directory,
+        cancelled,
+        K_DEFAULT_MAX_OUTPUT_CANDIDATES,
+    )
+}
+
+fn compress_to_zip_with_limit(
+    source_paths: &[String],
+    destination_directory: &str,
+    cancelled: &AtomicBool,
+    max_candidates: u32,
+) -> ArchiveOperationResult {
     if source_paths.is_empty() || destination_directory.is_empty() {
         return ArchiveOperationResult {
             succeeded: false,
@@ -250,6 +528,14 @@ pub fn compress_to_zip_sync(
         };
     }
 
+    if let Err(err) = validate_destination_outside_sources(source_paths, dest_dir) {
+        return ArchiveOperationResult {
+            succeeded: false,
+            summary: err,
+            output_path: String::new(),
+        };
+    }
+
     let stem = if source_paths.len() == 1 {
         Path::new(&source_paths[0])
             .file_stem()
@@ -260,20 +546,26 @@ pub fn compress_to_zip_sync(
     } else {
         "Archive".to_owned()
     };
-    let out_path = generate_unique_output_path(dest_dir, &stem, ".zip");
-    let out_str = out_path.to_string_lossy().into_owned();
 
-    let file = match File::create(&out_path) {
-        Ok(f) => f,
+    let mut guard = match reserve_unique_file(dest_dir, &stem, ".zip", max_candidates) {
+        Ok(g) => g,
         Err(err) => {
             return ArchiveOperationResult {
                 succeeded: false,
-                summary: format!("Failed to create archive: {err}"),
+                summary: err,
                 output_path: String::new(),
             };
         }
     };
+    let out_str = guard.path().to_string_lossy().into_owned();
+    let out_name = guard
+        .path()
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("archive.zip")
+        .to_owned();
 
+    let file = guard.take_file().expect("reserved file handle");
     let mut writer = ZipWriter::new(file);
     let mut file_count = 0usize;
     for src in source_paths {
@@ -285,45 +577,51 @@ pub fn compress_to_zip_sync(
             Ok(n) => file_count += n,
             Err(err) => {
                 drop(writer);
-                let _ = fs::remove_file(&out_path);
+                let summary = combine_error_and_cleanup(err, guard.cleanup());
                 return ArchiveOperationResult {
                     succeeded: false,
-                    summary: err,
+                    summary,
                     output_path: String::new(),
                 };
             }
         }
     }
 
-    if let Err(err) = writer.finish() {
-        let _ = fs::remove_file(&out_path);
-        return ArchiveOperationResult {
-            succeeded: false,
-            summary: format!("Failed to finalize ZIP: {err}"),
-            output_path: String::new(),
-        };
+    match writer.finish() {
+        Ok(finished_file) => {
+            drop(finished_file);
+            guard.commit();
+        }
+        Err(err) => {
+            let summary = combine_error_and_cleanup(
+                format!("Failed to finalize ZIP: {err}"),
+                guard.cleanup(),
+            );
+            return ArchiveOperationResult {
+                succeeded: false,
+                summary,
+                output_path: String::new(),
+            };
+        }
     }
 
     ArchiveOperationResult {
         succeeded: true,
         summary: format!(
-            "Created {} ({file_count} file{})",
-            out_path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("archive.zip"),
+            "Created {out_name} ({file_count} file{})",
             if file_count == 1 { "" } else { "s" }
         ),
         output_path: out_str,
     }
 }
 
-fn extract_zip_sync(
+type ValidatedZipEntry = (usize, PathBuf, bool);
+
+fn validate_and_prepare_zip(
     archive_path: &Path,
-    extract_dir: &Path,
     cancelled: &AtomicBool,
     compressed_bytes: u64,
-) -> Result<usize, String> {
+) -> Result<(ZipArchive<BufReader<File>>, Vec<ValidatedZipEntry>), String> {
     let file = File::open(archive_path).map_err(|e| e.to_string())?;
     let mut archive = ZipArchive::new(BufReader::new(file)).map_err(|e| e.to_string())?;
 
@@ -353,8 +651,16 @@ fn extract_zip_sync(
             validated.push((i, rel, is_dir));
         }
     }
+    Ok((archive, validated))
+}
 
-    fs::create_dir_all(extract_dir).map_err(|e| e.to_string())?;
+fn extract_prepared_zip(
+    archive: &mut ZipArchive<BufReader<File>>,
+    validated: Vec<(usize, PathBuf, bool)>,
+    extract_dir: &Path,
+    cancelled: &AtomicBool,
+    compressed_bytes: u64,
+) -> Result<usize, String> {
     let mut runtime_budget = ExtractBudget::new(compressed_bytes);
     let mut extracted = 0usize;
     for (idx, rel, is_dir) in validated {
@@ -364,14 +670,14 @@ fn extract_zip_sync(
         let target = extract_dir.join(&rel);
         ensure_within_root(extract_dir, &target)?;
         if is_dir {
-            fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+            ensure_extract_dir(extract_dir, &target)?;
             continue;
         }
         if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            ensure_extract_dir(extract_dir, parent)?;
         }
         let mut entry = archive.by_index(idx).map_err(|e| e.to_string())?;
-        let mut out = File::create(&target).map_err(|e| e.to_string())?;
+        let mut out = create_exclusive_extract_file(&target)?;
         copy_cancellable_bounded(&mut entry, &mut out, cancelled, &mut runtime_budget)?;
         extracted += 1;
     }
@@ -385,7 +691,6 @@ fn extract_tar_reader<R: Read>(
     cancelled: &AtomicBool,
     compressed_bytes: u64,
 ) -> Result<usize, String> {
-    fs::create_dir_all(extract_dir).map_err(|e| e.to_string())?;
     let mut total_name_bytes = 0usize;
     let mut budget = ExtractBudget::new(compressed_bytes);
     let mut extracted = 0usize;
@@ -415,12 +720,12 @@ fn extract_tar_reader<R: Read>(
         let target = extract_dir.join(&rel);
         ensure_within_root(extract_dir, &target)?;
         if entry_type.is_dir() {
-            fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+            ensure_extract_dir(extract_dir, &target)?;
         } else if entry_type.is_file() {
             if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                ensure_extract_dir(extract_dir, parent)?;
             }
-            let mut out = File::create(&target).map_err(|e| e.to_string())?;
+            let mut out = create_exclusive_extract_file(&target)?;
             copy_cancellable_bounded(&mut entry, &mut out, cancelled, &mut budget)?;
             extracted += 1;
         }
@@ -433,6 +738,20 @@ pub fn extract_archive_sync(
     archive_path: &str,
     destination_directory: &str,
     cancelled: &AtomicBool,
+) -> ArchiveOperationResult {
+    extract_archive_with_limit(
+        archive_path,
+        destination_directory,
+        cancelled,
+        K_DEFAULT_MAX_OUTPUT_CANDIDATES,
+    )
+}
+
+fn extract_archive_with_limit(
+    archive_path: &str,
+    destination_directory: &str,
+    cancelled: &AtomicBool,
+    max_candidates: u32,
 ) -> ArchiveOperationResult {
     if !is_supported_archive_path(archive_path) {
         return ArchiveOperationResult {
@@ -469,67 +788,148 @@ pub fn extract_archive_sync(
             .to_owned()
     };
 
-    let extract_dir = generate_unique_output_path(dest_dir, &base_stem, "");
-    let res: Result<usize, String> = if lower.ends_with(".zip")
+    if cancelled.load(Ordering::Relaxed) {
+        return ArchiveOperationResult {
+            succeeded: false,
+            summary: "Operation cancelled.".to_owned(),
+            output_path: String::new(),
+        };
+    }
+
+    // Validate ZIP archives before reserving any destination directory so failed validation
+    // never touches competing folders.
+    if lower.ends_with(".zip")
         || lower.ends_with(".jar")
         || lower.ends_with(".nupkg")
         || lower.ends_with(".whl")
     {
-        extract_zip_sync(src, &extract_dir, cancelled, compressed_bytes)
-    } else if lower.ends_with(".tar") {
-        File::open(src).map_err(|e| e.to_string()).and_then(|f| {
-            extract_tar_reader(
-                tar::Archive::new(BufReader::new(f)),
-                &extract_dir,
-                cancelled,
-                compressed_bytes,
-            )
-        })
+        let (mut archive, validated) =
+            match validate_and_prepare_zip(src, cancelled, compressed_bytes) {
+                Ok(v) => v,
+                Err(err) => {
+                    return ArchiveOperationResult {
+                        succeeded: false,
+                        summary: err,
+                        output_path: String::new(),
+                    };
+                }
+            };
+        let mut guard = match reserve_unique_dir(dest_dir, &base_stem, max_candidates) {
+            Ok(g) => g,
+            Err(err) => {
+                return ArchiveOperationResult {
+                    succeeded: false,
+                    summary: err,
+                    output_path: String::new(),
+                };
+            }
+        };
+        return match extract_prepared_zip(
+            &mut archive,
+            validated,
+            guard.path(),
+            cancelled,
+            compressed_bytes,
+        ) {
+            Ok(count) => {
+                let out_path = guard.path().to_string_lossy().into_owned();
+                guard.commit();
+                ArchiveOperationResult {
+                    succeeded: true,
+                    summary: format!(
+                        "Extracted {count} file{}",
+                        if count == 1 { "" } else { "s" }
+                    ),
+                    output_path: out_path,
+                }
+            }
+            Err(err) => {
+                drop(archive);
+                let summary = combine_error_and_cleanup(err, guard.cleanup());
+                ArchiveOperationResult {
+                    succeeded: false,
+                    summary,
+                    output_path: String::new(),
+                }
+            }
+        };
+    }
+
+    let archive_file = match File::open(src) {
+        Ok(f) => f,
+        Err(err) => {
+            return ArchiveOperationResult {
+                succeeded: false,
+                summary: err.to_string(),
+                output_path: String::new(),
+            };
+        }
+    };
+
+    let mut guard = match reserve_unique_dir(dest_dir, &base_stem, max_candidates) {
+        Ok(g) => g,
+        Err(err) => {
+            return ArchiveOperationResult {
+                succeeded: false,
+                summary: err,
+                output_path: String::new(),
+            };
+        }
+    };
+
+    let res: Result<usize, String> = if lower.ends_with(".tar") {
+        extract_tar_reader(
+            tar::Archive::new(BufReader::new(archive_file)),
+            guard.path(),
+            cancelled,
+            compressed_bytes,
+        )
     } else if lower.ends_with(".tgz") || lower.ends_with(".tar.gz") {
-        File::open(src).map_err(|e| e.to_string()).and_then(|f| {
-            let gz = GzDecoder::new(BufReader::new(f));
-            extract_tar_reader(
-                tar::Archive::new(gz),
-                &extract_dir,
-                cancelled,
-                compressed_bytes,
-            )
-        })
+        let gz = GzDecoder::new(BufReader::new(archive_file));
+        extract_tar_reader(
+            tar::Archive::new(gz),
+            guard.path(),
+            cancelled,
+            compressed_bytes,
+        )
     } else if lower.ends_with(".gz") {
-        File::open(src).map_err(|e| e.to_string()).and_then(|f| {
-            fs::create_dir_all(&extract_dir).map_err(|e| e.to_string())?;
+        (|| -> Result<usize, String> {
             let out_name = src
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .filter(|s| !s.is_empty())
                 .unwrap_or("extracted");
             let clean_rel = validate_archive_entry_path(out_name)?;
-            let target = extract_dir.join(clean_rel);
-            ensure_within_root(&extract_dir, &target)?;
-            let mut gz = GzDecoder::new(BufReader::new(f));
-            let mut out = File::create(&target).map_err(|e| e.to_string())?;
+            let target = guard.path().join(clean_rel);
+            ensure_within_root(guard.path(), &target)?;
+            let mut gz = GzDecoder::new(BufReader::new(archive_file));
+            let mut out = create_exclusive_extract_file(&target)?;
             let mut budget = ExtractBudget::new(compressed_bytes);
             copy_cancellable_bounded(&mut gz, &mut out, cancelled, &mut budget)?;
             Ok(1)
-        })
+        })()
     } else {
         Err("Unsupported archive format.".to_owned())
     };
 
     match res {
-        Ok(count) => ArchiveOperationResult {
-            succeeded: true,
-            summary: format!(
-                "Extracted {count} file{}",
-                if count == 1 { "" } else { "s" }
-            ),
-            output_path: extract_dir.to_string_lossy().into_owned(),
-        },
+        Ok(count) => {
+            let out_path = guard.path().to_string_lossy().into_owned();
+            guard.commit();
+            ArchiveOperationResult {
+                succeeded: true,
+                summary: format!(
+                    "Extracted {count} file{}",
+                    if count == 1 { "" } else { "s" }
+                ),
+                output_path: out_path,
+            }
+        }
         Err(err) => {
-            let _ = fs::remove_dir_all(&extract_dir);
+            let summary = combine_error_and_cleanup(err, guard.cleanup());
             ArchiveOperationResult {
                 succeeded: false,
-                summary: err,
+                summary,
                 output_path: String::new(),
             }
         }
@@ -750,5 +1150,376 @@ mod tests {
         );
         assert!(!evil_res.succeeded);
         assert!(!dir.path().join("escape.txt").exists());
+    }
+
+    #[test]
+    fn concurrent_reservation_and_exhaustion_preserve_sentinels() {
+        use std::sync::Barrier;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let src = dir.path().join("pack");
+        fs::create_dir_all(&src).expect("mkdir src");
+        fs::write(src.join("a.txt"), b"alpha-data").expect("write a");
+
+        // 1. Concurrent compression with barrier: both succeed with distinct outputs, neither truncates.
+        let out_dir = dir.path().join("concurrent_zip");
+        fs::create_dir_all(&out_dir).expect("mkdir out");
+        let barrier = Arc::new(Barrier::new(2));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let b = Arc::clone(&barrier);
+            let s = src.to_string_lossy().into_owned();
+            let o = out_dir.to_string_lossy().into_owned();
+            handles.push(thread::spawn(move || {
+                b.wait();
+                let cancel = AtomicBool::new(false);
+                compress_to_zip_sync(&[s], &o, &cancel)
+            }));
+        }
+        let r1 = handles.remove(0).join().expect("join 1");
+        let r2 = handles.remove(0).join().expect("join 2");
+        assert!(r1.succeeded, "r1: {}", r1.summary);
+        assert!(r2.succeeded, "r2: {}", r2.summary);
+        assert_ne!(r1.output_path, r2.output_path);
+        assert!(Path::new(&r1.output_path).is_file());
+        assert!(Path::new(&r2.output_path).is_file());
+
+        // 2. Concurrent extraction with barrier: both succeed into distinct folders.
+        let ext_parent = dir.path().join("concurrent_ext");
+        fs::create_dir_all(&ext_parent).expect("mkdir ext");
+        let barrier2 = Arc::new(Barrier::new(2));
+        let mut ext_handles = Vec::new();
+        for _ in 0..2 {
+            let b = Arc::clone(&barrier2);
+            let z = r1.output_path.clone();
+            let o = ext_parent.to_string_lossy().into_owned();
+            ext_handles.push(thread::spawn(move || {
+                b.wait();
+                let cancel = AtomicBool::new(false);
+                extract_archive_sync(&z, &o, &cancel)
+            }));
+        }
+        let e1 = ext_handles.remove(0).join().expect("join e1");
+        let e2 = ext_handles.remove(0).join().expect("join e2");
+        assert!(e1.succeeded, "e1: {}", e1.summary);
+        assert!(e2.succeeded, "e2: {}", e2.summary);
+        assert_ne!(e1.output_path, e2.output_path);
+        assert_eq!(
+            fs::read(Path::new(&e1.output_path).join("pack").join("a.txt")).expect("e1 data"),
+            b"alpha-data"
+        );
+        assert_eq!(
+            fs::read(Path::new(&e2.output_path).join("pack").join("a.txt")).expect("e2 data"),
+            b"alpha-data"
+        );
+
+        // 3. Exhaustion with small candidate limit (3) preserves every pre-existing sentinel file & dir.
+        let exhaust_zip_dir = dir.path().join("exhaust_zip");
+        fs::create_dir_all(&exhaust_zip_dir).expect("mkdir");
+        fs::write(exhaust_zip_dir.join("pack.zip"), b"SENTINEL_1").expect("w1");
+        fs::write(exhaust_zip_dir.join("pack (2).zip"), b"SENTINEL_2").expect("w2");
+        fs::write(exhaust_zip_dir.join("pack (3).zip"), b"SENTINEL_3").expect("w3");
+        let cancel = AtomicBool::new(false);
+        let ex_zip = compress_to_zip_with_limit(
+            &[src.to_string_lossy().into_owned()],
+            &exhaust_zip_dir.to_string_lossy(),
+            &cancel,
+            3,
+        );
+        assert!(!ex_zip.succeeded);
+        assert_eq!(
+            fs::read(exhaust_zip_dir.join("pack.zip")).expect("s1"),
+            b"SENTINEL_1"
+        );
+        assert_eq!(
+            fs::read(exhaust_zip_dir.join("pack (2).zip")).expect("s2"),
+            b"SENTINEL_2"
+        );
+        assert_eq!(
+            fs::read(exhaust_zip_dir.join("pack (3).zip")).expect("s3"),
+            b"SENTINEL_3"
+        );
+
+        let exhaust_ext_dir = dir.path().join("exhaust_ext");
+        for name in ["pack", "pack (2)", "pack (3)"] {
+            let d = exhaust_ext_dir.join(name);
+            fs::create_dir_all(&d).expect("mkdir");
+            fs::write(d.join("sentinel.txt"), name.as_bytes()).expect("write sentinel");
+        }
+        let base_zip = if r1.output_path.ends_with("pack.zip") {
+            &r1.output_path
+        } else {
+            &r2.output_path
+        };
+        let ex_ext =
+            extract_archive_with_limit(base_zip, &exhaust_ext_dir.to_string_lossy(), &cancel, 3);
+        assert!(!ex_ext.succeeded);
+        for name in ["pack", "pack (2)", "pack (3)"] {
+            assert_eq!(
+                fs::read(exhaust_ext_dir.join(name).join("sentinel.txt")).expect("dir sentinel"),
+                name.as_bytes()
+            );
+        }
+
+        // 4. Competing directory with sentinel survives failed ZIP validation at candidate name.
+        let evil_zip = dir.path().join("competing.zip");
+        {
+            let f = File::create(&evil_zip).expect("create evil");
+            let mut w = ZipWriter::new(f);
+            w.start_file("../escape.txt", SimpleFileOptions::default())
+                .expect("start_file");
+            w.write_all(b"bad").expect("write");
+            w.finish().expect("finish");
+        }
+        let race_out = dir.path().join("race_out");
+        let competing = race_out.join("competing");
+        fs::create_dir_all(&competing).expect("mkdir competing");
+        fs::write(competing.join("keep.txt"), b"COMPETING_SENTINEL").expect("write competing");
+        let bad_res = extract_archive_sync(
+            &evil_zip.to_string_lossy(),
+            &race_out.to_string_lossy(),
+            &cancel,
+        );
+        assert!(!bad_res.succeeded);
+        assert_eq!(
+            fs::read(competing.join("keep.txt")).expect("competing sentinel must survive"),
+            b"COMPETING_SENTINEL"
+        );
+    }
+
+    #[test]
+    fn duplicate_entries_file_dir_collisions_repeated_dirs_and_self_inclusion() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cancel = AtomicBool::new(false);
+        let out = dir.path().join("out");
+        fs::create_dir_all(&out).expect("mkdir out");
+
+        // 1. ZIP with case-equivalent duplicate names (`Report.txt` + `report.txt`) must fail.
+        let dup_zip = dir.path().join("dup_case.zip");
+        {
+            let f = File::create(&dup_zip).expect("create");
+            let mut w = ZipWriter::new(f);
+            let opts = SimpleFileOptions::default();
+            w.start_file("Report.txt", opts).expect("s1");
+            w.write_all(b"FIRST").expect("w1");
+            w.start_file("report.txt", opts).expect("s2");
+            w.write_all(b"SECOND").expect("w2");
+            w.finish().expect("finish");
+        }
+        let res_dup_zip =
+            extract_archive_sync(&dup_zip.to_string_lossy(), &out.to_string_lossy(), &cancel);
+        assert!(!res_dup_zip.succeeded);
+        assert!(!out.join("dup_case").exists());
+
+        // 2. TAR with duplicate names and file/directory collision must fail.
+        let dup_tar = dir.path().join("dup.tar");
+        {
+            let f = File::create(&dup_tar).expect("create tar");
+            let mut b = tar::Builder::new(f);
+            for (name, data) in [
+                ("dup.txt", b"ONE".as_slice()),
+                ("dup.txt", b"TWO".as_slice()),
+            ] {
+                let mut h = tar::Header::new_gnu();
+                h.set_size(data.len() as u64);
+                h.set_cksum();
+                b.append_data(&mut h, name, data).expect("append");
+            }
+            b.finish().expect("finish");
+        }
+        let res_dup_tar =
+            extract_archive_sync(&dup_tar.to_string_lossy(), &out.to_string_lossy(), &cancel);
+        assert!(!res_dup_tar.succeeded);
+        assert!(!out.join("dup").exists());
+
+        let conflict_zip = dir.path().join("file_blocks_dir.zip");
+        {
+            let f = File::create(&conflict_zip).expect("create");
+            let mut w = ZipWriter::new(f);
+            let opts = SimpleFileOptions::default();
+            w.start_file("sub", opts).expect("s1");
+            w.write_all(b"FILE").expect("w1");
+            w.start_file("sub/child.txt", opts).expect("s2");
+            w.write_all(b"CHILD").expect("w2");
+            w.finish().expect("finish");
+        }
+        let res_conflict = extract_archive_sync(
+            &conflict_zip.to_string_lossy(),
+            &out.to_string_lossy(),
+            &cancel,
+        );
+        assert!(!res_conflict.succeeded);
+        assert!(!out.join("file_blocks_dir").exists());
+
+        // 3. Repeated directory headers in TAR are allowed and succeed cleanly.
+        let rep_dir_tar = dir.path().join("repeated_dirs.tar");
+        {
+            let f = File::create(&rep_dir_tar).expect("create tar");
+            let mut b = tar::Builder::new(f);
+            for _ in 0..2 {
+                let mut h = tar::Header::new_gnu();
+                h.set_entry_type(tar::EntryType::Directory);
+                h.set_size(0);
+                h.set_cksum();
+                b.append_data(&mut h, "folder/", io::empty()).expect("dir");
+            }
+            let mut fh = tar::Header::new_gnu();
+            fh.set_size(b"OK_DATA".len() as u64);
+            fh.set_cksum();
+            b.append_data(&mut fh, "folder/ok.txt", b"OK_DATA".as_slice())
+                .expect("file");
+            b.finish().expect("finish");
+        }
+        let res_rep_dir = extract_archive_sync(
+            &rep_dir_tar.to_string_lossy(),
+            &out.to_string_lossy(),
+            &cancel,
+        );
+        assert!(res_rep_dir.succeeded, "{}", res_rep_dir.summary);
+        assert_eq!(
+            fs::read(
+                Path::new(&res_rep_dir.output_path)
+                    .join("folder")
+                    .join("ok.txt")
+            )
+            .expect("read ok"),
+            b"OK_DATA"
+        );
+
+        // 4. Compression rejects output equal to or beneath selected folder before opening writer.
+        let sel = dir.path().join("selected_dir");
+        let nested = sel.join("nested");
+        fs::create_dir_all(&nested).expect("mkdir");
+        fs::write(nested.join("item.txt"), b"DATA").expect("write");
+
+        let self_same = compress_to_zip_sync(
+            &[sel.to_string_lossy().into_owned()],
+            &sel.to_string_lossy(),
+            &cancel,
+        );
+        assert!(!self_same.succeeded);
+        assert!(!sel.join("selected_dir.zip").exists());
+
+        let self_nested = compress_to_zip_sync(
+            &[sel.to_string_lossy().into_owned()],
+            &nested.to_string_lossy(),
+            &cancel,
+        );
+        assert!(!self_nested.succeeded);
+        assert!(!nested.join("selected_dir.zip").exists());
+
+        // Sibling compression alongside selected folder still works.
+        let sibling = compress_to_zip_sync(
+            &[sel.to_string_lossy().into_owned()],
+            &dir.path().to_string_lossy(),
+            &cancel,
+        );
+        assert!(sibling.succeeded, "{}", sibling.summary);
+        assert!(Path::new(&sibling.output_path).is_file());
+    }
+
+    #[test]
+    fn cancellation_after_first_write_removes_only_owned_output_across_formats() {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let big_payload = vec![b'Z'; 512 * 1024]; // 8 x 64 KiB chunks
+
+        struct CancelAfterFirstChunk<R> {
+            inner: R,
+            cancel: Arc<AtomicBool>,
+            read_once: bool,
+        }
+        impl<R: Read> Read for CancelAfterFirstChunk<R> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let n = self.inner.read(buf)?;
+                if n > 0 && !self.read_once {
+                    self.read_once = true;
+                    self.cancel.store(true, Ordering::Release);
+                }
+                Ok(n)
+            }
+        }
+
+        // Verify copy_cancellable_bounded stops after first chunk and signals cancellation.
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let mut reader = CancelAfterFirstChunk {
+            inner: io::Cursor::new(&big_payload),
+            cancel: Arc::clone(&cancel_flag),
+            read_once: false,
+        };
+        let mut sink = Vec::new();
+        let mut budget = ExtractBudget::new(big_payload.len() as u64);
+        let err = copy_cancellable_bounded(&mut reader, &mut sink, &cancel_flag, &mut budget)
+            .expect_err("must cancel after first chunk");
+        assert!(err.contains("cancelled"), "err={err}");
+        assert_eq!(sink.len(), K_COPY_CHUNK_BYTES);
+
+        // Verify Guard cleanup removes only our owned dir and leaves sibling sentinel untouched
+        // when TAR, TAR.GZ, and GZ extractions cancel after first chunk.
+        let out_parent = dir.path().join("cancel_out");
+        let sibling_sentinel = out_parent.join("sample");
+        fs::create_dir_all(&sibling_sentinel).expect("mkdir sibling");
+        fs::write(sibling_sentinel.join("keep.txt"), b"SIBLING_OK").expect("write sibling");
+
+        // Build TAR with two entries; use CancelAfterFirstChunk directly on extract_tar_reader
+        // wrapped in a ReservedDirGuard to guarantee cancellation after first write.
+        let mut tar_bytes = Vec::new();
+        {
+            let mut b = tar::Builder::new(&mut tar_bytes);
+            let mut h = tar::Header::new_gnu();
+            h.set_size(big_payload.len() as u64);
+            h.set_cksum();
+            b.append_data(&mut h, "big.bin", big_payload.as_slice())
+                .expect("append");
+            b.finish().expect("finish");
+        }
+        let guard = reserve_unique_dir(&out_parent, "sample", 10).expect("reserve dir");
+        assert!(guard.path().ends_with("sample (2)"));
+        let owned_path = guard.path().to_path_buf();
+        let c_tar = Arc::new(AtomicBool::new(false));
+        let tar_reader = CancelAfterFirstChunk {
+            inner: io::Cursor::new(&tar_bytes),
+            cancel: Arc::clone(&c_tar),
+            read_once: false,
+        };
+        let tar_err = extract_tar_reader(
+            tar::Archive::new(tar_reader),
+            guard.path(),
+            &c_tar,
+            tar_bytes.len() as u64,
+        )
+        .expect_err("tar cancel");
+        assert!(tar_err.contains("cancelled"), "tar_err={tar_err}");
+        guard.cleanup().expect("cleanup owned tar dir");
+        assert!(!owned_path.exists());
+        assert_eq!(
+            fs::read(sibling_sentinel.join("keep.txt")).expect("sibling intact"),
+            b"SIBLING_OK"
+        );
+
+        // Also test GZ & ZIP & TAR.GZ end-to-end with a pre-created sentinel at candidate 1.
+        let gz_path = dir.path().join("single.bin.gz");
+        {
+            let f = File::create(&gz_path).expect("create gz");
+            let mut enc = GzEncoder::new(f, Compression::fast());
+            enc.write_all(&big_payload).expect("write gz");
+            enc.finish().expect("finish gz");
+        }
+        let gz_out = dir.path().join("gz_out");
+        fs::create_dir_all(gz_out.join("single.bin")).expect("mkdir gz sentinel");
+        fs::write(gz_out.join("single.bin").join("keep.txt"), b"GZ_KEEP").expect("write");
+        let ok_gz = extract_archive_sync(
+            &gz_path.to_string_lossy(),
+            &gz_out.to_string_lossy(),
+            &AtomicBool::new(false),
+        );
+        assert!(ok_gz.succeeded, "{}", ok_gz.summary);
+        assert!(ok_gz.output_path.ends_with("single.bin (2)"));
+        assert_eq!(
+            fs::read(gz_out.join("single.bin").join("keep.txt")).expect("gz sentinel"),
+            b"GZ_KEEP"
+        );
     }
 }

@@ -492,3 +492,80 @@ fn scans_nested_unicode_tree_accurately_with_lock_free_workers() {
     assert!(tree.extensions.iter().any(|e| e == ".rs"));
     assert!(tree.extensions.iter().any(|e| e == ".mp4"));
 }
+
+#[test]
+fn archive_operations_exclusive_outputs_collision_rejection_and_self_inclusion() {
+    use std::sync::Barrier;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src = dir.path().join("project");
+    fs::create_dir_all(src.join("sub")).expect("mkdir");
+    fs::write(src.join("sub").join("notes.txt"), b"ARCHIVE_SENTINEL").expect("write");
+
+    // 1. Self-inclusion rejected before creating output.
+    let cancel = AtomicBool::new(false);
+    let inside = ArchiveOperations::compress_to_zip_sync(
+        &[src.to_string_lossy().into_owned()],
+        &src.join("sub").to_string_lossy(),
+        &cancel,
+    );
+    assert!(!inside.succeeded);
+    assert!(!src.join("sub").join("project.zip").exists());
+
+    // 2. Concurrent compression + extraction claim distinct outputs without truncation.
+    let zip_dir = dir.path().join("zips");
+    fs::create_dir_all(&zip_dir).expect("mkdir zips");
+    let b = Arc::new(Barrier::new(3));
+    let mut threads = Vec::new();
+    for _ in 0..3 {
+        let barrier = Arc::clone(&b);
+        let s = src.to_string_lossy().into_owned();
+        let o = zip_dir.to_string_lossy().into_owned();
+        threads.push(std::thread::spawn(move || {
+            barrier.wait();
+            ArchiveOperations::compress_to_zip_sync(&[s], &o, &AtomicBool::new(false))
+        }));
+    }
+    let results: Vec<_> = threads.into_iter().map(|h| h.join().unwrap()).collect();
+    for r in &results {
+        assert!(r.succeeded, "{}", r.summary);
+        assert!(Path::new(&r.output_path).is_file());
+    }
+    let unique_paths: std::collections::BTreeSet<_> =
+        results.iter().map(|r| r.output_path.clone()).collect();
+    assert_eq!(unique_paths.len(), 3);
+
+    // 3. Duplicate entries inside TAR.GZ fail explicitly and preserve competing sentinel.
+    let dup_tgz = dir.path().join("bundle.tar.gz");
+    {
+        let f = File::create(&dup_tgz).expect("create tgz");
+        let enc = GzEncoder::new(f, Compression::fast());
+        let mut builder = tar::Builder::new(enc);
+        for (name, payload) in [
+            ("Dir/Alpha.txt", b"FIRST".as_slice()),
+            ("Dir/alpha.txt", b"SECOND".as_slice()),
+        ] {
+            let mut h = tar::Header::new_gnu();
+            h.set_size(payload.len() as u64);
+            h.set_cksum();
+            builder.append_data(&mut h, name, payload).expect("append");
+        }
+        builder.into_inner().unwrap().finish().unwrap();
+    }
+    let ext_dir = dir.path().join("ext_out");
+    let competing = ext_dir.join("bundle");
+    fs::create_dir_all(&competing).expect("mkdir competing");
+    fs::write(competing.join("sentinel.txt"), b"DO_NOT_DELETE").expect("write sentinel");
+
+    let dup_res = ArchiveOperations::extract_archive_sync(
+        &dup_tgz.to_string_lossy(),
+        &ext_dir.to_string_lossy(),
+        &cancel,
+    );
+    assert!(!dup_res.succeeded);
+    assert_eq!(
+        fs::read(competing.join("sentinel.txt")).expect("sentinel intact"),
+        b"DO_NOT_DELETE"
+    );
+    assert!(!ext_dir.join("bundle (2)").exists());
+}
