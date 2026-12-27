@@ -798,11 +798,10 @@ fn main() {
                         && pending == 0
                         && disk_cache_dirty
                         && last_disk_persist.elapsed() >= K_COMPACT_DISK_PERSIST_INTERVAL
+                        && pipe_mon.save_compact_cache_now(&cache_mon)
                     {
-                        if pipe_mon.save_compact_cache_now(&cache_mon) {
-                            last_disk_persist = Instant::now();
-                            disk_cache_dirty = false;
-                        }
+                        last_disk_persist = Instant::now();
+                        disk_cache_dirty = false;
                     }
                     thread::sleep(Duration::from_millis(250));
                 }
