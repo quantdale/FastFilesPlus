@@ -32,6 +32,7 @@ pub use disk_map_view::DiskMapView;
 pub use file_operations::{
     FileOpPostedEvent, FileOperations, K_WM_APP_FILE_OPERATION_AVAILABILITY,
     K_WM_APP_FILE_OPERATION_CONFLICT, K_WM_APP_FILE_OPERATION_EVENT,
+    format_file_op_terminal_status,
 };
 pub use new_file_writer::{NewFileWriteResult, NewFileWriter};
 pub use ole_drag_drop::OleDragDrop;

@@ -114,7 +114,7 @@ use crate::features::disk_map_view::DiskMapView;
 use crate::features::file_operations::{
     FileOpPostedEvent, FileOperations, K_WM_APP_FILE_OPERATION_AVAILABILITY,
     K_WM_APP_FILE_OPERATION_CONFLICT, K_WM_APP_FILE_OPERATION_EVENT,
-    describe_file_operation_failure,
+    format_file_op_terminal_status,
 };
 use crate::features::parallel_storage_scanner::{ParallelStorageScanner, ScanOptions};
 use crate::features::quick_actions::{QuickActions, set_quick_actions_dark_theme};
@@ -5707,7 +5707,7 @@ impl WindowShell {
                 if lparam.0 != 0 {
                     // SAFETY: Reclaiming boxed `FileOpPostedEvent` from `FileOperations`.
                     let ev = unsafe { Box::from_raw(lparam.0 as *mut FileOpPostedEvent) };
-                    self.file_ops.record_completed_event(&ev);
+                    let reconcile = self.file_ops.record_completed_event(&ev);
                     if let Some(tc) = self.thumbnail_cache.as_ref()
                         && !ev.bridge.affected_paths.is_empty()
                     {
@@ -5718,49 +5718,14 @@ impl WindowShell {
                             if ev.bridge.completed > 0 || ev.bridge.failures.is_empty() {
                                 self.execute_action(ShellAction::Refresh);
                             }
-                            if let Some(first_err) = ev.bridge.failures.first() {
-                                let msg = if !first_err.details.is_empty() {
-                                    first_err.details.clone()
-                                } else {
-                                    describe_file_operation_failure(first_err.hresult)
-                                };
-                                self.set_transient_status(&msg);
-                            } else {
-                                // Preserve terminal operation caption after refresh (commit 963b247).
-                                let verb = match ev.bridge.operation {
-                                    BridgeFileOpKind::Copy => "Copied",
-                                    BridgeFileOpKind::Move => "Moved",
-                                    BridgeFileOpKind::Delete => "Deleted",
-                                    BridgeFileOpKind::Rename | BridgeFileOpKind::BatchRename => {
-                                        "Renamed"
-                                    }
-                                    BridgeFileOpKind::Restore => "Restored",
-                                    BridgeFileOpKind::CreateFolder
-                                    | BridgeFileOpKind::CreateFile => "Created",
-                                    BridgeFileOpKind::Link => "Created shortcut for",
-                                };
-                                let count = ev.bridge.completed;
-                                let noun = if count == 1 { "item" } else { "items" };
-                                let caption = if ev.bridge.skipped > 0 {
-                                    format!("{verb} {count} {noun} ({} skipped)", ev.bridge.skipped)
-                                } else {
-                                    format!("{verb} {count} {noun}")
-                                };
-                                self.set_transient_status(&caption);
-                            }
+                            let caption = format_file_op_terminal_status(&ev.bridge, &reconcile);
+                            self.set_transient_status(&caption);
                         }
                         BridgeFileOpEventKind::Cancelled => {
                             if ev.bridge.completed > 0 {
                                 self.execute_action(ShellAction::Refresh);
                             }
-                            let caption = if ev.bridge.completed > 0 {
-                                format!(
-                                    "Operation cancelled ({} of {} completed)",
-                                    ev.bridge.completed, ev.bridge.total
-                                )
-                            } else {
-                                "Operation cancelled".to_owned()
-                            };
+                            let caption = format_file_op_terminal_status(&ev.bridge, &reconcile);
                             self.set_transient_status(&caption);
                         }
                         BridgeFileOpEventKind::Queued

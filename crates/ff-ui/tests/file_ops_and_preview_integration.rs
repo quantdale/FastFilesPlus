@@ -13,14 +13,17 @@ use std::time::{Duration, Instant};
 
 use ff_ui::features::file_operations::{
     FileOpPostedEvent, FileOperations, K_WM_APP_FILE_OPERATION_CONFLICT,
-    K_WM_APP_FILE_OPERATION_EVENT,
+    K_WM_APP_FILE_OPERATION_EVENT, format_file_op_terminal_status,
 };
 use ff_ui::features::{NewFileWriter, PreviewController};
 use ff_ui::shell_bridge::{
-    BridgeFileOpEventKind, BridgeFileOpKind, BridgeFileOpRequest, BridgeHwnd,
+    BridgeFileOpEvent, BridgeFileOpEventKind, BridgeFileOpKind, BridgeFileOpRequest, BridgeHwnd,
     BridgePreviewDescriptor, BridgePreviewKind, BridgePreviewState, FileOpsHost, PreviewHost,
 };
-use ff_ui_core::file_ops::{ConflictChoice, ConflictDecision};
+use ff_ui_core::file_ops::{
+    ConflictChoice, ConflictDecision, HistoryItemOutcome, HistoryRootOutcome, ReversibleOperation,
+    ReversibleOperationKind, ReversiblePath,
+};
 use ff_ui_core::preview_model::{
     FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
 };
@@ -1003,4 +1006,345 @@ fn preview_controller_text_archive_image_and_cloud_placeholder_safety() {
     assert!(cancel_req != 0);
     ctrl.cancel_and_wait_for_paths(&[dir.path().to_string_lossy().into_owned()], 500);
     let _ = AtomicBool::new(false).load(Ordering::Relaxed);
+}
+
+#[test]
+fn sta_file_operations_history_skip_partial_keep_both_and_duplicate_notifications() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src_dir = dir.path().join("src");
+    let dst_dir = dir.path().join("dst");
+    fs::create_dir_all(&src_dir).expect("mkdir src");
+    fs::create_dir_all(&dst_dir).expect("mkdir dst");
+
+    // 1. All-skip during undo of a Move keeps undo retryable and creates NO redo.
+    let skip_src = src_dir.join("skip_me.txt");
+    let skip_dst = dst_dir.join("skip_me.txt");
+    fs::write(&skip_src, b"MOVED_SENTINEL").expect("write");
+
+    let host_skip = TestHostWindow::new(ConflictChoice::Skip);
+    let ops_skip = FileOperations::new();
+    assert!(ops_skip.start(host_skip.bridge_hwnd()));
+
+    ops_skip.enqueue(BridgeFileOpRequest {
+        kind: BridgeFileOpKind::Move,
+        sources: vec![skip_src.to_string_lossy().into_owned()],
+        destination: dst_dir.to_string_lossy().into_owned(),
+        new_name: String::new(),
+        recycle: false,
+        record_history: true,
+        clears_cut_clipboard: false,
+        cut_clipboard_sequence: 0,
+        undo_token: 0,
+        batch_rename_pairs: Vec::new(),
+    });
+    let ev_move = host_skip.wait_for_file_op_terminal(&ops_skip, Duration::from_secs(10));
+    assert!(ev_move.bridge.failures.is_empty());
+    assert!(skip_dst.is_file());
+    assert!(!skip_src.exists());
+    assert_eq!(ops_skip.undo_history_snapshot().len(), 1);
+    assert_eq!(ops_skip.redo_history_snapshot().len(), 0);
+
+    // Place a conflicting occupant at original source path.
+    fs::write(&skip_src, b"OCCUPANT_SENTINEL").expect("write occupant");
+    assert!(ops_skip.execute_undo());
+    let ev_undo_skip = host_skip.wait_for_file_op_terminal(&ops_skip, Duration::from_secs(10));
+    assert_eq!(ev_undo_skip.bridge.kind, BridgeFileOpEventKind::Completed);
+    assert_eq!(ev_undo_skip.bridge.skipped, 1);
+    assert_eq!(ev_undo_skip.bridge.completed, 0);
+    // Undo MUST remain available, Redo MUST remain empty, occupant MUST stay intact.
+    assert!(ops_skip.can_undo());
+    assert!(!ops_skip.can_redo());
+    assert_eq!(ops_skip.undo_history_snapshot().len(), 1);
+    assert_eq!(ops_skip.redo_history_snapshot().len(), 0);
+    assert_eq!(
+        fs::read(&skip_src).expect("occupant intact"),
+        b"OCCUPANT_SENTINEL"
+    );
+    assert_eq!(
+        fs::read(&skip_dst).expect("moved still in dst"),
+        b"MOVED_SENTINEL"
+    );
+
+    // Replaying the same terminal event (duplicate notification) is a strict no-op.
+    let dup = ops_skip.record_completed_event(&ev_undo_skip);
+    assert!(!dup.consumed);
+    assert_eq!(ops_skip.undo_history_snapshot().len(), 1);
+    assert_eq!(ops_skip.redo_history_snapshot().len(), 0);
+
+    // 2. Partial batch: move two files [first, second], place conflict ONLY at `second`, undo with Skip.
+    let b1_src = src_dir.join("batch_one.txt");
+    let b2_src = src_dir.join("batch_two.txt");
+    let b1_dst = dst_dir.join("batch_one.txt");
+    let b2_dst = dst_dir.join("batch_two.txt");
+    fs::write(&b1_src, b"BATCH_ONE_ORIG").expect("write b1");
+    fs::write(&b2_src, b"BATCH_TWO_ORIG").expect("write b2");
+
+    ops_skip.enqueue(BridgeFileOpRequest {
+        kind: BridgeFileOpKind::Move,
+        sources: vec![
+            b1_src.to_string_lossy().into_owned(),
+            b2_src.to_string_lossy().into_owned(),
+        ],
+        destination: dst_dir.to_string_lossy().into_owned(),
+        new_name: String::new(),
+        recycle: false,
+        record_history: true,
+        clears_cut_clipboard: false,
+        cut_clipboard_sequence: 0,
+        undo_token: 0,
+        batch_rename_pairs: Vec::new(),
+    });
+    let ev_batch = host_skip.wait_for_file_op_terminal(&ops_skip, Duration::from_secs(10));
+    assert!(ev_batch.bridge.failures.is_empty());
+    assert!(b1_dst.is_file() && b2_dst.is_file());
+
+    // Conflict only on `batch_two.txt`.
+    fs::write(&b2_src, b"BATCH_TWO_OCCUPANT").expect("write b2 occupant");
+    assert!(ops_skip.execute_undo());
+    let ev_batch_undo = host_skip.wait_for_file_op_terminal(&ops_skip, Duration::from_secs(10));
+    assert_eq!(ev_batch_undo.bridge.completed, 1);
+    assert_eq!(ev_batch_undo.bridge.skipped, 1);
+    assert!(b1_src.is_file() && !b1_dst.exists());
+    assert_eq!(fs::read(&b1_src).expect("b1 restored"), b"BATCH_ONE_ORIG");
+    assert_eq!(
+        fs::read(&b2_src).expect("b2 occupant"),
+        b"BATCH_TWO_OCCUPANT"
+    );
+    assert_eq!(
+        fs::read(&b2_dst).expect("b2 still in dst"),
+        b"BATCH_TWO_ORIG"
+    );
+
+    // Redo stack must hold ONLY `batch_one.txt`; undo top must hold ONLY `batch_two.txt`.
+    let redo_top = ops_skip
+        .redo_history_snapshot()
+        .peek()
+        .cloned()
+        .expect("redo top");
+    assert_eq!(redo_top.paths.len(), 1);
+    assert!(redo_top.paths[0].original_path.ends_with("batch_one.txt"));
+    let undo_top = ops_skip
+        .undo_history_snapshot()
+        .peek()
+        .cloned()
+        .expect("undo top");
+    assert_eq!(undo_top.paths.len(), 1);
+    assert!(undo_top.paths[0].original_path.ends_with("batch_two.txt"));
+
+    // Executing Redo affects ONLY `batch_one.txt` and leaves `batch_two.txt` occupant untouched.
+    assert!(ops_skip.execute_redo());
+    let ev_batch_redo = host_skip.wait_for_file_op_terminal(&ops_skip, Duration::from_secs(10));
+    assert!(ev_batch_redo.bridge.failures.is_empty());
+    assert!(b1_dst.is_file() && !b1_src.exists());
+    assert_eq!(
+        fs::read(&b2_src).expect("b2 occupant untouched"),
+        b"BATCH_TWO_OCCUPANT"
+    );
+    assert_eq!(
+        fs::read(&b2_dst).expect("b2 dst untouched"),
+        b"BATCH_TWO_ORIG"
+    );
+    ops_skip.stop();
+
+    // 3. Keep Both on Move undo follows the alternate destination on subsequent Redo and Undo.
+    let kb_src = src_dir.join("keepboth.txt");
+    let kb_dst = dst_dir.join("keepboth.txt");
+    let kb_alt = src_dir.join("keepboth (2).txt");
+    fs::write(&kb_src, b"KB_MOVED").expect("write kb");
+
+    let host_kb = TestHostWindow::new(ConflictChoice::KeepBoth);
+    let ops_kb = FileOperations::new();
+    assert!(ops_kb.start(host_kb.bridge_hwnd()));
+
+    ops_kb.enqueue(BridgeFileOpRequest {
+        kind: BridgeFileOpKind::Move,
+        sources: vec![kb_src.to_string_lossy().into_owned()],
+        destination: dst_dir.to_string_lossy().into_owned(),
+        new_name: String::new(),
+        recycle: false,
+        record_history: true,
+        clears_cut_clipboard: false,
+        cut_clipboard_sequence: 0,
+        undo_token: 0,
+        batch_rename_pairs: Vec::new(),
+    });
+    let ev_kb_move = host_kb.wait_for_file_op_terminal(&ops_kb, Duration::from_secs(10));
+    assert!(ev_kb_move.bridge.failures.is_empty());
+
+    // Place occupant at original `keepboth.txt`, then Undo with Keep Both.
+    fs::write(&kb_src, b"KB_OCCUPANT").expect("write occupant");
+    assert!(ops_kb.execute_undo());
+    let ev_kb_undo = host_kb.wait_for_file_op_terminal(&ops_kb, Duration::from_secs(10));
+    assert!(ev_kb_undo.bridge.failures.is_empty());
+    assert_eq!(fs::read(&kb_src).expect("occupant"), b"KB_OCCUPANT");
+    assert_eq!(fs::read(&kb_alt).expect("alt restored"), b"KB_MOVED");
+    assert!(!kb_dst.exists());
+
+    // Redo MUST move `keepboth (2).txt` (not `keepboth.txt`!) back to `dst/keepboth.txt`.
+    assert!(ops_kb.execute_redo());
+    let ev_kb_redo = host_kb.wait_for_file_op_terminal(&ops_kb, Duration::from_secs(10));
+    assert!(ev_kb_redo.bridge.failures.is_empty());
+    assert_eq!(
+        fs::read(&kb_src).expect("occupant still intact"),
+        b"KB_OCCUPANT"
+    );
+    assert!(!kb_alt.exists());
+    assert_eq!(fs::read(&kb_dst).expect("dst restored"), b"KB_MOVED");
+    ops_kb.stop();
+
+    // 4. Simulated Recycle Bin identities: all-skip, Keep Both, repeated recycle cycle with
+    // distinct PIDLs, replacement irreversibility, and duplicate terminal notifications.
+    let ops_sim = FileOperations::new();
+    let doc_path = src_dir
+        .join("recycled_doc.txt")
+        .to_string_lossy()
+        .into_owned();
+    let doc_alt = src_dir
+        .join("recycled_doc (2).txt")
+        .to_string_lossy()
+        .into_owned();
+    let pidl_v1 = vec![0x14, 0x00, 0xAA, 0x01, 0x00, 0x00];
+    let pidl_v2 = vec![0x14, 0x00, 0xBB, 0x02, 0x00, 0x00];
+
+    let make_event = |kind: BridgeFileOpEventKind,
+                      op: BridgeFileOpKind,
+                      token: u64,
+                      rev: Option<ReversibleOperation>,
+                      outcomes: Vec<HistoryRootOutcome>| {
+        FileOpPostedEvent {
+            bridge: BridgeFileOpEvent {
+                kind,
+                operation: op,
+                current_item: String::new(),
+                completed: 1,
+                total: 1,
+                percent: 100,
+                skipped: 0,
+                failures: Vec::new(),
+                affected_paths: Vec::new(),
+                created_paths: Vec::new(),
+                clears_cut_clipboard: false,
+                cut_clipboard_sequence: 0,
+                undo_token: token,
+                destination_directory: String::new(),
+                preserve_prior_failures: false,
+            },
+            reversible_operation: rev,
+            history_outcomes: outcomes,
+        }
+    };
+
+    // Initial recycle delete with PIDL v1.
+    ops_sim.record_completed_event(&make_event(
+        BridgeFileOpEventKind::Completed,
+        BridgeFileOpKind::Delete,
+        0,
+        Some(ReversibleOperation {
+            kind: ReversibleOperationKind::RecycleDelete,
+            paths: vec![ReversiblePath {
+                original_path: doc_path.clone(),
+                resulting_path: String::new(),
+                shell_item_id: pidl_v1.clone(),
+            }],
+        }),
+        Vec::new(),
+    ));
+    assert!(ops_sim.can_undo());
+    assert!(!ops_sim.can_redo());
+
+    // Undo (Restore) -> all skipped -> undo stays, redo empty.
+    assert!(ops_sim.execute_undo());
+    // Token 1 was allocated; verify non-terminal Progress does NOT consume it.
+    let prog_res = ops_sim.record_completed_event(&make_event(
+        BridgeFileOpEventKind::Progress,
+        BridgeFileOpKind::Restore,
+        1,
+        None,
+        Vec::new(),
+    ));
+    assert!(!prog_res.consumed);
+    let skip_res = ops_sim.record_completed_event(&make_event(
+        BridgeFileOpEventKind::Completed,
+        BridgeFileOpKind::Restore,
+        1,
+        None,
+        vec![HistoryRootOutcome {
+            root_index: 0,
+            outcome: HistoryItemOutcome::Retryable,
+        }],
+    ));
+    assert!(skip_res.consumed);
+    assert!(ops_sim.can_undo());
+    assert!(!ops_sim.can_redo());
+
+    // Undo (Restore) with Keep Both -> restores to `recycled_doc (2).txt`.
+    assert!(ops_sim.execute_undo());
+    let kb_restore_res = ops_sim.record_completed_event(&make_event(
+        BridgeFileOpEventKind::Completed,
+        BridgeFileOpKind::Restore,
+        2,
+        None,
+        vec![HistoryRootOutcome {
+            root_index: 0,
+            outcome: HistoryItemOutcome::Committed {
+                resulting_path: doc_alt.clone(),
+                shell_item_id: Vec::new(),
+                replaced_existing: false,
+            },
+        }],
+    ));
+    assert!(kb_restore_res.consumed);
+    assert!(!ops_sim.can_undo());
+    assert!(ops_sim.can_redo());
+    assert_eq!(
+        ops_sim.redo_history_snapshot().peek().unwrap().paths[0].original_path,
+        doc_alt
+    );
+
+    // Redo (Recycle Delete of `recycled_doc (2).txt`) produces distinct PIDL v2.
+    assert!(ops_sim.execute_redo());
+    let redo_del_res = ops_sim.record_completed_event(&make_event(
+        BridgeFileOpEventKind::Completed,
+        BridgeFileOpKind::Delete,
+        3,
+        None,
+        vec![HistoryRootOutcome {
+            root_index: 0,
+            outcome: HistoryItemOutcome::Committed {
+                resulting_path: String::new(),
+                shell_item_id: pidl_v2.clone(),
+                replaced_existing: false,
+            },
+        }],
+    ));
+    assert!(redo_del_res.consumed);
+    assert!(ops_sim.can_undo());
+    assert!(!ops_sim.can_redo());
+    let refreshed_undo = ops_sim.undo_history_snapshot().peek().cloned().unwrap();
+    assert_eq!(refreshed_undo.paths[0].original_path, doc_alt);
+    assert_eq!(refreshed_undo.paths[0].shell_item_id, pidl_v2);
+
+    // Undo (Restore) with Replace -> irreversible; omitted from both stacks & surfaced in caption.
+    assert!(ops_sim.execute_undo());
+    let rep_ev = make_event(
+        BridgeFileOpEventKind::Completed,
+        BridgeFileOpKind::Restore,
+        4,
+        None,
+        vec![HistoryRootOutcome {
+            root_index: 0,
+            outcome: HistoryItemOutcome::Committed {
+                resulting_path: doc_alt.clone(),
+                shell_item_id: Vec::new(),
+                replaced_existing: true,
+            },
+        }],
+    );
+    let rep_res = ops_sim.record_completed_event(&rep_ev);
+    assert!(rep_res.consumed);
+    assert_eq!(rep_res.irreversible_count, 1);
+    assert!(!ops_sim.can_undo());
+    assert!(!ops_sim.can_redo());
+    let status = format_file_op_terminal_status(&rep_ev.bridge, &rep_res);
+    assert!(status.contains("cannot be reversed"), "status={status}");
 }

@@ -613,6 +613,50 @@ impl OperationHistory {
     pub fn pop(&mut self) -> Option<ReversibleOperation> {
         self.entries.pop()
     }
+
+    #[must_use]
+    pub fn peek(&self) -> Option<&ReversibleOperation> {
+        self.entries.last()
+    }
+
+    #[must_use]
+    pub fn entries(&self) -> &[ReversibleOperation] {
+        &self.entries
+    }
+}
+
+/// Terminal per-root outcome produced by an undo or redo execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HistoryItemOutcome {
+    /// Item was skipped, cancelled before mutation, or failed before changing the
+    /// filesystem; keep it retryable on the originating stack.
+    Retryable,
+    /// Item completed on disk with confirmed resulting destination and/or recycle ID.
+    Committed {
+        resulting_path: String,
+        shell_item_id: Vec<u8>,
+        replaced_existing: bool,
+    },
+    /// Item modified the filesystem in a way that cannot be safely reversed.
+    Irreversible { reason: String },
+}
+
+/// Associates a `HistoryItemOutcome` with the index of a root in the pending
+/// `ReversibleOperation::paths` vector.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoryRootOutcome {
+    pub root_index: usize,
+    pub outcome: HistoryItemOutcome,
+}
+
+/// Summary of how a terminal undo/redo event updated the history stacks.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HistoryReconcileResult {
+    pub consumed: bool,
+    pub committed_inverse_count: usize,
+    pub retryable_count: usize,
+    pub irreversible_count: usize,
+    pub irreversible_paths: Vec<String>,
 }
 
 /// Pure undo/redo stack reconciliation state matching `WindowShell`.
@@ -668,25 +712,240 @@ impl UndoRedoReconciler {
         Some((token, op))
     }
 
-    /// Reconciles an outstanding undo or redo token on terminal completion.
+    /// Reconciles an outstanding undo or redo token using per-root terminal outcomes.
+    ///
+    /// Consumes each token at most once. Skipped/unperformed items stay retryable on
+    /// the originating stack, confirmed reversible changes move to the opposite stack
+    /// using their actual destinations and fresh recycle identifiers, and any
+    /// replacement or ambiguous completion is omitted from both stacks and reported
+    /// as irreversible.
+    pub fn reconcile_terminal_outcomes(
+        &mut self,
+        token: u64,
+        cancelled: bool,
+        outcomes: &[HistoryRootOutcome],
+    ) -> HistoryReconcileResult {
+        let (is_undo, op) = if let Some(op) = self.pending_undos.remove(&token) {
+            (true, op)
+        } else if let Some(op) = self.pending_redos.remove(&token) {
+            (false, op)
+        } else {
+            return HistoryReconcileResult::default();
+        };
+
+        let root_count = op.paths.len();
+        let mut slot_outcomes: Vec<Option<HistoryItemOutcome>> = vec![None; root_count];
+        let mut ambiguous_slots: Vec<bool> = vec![false; root_count];
+        for entry in outcomes {
+            if entry.root_index < root_count {
+                if slot_outcomes[entry.root_index].is_some() {
+                    ambiguous_slots[entry.root_index] = true;
+                } else {
+                    slot_outcomes[entry.root_index] = Some(entry.outcome.clone());
+                }
+            }
+        }
+
+        let mut inverse_paths: Vec<ReversiblePath> = Vec::new();
+        let mut retryable_paths: Vec<ReversiblePath> = Vec::new();
+        let mut irreversible_paths: Vec<String> = Vec::new();
+
+        for (idx, orig) in op.paths.iter().enumerate() {
+            let display_path = if !orig.original_path.is_empty() {
+                orig.original_path.clone()
+            } else {
+                orig.resulting_path.clone()
+            };
+
+            if ambiguous_slots[idx] {
+                irreversible_paths.push(display_path);
+                continue;
+            }
+
+            let resolved = match slot_outcomes[idx].take() {
+                Some(outcome) => outcome,
+                None if cancelled && outcomes.is_empty() => HistoryItemOutcome::Retryable,
+                None => HistoryItemOutcome::Irreversible {
+                    reason: "Missing completion evidence".to_owned(),
+                },
+            };
+
+            match resolved {
+                HistoryItemOutcome::Retryable => {
+                    retryable_paths.push(orig.clone());
+                }
+                HistoryItemOutcome::Irreversible { .. } => {
+                    irreversible_paths.push(display_path);
+                }
+                HistoryItemOutcome::Committed {
+                    resulting_path,
+                    shell_item_id,
+                    replaced_existing,
+                } => {
+                    if replaced_existing {
+                        irreversible_paths.push(if !resulting_path.is_empty() {
+                            resulting_path
+                        } else {
+                            display_path
+                        });
+                        continue;
+                    }
+
+                    let built_inverse = match (is_undo, op.kind) {
+                        (true, ReversibleOperationKind::Rename | ReversibleOperationKind::Move) => {
+                            if resulting_path.is_empty() || orig.resulting_path.is_empty() {
+                                None
+                            } else {
+                                Some(ReversiblePath {
+                                    original_path: resulting_path,
+                                    resulting_path: orig.resulting_path.clone(),
+                                    shell_item_id: Vec::new(),
+                                })
+                            }
+                        }
+                        (
+                            false,
+                            ReversibleOperationKind::Rename | ReversibleOperationKind::Move,
+                        ) => {
+                            if resulting_path.is_empty() || orig.original_path.is_empty() {
+                                None
+                            } else {
+                                Some(ReversiblePath {
+                                    original_path: orig.original_path.clone(),
+                                    resulting_path,
+                                    shell_item_id: Vec::new(),
+                                })
+                            }
+                        }
+                        (true, ReversibleOperationKind::RecycleDelete) => {
+                            if resulting_path.is_empty() {
+                                None
+                            } else {
+                                Some(ReversiblePath {
+                                    original_path: resulting_path,
+                                    resulting_path: String::new(),
+                                    shell_item_id: Vec::new(),
+                                })
+                            }
+                        }
+                        (false, ReversibleOperationKind::RecycleDelete) => {
+                            if shell_item_id.is_empty() || orig.original_path.is_empty() {
+                                None
+                            } else {
+                                Some(ReversiblePath {
+                                    original_path: orig.original_path.clone(),
+                                    resulting_path: String::new(),
+                                    shell_item_id,
+                                })
+                            }
+                        }
+                    };
+
+                    if let Some(inv) = built_inverse {
+                        inverse_paths.push(inv);
+                    } else {
+                        irreversible_paths.push(display_path);
+                    }
+                }
+            }
+        }
+
+        let committed_inverse_count = inverse_paths.len();
+        let retryable_count = retryable_paths.len();
+        let irreversible_count = irreversible_paths.len();
+
+        if !retryable_paths.is_empty() {
+            let retry_op = ReversibleOperation {
+                kind: op.kind,
+                paths: retryable_paths,
+            };
+            if is_undo {
+                self.undo.push(retry_op);
+            } else {
+                self.redo.push(retry_op);
+            }
+        }
+        if !inverse_paths.is_empty() {
+            let inv_op = ReversibleOperation {
+                kind: op.kind,
+                paths: inverse_paths,
+            };
+            if is_undo {
+                self.redo.push(inv_op);
+            } else {
+                self.undo.push(inv_op);
+            }
+        }
+
+        HistoryReconcileResult {
+            consumed: true,
+            committed_inverse_count,
+            retryable_count,
+            irreversible_count,
+            irreversible_paths,
+        }
+    }
+
+    /// Reconciles an outstanding undo or redo token on terminal completion using
+    /// whole-operation success semantics (legacy helper; prefer
+    /// `reconcile_terminal_outcomes`).
     pub fn reconcile_terminal(&mut self, token: u64, completed_without_failures: bool) -> bool {
-        if let Some(op) = self.pending_undos.remove(&token) {
-            if completed_without_failures {
-                self.redo.push(op);
-            } else {
-                self.undo.push(op);
-            }
-            return true;
-        }
-        if let Some(op) = self.pending_redos.remove(&token) {
-            if completed_without_failures {
-                self.undo.push(op);
-            } else {
-                self.redo.push(op);
-            }
-            return true;
-        }
-        false
+        let (is_undo, paths_len, op_snapshot) = if let Some(op) = self.pending_undos.get(&token) {
+            (true, op.paths.len(), Some(op.clone()))
+        } else if let Some(op) = self.pending_redos.get(&token) {
+            (false, op.paths.len(), Some(op.clone()))
+        } else {
+            return false;
+        };
+        let Some(op) = op_snapshot else {
+            return false;
+        };
+        let outcomes: Vec<HistoryRootOutcome> = (0..paths_len)
+            .map(|idx| {
+                let item = &op.paths[idx];
+                let outcome = if !completed_without_failures {
+                    HistoryItemOutcome::Retryable
+                } else {
+                    match (is_undo, op.kind) {
+                        (true, ReversibleOperationKind::Rename | ReversibleOperationKind::Move) => {
+                            HistoryItemOutcome::Committed {
+                                resulting_path: item.original_path.clone(),
+                                shell_item_id: Vec::new(),
+                                replaced_existing: false,
+                            }
+                        }
+                        (
+                            false,
+                            ReversibleOperationKind::Rename | ReversibleOperationKind::Move,
+                        ) => HistoryItemOutcome::Committed {
+                            resulting_path: item.resulting_path.clone(),
+                            shell_item_id: Vec::new(),
+                            replaced_existing: false,
+                        },
+                        (true, ReversibleOperationKind::RecycleDelete) => {
+                            HistoryItemOutcome::Committed {
+                                resulting_path: item.original_path.clone(),
+                                shell_item_id: Vec::new(),
+                                replaced_existing: false,
+                            }
+                        }
+                        (false, ReversibleOperationKind::RecycleDelete) => {
+                            HistoryItemOutcome::Committed {
+                                resulting_path: String::new(),
+                                shell_item_id: item.shell_item_id.clone(),
+                                replaced_existing: false,
+                            }
+                        }
+                    }
+                };
+                HistoryRootOutcome {
+                    root_index: idx,
+                    outcome,
+                }
+            })
+            .collect();
+        self.reconcile_terminal_outcomes(token, false, &outcomes)
+            .consumed
     }
 }
 
@@ -1763,5 +2022,184 @@ mod tests {
         assert!(rec.reconcile_terminal(rtok2, true));
         assert!(rec.can_undo());
         assert!(!rec.can_redo());
+    }
+
+    #[test]
+    fn reconciler_all_skip_partial_batch_keep_both_repeated_recycle_and_duplicate_tokens() {
+        // 1. All restores skipped: undo stays intact, redo stays empty, conflicting file safe.
+        let mut rec = UndoRedoReconciler::new();
+        rec.record_completed_normal(ReversibleOperation {
+            kind: ReversibleOperationKind::RecycleDelete,
+            paths: vec![ReversiblePath {
+                original_path: r"C:\Work\doc.txt".to_owned(),
+                resulting_path: String::new(),
+                shell_item_id: vec![1, 2, 3, 4],
+            }],
+        });
+        let (tok_skip, _) = rec.begin_undo().unwrap();
+        let res_skip = rec.reconcile_terminal_outcomes(
+            tok_skip,
+            false,
+            &[HistoryRootOutcome {
+                root_index: 0,
+                outcome: HistoryItemOutcome::Retryable,
+            }],
+        );
+        assert!(res_skip.consumed);
+        assert_eq!(res_skip.retryable_count, 1);
+        assert_eq!(res_skip.committed_inverse_count, 0);
+        assert_eq!(res_skip.irreversible_count, 0);
+        assert!(rec.can_undo());
+        assert!(!rec.can_redo());
+        assert_eq!(
+            rec.undo.peek().unwrap().paths[0].shell_item_id,
+            vec![1, 2, 3, 4]
+        );
+
+        // Duplicate terminal notification for the same token is ignored.
+        let dup_res = rec.reconcile_terminal_outcomes(
+            tok_skip,
+            false,
+            &[HistoryRootOutcome {
+                root_index: 0,
+                outcome: HistoryItemOutcome::Committed {
+                    resulting_path: r"C:\Work\doc.txt".to_owned(),
+                    shell_item_id: vec![],
+                    replaced_existing: false,
+                },
+            }],
+        );
+        assert!(!dup_res.consumed);
+        assert!(rec.can_undo());
+        assert!(!rec.can_redo());
+
+        // 2. Keep Both + repeated recycling refreshes actual destination and PIDL.
+        let (tok_kb, _) = rec.begin_undo().unwrap();
+        let res_kb = rec.reconcile_terminal_outcomes(
+            tok_kb,
+            false,
+            &[HistoryRootOutcome {
+                root_index: 0,
+                outcome: HistoryItemOutcome::Committed {
+                    resulting_path: r"C:\Work\doc (2).txt".to_owned(),
+                    shell_item_id: vec![],
+                    replaced_existing: false,
+                },
+            }],
+        );
+        assert!(res_kb.consumed);
+        assert_eq!(res_kb.committed_inverse_count, 1);
+        assert!(!rec.can_undo());
+        assert!(rec.can_redo());
+        assert_eq!(
+            rec.redo.peek().unwrap().paths[0].original_path,
+            r"C:\Work\doc (2).txt"
+        );
+
+        // Redo recycles `doc (2).txt` and produces a brand-new PIDL [9, 8, 7, 6].
+        let (tok_redo_rec, redo_op) = rec.begin_redo().unwrap();
+        assert_eq!(redo_op.paths[0].original_path, r"C:\Work\doc (2).txt");
+        let res_redo_rec = rec.reconcile_terminal_outcomes(
+            tok_redo_rec,
+            false,
+            &[HistoryRootOutcome {
+                root_index: 0,
+                outcome: HistoryItemOutcome::Committed {
+                    resulting_path: String::new(),
+                    shell_item_id: vec![9, 8, 7, 6],
+                    replaced_existing: false,
+                },
+            }],
+        );
+        assert!(res_redo_rec.consumed);
+        assert!(rec.can_undo());
+        assert!(!rec.can_redo());
+        let refreshed = &rec.undo.peek().unwrap().paths[0];
+        assert_eq!(refreshed.original_path, r"C:\Work\doc (2).txt");
+        assert_eq!(refreshed.shell_item_id, vec![9, 8, 7, 6]);
+
+        // 3. Partial batch of two moves: first commits (with Keep Both), second skipped/fails.
+        let mut rec_batch = UndoRedoReconciler::new();
+        rec_batch.record_completed_normal(ReversibleOperation {
+            kind: ReversibleOperationKind::Move,
+            paths: vec![
+                ReversiblePath {
+                    original_path: r"C:\Src\first.txt".to_owned(),
+                    resulting_path: r"C:\Dst\first.txt".to_owned(),
+                    shell_item_id: vec![],
+                },
+                ReversiblePath {
+                    original_path: r"C:\Src\second.txt".to_owned(),
+                    resulting_path: r"C:\Dst\second.txt".to_owned(),
+                    shell_item_id: vec![],
+                },
+            ],
+        });
+        let (tok_partial, _) = rec_batch.begin_undo().unwrap();
+        let res_partial = rec_batch.reconcile_terminal_outcomes(
+            tok_partial,
+            false,
+            &[
+                HistoryRootOutcome {
+                    root_index: 0,
+                    outcome: HistoryItemOutcome::Committed {
+                        resulting_path: r"C:\Src\first (2).txt".to_owned(),
+                        shell_item_id: vec![],
+                        replaced_existing: false,
+                    },
+                },
+                HistoryRootOutcome {
+                    root_index: 1,
+                    outcome: HistoryItemOutcome::Retryable,
+                },
+            ],
+        );
+        assert!(res_partial.consumed);
+        assert_eq!(res_partial.committed_inverse_count, 1);
+        assert_eq!(res_partial.retryable_count, 1);
+        assert_eq!(res_partial.irreversible_count, 0);
+        // Redo has only first (using its actual Keep Both path); undo retains second.
+        let redo_paths = &rec_batch.redo.peek().unwrap().paths;
+        assert_eq!(redo_paths.len(), 1);
+        assert_eq!(redo_paths[0].original_path, r"C:\Src\first (2).txt");
+        assert_eq!(redo_paths[0].resulting_path, r"C:\Dst\first.txt");
+        let undo_paths = &rec_batch.undo.peek().unwrap().paths;
+        assert_eq!(undo_paths.len(), 1);
+        assert_eq!(undo_paths[0].original_path, r"C:\Src\second.txt");
+        assert_eq!(undo_paths[0].resulting_path, r"C:\Dst\second.txt");
+
+        // 4. Replacement or missing PIDL produces an irreversible outcome omitted from both stacks.
+        let mut rec_irrev = UndoRedoReconciler::new();
+        rec_irrev.record_completed_normal(ReversibleOperation {
+            kind: ReversibleOperationKind::Move,
+            paths: vec![ReversiblePath {
+                original_path: r"C:\Src\rep.txt".to_owned(),
+                resulting_path: r"C:\Dst\rep.txt".to_owned(),
+                shell_item_id: vec![],
+            }],
+        });
+        let (tok_rep, _) = rec_irrev.begin_undo().unwrap();
+        let res_rep = rec_irrev.reconcile_terminal_outcomes(
+            tok_rep,
+            false,
+            &[HistoryRootOutcome {
+                root_index: 0,
+                outcome: HistoryItemOutcome::Committed {
+                    resulting_path: r"C:\Src\rep.txt".to_owned(),
+                    shell_item_id: vec![],
+                    replaced_existing: true,
+                },
+            }],
+        );
+        assert!(res_rep.consumed);
+        assert_eq!(res_rep.committed_inverse_count, 0);
+        assert_eq!(res_rep.retryable_count, 0);
+        assert_eq!(res_rep.irreversible_count, 1);
+        assert_eq!(
+            res_rep.irreversible_paths,
+            vec![r"C:\Src\rep.txt".to_owned()]
+        );
+        assert!(!rec_irrev.can_undo());
+        assert!(!rec_irrev.can_redo());
     }
 }
