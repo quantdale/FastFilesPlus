@@ -179,12 +179,16 @@ pub fn engine_discovery_candidates(ui_executable_path: &str) -> Vec<String> {
         }
     }
 
-    // 4. Local user-staged layout: `%LOCALAPPDATA%\Programs\FastFiles`.
+    // 4. Local user-staged layout: `%LOCALAPPDATA%\Programs\FastFilesPlus` then `FastFiles`.
     if let Ok(mut lad) = std::env::var("LOCALAPPDATA") {
         while lad.len() > 3 && (lad.ends_with('\\') || lad.ends_with('/')) {
             lad.pop();
         }
         if !lad.is_empty() {
+            append_candidate(
+                &mut candidates,
+                format!(r"{lad}\Programs\FastFilesPlus\{ENGINE_EXE_NAME}"),
+            );
             append_candidate(
                 &mut candidates,
                 format!(r"{lad}\Programs\FastFiles\{ENGINE_EXE_NAME}"),
@@ -389,6 +393,18 @@ pub fn is_local_ui_or_sibling_candidate(ui_exe_path: &str, candidate_path: &str)
                 r"{ui_dir}\..\..\engine\{config_name}\{ENGINE_EXE_NAME}"
             ));
             if norm_cand.eq_ignore_ascii_case(&multi) {
+                return true;
+            }
+        }
+    }
+    if let Ok(mut lad) = std::env::var("LOCALAPPDATA") {
+        while lad.len() > 3 && (lad.ends_with('\\') || lad.ends_with('/')) {
+            lad.pop();
+        }
+        if !lad.is_empty() {
+            let user_staged =
+                norm_lexical(&format!(r"{lad}\Programs\FastFilesPlus\{ENGINE_EXE_NAME}"));
+            if norm_cand.eq_ignore_ascii_case(&user_staged) {
                 return true;
             }
         }
