@@ -268,6 +268,12 @@ function Invoke-ElevatedLocalServiceInstall {
     $stagedEngineExe = Join-Path $installDir 'FastFilesEngine.exe'
     Copy-Item -LiteralPath $paths.ServiceExe -Destination $stagedSvcExe -Force | Out-Null
     Copy-Item -LiteralPath $paths.EngineExe -Destination $stagedEngineExe -Force | Out-Null
+    foreach ($obsoleteName in @('FastFiles.exe', 'FastFilesSetup.exe')) {
+        $obsoletePath = Join-Path $installDir $obsoleteName
+        if (Test-Path -LiteralPath $obsoletePath -PathType Leaf) {
+            Remove-Item -LiteralPath $obsoletePath -Force -ErrorAction SilentlyContinue
+        }
+    }
 
     # Protected ACLs: SYSTEM:F, Administrators:F, FastFilesUsers:RX, Users:RX
     $acl = [System.Security.AccessControl.DirectorySecurity]::new()
