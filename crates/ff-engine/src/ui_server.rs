@@ -74,13 +74,25 @@ const K_MAX_INDEXED_WATCHED_DIRECTORIES: usize = 16_384;
 const K_MAX_DEGRADED_WATCHED_DIRECTORIES: usize = 1_024;
 const K_PIPE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const K_REBALANCE_BATCH_THRESHOLD: usize = 64;
+const K_DEFAULT_MAX_OUTBOUND_DISCRETE_FRAMES: usize = 64;
+const K_DEFAULT_MAX_OUTBOUND_BYTES: usize = 4 * 1024 * 1024;
+const K_FAIR_DISCRETE_BURST_QUOTA: usize = 4;
+
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiServerWorkerKind {
+    Writer,
+    Reader,
+}
+
+#[doc(hidden)]
+pub type UiServerSpawnFaultInjector = Arc<dyn Fn(UiServerWorkerKind) -> bool + Send + Sync>;
 
 struct OutboundFrame {
     msg_type: UiMessageType,
     payload: Vec<u8>,
 }
 
-#[derive(Default)]
 struct ClientOutboundQueue {
     closed: bool,
     subscribed: bool,
@@ -88,6 +100,35 @@ struct ClientOutboundQueue {
     pending_engine_status: Option<PrivilegedPathStatus>,
     pending_volume_status: Option<Vec<u8>>,
     discrete_frames: VecDeque<OutboundFrame>,
+    queued_discrete_bytes: usize,
+    active_write_bytes: usize,
+    discrete_sent_since_state: usize,
+    max_discrete_frames: usize,
+    max_total_bytes: usize,
+}
+
+impl ClientOutboundQueue {
+    fn with_limits(max_discrete_frames: usize, max_total_bytes: usize) -> Self {
+        Self {
+            closed: false,
+            subscribed: false,
+            pending_new_generation: None,
+            pending_engine_status: None,
+            pending_volume_status: None,
+            discrete_frames: VecDeque::new(),
+            queued_discrete_bytes: 0,
+            active_write_bytes: 0,
+            discrete_sent_since_state: 0,
+            max_discrete_frames: max_discrete_frames.max(1),
+            max_total_bytes: max_total_bytes.max(ff_protocol::frame::FRAME_HEADER_SIZE + 1),
+        }
+    }
+
+    fn has_pending_state(&self) -> bool {
+        self.pending_engine_status.is_some()
+            || self.pending_volume_status.is_some()
+            || self.pending_new_generation.is_some()
+    }
 }
 
 struct ClientSession {
@@ -96,19 +137,49 @@ struct ClientSession {
     outbound_mutex: Mutex<ClientOutboundQueue>,
     outbound_cv: Condvar,
     disconnect_requested: AtomicBool,
+    write_timeout: Duration,
     writer_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl ClientSession {
     fn enqueue_discrete(&self, msg_type: UiMessageType, payload: Vec<u8>) {
-        let mut guard = self.outbound_mutex.lock();
-        if guard.closed {
-            return;
+        let frame_bytes = ff_protocol::frame::FRAME_HEADER_SIZE.saturating_add(payload.len());
+        let overloaded = {
+            let mut guard = self.outbound_mutex.lock();
+            if guard.closed {
+                return;
+            }
+            let total_if_added = guard
+                .queued_discrete_bytes
+                .saturating_add(guard.active_write_bytes)
+                .saturating_add(frame_bytes);
+            if guard.discrete_frames.len() >= guard.max_discrete_frames
+                || total_if_added > guard.max_total_bytes
+            {
+                // Explicit overload disconnect for THIS stalled peer only: drop queued backlog,
+                // mark closed, and cancel pipe I/O so both reader and writer retire immediately.
+                guard.closed = true;
+                guard.discrete_frames.clear();
+                guard.queued_discrete_bytes = 0;
+                guard.pending_new_generation = None;
+                guard.pending_engine_status = None;
+                guard.pending_volume_status = None;
+                self.disconnect_requested.store(true, Ordering::Release);
+                self.outbound_cv.notify_all();
+                true
+            } else {
+                guard
+                    .discrete_frames
+                    .push_back(OutboundFrame { msg_type, payload });
+                guard.queued_discrete_bytes =
+                    guard.queued_discrete_bytes.saturating_add(frame_bytes);
+                self.outbound_cv.notify_one();
+                false
+            }
+        };
+        if overloaded {
+            self.cancel_pipe_io();
         }
-        guard
-            .discrete_frames
-            .push_back(OutboundFrame { msg_type, payload });
-        self.outbound_cv.notify_one();
     }
 
     fn enqueue_new_generation(&self, generation_id: u64) {
@@ -138,13 +209,30 @@ impl ClientSession {
         self.outbound_cv.notify_one();
     }
 
+    fn cancel_pipe_io(&self) {
+        // SAFETY: `self.pipe` is owned via `Arc<OwnedHandle>` for the lifetime of this call.
+        unsafe {
+            let _ = CancelIoEx(self.pipe.as_raw(), ptr::null());
+        }
+    }
+
     fn request_close(&self) {
         self.disconnect_requested.store(true, Ordering::Release);
         {
             let mut guard = self.outbound_mutex.lock();
             guard.closed = true;
+            guard.discrete_frames.clear();
+            guard.queued_discrete_bytes = 0;
+            guard.pending_new_generation = None;
+            guard.pending_engine_status = None;
+            guard.pending_volume_status = None;
             self.outbound_cv.notify_all();
         }
+    }
+
+    fn request_close_and_cancel(&self) {
+        self.request_close();
+        self.cancel_pipe_io();
     }
 }
 
@@ -462,6 +550,8 @@ pub struct UiServer {
     last_volume_status_payload: Mutex<Vec<u8>>,
     activity_callback: Mutex<Option<ActivityCallback>>,
     active_client_count_callback: Mutex<Option<ActiveClientCountCallback>>,
+    outbound_limits: Mutex<(usize, usize, Duration)>,
+    spawn_fault_injector: Mutex<Option<UiServerSpawnFaultInjector>>,
     peer_session_verification_enabled: AtomicBool,
     running: AtomicBool,
     publishes_since_rebalance: AtomicUsize,
@@ -507,6 +597,12 @@ impl UiServer {
             last_volume_status_payload: Mutex::new(Vec::new()),
             activity_callback: Mutex::new(None),
             active_client_count_callback: Mutex::new(None),
+            outbound_limits: Mutex::new((
+                K_DEFAULT_MAX_OUTBOUND_DISCRETE_FRAMES,
+                K_DEFAULT_MAX_OUTBOUND_BYTES,
+                K_PIPE_WRITE_TIMEOUT,
+            )),
+            spawn_fault_injector: Mutex::new(None),
             peer_session_verification_enabled: AtomicBool::new(true),
             running: AtomicBool::new(false),
             publishes_since_rebalance: AtomicUsize::new(0),
@@ -524,6 +620,50 @@ impl UiServer {
     pub fn set_peer_session_verification_for_testing(&self, enabled: bool) {
         self.peer_session_verification_enabled
             .store(enabled, Ordering::Release);
+    }
+
+    #[doc(hidden)]
+    pub fn set_outbound_limits_for_testing(
+        &self,
+        max_discrete_frames: usize,
+        max_total_bytes: usize,
+        write_timeout: Duration,
+    ) {
+        *self.outbound_limits.lock() = (max_discrete_frames, max_total_bytes, write_timeout);
+    }
+
+    #[doc(hidden)]
+    pub fn set_spawn_fault_injector_for_testing(
+        &self,
+        injector: Option<UiServerSpawnFaultInjector>,
+    ) {
+        *self.spawn_fault_injector.lock() = injector;
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn retained_reader_thread_count_for_testing(&self) -> usize {
+        self.reap_finished_reader_threads();
+        self.client_reader_threads.lock().len()
+    }
+
+    fn reap_finished_reader_threads(&self) {
+        let finished: Vec<JoinHandle<()>> = {
+            let mut handles = self.client_reader_threads.lock();
+            let mut done = Vec::new();
+            let mut i = 0usize;
+            while i < handles.len() {
+                if handles[i].is_finished() {
+                    done.push(handles.remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+            done
+        };
+        for h in finished {
+            let _ = h.join();
+        }
     }
 
     #[must_use]
@@ -747,6 +887,14 @@ impl UiServer {
     }
 
     fn on_client_connected(self: &Arc<Self>, pipe: OwnedHandle, shutdown_event: Arc<EventGuard>) {
+        // Reap completed reader threads during normal operation so reconnect loops keep
+        // retained thread handles bounded before shutdown.
+        self.reap_finished_reader_threads();
+
+        if !self.running.load(Ordering::Acquire) {
+            return;
+        }
+
         if self
             .peer_session_verification_enabled
             .load(Ordering::Acquire)
@@ -767,27 +915,51 @@ impl UiServer {
             return;
         }
 
+        let (max_frames, max_bytes, write_timeout) = *self.outbound_limits.lock();
         let client_id = self.next_client_id.fetch_add(1, Ordering::AcqRel);
         let pipe_arc = Arc::new(pipe);
         let client = Arc::new(ClientSession {
             id: client_id,
             pipe: Arc::clone(&pipe_arc),
-            outbound_mutex: Mutex::new(ClientOutboundQueue::default()),
+            outbound_mutex: Mutex::new(ClientOutboundQueue::with_limits(max_frames, max_bytes)),
             outbound_cv: Condvar::new(),
             disconnect_requested: AtomicBool::new(false),
+            write_timeout,
             writer_thread: Mutex::new(None),
         });
 
+        let writer_fault = self
+            .spawn_fault_injector
+            .lock()
+            .as_ref()
+            .is_some_and(|f| f(UiServerWorkerKind::Writer));
         let c_write = Arc::clone(&client);
         let shutdown_write = Arc::clone(&shutdown_event);
-        let writer = thread::Builder::new()
-            .name(format!("ff-ui-write-{client_id}"))
-            .spawn(move || client_writer_loop(c_write, shutdown_write))
-            .ok();
-        *client.writer_thread.lock() = writer;
+        let writer = if writer_fault {
+            None
+        } else {
+            thread::Builder::new()
+                .name(format!("ff-ui-write-{client_id}"))
+                .spawn(move || client_writer_loop(c_write, shutdown_write))
+                .ok()
+        };
+        let Some(writer_handle) = writer else {
+            // Writer failed to start: never register half-created session; pipe drops cleanly.
+            client.request_close_and_cancel();
+            return;
+        };
+        *client.writer_thread.lock() = Some(writer_handle);
 
         let active_count = {
             let mut guard = self.clients.lock();
+            if !self.running.load(Ordering::Acquire) {
+                drop(guard);
+                client.request_close_and_cancel();
+                if let Some(h) = client.writer_thread.lock().take() {
+                    let _ = h.join();
+                }
+                return;
+            }
             guard.insert(client_id, Arc::clone(&client));
             guard.len()
         };
@@ -795,13 +967,44 @@ impl UiServer {
             cb(active_count);
         }
 
+        let reader_fault = self
+            .spawn_fault_injector
+            .lock()
+            .as_ref()
+            .is_some_and(|f| f(UiServerWorkerKind::Reader));
         let srv = Arc::clone(self);
-        let reader_handle = thread::Builder::new()
-            .name(format!("ff-ui-read-{client_id}"))
-            .spawn(move || srv.client_reader_loop(client, shutdown_event))
-            .ok();
+        let reader_client = Arc::clone(&client);
+        let reader_handle = if reader_fault {
+            None
+        } else {
+            thread::Builder::new()
+                .name(format!("ff-ui-read-{client_id}"))
+                .spawn(move || srv.client_reader_loop(reader_client, shutdown_event))
+                .ok()
+        };
         if let Some(h) = reader_handle {
             self.client_reader_threads.lock().push(h);
+        } else {
+            // Reader failed to start: roll back registration, stop writer, cancel pipe, and join
+            // outside shared locks so zero handles/registrations leak.
+            self.retire_client_session(&client);
+        }
+    }
+
+    fn retire_client_session(&self, client: &Arc<ClientSession>) {
+        client.request_close_and_cancel();
+        self.search_coordinator.remove_client(client.id);
+        let removed_remaining = {
+            let mut guard = self.clients.lock();
+            guard.remove(&client.id).map(|_| guard.len())
+        };
+        if let Some(remaining) = removed_remaining
+            && let Some(cb) = self.active_client_count_callback.lock().clone()
+        {
+            cb(remaining);
+        }
+        if let Some(h) = client.writer_thread.lock().take() {
+            let _ = h.join();
         }
     }
 
@@ -838,19 +1041,7 @@ impl UiServer {
             }
         }
 
-        client.request_close();
-        self.search_coordinator.remove_client(client.id);
-        let remaining = {
-            let mut guard = self.clients.lock();
-            guard.remove(&client.id);
-            guard.len()
-        };
-        if let Some(cb) = self.active_client_count_callback.lock().clone() {
-            cb(remaining);
-        }
-        if let Some(h) = client.writer_thread.lock().take() {
-            let _ = h.join();
-        }
+        self.retire_client_session(&client);
     }
 
     fn dispatch_client_message(
@@ -1479,32 +1670,59 @@ fn client_writer_loop(client: Arc<ClientSession>, shutdown_event: Arc<EventGuard
             let mut guard = client.outbound_mutex.lock();
             loop {
                 if guard.closed {
+                    guard.active_write_bytes = 0;
                     return;
                 }
-                if let Some(f) = guard.discrete_frames.pop_front() {
+                let has_state = guard.has_pending_state();
+                let prefer_state = has_state
+                    && (guard.discrete_frames.is_empty()
+                        || guard.discrete_sent_since_state >= K_FAIR_DISCRETE_BURST_QUOTA);
+
+                let next = if prefer_state {
+                    guard.discrete_sent_since_state = 0;
+                    if let Some(status) = guard.pending_engine_status.take() {
+                        Some(OutboundFrame {
+                            msg_type: UiMessageType::EngineStatus,
+                            payload: EngineStatusPayload { status }.to_le_bytes().to_vec(),
+                        })
+                    } else if let Some(payload) = guard.pending_volume_status.take() {
+                        Some(OutboundFrame {
+                            msg_type: UiMessageType::VolumeStatus,
+                            payload,
+                        })
+                    } else {
+                        guard
+                            .pending_new_generation
+                            .take()
+                            .map(|gen_id| OutboundFrame {
+                                msg_type: UiMessageType::NewGeneration,
+                                payload: NewGenerationPayload {
+                                    generation_id: gen_id,
+                                }
+                                .to_le_bytes()
+                                .to_vec(),
+                            })
+                    }
+                } else if let Some(f) = guard.discrete_frames.pop_front() {
+                    let f_bytes =
+                        ff_protocol::frame::FRAME_HEADER_SIZE.saturating_add(f.payload.len());
+                    guard.queued_discrete_bytes =
+                        guard.queued_discrete_bytes.saturating_sub(f_bytes);
+                    if has_state {
+                        guard.discrete_sent_since_state =
+                            guard.discrete_sent_since_state.saturating_add(1);
+                    } else {
+                        guard.discrete_sent_since_state = 0;
+                    }
+                    Some(f)
+                } else {
+                    None
+                };
+
+                if let Some(f) = next {
+                    guard.active_write_bytes =
+                        ff_protocol::frame::FRAME_HEADER_SIZE.saturating_add(f.payload.len());
                     break Some(f);
-                }
-                if let Some(status) = guard.pending_engine_status.take() {
-                    break Some(OutboundFrame {
-                        msg_type: UiMessageType::EngineStatus,
-                        payload: EngineStatusPayload { status }.to_le_bytes().to_vec(),
-                    });
-                }
-                if let Some(payload) = guard.pending_volume_status.take() {
-                    break Some(OutboundFrame {
-                        msg_type: UiMessageType::VolumeStatus,
-                        payload,
-                    });
-                }
-                if let Some(gen_id) = guard.pending_new_generation.take() {
-                    break Some(OutboundFrame {
-                        msg_type: UiMessageType::NewGeneration,
-                        payload: NewGenerationPayload {
-                            generation_id: gen_id,
-                        }
-                        .to_le_bytes()
-                        .to_vec(),
-                    });
                 }
                 client.outbound_cv.wait(&mut guard);
             }
@@ -1513,14 +1731,22 @@ fn client_writer_loop(client: Arc<ClientSession>, shutdown_event: Arc<EventGuard
         let Some(frame) = frame_to_send else {
             continue;
         };
-        let deadline = Some(Instant::now() + K_PIPE_WRITE_TIMEOUT);
-        if !write_frame_overlapped(
+        let deadline = Some(Instant::now() + client.write_timeout);
+        let ok = write_frame_overlapped(
             client.pipe.as_ref(),
             frame.msg_type.to_u16(),
             &frame.payload,
             Some(shutdown_event.as_ref()),
             deadline,
-        ) {
+        );
+        {
+            let mut guard = client.outbound_mutex.lock();
+            guard.active_write_bytes = 0;
+        }
+        if !ok {
+            // Cancel the paired reader immediately so it stops admitting new requests onto a
+            // failed/stalled transport and tears down the session cleanly.
+            client.request_close_and_cancel();
             break;
         }
     }

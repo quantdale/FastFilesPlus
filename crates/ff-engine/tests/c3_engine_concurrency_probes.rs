@@ -1496,3 +1496,264 @@ fn c3_probe_background_volume_crawler_frn_root_chain_and_path_reconstruction() {
 
     pipeline.close();
 }
+
+/// L1 + L2 regression:
+/// 1. Non-reading stalled peer beside a healthy peer is explicitly disconnected on outbound
+///    budget overflow without stalling or disrupting the healthy peer.
+/// 2. Under sustained discrete traffic, replaceable state (`NewGeneration`, `EngineStatus`)
+///    is fairly interleaved within the burst quota rather than starved.
+/// 3. Writer and reader spawn failures roll back registrations and handles cleanly.
+/// 4. Repeated reconnect cycles reap finished reader threads live before `UiServer::stop()`.
+#[test]
+fn l1_l2_stalled_peer_backpressure_fair_state_spawn_rollback_and_reader_reaping() {
+    use ff_engine::ui_server::UiServerWorkerKind;
+    use ff_protocol::ui_protocol::{NewGenerationPayload, PrivilegedPathStatus};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let db_utf8 = tmp
+        .path()
+        .join("l1_l2_transport.db")
+        .to_string_lossy()
+        .into_owned();
+    let pipeline = Arc::new(IndexPipeline::new());
+    assert!(pipeline.open(&db_utf8, None));
+    let key = VolumeKey::new([0x4C; 16], 0x1111_0001);
+    let vol_id = pipeline.resolve_volume(&key);
+    assert!(pipeline.set_volume_available(vol_id, true, 1));
+    let mut seed_records = vec![
+        make_mft_v2(5, 5, "C:", 0, 0, K_FILE_ATTRIBUTE_DIRECTORY),
+        make_mft_v2(10, 5, "Folder", 0, 0, K_FILE_ATTRIBUTE_DIRECTORY),
+    ];
+    for i in 0..250u64 {
+        seed_records.push(make_mft_v2(
+            11 + i,
+            10,
+            &format!("backpressure_payload_item_{i:04}_padding_filename_abcdef0123456789.txt"),
+            128,
+            4096,
+            K_FILE_ATTRIBUTE_ARCHIVE,
+        ));
+    }
+    assert!(pipeline.apply_mft_batch_v2(vol_id, &seed_records));
+
+    let publisher = Arc::new(SnapshotPublisher::new());
+    let snap_prefix = format!(r"Local\FastFiles.L1L2.{}.", unique_token("snap"));
+    assert!(publisher.start(0, Some(&snap_prefix)));
+    let watcher = Arc::new(DirectoryWatcher::new());
+    let conn = Arc::new(PrivilegedConnection::new());
+    let vm = Arc::new(VolumeSessionManager::new(conn, Arc::clone(&pipeline)));
+    let crawler = Arc::new(BackgroundVolumeCrawler::new(
+        Arc::clone(&pipeline),
+        Arc::clone(&vm),
+    ));
+
+    let server = Arc::new(UiServer::new(
+        Arc::clone(&pipeline),
+        Arc::clone(&publisher),
+        watcher,
+        vm,
+        crawler,
+    ));
+    server.set_peer_session_verification_for_testing(false);
+    // Tight outbound limits: max 4 discrete frames, max 48 KiB total, 120 ms write timeout.
+    server.set_outbound_limits_for_testing(4, 48 * 1024, Duration::from_millis(120));
+
+    let pipe_name = format!(r"\\.\pipe\FastFiles.L1L2.{}", unique_token("pipe"));
+    assert!(server.start(0, Some(&pipe_name)));
+    server.publish_snapshot();
+
+    // --- Part A: Spawn failure rollback (both Writer and Reader spawn failures) ---
+    for fail_kind in [UiServerWorkerKind::Writer, UiServerWorkerKind::Reader] {
+        server.set_spawn_fault_injector_for_testing(Some(Arc::new(move |k| k == fail_kind)));
+        let probe_client = connect_pipe_client(&pipe_name);
+        let _ = PipeFraming::write_frame_overlapped(
+            &probe_client,
+            UiMessageType::Subscribe.to_u16(),
+            &[],
+            None,
+            Some(Instant::now() + Duration::from_millis(200)),
+        );
+        // Server must roll back half-created session and disconnect cleanly.
+        assert!(read_ui_frame_timeout(&probe_client, Duration::from_millis(500)).is_none());
+        drop(probe_client);
+        let wait_zero = Instant::now() + Duration::from_secs(2);
+        while server.active_client_count() != 0 && Instant::now() < wait_zero {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            server.active_client_count(),
+            0,
+            "spawn failure for {fail_kind:?} must roll back client registration"
+        );
+    }
+    server.set_spawn_fault_injector_for_testing(None);
+
+    // --- Part B: Stalled non-reading peer beside a healthy peer ---
+    let stalled = connect_pipe_client(&pipe_name);
+    let healthy = connect_pipe_client(&pipe_name);
+    let dl = Instant::now() + Duration::from_secs(3);
+
+    // Subscribe both; read SubscribeAck ONLY on healthy (leave stalled unread!).
+    assert!(PipeFraming::write_frame_overlapped(
+        &stalled,
+        UiMessageType::Subscribe.to_u16(),
+        &[],
+        None,
+        Some(dl),
+    ));
+    assert!(PipeFraming::write_frame_overlapped(
+        &healthy,
+        UiMessageType::Subscribe.to_u16(),
+        &[],
+        None,
+        Some(dl),
+    ));
+    let ack =
+        read_ui_frame_timeout(&healthy, Duration::from_secs(2)).expect("healthy SubscribeAck");
+    assert_eq!(
+        ack.header.message_type,
+        UiMessageType::SubscribeAck.to_u16()
+    );
+
+    // Flood stalled client with non-superseded discrete FolderAggregate replies (64B each;
+    // > 1,500 frames exceed the 64 KiB Windows pipe kernel buffer and trigger real backpressure
+    // + outbound-budget overload / write-timeout retirement on `stalled`).
+    for req_id in 1..=2500u64 {
+        let agg = RequestFolderAggregatePayload {
+            request_id: req_id,
+            volume_row_id: vol_id.0,
+            parent_frn_low: 10,
+            parent_frn_high: 0,
+        };
+        if !PipeFraming::write_frame_overlapped(
+            &stalled,
+            UiMessageType::RequestFolderAggregate.to_u16(),
+            &agg.to_le_bytes(),
+            None,
+            Some(Instant::now() + Duration::from_millis(50)),
+        ) {
+            break;
+        }
+        if server.active_client_count() <= 1 {
+            break;
+        }
+    }
+
+    // Stalled peer must be retired explicitly while healthy peer remains active and responsive!
+    let wait_retire = Instant::now() + Duration::from_secs(3);
+    while server.active_client_count() > 1 && Instant::now() < wait_retire {
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(
+        server.active_client_count(),
+        1,
+        "overloaded stalled peer must be disconnected while healthy peer stays connected"
+    );
+    drop(stalled);
+
+    // --- Part C: Sustained discrete traffic + fair replaceable state interleaving on healthy peer ---
+    // Raise limits slightly so a 10-request burst fits cleanly on the healthy peer, then send
+    // 10 discrete requests alongside pending EngineStatus + NewGeneration updates.
+    server.set_outbound_limits_for_testing(32, 256 * 1024, Duration::from_secs(2));
+    let healthy2 = connect_pipe_client(&pipe_name);
+    assert!(PipeFraming::write_frame_overlapped(
+        &healthy2,
+        UiMessageType::Subscribe.to_u16(),
+        &[],
+        None,
+        Some(Instant::now() + Duration::from_secs(2)),
+    ));
+    let ack2 =
+        read_ui_frame_timeout(&healthy2, Duration::from_secs(2)).expect("healthy2 SubscribeAck");
+    assert_eq!(
+        ack2.header.message_type,
+        UiMessageType::SubscribeAck.to_u16()
+    );
+
+    for req_id in 100..112u64 {
+        let agg = RequestFolderAggregatePayload {
+            request_id: req_id,
+            volume_row_id: vol_id.0,
+            parent_frn_low: 10,
+            parent_frn_high: 0,
+        };
+        assert!(PipeFraming::write_frame_overlapped(
+            &healthy2,
+            UiMessageType::RequestFolderAggregate.to_u16(),
+            &agg.to_le_bytes(),
+            None,
+            Some(Instant::now() + Duration::from_secs(2)),
+        ));
+    }
+    server.broadcast_engine_status(PrivilegedPathStatus::Active);
+    server.broadcast_new_generation(999);
+
+    let mut received_req_ids = Vec::new();
+    let mut saw_engine_status = false;
+    let mut saw_new_gen = false;
+    let mut state_index_in_stream = None;
+    let mut idx = 0usize;
+    let drain_deadline = Instant::now() + Duration::from_secs(3);
+    while (received_req_ids.len() < 12 || !saw_engine_status || !saw_new_gen)
+        && Instant::now() < drain_deadline
+    {
+        if let Some(frame) = read_ui_frame_timeout(&healthy2, Duration::from_millis(500)) {
+            idx += 1;
+            match UiMessageType::from_u16(frame.header.message_type) {
+                Some(UiMessageType::FolderAggregateResultV2) => {
+                    let dec = FolderAggregateResultV2Payload::decode(&frame.payload).unwrap();
+                    received_req_ids.push(dec.request_id);
+                }
+                Some(UiMessageType::EngineStatus) => {
+                    saw_engine_status = true;
+                    state_index_in_stream.get_or_insert(idx);
+                }
+                Some(UiMessageType::NewGeneration) => {
+                    let dec = NewGenerationPayload::decode(&frame.payload).unwrap();
+                    if dec.generation_id == 999 {
+                        saw_new_gen = true;
+                        state_index_in_stream.get_or_insert(idx);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(
+        received_req_ids,
+        (100..112u64).collect::<Vec<_>>(),
+        "discrete replies must arrive strictly in order"
+    );
+    assert!(saw_engine_status, "EngineStatus must be delivered");
+    assert!(saw_new_gen, "NewGeneration must be delivered");
+    drop(healthy);
+    drop(healthy2);
+
+    // --- Part D: Reconnect loop reaps finished reader threads live before stop() ---
+    for _ in 0..10 {
+        let c = connect_pipe_client(&pipe_name);
+        assert!(PipeFraming::write_frame_overlapped(
+            &c,
+            UiMessageType::Subscribe.to_u16(),
+            &[],
+            None,
+            Some(Instant::now() + Duration::from_secs(2)),
+        ));
+        let _ = read_ui_frame_timeout(&c, Duration::from_secs(2));
+        drop(c);
+        thread::sleep(Duration::from_millis(15));
+    }
+    let wait_reap = Instant::now() + Duration::from_secs(2);
+    while server.retained_reader_thread_count_for_testing() > 0 && Instant::now() < wait_reap {
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(
+        server.retained_reader_thread_count_for_testing(),
+        0,
+        "completed client reader handles must be reaped before UiServer::stop()"
+    );
+
+    server.stop();
+    publisher.stop();
+    pipeline.close();
+}

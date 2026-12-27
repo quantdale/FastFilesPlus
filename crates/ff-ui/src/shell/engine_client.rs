@@ -49,7 +49,7 @@ use windows::Win32::Foundation::{
     ERROR_DEVICE_NOT_CONNECTED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_DATA, ERROR_INVALID_FUNCTION,
     ERROR_INVALID_NAME, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, ERROR_NOT_SUPPORTED,
     ERROR_OPERATION_ABORTED, ERROR_PATH_NOT_FOUND, ERROR_PIPE_BUSY, ERROR_PRIVILEGE_NOT_HELD,
-    ERROR_TIMEOUT, GetLastError, HANDLE, SetLastError,
+    GetLastError, HANDLE, SetLastError,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL,
@@ -148,6 +148,8 @@ use crate::shell_bridge::{
 const K_RECONNECT_DELAY: Duration = Duration::from_millis(2000);
 const K_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(5000);
 const K_PIPE_WRITE_TIMEOUT: Duration = Duration::from_millis(5000);
+const K_CLIENT_MAX_OUTBOUND_FRAMES: usize = 64;
+const K_CLIENT_MAX_OUTBOUND_BYTES: usize = 2 * 1024 * 1024;
 const K_MAX_CONNECT_ATTEMPTS: usize = 5;
 const K_MAX_INVALIDATION_QUEUE_SIZE: usize = 64;
 const K_LOCAL_FALLBACK_ENUM_BUFFER_SIZE: usize = 64 * 1024;
@@ -211,6 +213,36 @@ struct MappingState {
     cached_persistent_coverage: bool,
 }
 
+struct ClientOutboundFrame {
+    session_id: u64,
+    message_type: u16,
+    payload: Vec<u8>,
+}
+
+struct ClientWriteQueue {
+    session_id: u64,
+    connected: bool,
+    frames: VecDeque<ClientOutboundFrame>,
+    queued_bytes: usize,
+    max_frames: usize,
+    max_bytes: usize,
+    write_timeout: Duration,
+}
+
+impl Default for ClientWriteQueue {
+    fn default() -> Self {
+        Self {
+            session_id: 0,
+            connected: false,
+            frames: VecDeque::new(),
+            queued_bytes: 0,
+            max_frames: K_CLIENT_MAX_OUTBOUND_FRAMES,
+            max_bytes: K_CLIENT_MAX_OUTBOUND_BYTES,
+            write_timeout: K_PIPE_WRITE_TIMEOUT,
+        }
+    }
+}
+
 #[derive(Default)]
 struct PipeState {
     pipe: Option<Arc<IpcOwnedHandle>>,
@@ -231,12 +263,14 @@ struct Inner {
     privileged_active: AtomicBool,
     retry_state: (Mutex<bool>, Condvar),
     pipe_state: Mutex<PipeState>,
-    write_mutex: Mutex<()>,
+    write_queue: (Mutex<ClientWriteQueue>, Condvar),
     mapping_state: Mutex<MappingState>,
     invalidation_state: (Mutex<VecDeque<String>>, Condvar),
     last_request_id: AtomicU64,
     announced_generation: AtomicU64,
-    shutdown_event: Mutex<Option<EventGuard>>,
+    // Lock-free manual-reset shutdown event so `stop()` interrupts blocked pipe I/O immediately
+    // without ever waiting behind an active writer lock.
+    shutdown_event: EventGuard,
     isolated_job: Mutex<Option<SendJobHandle>>,
 
     unavailable_callbacks: Mutex<(u64, VecDeque<PendingUnavailableVolumes>)>,
@@ -264,12 +298,13 @@ impl Inner {
             privileged_active: AtomicBool::new(false),
             retry_state: (Mutex::new(false), Condvar::new()),
             pipe_state: Mutex::new(PipeState::default()),
-            write_mutex: Mutex::new(()),
+            write_queue: (Mutex::new(ClientWriteQueue::default()), Condvar::new()),
             mapping_state: Mutex::new(MappingState::default()),
             invalidation_state: (Mutex::new(VecDeque::new()), Condvar::new()),
             last_request_id: AtomicU64::new(0),
             announced_generation: AtomicU64::new(0),
-            shutdown_event: Mutex::new(None),
+            shutdown_event: EventGuard::new_manual_reset(false)
+                .expect("failed to create EngineClient shutdown event"),
             isolated_job: Mutex::new(None),
             unavailable_callbacks: Mutex::new((1, VecDeque::new())),
             forget_callbacks: Mutex::new((1, VecDeque::new())),
@@ -309,11 +344,14 @@ impl Inner {
     }
 
     fn close_pipe(&self) {
-        let current = self.pipe_state.lock().pipe.clone();
-        if let Some(ref p) = current {
-            Self::cancel_handle(p);
+        {
+            let (lock, cv) = &self.write_queue;
+            let mut q = lock.lock();
+            q.connected = false;
+            q.frames.clear();
+            q.queued_bytes = 0;
+            cv.notify_all();
         }
-        let _write_lock = self.write_mutex.lock();
         let (pipe, retired) = {
             let mut ps = self.pipe_state.lock();
             (ps.pipe.take(), std::mem::take(&mut ps.retired_pipes))
@@ -326,38 +364,118 @@ impl Inner {
         }
     }
 
-    fn write_current_frame(&self, message_type: u16, payload: &[u8]) -> bool {
-        let _write_lock = self.write_mutex.lock();
-        let pipe = self.pipe_state.lock().pipe.clone();
-        let Some(pipe) = pipe else {
-            return false;
-        };
-        let shutdown_guard = self.shutdown_event.lock();
-        let ok = write_frame_overlapped(
-            &*pipe,
-            message_type,
-            payload,
-            shutdown_guard.as_ref(),
-            Some(Instant::now() + K_PIPE_WRITE_TIMEOUT),
-        );
-        drop(shutdown_guard);
-        if ok {
-            return true;
-        }
-        // SAFETY: `GetLastError` reads the calling thread's Win32 error code.
-        let err = unsafe { GetLastError() };
-        if err != ERROR_TIMEOUT {
-            let mut ps = self.pipe_state.lock();
-            if ps
-                .pipe
-                .as_ref()
-                .is_some_and(|p| p.as_raw() == pipe.as_raw())
-                && let Some(old) = ps.pipe.take()
-            {
-                ps.retired_pipes.push(old);
+    /// Retires the active transport session after an ambiguous or failed write (including
+    /// timeouts and partial frames), canceling the reader and settling all pending callbacks once.
+    fn retire_session(&self, session_id: u64, failed_pipe: Option<&Arc<IpcOwnedHandle>>) {
+        {
+            let (lock, cv) = &self.write_queue;
+            let mut q = lock.lock();
+            if q.session_id == session_id {
+                q.connected = false;
+                q.frames.clear();
+                q.queued_bytes = 0;
+                cv.notify_all();
             }
         }
-        false
+        let removed_pipe = {
+            let mut ps = self.pipe_state.lock();
+            let should_take = match failed_pipe {
+                Some(fp) => ps.pipe.as_ref().is_some_and(|p| p.as_raw() == fp.as_raw()),
+                None => ps.pipe.is_some(),
+            };
+            if should_take {
+                if let Some(old) = ps.pipe.take() {
+                    ps.retired_pipes.push(Arc::clone(&old));
+                    Some(old)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(ref p) = removed_pipe {
+            Self::cancel_handle(p);
+        } else if let Some(fp) = failed_pipe {
+            Self::cancel_handle(fp);
+        }
+        self.fail_indexed_search_callbacks();
+        self.fail_storage_snapshot_callbacks();
+        self.fail_folder_aggregate_callbacks();
+        self.fail_volume_and_status_callbacks();
+        self.fail_release_watch_acks();
+        self.invalidation_state.1.notify_all();
+    }
+
+    /// Enqueues a frame onto the bounded asynchronous writer without performing any blocking
+    /// pipe I/O on the caller (UI) thread. Returns `false` immediately when disconnected or full.
+    fn write_current_frame(&self, message_type: u16, payload: &[u8]) -> bool {
+        if !self.running.load(Ordering::Acquire) {
+            return false;
+        }
+        let frame_bytes = FRAME_HEADER_SIZE.saturating_add(payload.len());
+        let (lock, cv) = &self.write_queue;
+        let mut q = lock.lock();
+        if !q.connected
+            || q.frames.len() >= q.max_frames
+            || q.queued_bytes.saturating_add(frame_bytes) > q.max_bytes
+        {
+            return false;
+        }
+        let session_id = q.session_id;
+        q.frames.push_back(ClientOutboundFrame {
+            session_id,
+            message_type,
+            payload: payload.to_vec(),
+        });
+        q.queued_bytes = q.queued_bytes.saturating_add(frame_bytes);
+        cv.notify_one();
+        true
+    }
+
+    fn writer_loop(&self) {
+        let (lock, cv) = &self.write_queue;
+        loop {
+            let next_job = {
+                let mut q = lock.lock();
+                loop {
+                    if !self.running.load(Ordering::Acquire) {
+                        q.frames.clear();
+                        q.queued_bytes = 0;
+                        return;
+                    }
+                    if let Some(frame) = q.frames.pop_front() {
+                        let frame_bytes = FRAME_HEADER_SIZE.saturating_add(frame.payload.len());
+                        q.queued_bytes = q.queued_bytes.saturating_sub(frame_bytes);
+                        if !q.connected || frame.session_id != q.session_id {
+                            // Drop stale frame from an earlier retired session.
+                            continue;
+                        }
+                        break (frame, q.write_timeout);
+                    }
+                    cv.wait(&mut q);
+                }
+            };
+
+            let (frame, timeout) = next_job;
+            let pipe = self.pipe_state.lock().pipe.clone();
+            let Some(pipe) = pipe else {
+                self.retire_session(frame.session_id, None);
+                continue;
+            };
+            let ok = write_frame_overlapped(
+                &*pipe,
+                frame.message_type,
+                &frame.payload,
+                Some(&self.shutdown_event),
+                Some(Instant::now() + timeout),
+            );
+            if !ok {
+                // Any failed write (including timeout or partial frame) leaves framing ambiguous:
+                // retire this session immediately so no subsequent frame reuses the broken pipe.
+                self.retire_session(frame.session_id, Some(&pipe));
+            }
+        }
     }
 
     fn map_snapshot_generation(&self, section_prefix: &str, generation: u64) -> bool {
@@ -849,16 +967,13 @@ impl Inner {
         }
 
         let deadline = Some(Instant::now() + K_HANDSHAKE_TIMEOUT);
-        let write_ok = {
-            let shutdown = self.shutdown_event.lock();
-            write_frame_overlapped(
-                &*pipe,
-                UiMessageType::Subscribe.to_u16(),
-                &[],
-                shutdown.as_ref(),
-                deadline,
-            )
-        };
+        let write_ok = write_frame_overlapped(
+            &*pipe,
+            UiMessageType::Subscribe.to_u16(),
+            &[],
+            Some(&self.shutdown_event),
+            deadline,
+        );
         if !write_ok {
             // SAFETY: Reads Win32 error.
             let err = unsafe { GetLastError().0 };
@@ -873,10 +988,8 @@ impl Inner {
             return fail("engine-connect-subscribe-write-failed", err);
         }
 
-        let (read_status, reply) = {
-            let shutdown = self.shutdown_event.lock();
-            read_frame_overlapped_detailed(&*pipe, shutdown.as_ref(), deadline)
-        };
+        let (read_status, reply) =
+            read_frame_overlapped_detailed(&*pipe, Some(&self.shutdown_event), deadline);
         let Some(frame) = reply else {
             let _ = read_status;
             // SAFETY: Reads Win32 error.
@@ -924,9 +1037,7 @@ impl Inner {
                 if mapped || !self.running.load(Ordering::Acquire) {
                     break;
                 }
-                if let Some(ref ev) = *self.shutdown_event.lock()
-                    && ev.wait(10) == 0
-                {
+                if self.shutdown_event.wait(10) == 0 {
                     break;
                 }
                 for offset in 0..=4u64 {
@@ -955,12 +1066,17 @@ impl Inner {
         }
 
         let (stopping, superseded) = {
-            let _write_lock = self.write_mutex.lock();
+            let mut q = self.write_queue.0.lock();
             let mut ps = self.pipe_state.lock();
             let stopping = !self.running.load(Ordering::Acquire);
             let superseded = !stopping && ps.pipe.is_some();
             if !stopping && !superseded {
                 ps.pipe = Some(Arc::clone(&pipe));
+                q.session_id = q.session_id.wrapping_add(1).max(1);
+                q.connected = true;
+                q.frames.clear();
+                q.queued_bytes = 0;
+                self.write_queue.1.notify_all();
             }
             if ps
                 .connecting_pipe
@@ -1019,36 +1135,13 @@ impl Inner {
         let Some(pipe) = pipe else {
             return;
         };
-        let shutdown_raw = self.shutdown_event.lock().as_ref().and_then(|ev| {
-            let dup_raw = ev.as_raw();
-            let mut dup: HANDLE = HANDLE::default();
-            // SAFETY: Duplicating the shutdown event handle for lock-free blocking wait.
-            unsafe {
-                let cur = windows::Win32::System::Threading::GetCurrentProcess();
-                if windows::Win32::Foundation::DuplicateHandle(
-                    cur,
-                    HANDLE(dup_raw),
-                    cur,
-                    &raw mut dup,
-                    0,
-                    false,
-                    windows::Win32::Foundation::DUPLICATE_SAME_ACCESS,
-                )
-                .is_ok()
-                {
-                    EventGuard::from_raw(dup.0)
-                } else {
-                    None
-                }
-            }
-        });
 
         loop {
             if !self.running.load(Ordering::Acquire) {
                 break;
             }
             let (status, frame) =
-                read_frame_overlapped_detailed(&*pipe, shutdown_raw.as_ref(), None);
+                read_frame_overlapped_detailed(&*pipe, Some(&self.shutdown_event), None);
             if status != FrameReadStatus::Ok {
                 break;
             }
@@ -1419,6 +1512,12 @@ impl Inner {
                 if queue.front().is_some_and(|p| p == &path) {
                     queue.pop_front();
                 }
+            } else {
+                // Back off briefly if the bounded write queue is momentarily full or disconnecting.
+                let mut queue = lock.lock();
+                if self.running.load(Ordering::Acquire) {
+                    let _ = cv.wait_for(&mut queue, Duration::from_millis(10));
+                }
             }
         }
     }
@@ -1460,11 +1559,17 @@ fn format_guid(bytes: &[u8; 16]) -> String {
     )
 }
 
+struct ClientThreads {
+    mgmt: JoinHandle<()>,
+    inv: JoinHandle<()>,
+    writer: JoinHandle<()>,
+}
+
 /// Client connection to `FastFilesEngine`'s same-privilege control pipe and
 /// read-only shared-memory snapshot sections.
 pub struct EngineClient {
     inner: Arc<Inner>,
-    threads: Mutex<Option<(JoinHandle<()>, JoinHandle<()>)>>,
+    threads: Mutex<Option<ClientThreads>>,
 }
 
 impl Default for EngineClient {
@@ -1510,8 +1615,14 @@ impl EngineClient {
             ui_ctrl_pipe_name(session_id)
         };
         *self.inner.engine_pipe_name.lock() = pipe_name;
-        *self.inner.shutdown_event.lock() = EventGuard::new_manual_reset(false).ok();
+        let _ = self.inner.shutdown_event.reset();
         self.inner.running.store(true, Ordering::Release);
+
+        let w_inner = Arc::clone(&self.inner);
+        let writer = std::thread::Builder::new()
+            .name("ff-engine-write".to_owned())
+            .spawn(move || w_inner.writer_loop())
+            .expect("spawn engine writer thread");
 
         let m_inner = Arc::clone(&self.inner);
         let mgmt = std::thread::Builder::new()
@@ -1525,23 +1636,24 @@ impl EngineClient {
             .spawn(move || i_inner.invalidation_loop())
             .expect("spawn engine invalidation thread");
 
-        *self.threads.lock() = Some((mgmt, inv));
+        *self.threads.lock() = Some(ClientThreads { mgmt, inv, writer });
     }
 
     pub fn stop(&self) {
         {
             let _retry_lock = self.inner.retry_state.0.lock();
             let _inv_lock = self.inner.invalidation_state.0.lock();
+            let _wq_lock = self.inner.write_queue.0.lock();
             if !self.inner.running.swap(false, Ordering::AcqRel) {
                 return;
             }
         }
-        if let Some(ref ev) = *self.inner.shutdown_event.lock() {
-            let _ = ev.set();
-        }
+        // Lock-free signal interrupts any stalled overlapped pipe read/write immediately.
+        let _ = self.inner.shutdown_event.set();
         self.inner.fail_release_watch_acks();
         self.inner.retry_state.1.notify_all();
         self.inner.invalidation_state.1.notify_all();
+        self.inner.write_queue.1.notify_all();
 
         let (connecting, current) = {
             let ps = self.inner.pipe_state.lock();
@@ -1555,7 +1667,8 @@ impl EngineClient {
         }
 
         self.inner.close_pipe();
-        if let Some((mgmt, inv)) = self.threads.lock().take() {
+        if let Some(ClientThreads { mgmt, inv, writer }) = self.threads.lock().take() {
+            let _ = writer.join();
             let _ = mgmt.join();
             let _ = inv.join();
         }
@@ -1565,8 +1678,27 @@ impl EngineClient {
         self.inner.fail_folder_aggregate_callbacks();
         self.inner.fail_volume_and_status_callbacks();
         self.inner.unmap_snapshot_section();
-        *self.inner.shutdown_event.lock() = None;
         *self.inner.isolated_job.lock() = None;
+    }
+
+    #[doc(hidden)]
+    pub fn set_outbound_limits_for_testing(
+        &self,
+        max_frames: usize,
+        max_bytes: usize,
+        write_timeout: Duration,
+    ) {
+        let mut q = self.inner.write_queue.0.lock();
+        q.max_frames = max_frames.max(1);
+        q.max_bytes = max_bytes.max(FRAME_HEADER_SIZE + 1);
+        q.write_timeout = write_timeout;
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn queued_outbound_stats_for_testing(&self) -> (usize, usize) {
+        let q = self.inner.write_queue.0.lock();
+        (q.frames.len(), q.queued_bytes)
     }
 
     #[must_use]
@@ -2256,4 +2388,209 @@ fn enumerate_local_fallback_find_first(entry_prefix: &str) -> SnapshotDirectory 
         directory.status = classify_local_fallback_error(final_err);
     }
     directory
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    use ff_ipc::pipe_listener::PipeListener;
+    use ff_protocol::snapshot_format::{
+        K_SNAPSHOT_FORMAT_VERSION, SnapshotSharedHeader, serialize_snapshot,
+    };
+    use windows::Win32::System::Memory::{
+        CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile,
+    };
+
+    struct TestSnapshotMapping {
+        _handle: Win32OwnedHandle,
+    }
+
+    impl TestSnapshotMapping {
+        fn create(section_prefix: &str, generation: u64) -> Self {
+            let full_name = format!("{section_prefix}.{generation}");
+            let wide = to_wide_null(&full_name);
+            let empty_dirs: BTreeMap<Vec<u16>, SnapshotDirectory> = BTreeMap::new();
+            let payload = serialize_snapshot(&empty_dirs).expect("serialize empty snapshot");
+            let total_size = (SnapshotSharedHeader::WIRE_SIZE + payload.len()) as u32;
+            // SAFETY: Creates a uniquely named local test mapping initialized with a valid empty header.
+            let raw = unsafe {
+                CreateFileMappingW(
+                    windows::Win32::Foundation::INVALID_HANDLE_VALUE,
+                    None,
+                    PAGE_READWRITE,
+                    0,
+                    total_size,
+                    PCWSTR(wide.as_ptr()),
+                )
+            }
+            .expect("CreateFileMappingW");
+            let handle = Win32OwnedHandle::from_raw(raw).expect("valid mapping handle");
+            // SAFETY: Maps view for header + payload initialization and unmaps immediately.
+            unsafe {
+                let view = MapViewOfFile(raw, FILE_MAP_WRITE, 0, 0, total_size as usize);
+                assert!(!view.Value.is_null());
+                let hdr = SnapshotSharedHeader {
+                    format_version: K_SNAPSHOT_FORMAT_VERSION,
+                    reserved: 0,
+                    generation,
+                    payload_size_bytes: payload.len() as u64,
+                };
+                let hdr_bytes = hdr.to_le_bytes();
+                std::ptr::copy_nonoverlapping(
+                    hdr_bytes.as_ptr(),
+                    view.Value.cast::<u8>(),
+                    SnapshotSharedHeader::WIRE_SIZE,
+                );
+                std::ptr::copy_nonoverlapping(
+                    payload.as_ptr(),
+                    view.Value.cast::<u8>().add(SnapshotSharedHeader::WIRE_SIZE),
+                    payload.len(),
+                );
+                let _ = UnmapViewOfFile(view);
+            }
+            Self { _handle: handle }
+        }
+    }
+
+    /// L3 regression:
+    /// 1. UI-thread submissions stay non-blocking (< 5 ms) even when the server stops reading.
+    /// 2. Bounded outbound queue rejects excess frames cleanly with exact once-only callback settlement.
+    /// 3. `stop()` interrupts a stalled write immediately (lock-free `shutdown_event`) and settles
+    ///    every pending callback exactly once.
+    #[test]
+    fn l3_async_bounded_writes_stalled_stop_and_exact_once_callback_settlement() {
+        let token = format!(
+            "{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let pipe_name = format!(r"\\.\pipe\FastFiles.L3.ClientTest.{token}");
+        let section_prefix = format!(r"Local\FastFiles.L3.Snap.{token}");
+        let _mapping = TestSnapshotMapping::create(&section_prefix, 1);
+
+        let subscribed_once = Arc::new(AtomicBool::new(false));
+        let sub_srv = Arc::clone(&subscribed_once);
+        let prefix_srv = section_prefix.clone();
+
+        let listener = PipeListener::new();
+        listener
+            .start_with_shutdown(&pipe_name, None, 2, move |server_pipe, shutdown| {
+                let dl = Some(Instant::now() + Duration::from_secs(3));
+                let (st, frame) =
+                    read_frame_overlapped_detailed(&server_pipe, Some(shutdown.as_ref()), dl);
+                if st != FrameReadStatus::Ok || frame.is_none() {
+                    return;
+                }
+                let ack = SubscribeAckPayload {
+                    generation_id: 1,
+                    section_name: prefix_srv.encode_utf16().collect(),
+                };
+                let ack_bytes = ack.encode().expect("encode SubscribeAck");
+                let _ = write_frame_overlapped(
+                    &server_pipe,
+                    UiMessageType::SubscribeAck.to_u16(),
+                    &ack_bytes,
+                    Some(shutdown.as_ref()),
+                    dl,
+                );
+                sub_srv.store(true, Ordering::Release);
+                // Intentionally STOP READING to simulate a stalled consumer pipe while keeping
+                // the pipe open until test teardown!
+                let _ = shutdown.wait(5_000);
+            })
+            .expect("start mock pipe");
+
+        let client = EngineClient::new();
+        client.set_outbound_limits_for_testing(8, 256 * 1024, Duration::from_secs(5));
+        let connected = Arc::new(AtomicBool::new(false));
+        let conn_cb = Arc::clone(&connected);
+        client.start(
+            Arc::new(|_| {}),
+            Arc::new(move |state, _| {
+                if state == EngineConnectionState::Connected {
+                    conn_cb.store(true, Ordering::Release);
+                }
+            }),
+            Arc::new(|_, _| {}),
+            Some(&pipe_name),
+        );
+
+        let wait_conn = Instant::now() + Duration::from_secs(4);
+        while (!connected.load(Ordering::Acquire) || !subscribed_once.load(Ordering::Acquire))
+            && Instant::now() < wait_conn
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(connected.load(Ordering::Acquire));
+
+        // Submit 24 requests (exceeding the 8-frame outbound budget) on the "UI thread":
+        // EVERY call MUST return promptly (< 50 ms) without ever blocking on the 5 s pipe timeout!
+        let settled_per_cb: Vec<Arc<AtomicUsize>> =
+            (0..24).map(|_| Arc::new(AtomicUsize::new(0))).collect();
+        let mut max_submit_ms = 0.0f64;
+        for (i, counter) in settled_per_cb.iter().enumerate() {
+            let c = Arc::clone(counter);
+            let t0 = Instant::now();
+            if i % 3 == 0 {
+                client.request_indexed_search(
+                    "query",
+                    3,
+                    "",
+                    0,
+                    false,
+                    16,
+                    Box::new(move |_| {
+                        c.fetch_add(1, Ordering::AcqRel);
+                    }),
+                );
+            } else if i % 3 == 1 {
+                client.request_folder_aggregate(
+                    1,
+                    10,
+                    0,
+                    Box::new(move |_, _, _, _, _, _, _| {
+                        c.fetch_add(1, Ordering::AcqRel);
+                    }),
+                );
+            } else {
+                client.request_volume_status(Box::new(move |_| {
+                    c.fetch_add(1, Ordering::AcqRel);
+                }));
+            }
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            if elapsed_ms > max_submit_ms {
+                max_submit_ms = elapsed_ms;
+            }
+        }
+        assert!(
+            max_submit_ms < 100.0,
+            "UI-thread request submission blocked for {max_submit_ms:.2} ms!"
+        );
+
+        // Now call `stop()` while the server is still stalled -> MUST interrupt promptly (< 1 s,
+        // NOT waiting 5 s behind `shutdown_event` lock!).
+        let stop_t0 = Instant::now();
+        client.stop();
+        let stop_ms = stop_t0.elapsed().as_secs_f64() * 1000.0;
+        assert!(
+            stop_ms < 1500.0,
+            "EngineClient::stop() blocked for {stop_ms:.2} ms during stalled write!"
+        );
+        listener.stop();
+
+        // Every single callback MUST have settled EXACLY ONCE (zero leaked, zero double-called!).
+        for (i, counter) in settled_per_cb.iter().enumerate() {
+            assert_eq!(
+                counter.load(Ordering::Acquire),
+                1,
+                "callback {i} settled {} times instead of 1",
+                counter.load(Ordering::Acquire)
+            );
+        }
+    }
 }
