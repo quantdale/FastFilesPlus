@@ -6,8 +6,11 @@
 //! SWAR substring scanning, and exact worker-local top-K cutoffs.
 
 use std::collections::HashMap;
+use std::io;
+use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread::JoinHandle;
 
 use ff_indexstore::compact_index::{
     CompactRecord, CompactSearchIndex, ExtLookupRef, TrigramLookupRef, compute_needle_char_mask,
@@ -31,26 +34,190 @@ const K_PARALLEL_THRESHOLD: usize = 8_192;
 
 // --- Persistent lightweight worker pool (eliminates per-query OS thread spawn overhead) ---
 
+const K_MAX_CONCURRENT_FALLBACK_SCOPES: usize = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SearchExecutionError {
+    WorkerPanicked,
+}
+
+#[derive(Clone, Copy)]
+struct ScopedTaskPtr(*const (dyn Fn(usize) + Sync + 'static));
+
+// SAFETY: `ScopedTaskPtr` references a `Sync` closure alive on the dispatcher's stack strictly
+// while `DispatchGuard` is live; `DispatchGuard::drop` blocks until `active_readers == 0`
+// before returning or unwinding.
+unsafe impl Send for ScopedTaskPtr {}
+// SAFETY: Underlying closure is `Sync` and only called while `DispatchGuard` pins its lifetime.
+unsafe impl Sync for ScopedTaskPtr {}
+
+impl ScopedTaskPtr {
+    fn erase<'a>(f: &'a (dyn Fn(usize) + Sync + 'a)) -> Self {
+        let raw: *const (dyn Fn(usize) + Sync + 'a) = f;
+        // SAFETY: Lifetime erasure only; `DispatchGuard` enforces that no worker
+        // dereferences this pointer after `'a` ends (including on caller or worker panic).
+        let static_raw: *const (dyn Fn(usize) + Sync + 'static) =
+            unsafe { std::mem::transmute(raw) };
+        Self(static_raw)
+    }
+
+    /// # Safety
+    /// Caller must be an admitted worker holding an increment of `PoolJob::active_readers`.
+    unsafe fn call(self, task_idx: usize) {
+        // SAFETY: Enforced by `DispatchGuard` blocking until `active_readers == 0`.
+        unsafe { (&*self.0)(task_idx) }
+    }
+}
+
 struct PoolJob {
-    /// Type-erased pointer to `&(dyn Fn(usize) + Sync)` valid strictly while `remaining > 0`.
-    fn_ptr: usize,
-    fn_meta: usize,
-    active_tasks: usize,
+    task: Option<ScopedTaskPtr>,
+    next_task: usize,
+    task_limit: usize,
+    live_workers: usize,
+    active_readers: usize,
+    worker_panicked: bool,
     generation: u64,
+    shutdown: bool,
 }
 
 struct PoolShared {
     job: Mutex<PoolJob>,
     work_cvar: Condvar,
-    done_lock: Mutex<()>,
     done_cvar: Condvar,
-    remaining: AtomicUsize,
+    /// Fast-path mirror of remaining background work (0 once all tasks completed or failed).
+    pending_fast: AtomicUsize,
+}
+
+struct WorkerDeathGuard {
+    shared: Arc<PoolShared>,
+}
+
+impl Drop for WorkerDeathGuard {
+    fn drop(&mut self) {
+        let mut guard = self
+            .shared
+            .job
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.live_workers = guard.live_workers.saturating_sub(1);
+        if guard.live_workers == 0 {
+            self.shared.pending_fast.store(0, Ordering::Release);
+            self.shared.done_cvar.notify_all();
+        }
+    }
+}
+
+struct DispatchGuard<'a> {
+    shared: &'a PoolShared,
+    _lock: parking_lot::MutexGuard<'a, ()>,
+    finished: bool,
+}
+
+impl<'a> DispatchGuard<'a> {
+    fn wait_and_finish(
+        mut self,
+        bg_fn: &(dyn Fn(usize) + Sync),
+    ) -> Result<(), SearchExecutionError> {
+        // Brief spin avoids kernel sleep overhead on fast 0.2–2 ms queries.
+        for _ in 0..256 {
+            if self.shared.pending_fast.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            std::hint::spin_loop();
+        }
+
+        let panicked = {
+            let mut guard = self
+                .shared
+                .job
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            loop {
+                if guard.active_readers == 0
+                    && (guard.next_task >= guard.task_limit || guard.worker_panicked)
+                {
+                    break;
+                }
+                if guard.live_workers == 0
+                    && guard.next_task < guard.task_limit
+                    && !guard.worker_panicked
+                {
+                    // All background workers exited; drain remaining tasks serially on caller.
+                    let task_idx = guard.next_task;
+                    guard.next_task += 1;
+                    drop(guard);
+                    bg_fn(task_idx);
+                    guard = self
+                        .shared
+                        .job
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    continue;
+                }
+                guard = self
+                    .shared
+                    .done_cvar
+                    .wait(guard)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            let panicked = guard.worker_panicked;
+            guard.task = None;
+            guard.next_task = 0;
+            guard.task_limit = 0;
+            self.shared.pending_fast.store(0, Ordering::Release);
+            panicked
+        };
+        self.finished = true;
+        if panicked {
+            Err(SearchExecutionError::WorkerPanicked)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Drop for DispatchGuard<'_> {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        // Unwind path (e.g., `caller_fn` panicked): stop admitting new tasks and wait
+        // unconditionally until every admitted reader has completely left `task.call`.
+        let mut guard = self
+            .shared
+            .job
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.next_task = guard.task_limit;
+        while guard.active_readers > 0 {
+            guard = self
+                .shared
+                .done_cvar
+                .wait(guard)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        guard.task = None;
+        guard.next_task = 0;
+        guard.task_limit = 0;
+        self.shared.pending_fast.store(0, Ordering::Release);
+    }
+}
+
+struct FallbackScopeTicket<'a> {
+    counter: &'a AtomicUsize,
+}
+
+impl Drop for FallbackScopeTicket<'_> {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 struct SearchWorkerPool {
-    num_workers: usize,
     dispatch_lock: parking_lot::Mutex<()>,
+    active_fallback_scopes: AtomicUsize,
     shared: Arc<PoolShared>,
+    handles: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl SearchWorkerPool {
@@ -60,165 +227,300 @@ impl SearchWorkerPool {
     }
 
     fn new() -> Self {
-        let num_workers = std::thread::available_parallelism()
+        let requested_workers = std::thread::available_parallelism()
             .map(std::num::NonZeroUsize::get)
             .unwrap_or(4)
             .clamp(1, 8);
+        Self::with_spawner(requested_workers, |worker_id, body| {
+            std::thread::Builder::new()
+                .name(format!("ff-search-w{worker_id}"))
+                .spawn(body)
+        })
+    }
+
+    fn with_spawner<F>(requested_workers: usize, mut spawner: F) -> Self
+    where
+        F: FnMut(usize, Box<dyn FnOnce() + Send + 'static>) -> io::Result<JoinHandle<()>>,
+    {
+        let requested_bg = requested_workers.saturating_sub(1);
         let shared = Arc::new(PoolShared {
             job: Mutex::new(PoolJob {
-                fn_ptr: 0,
-                fn_meta: 0,
-                active_tasks: 0,
+                task: None,
+                next_task: 0,
+                task_limit: 0,
+                live_workers: 0,
+                active_readers: 0,
+                worker_panicked: false,
                 generation: 0,
+                shutdown: false,
             }),
             work_cvar: Condvar::new(),
-            done_lock: Mutex::new(()),
             done_cvar: Condvar::new(),
-            remaining: AtomicUsize::new(0),
+            pending_fast: AtomicUsize::new(0),
         });
 
-        for worker_id in 1..num_workers {
+        let mut handles = Vec::with_capacity(requested_bg);
+        for worker_id in 1..=requested_bg {
             let shared_ref = Arc::clone(&shared);
-            let _ = std::thread::Builder::new()
-                .name(format!("ff-search-w{worker_id}"))
-                .spawn(move || {
-                    let mut seen_gen = 0u64;
-                    loop {
-                        let (fn_ptr, fn_meta, should_run) = {
-                            let mut guard = match shared_ref.job.lock() {
-                                Ok(g) => g,
-                                Err(poisoned) => poisoned.into_inner(),
-                            };
-                            while guard.generation == seen_gen {
-                                guard = match shared_ref.work_cvar.wait(guard) {
-                                    Ok(g) => g,
-                                    Err(poisoned) => poisoned.into_inner(),
-                                };
-                            }
-                            seen_gen = guard.generation;
-                            (
-                                guard.fn_ptr,
-                                guard.fn_meta,
-                                worker_id < guard.active_tasks && guard.fn_ptr != 0,
-                            )
-                        };
-
-                        if should_run {
-                            // SAFETY: `fn_ptr` and `fn_meta` were reconstructed from a valid
-                            // `&(dyn Fn(usize) + Sync)` reference on the dispatcher's stack, and
-                            // the dispatcher blocks until `remaining` reaches 0 before returning.
-                            let f: &(dyn Fn(usize) + Sync) = unsafe {
-                                let raw: *const (dyn Fn(usize) + Sync) =
-                                    std::mem::transmute([fn_ptr, fn_meta]);
-                                &*raw
-                            };
-                            f(worker_id);
-                            if shared_ref.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
-                                let _guard = shared_ref
-                                    .done_lock
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                                shared_ref.done_cvar.notify_one();
-                            }
-                        }
+            let body: Box<dyn FnOnce() + Send + 'static> = Box::new(move || {
+                let _death_guard = WorkerDeathGuard {
+                    shared: Arc::clone(&shared_ref),
+                };
+                let mut guard = shared_ref
+                    .job
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                loop {
+                    while !guard.shutdown
+                        && (guard.task.is_none() || guard.next_task >= guard.task_limit)
+                    {
+                        guard = shared_ref
+                            .work_cvar
+                            .wait(guard)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                     }
-                });
+                    if guard.shutdown {
+                        break;
+                    }
+                    let task_idx = guard.next_task;
+                    guard.next_task += 1;
+                    let task = guard.task.expect("task checked Some");
+                    guard.active_readers += 1;
+                    drop(guard);
+
+                    let panicked = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                        // SAFETY: `DispatchGuard` on the dispatcher's stack holds `task`
+                        // alive until `active_readers == 0`.
+                        unsafe { task.call(task_idx) };
+                    }))
+                    .is_err();
+
+                    guard = shared_ref
+                        .job
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.active_readers = guard.active_readers.saturating_sub(1);
+                    if panicked {
+                        guard.worker_panicked = true;
+                        guard.next_task = guard.task_limit;
+                        shared_ref.pending_fast.store(0, Ordering::Release);
+                    } else {
+                        shared_ref.pending_fast.fetch_sub(1, Ordering::AcqRel);
+                    }
+                    if guard.active_readers == 0
+                        && (guard.next_task >= guard.task_limit || guard.worker_panicked)
+                    {
+                        shared_ref.pending_fast.store(0, Ordering::Release);
+                        shared_ref.done_cvar.notify_all();
+                    }
+                }
+            });
+            if let Ok(handle) = spawner(worker_id, body) {
+                let mut guard = shared
+                    .job
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.live_workers += 1;
+                handles.push(handle);
+            }
         }
 
         Self {
-            num_workers,
             dispatch_lock: parking_lot::Mutex::new(()),
+            active_fallback_scopes: AtomicUsize::new(0),
             shared,
+            handles: Mutex::new(handles),
         }
     }
 
     #[inline]
     fn worker_count(&self) -> usize {
-        self.num_workers
+        let live_bg = self
+            .shared
+            .job
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .live_workers;
+        1 + live_bg
+    }
+
+    fn try_acquire_fallback_ticket(&self) -> Option<FallbackScopeTicket<'_>> {
+        let mut cur = self.active_fallback_scopes.load(Ordering::Acquire);
+        loop {
+            if cur >= K_MAX_CONCURRENT_FALLBACK_SCOPES {
+                return None;
+            }
+            match self.active_fallback_scopes.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Some(FallbackScopeTicket {
+                        counter: &self.active_fallback_scopes,
+                    });
+                }
+                Err(next) => cur = next,
+            }
+        }
     }
 
     /// Runs `caller_fn` on the calling thread (chunk 0) concurrently with `bg_fn(1..num_tasks)`
-    /// across persistent background workers. Falls back to `std::thread::scope` if another
-    /// concurrent search currently holds the pool lock.
-    fn execute(&self, num_tasks: usize, caller_fn: impl FnOnce(), bg_fn: &(dyn Fn(usize) + Sync)) {
-        if num_tasks <= 1 || self.num_workers <= 1 {
+    /// across live persistent background workers. Falls back to a bounded `std::thread::scope`
+    /// if another concurrent search holds the pool lock, or serially if capacity is unavailable.
+    ///
+    /// Guarantees all admitted readers finish before returning (even if `caller_fn` or a worker
+    /// panics) and returns `Err(SearchExecutionError::WorkerPanicked)` if any background worker
+    /// fails.
+    fn execute(
+        &self,
+        num_tasks: usize,
+        caller_fn: impl FnOnce(),
+        bg_fn: &(dyn Fn(usize) + Sync),
+    ) -> Result<(), SearchExecutionError> {
+        self.execute_with_fallback_spawner(num_tasks, caller_fn, bg_fn, |scope, w, bg| {
+            std::thread::Builder::new()
+                .name(format!("ff-search-fb{w}"))
+                .spawn_scoped(scope, move || bg(w))
+        })
+    }
+
+    fn execute_with_fallback_spawner<S>(
+        &self,
+        num_tasks: usize,
+        caller_fn: impl FnOnce(),
+        bg_fn: &(dyn Fn(usize) + Sync),
+        mut fallback_spawner: S,
+    ) -> Result<(), SearchExecutionError>
+    where
+        S: for<'s, 'env> FnMut(
+            &'s std::thread::Scope<'s, 'env>,
+            usize,
+            &'env (dyn Fn(usize) + Sync + 'env),
+        ) -> io::Result<std::thread::ScopedJoinHandle<'s, ()>>,
+    {
+        if num_tasks <= 1 {
+            caller_fn();
+            return Ok(());
+        }
+
+        if let Some(dispatch_guard) = self.dispatch_lock.try_lock() {
+            let live_bg = {
+                let mut guard = self
+                    .shared
+                    .job
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if guard.live_workers == 0 || guard.shutdown {
+                    0
+                } else {
+                    let bg_tasks = num_tasks - 1;
+                    self.shared.pending_fast.store(bg_tasks, Ordering::Release);
+                    guard.task = Some(ScopedTaskPtr::erase(bg_fn));
+                    guard.next_task = 1;
+                    guard.task_limit = num_tasks;
+                    guard.active_readers = 0;
+                    guard.worker_panicked = false;
+                    guard.generation = guard.generation.wrapping_add(1);
+                    guard.live_workers
+                }
+            };
+
+            if live_bg == 0 {
+                drop(dispatch_guard);
+                caller_fn();
+                for t in 1..num_tasks {
+                    bg_fn(t);
+                }
+                return Ok(());
+            }
+
+            let scope_guard = DispatchGuard {
+                shared: &self.shared,
+                _lock: dispatch_guard,
+                finished: false,
+            };
+            self.shared.work_cvar.notify_all();
+
+            // Calling thread executes chunk 0. If `caller_fn` panics, `scope_guard`'s `Drop`
+            // blocks until all admitted workers exit before stack inputs unwind.
+            caller_fn();
+
+            return scope_guard.wait_and_finish(bg_fn);
+        }
+
+        // Concurrent caller fallback: bounded `std::thread::scope` with serial fallback on
+        // oversubscription or individual spawn failure, and strict join error propagation.
+        let live_cap = self.worker_count();
+        let Some(_ticket) = self.try_acquire_fallback_ticket() else {
             caller_fn();
             for t in 1..num_tasks {
                 bg_fn(t);
             }
-            return;
-        }
-        let active_tasks = num_tasks.min(self.num_workers);
-        if let Some(_dispatch_guard) = self.dispatch_lock.try_lock() {
-            let bg_tasks = active_tasks - 1;
-            self.shared.remaining.store(bg_tasks, Ordering::Release);
-            let raw: *const (dyn Fn(usize) + Sync) = bg_fn;
-            // SAFETY: Fat pointer `(data, vtable)` has exact layout `[usize; 2]` on all supported
-            // Rust targets; it is only dereferenced while `remaining > 0` before this function
-            // returns.
-            let [fn_ptr, fn_meta]: [usize; 2] = unsafe { std::mem::transmute(raw) };
-            {
-                let mut guard = self
-                    .shared
-                    .job
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.fn_ptr = fn_ptr;
-                guard.fn_meta = fn_meta;
-                guard.active_tasks = active_tasks;
-                guard.generation = guard.generation.wrapping_add(1);
-            }
-            self.shared.work_cvar.notify_all();
-
-            // Calling thread executes chunk 0.
+            return Ok(());
+        };
+        if live_cap <= 1 {
             caller_fn();
-
-            // Brief spin avoids kernel sleep overhead on fast 0.2–2 ms queries.
-            for _ in 0..256 {
-                if self.shared.remaining.load(Ordering::Acquire) == 0 {
-                    break;
-                }
-                std::hint::spin_loop();
+            for t in 1..num_tasks {
+                bg_fn(t);
             }
-            if self.shared.remaining.load(Ordering::Acquire) != 0 {
-                let mut done_guard = self
-                    .shared
-                    .done_lock
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                while self.shared.remaining.load(Ordering::Acquire) != 0 {
-                    done_guard = self
-                        .shared
-                        .done_cvar
-                        .wait(done_guard)
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                }
-            }
-            // Clear function pointer before releasing `dispatch_guard`.
-            {
-                let mut guard = self
-                    .shared
-                    .job
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard.fn_ptr = 0;
-                guard.fn_meta = 0;
-                guard.active_tasks = 0;
-            }
-            return;
+            return Ok(());
         }
 
-        // Concurrent caller fallback: isolated scoped threads (zero blocking on pool lock).
+        let active_tasks = num_tasks.min(live_cap);
+        let mut any_panicked = false;
         std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(active_tasks - 1);
+            let mut serial_tasks = Vec::new();
             for w in 1..active_tasks {
-                handles.push(scope.spawn(move || bg_fn(w)));
+                match fallback_spawner(scope, w, bg_fn) {
+                    Ok(h) => handles.push(h),
+                    Err(_) => serial_tasks.push(w),
+                }
+            }
+            for w in active_tasks..num_tasks {
+                serial_tasks.push(w);
             }
             caller_fn();
+            for w in serial_tasks {
+                bg_fn(w);
+            }
             for h in handles {
-                let _ = h.join();
+                if h.join().is_err() {
+                    any_panicked = true;
+                }
             }
         });
+        if any_panicked {
+            Err(SearchExecutionError::WorkerPanicked)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Drop for SearchWorkerPool {
+    fn drop(&mut self) {
+        {
+            let mut guard = self
+                .shared
+                .job
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.shutdown = true;
+        }
+        self.shared.work_cvar.notify_all();
+        let handles: Vec<JoinHandle<()>> = {
+            let mut h = self
+                .handles
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut *h)
+        };
+        for handle in handles {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -993,10 +1295,14 @@ pub fn search_compact_index(
 
     let (mut hits, truncated) = match candidate_source {
         CandidateSource::Empty => (Vec::new(), false),
-        CandidateSource::Slice(slice) => evaluate_candidate_list(&eval_ctx, slice, is_cancelled),
-        CandidateSource::Owned(vec) => evaluate_candidate_list(&eval_ctx, &vec, is_cancelled),
+        CandidateSource::Slice(slice) => {
+            evaluate_candidate_list(&eval_ctx, slice, is_cancelled).ok()?
+        }
+        CandidateSource::Owned(vec) => {
+            evaluate_candidate_list(&eval_ctx, &vec, is_cancelled).ok()?
+        }
         CandidateSource::Range(start, end) => {
-            evaluate_record_range(&eval_ctx, start, end, is_cancelled)
+            evaluate_record_range(&eval_ctx, start, end, is_cancelled).ok()?
         }
     };
 
@@ -1259,10 +1565,10 @@ fn evaluate_candidate_list(
     ctx: &EvalContext<'_>,
     candidates: &[u32],
     is_cancelled: &dyn Fn() -> bool,
-) -> (Vec<ScoredHit>, bool) {
+) -> Result<(Vec<ScoredHit>, bool), SearchExecutionError> {
     let n = candidates.len();
     if n == 0 {
-        return (Vec::new(), false);
+        return Ok((Vec::new(), false));
     }
     let pool = SearchWorkerPool::global();
     if n < K_PARALLEL_THRESHOLD || pool.worker_count() <= 1 {
@@ -1300,7 +1606,7 @@ fn evaluate_candidate_list(
                 }
             }
         }
-        return (local, local_truncated);
+        return Ok((local, local_truncated));
     }
 
     let num_workers = pool.worker_count();
@@ -1417,9 +1723,9 @@ fn evaluate_candidate_list(
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             *slot = (local, local_truncated);
         },
-    );
+    )?;
 
-    merge_worker_batches(results)
+    Ok(merge_worker_batches(results))
 }
 
 fn evaluate_record_range(
@@ -1427,10 +1733,10 @@ fn evaluate_record_range(
     range_start: usize,
     range_end: usize,
     is_cancelled: &dyn Fn() -> bool,
-) -> (Vec<ScoredHit>, bool) {
+) -> Result<(Vec<ScoredHit>, bool), SearchExecutionError> {
     let n = range_end.saturating_sub(range_start);
     if n == 0 {
-        return (Vec::new(), false);
+        return Ok((Vec::new(), false));
     }
     let pool = SearchWorkerPool::global();
     let prune_trigger = ctx
@@ -1467,7 +1773,7 @@ fn evaluate_record_range(
                 }
             }
         }
-        return (local, local_truncated);
+        return Ok((local, local_truncated));
     }
 
     let num_workers = pool.worker_count();
@@ -1577,9 +1883,9 @@ fn evaluate_record_range(
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             *slot = (local, local_truncated);
         },
-    );
+    )?;
 
-    merge_worker_batches(results)
+    Ok(merge_worker_batches(results))
 }
 
 fn merge_worker_batches(results: Vec<Mutex<(Vec<ScoredHit>, bool)>>) -> (Vec<ScoredHit>, bool) {
@@ -2483,5 +2789,171 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[test]
+    fn search_pool_spawn_failures_partial_and_zero_match_serial_reference() {
+        // Test 3 failure modes: zero bg workers, first bg worker fails, middle bg worker fails.
+        for fail_mode in ["all", "first", "middle"] {
+            let pool = SearchWorkerPool::with_spawner(5, |worker_id, body| match fail_mode {
+                "all" => Err(io::Error::other("simulated zero spawn")),
+                "first" if worker_id == 1 => Err(io::Error::other("simulated first fail")),
+                "middle" if worker_id == 2 => Err(io::Error::other("simulated middle fail")),
+                _ => std::thread::Builder::new()
+                    .name(format!("test-search-{fail_mode}-{worker_id}"))
+                    .spawn(body),
+            });
+            let expected_workers = match fail_mode {
+                "all" => 1,
+                "first" | "middle" => 4,
+                _ => unreachable!(),
+            };
+            assert_eq!(pool.worker_count(), expected_workers, "mode={fail_mode}");
+
+            let (tx, rx) = std::sync::mpsc::channel();
+            let handle = std::thread::spawn(move || {
+                let slots: Vec<AtomicUsize> = (0..6).map(|_| AtomicUsize::new(0)).collect();
+                let res = pool.execute(
+                    6,
+                    || {
+                        slots[0].fetch_add(1, Ordering::AcqRel);
+                    },
+                    &|w| {
+                        slots[w].fetch_add(1, Ordering::AcqRel);
+                    },
+                );
+                assert_eq!(res, Ok(()));
+                let counts: Vec<usize> = slots.iter().map(|s| s.load(Ordering::Acquire)).collect();
+                assert_eq!(counts, vec![1, 1, 1, 1, 1, 1], "mode={fail_mode}");
+                let _ = tx.send(());
+            });
+            rx.recv_timeout(std::time::Duration::from_secs(5))
+                .expect("watchdog: search pool hung on spawn failure");
+            handle.join().expect("join");
+        }
+    }
+
+    #[test]
+    fn search_pool_worker_panic_and_caller_unwind_respect_reader_lifetimes() {
+        use std::sync::Barrier;
+        use std::time::Duration;
+
+        let pool = Arc::new(SearchWorkerPool::with_spawner(4, |worker_id, body| {
+            std::thread::Builder::new()
+                .name(format!("test-search-panic-{worker_id}"))
+                .spawn(body)
+        }));
+        assert_eq!(pool.worker_count(), 4);
+
+        // 1. Worker panic fails cleanly without hanging and preserves pool capacity for next run.
+        let res = pool.execute(4, || {}, &|w| {
+            if w == 2 {
+                panic!("injected partition panic");
+            }
+        });
+        assert_eq!(res, Err(SearchExecutionError::WorkerPanicked));
+        assert_eq!(pool.worker_count(), 4);
+
+        // Next request succeeds completely on the recovered pool.
+        let done = AtomicUsize::new(0);
+        let next = pool.execute(
+            4,
+            || {
+                done.fetch_add(1, Ordering::AcqRel);
+            },
+            &|_| {
+                done.fetch_add(1, Ordering::AcqRel);
+            },
+        );
+        assert_eq!(next, Ok(()));
+        assert_eq!(done.load(Ordering::Acquire), 4);
+
+        // 2. Caller unwind with a held background reader + Drop observer:
+        //    the borrowed input MUST NOT drop until the held reader finishes!
+        let reader_entered = Arc::new(Barrier::new(2));
+        let reader_done = Arc::new(AtomicBool::new(false));
+        let dropped_while_reading = Arc::new(AtomicBool::new(false));
+
+        struct BorrowedObserver {
+            value: usize,
+            reader_done: Arc<AtomicBool>,
+            dropped_while_reading: Arc<AtomicBool>,
+        }
+        impl Drop for BorrowedObserver {
+            fn drop(&mut self) {
+                if !self.reader_done.load(Ordering::Acquire) {
+                    self.dropped_while_reading.store(true, Ordering::Release);
+                }
+            }
+        }
+
+        let pool_c = Arc::clone(&pool);
+        let entered_c = Arc::clone(&reader_entered);
+        let done_c = Arc::clone(&reader_done);
+        let dwr_c = Arc::clone(&dropped_while_reading);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let h = std::thread::spawn(move || {
+            let unwind_res = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                let borrowed = BorrowedObserver {
+                    value: 42,
+                    reader_done: Arc::clone(&done_c),
+                    dropped_while_reading: Arc::clone(&dwr_c),
+                };
+                let _ = pool_c.execute(
+                    2,
+                    || {
+                        entered_c.wait();
+                        panic!("injected caller unwind");
+                    },
+                    &|_| {
+                        entered_c.wait();
+                        // Hold reader briefly while caller unwinds.
+                        std::thread::sleep(Duration::from_millis(60));
+                        assert_eq!(borrowed.value, 42);
+                        done_c.store(true, Ordering::Release);
+                    },
+                );
+            }));
+            assert!(unwind_res.is_err());
+            let _ = tx.send(());
+        });
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("watchdog: caller unwind hung");
+        h.join().expect("join");
+        assert!(reader_done.load(Ordering::Acquire));
+        assert!(
+            !dropped_while_reading.load(Ordering::Acquire),
+            "borrowed stack input was dropped while background reader was still executing!"
+        );
+
+        // 3. Busy-pool fallback propagates worker panic and handles partial spawn failure.
+        let _hold_lock = pool.dispatch_lock.lock();
+        let fb_panic = pool.execute(3, || {}, &|w| {
+            if w == 1 {
+                panic!("fallback worker panic");
+            }
+        });
+        assert_eq!(fb_panic, Err(SearchExecutionError::WorkerPanicked));
+
+        let fb_slots: Vec<AtomicUsize> = (0..4).map(|_| AtomicUsize::new(0)).collect();
+        let fb_partial = pool.execute_with_fallback_spawner(
+            4,
+            || {
+                fb_slots[0].fetch_add(1, Ordering::AcqRel);
+            },
+            &|w| {
+                fb_slots[w].fetch_add(1, Ordering::AcqRel);
+            },
+            |scope, w, bg| {
+                if w == 1 {
+                    Err(io::Error::other("simulated fallback spawn failure"))
+                } else {
+                    std::thread::Builder::new().spawn_scoped(scope, move || bg(w))
+                }
+            },
+        );
+        assert_eq!(fb_partial, Ok(()));
+        let fb_counts: Vec<usize> = fb_slots.iter().map(|s| s.load(Ordering::Acquire)).collect();
+        assert_eq!(fb_counts, vec![1, 1, 1, 1]);
     }
 }

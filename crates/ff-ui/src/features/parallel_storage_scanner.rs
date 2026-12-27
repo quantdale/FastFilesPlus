@@ -7,6 +7,8 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::ffi::c_void;
+use std::io;
+use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
@@ -273,56 +275,163 @@ struct PoolJob {
     completion: Arc<JobCompletion>,
 }
 
+/// Ensures every admitted `PoolJob` settles its `JobCompletion` obligation exactly once
+/// and marks the session failed (waking all peers and the coordinator) if unwinding occurs.
+struct JobSettlementGuard {
+    session: Arc<Session>,
+    completion: Arc<JobCompletion>,
+    completed_ok: bool,
+}
+
+impl Drop for JobSettlementGuard {
+    fn drop(&mut self) {
+        if !self.completed_ok {
+            self.session.mark_failed();
+        }
+        self.completion.signal_one();
+    }
+}
+
+type ThreadSpawnFn = Arc<
+    dyn Fn(&str, Box<dyn FnOnce() + Send + 'static>) -> io::Result<JoinHandle<()>> + Send + Sync,
+>;
+
+fn default_thread_spawner() -> ThreadSpawnFn {
+    Arc::new(|name, body| thread::Builder::new().name(name.to_owned()).spawn(body))
+}
+
 struct PoolState {
     queue: VecDeque<PoolJob>,
-    total_threads: usize,
+    live_threads: usize,
+    spawning_threads: usize,
     idle_threads: usize,
+    shutdown: bool,
 }
 
 /// Persistent lightweight scanner worker pool keeping pre-warmed OS threads and
 /// reusable 64 KiB `FileFullDirectoryInfo` buffers across scans.
 struct ScannerWorkerPool {
+    max_threads: usize,
     state: Mutex<PoolState>,
     cv: Condvar,
+    spawner: ThreadSpawnFn,
+    handles: Mutex<Vec<JoinHandle<()>>>,
+}
+
+struct PoolThreadExitGuard {
+    pool: Arc<ScannerWorkerPool>,
+}
+
+impl Drop for PoolThreadExitGuard {
+    fn drop(&mut self) {
+        let mut st = self.pool.state.lock();
+        st.live_threads = st.live_threads.saturating_sub(1);
+        if st.live_threads == 0 {
+            // Settle any stranded jobs if the last worker thread unexpectedly died.
+            while let Some(job) = st.queue.pop_front() {
+                job.session.mark_failed();
+                job.completion.signal_one();
+            }
+        }
+    }
 }
 
 impl ScannerWorkerPool {
-    fn global() -> &'static Self {
-        static POOL: OnceLock<ScannerWorkerPool> = OnceLock::new();
-        POOL.get_or_init(|| ScannerWorkerPool {
+    fn global() -> &'static Arc<Self> {
+        static POOL: OnceLock<Arc<ScannerWorkerPool>> = OnceLock::new();
+        POOL.get_or_init(|| Self::with_spawner(K_MAX_POOL_THREADS, default_thread_spawner()))
+    }
+
+    fn with_spawner(max_threads: usize, spawner: ThreadSpawnFn) -> Arc<Self> {
+        Arc::new(Self {
+            max_threads: max_threads.max(1),
             state: Mutex::new(PoolState {
                 queue: VecDeque::new(),
-                total_threads: 0,
+                live_threads: 0,
+                spawning_threads: 0,
                 idle_threads: 0,
+                shutdown: false,
             }),
             cv: Condvar::new(),
+            spawner,
+            handles: Mutex::new(Vec::new()),
         })
     }
 
-    fn dispatch(&'static self, jobs: Vec<PoolJob>) {
-        if jobs.is_empty() {
-            return;
-        }
-        let needed = jobs.len();
-        let mut to_spawn = 0usize;
+    #[cfg(test)]
+    fn live_thread_count(&self) -> usize {
+        self.state.lock().live_threads
+    }
+
+    #[cfg(test)]
+    fn shutdown_and_join(&self) {
         {
             let mut st = self.state.lock();
-            st.queue.extend(jobs);
-            if st.idle_threads < needed && st.total_threads < K_MAX_POOL_THREADS {
-                let deficit = needed - st.idle_threads;
-                to_spawn = deficit.min(K_MAX_POOL_THREADS - st.total_threads);
-                st.total_threads += to_spawn;
+            st.shutdown = true;
+            while let Some(job) = st.queue.pop_front() {
+                job.session.mark_failed();
+                job.completion.signal_one();
             }
             self.cv.notify_all();
         }
-        for _ in 0..to_spawn {
-            let _ = thread::Builder::new()
-                .name("ff-storage-scan".to_owned())
-                .spawn(move || self.worker_main());
+        let handles: Vec<JoinHandle<()>> = self.handles.lock().drain(..).collect();
+        for h in handles {
+            let _ = h.join();
         }
     }
 
-    fn worker_main(&'static self) {
+    /// Dispatches `jobs` to live workers in the pool, spawning up to capacity if needed.
+    ///
+    /// Repairs capacity reservations on spawn failure. If zero live workers exist after
+    /// attempting to spawn, returns `jobs` unadmitted so the caller can execute serially
+    /// without waiting on absent workers.
+    fn dispatch(self: &Arc<Self>, jobs: Vec<PoolJob>) -> Vec<PoolJob> {
+        if jobs.is_empty() {
+            return Vec::new();
+        }
+        let needed = jobs.len();
+        let to_spawn = {
+            let mut st = self.state.lock();
+            if st.shutdown {
+                return jobs;
+            }
+            let reserved = st.live_threads + st.spawning_threads;
+            let available_slots = self.max_threads.saturating_sub(reserved);
+            let deficit = needed.saturating_sub(st.idle_threads);
+            let count = deficit.min(available_slots);
+            st.spawning_threads += count;
+            count
+        };
+
+        let mut spawned_handles = Vec::with_capacity(to_spawn);
+        for _ in 0..to_spawn {
+            let pool_ref = Arc::clone(self);
+            if let Ok(handle) =
+                (self.spawner)("ff-storage-scan", Box::new(move || pool_ref.worker_main()))
+            {
+                spawned_handles.push(handle);
+            }
+        }
+        let spawned_ok = spawned_handles.len();
+        if !spawned_handles.is_empty() {
+            self.handles.lock().extend(spawned_handles);
+        }
+
+        let mut st = self.state.lock();
+        st.spawning_threads = st.spawning_threads.saturating_sub(to_spawn);
+        st.live_threads += spawned_ok;
+        if st.shutdown || st.live_threads == 0 {
+            return jobs;
+        }
+        st.queue.extend(jobs);
+        self.cv.notify_all();
+        Vec::new()
+    }
+
+    fn worker_main(self: Arc<Self>) {
+        let _exit_guard = PoolThreadExitGuard {
+            pool: Arc::clone(&self),
+        };
         let _err_guard =
             ThreadErrorModeGuard::new(K_SEM_FAILCRITICALERRORS | K_SEM_NOOPENFILEERRORBOX);
         let mut aligned_buf = vec![0u64; K_ENUM_BUFFER_U64_LEN];
@@ -331,21 +440,37 @@ impl ScannerWorkerPool {
             let job = {
                 let mut st = self.state.lock();
                 st.idle_threads += 1;
-                while st.queue.is_empty() {
+                while st.queue.is_empty() && !st.shutdown {
                     self.cv.wait(&mut st);
                 }
                 st.idle_threads -= 1;
-                st.queue.pop_front().expect("queue non-empty")
+                if st.shutdown && st.queue.is_empty() {
+                    return;
+                }
+                let Some(job) = st.queue.pop_front() else {
+                    continue;
+                };
+                job
             };
 
-            worker_loop(
-                job.session,
-                job.worker_idx,
-                job.local_worker,
-                job.stealers,
-                &mut aligned_buf,
-            );
-            job.completion.signal_one();
+            let mut settlement = JobSettlementGuard {
+                session: Arc::clone(&job.session),
+                completion: Arc::clone(&job.completion),
+                completed_ok: false,
+            };
+            let run_res = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                worker_loop(
+                    job.session,
+                    job.worker_idx,
+                    job.local_worker,
+                    job.stealers,
+                    &mut aligned_buf,
+                );
+            }));
+            if run_res.is_ok() {
+                settlement.completed_ok = true;
+            }
+            // `settlement` drops here: marks session failed on panic and signals completion once.
         }
     }
 }
@@ -358,11 +483,15 @@ struct CoordState {
     done: bool,
 }
 
+#[cfg(test)]
+type ScanDirFaultHook = Arc<dyn Fn(&str) + Send + Sync>;
+
 struct Session {
     root_path: String,
     options: ScanOptions,
     callback: Option<ScanProgressCallback>,
     cancelled: AtomicBool,
+    failed: AtomicBool,
     scanning: AtomicBool,
     files_scanned: AtomicU64,
     folders_scanned: AtomicU64,
@@ -376,6 +505,8 @@ struct Session {
     progress_cv: Condvar,
     pool: DirPool,
     start_time: Instant,
+    #[cfg(test)]
+    dir_fault_hook: Option<ScanDirFaultHook>,
 }
 
 impl Session {
@@ -388,6 +519,12 @@ impl Session {
         let mut cs = self.coord_mutex.lock();
         cs.done = true;
         self.wake_all();
+    }
+
+    fn mark_failed(&self) {
+        self.failed.store(true, Ordering::Release);
+        self.cancelled.store(true, Ordering::Release);
+        self.mark_done();
     }
 
     fn build_tree_snapshot(&self, is_final: bool) -> Option<Arc<StorageTree>> {
@@ -967,11 +1104,16 @@ fn worker_loop(
     aligned_buf: &mut [u64],
 ) {
     loop {
-        if session.cancelled.load(Ordering::Relaxed) {
+        if session.cancelled.load(Ordering::Relaxed) || session.failed.load(Ordering::Relaxed) {
             break;
         }
         // Lock-free fast path: pop from local LIFO deque.
         if let Some(item) = local_worker.pop() {
+            #[cfg(test)]
+            if let Some(ref hook) = session.dir_fault_hook {
+                let path = String::from_utf16_lossy(&item.ext_path_w);
+                hook(&path);
+            }
             scan_single_directory(&session, &local_worker, item, aligned_buf);
             if session.outstanding_tasks.fetch_sub(1, Ordering::AcqRel) == 1 {
                 session.mark_done();
@@ -981,6 +1123,11 @@ fn worker_loop(
         // Lock-free work-stealing path across immutable `Arc<[Stealer<_>]>`.
         let gen_before_steal = session.work_generation.load(Ordering::SeqCst);
         if let Some(item) = try_steal_work(worker_idx, &stealers) {
+            #[cfg(test)]
+            if let Some(ref hook) = session.dir_fault_hook {
+                let path = String::from_utf16_lossy(&item.ext_path_w);
+                hook(&path);
+            }
             scan_single_directory(&session, &local_worker, item, aligned_buf);
             if session.outstanding_tasks.fetch_sub(1, Ordering::AcqRel) == 1 {
                 session.mark_done();
@@ -989,7 +1136,10 @@ fn worker_loop(
         }
 
         let mut cs = session.coord_mutex.lock();
-        if cs.done || session.cancelled.load(Ordering::Relaxed) {
+        if cs.done
+            || session.cancelled.load(Ordering::Relaxed)
+            || session.failed.load(Ordering::Relaxed)
+        {
             break;
         }
         if session.outstanding_tasks.load(Ordering::Acquire) <= 0 {
@@ -1001,6 +1151,7 @@ fn worker_loop(
         if session.work_generation.load(Ordering::SeqCst) == gen_before_steal
             && !cs.done
             && !session.cancelled.load(Ordering::Relaxed)
+            && !session.failed.load(Ordering::Relaxed)
             && session.outstanding_tasks.load(Ordering::Acquire) > 0
         {
             session.work_cv.wait(&mut cs);
@@ -1031,6 +1182,7 @@ fn build_session_and_workers(
     normalized_root: String,
     callback: Option<ScanProgressCallback>,
     options: ScanOptions,
+    #[cfg(test)] dir_fault_hook: Option<ScanDirFaultHook>,
 ) -> Option<SessionSetup> {
     let worker_count = resolve_worker_count(options);
     let session = Arc::new(Session {
@@ -1038,6 +1190,7 @@ fn build_session_and_workers(
         options,
         callback,
         cancelled: AtomicBool::new(false),
+        failed: AtomicBool::new(false),
         scanning: AtomicBool::new(true),
         files_scanned: AtomicU64::new(0),
         folders_scanned: AtomicU64::new(0),
@@ -1051,6 +1204,8 @@ fn build_session_and_workers(
         progress_cv: Condvar::new(),
         pool: DirPool::new(),
         start_time: Instant::now(),
+        #[cfg(test)]
+        dir_fault_hook,
     });
 
     session.pool.allocate_range(1)?;
@@ -1077,11 +1232,31 @@ fn build_session_and_workers(
     })
 }
 
+struct ActiveSessionCleanupGuard {
+    active_session_slot: Arc<Mutex<Option<Arc<Session>>>>,
+    coord_session: Arc<Session>,
+}
+
+impl Drop for ActiveSessionCleanupGuard {
+    fn drop(&mut self) {
+        self.coord_session.scanning.store(false, Ordering::Release);
+        let mut slot = self.active_session_slot.lock();
+        if slot
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, &self.coord_session))
+        {
+            *slot = None;
+        }
+    }
+}
+
 /// Multi-threaded work-stealing storage scanner feeding `StorageTree`.
 pub struct ParallelStorageScanner {
     lifecycle_lock: Mutex<()>,
     active_session: Arc<Mutex<Option<Arc<Session>>>>,
     coordinator: Mutex<Option<JoinHandle<()>>>,
+    worker_pool: Arc<ScannerWorkerPool>,
+    coord_spawner: ThreadSpawnFn,
 }
 
 impl Default for ParallelStorageScanner {
@@ -1097,6 +1272,22 @@ impl ParallelStorageScanner {
             lifecycle_lock: Mutex::new(()),
             active_session: Arc::new(Mutex::new(None)),
             coordinator: Mutex::new(None),
+            worker_pool: Arc::clone(ScannerWorkerPool::global()),
+            coord_spawner: default_thread_spawner(),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_pool_and_coord_spawner(
+        worker_pool: Arc<ScannerWorkerPool>,
+        coord_spawner: ThreadSpawnFn,
+    ) -> Self {
+        Self {
+            lifecycle_lock: Mutex::new(()),
+            active_session: Arc::new(Mutex::new(None)),
+            coordinator: Mutex::new(None),
+            worker_pool,
+            coord_spawner,
         }
     }
 
@@ -1112,6 +1303,22 @@ impl ParallelStorageScanner {
         callback: Option<ScanProgressCallback>,
         options: ScanOptions,
     ) -> bool {
+        self.start_scan_internal(
+            root_path,
+            callback,
+            options,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    fn start_scan_internal(
+        &self,
+        root_path: &str,
+        callback: Option<ScanProgressCallback>,
+        options: ScanOptions,
+        #[cfg(test)] dir_fault_hook: Option<ScanDirFaultHook>,
+    ) -> bool {
         let normalized_root = normalize_scan_root(root_path);
         if normalized_root.is_empty() {
             return false;
@@ -1124,7 +1331,13 @@ impl ParallelStorageScanner {
             session,
             workers,
             stealers,
-        }) = build_session_and_workers(normalized_root, callback, options)
+        }) = build_session_and_workers(
+            normalized_root,
+            callback,
+            options,
+            #[cfg(test)]
+            dir_fault_hook,
+        )
         else {
             return false;
         };
@@ -1133,7 +1346,13 @@ impl ParallelStorageScanner {
 
         let active_session_slot = Arc::clone(&self.active_session);
         let coord_session = Arc::clone(&session);
-        let handle = thread::spawn(move || {
+        let worker_pool = Arc::clone(&self.worker_pool);
+
+        let coord_body: Box<dyn FnOnce() + Send + 'static> = Box::new(move || {
+            let _cleanup_guard = ActiveSessionCleanupGuard {
+                active_session_slot: Arc::clone(&active_session_slot),
+                coord_session: Arc::clone(&coord_session),
+            };
             let completion = JobCompletion::new(workers.len() as u32);
             let jobs: Vec<PoolJob> = workers
                 .into_iter()
@@ -1146,67 +1365,106 @@ impl ParallelStorageScanner {
                     completion: Arc::clone(&completion),
                 })
                 .collect();
-            ScannerWorkerPool::global().dispatch(jobs);
+            let unadmitted = worker_pool.dispatch(jobs);
 
-            let progress_step = Duration::from_millis(u64::from(
-                coord_session.options.progress_interval_ms.max(50),
-            ));
-            let snapshot_step = Duration::from_millis(u64::from(
-                coord_session.options.snapshot_interval_ms.max(100),
-            ));
-            let first_snapshot_delay = Duration::from_millis(u64::from(
-                coord_session.options.snapshot_interval_ms.min(250),
-            ));
-
-            let mut last_progress = Instant::now();
-            let mut last_snapshot = Instant::now();
-            let mut first_snapshot_sent = false;
-
-            loop {
-                let wait_dur = Duration::from_millis(25);
-                {
-                    let mut cs = coord_session.coord_mutex.lock();
-                    if !cs.done && !coord_session.cancelled.load(Ordering::Relaxed) {
-                        coord_session.progress_cv.wait_for(&mut cs, wait_dur);
+            if !unadmitted.is_empty() {
+                // Zero pool workers available: execute the scan serially on the coordinator
+                // thread so async scans finish reliably without waiting on absent workers.
+                let mut iter = unadmitted.into_iter();
+                if let Some(first_job) = iter.next() {
+                    for extra in iter {
+                        extra.completion.signal_one();
                     }
-                    if cs.done || coord_session.cancelled.load(Ordering::Relaxed) {
-                        break;
+                    let mut settlement = JobSettlementGuard {
+                        session: Arc::clone(&first_job.session),
+                        completion: Arc::clone(&first_job.completion),
+                        completed_ok: false,
+                    };
+                    let _err_guard = ThreadErrorModeGuard::new(
+                        K_SEM_FAILCRITICALERRORS | K_SEM_NOOPENFILEERRORBOX,
+                    );
+                    let mut aligned_buf = vec![0u64; K_ENUM_BUFFER_U64_LEN];
+                    let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                        worker_loop(
+                            first_job.session,
+                            first_job.worker_idx,
+                            first_job.local_worker,
+                            first_job.stealers,
+                            &mut aligned_buf,
+                        );
+                    }));
+                    if res.is_ok() {
+                        settlement.completed_ok = true;
                     }
                 }
+            } else {
+                let progress_step = Duration::from_millis(u64::from(
+                    coord_session.options.progress_interval_ms.max(50),
+                ));
+                let snapshot_step = Duration::from_millis(u64::from(
+                    coord_session.options.snapshot_interval_ms.max(100),
+                ));
+                let first_snapshot_delay = Duration::from_millis(u64::from(
+                    coord_session.options.snapshot_interval_ms.min(250),
+                ));
 
-                let now = Instant::now();
-                let need_snapshot = coord_session.options.emit_progressive_snapshots
-                    && (if !first_snapshot_sent {
-                        now.duration_since(coord_session.start_time) >= first_snapshot_delay
-                    } else {
-                        now.duration_since(last_snapshot) >= snapshot_step
-                    });
+                let mut last_progress = Instant::now();
+                let mut last_snapshot = Instant::now();
+                let mut first_snapshot_sent = false;
 
-                let need_progress = now.duration_since(last_progress) >= progress_step;
-                if (need_snapshot || need_progress)
-                    && let Some(cb) = coord_session.callback.as_ref()
-                {
-                    let snapshot = if need_snapshot {
-                        first_snapshot_sent = true;
-                        last_snapshot = now;
-                        coord_session.build_tree_snapshot(false)
-                    } else {
-                        None
-                    };
-                    last_progress = now;
-                    cb(
-                        coord_session.files_scanned.load(Ordering::Relaxed),
-                        coord_session.folders_scanned.load(Ordering::Relaxed),
-                        coord_session.bytes_scanned.load(Ordering::Relaxed),
-                        snapshot,
-                    );
+                loop {
+                    let wait_dur = Duration::from_millis(25);
+                    {
+                        let mut cs = coord_session.coord_mutex.lock();
+                        if !cs.done
+                            && !coord_session.cancelled.load(Ordering::Relaxed)
+                            && !coord_session.failed.load(Ordering::Relaxed)
+                        {
+                            coord_session.progress_cv.wait_for(&mut cs, wait_dur);
+                        }
+                        if cs.done
+                            || coord_session.cancelled.load(Ordering::Relaxed)
+                            || coord_session.failed.load(Ordering::Relaxed)
+                        {
+                            break;
+                        }
+                    }
+
+                    let now = Instant::now();
+                    let need_snapshot = coord_session.options.emit_progressive_snapshots
+                        && (if !first_snapshot_sent {
+                            now.duration_since(coord_session.start_time) >= first_snapshot_delay
+                        } else {
+                            now.duration_since(last_snapshot) >= snapshot_step
+                        });
+
+                    let need_progress = now.duration_since(last_progress) >= progress_step;
+                    if (need_snapshot || need_progress)
+                        && let Some(cb) = coord_session.callback.as_ref()
+                    {
+                        let snapshot = if need_snapshot {
+                            first_snapshot_sent = true;
+                            last_snapshot = now;
+                            coord_session.build_tree_snapshot(false)
+                        } else {
+                            None
+                        };
+                        last_progress = now;
+                        cb(
+                            coord_session.files_scanned.load(Ordering::Relaxed),
+                            coord_session.folders_scanned.load(Ordering::Relaxed),
+                            coord_session.bytes_scanned.load(Ordering::Relaxed),
+                            snapshot,
+                        );
+                    }
                 }
             }
 
             completion.wait();
 
-            let was_cancelled = coord_session.cancelled.load(Ordering::Relaxed);
-            let final_tree = if !was_cancelled {
+            let aborted = coord_session.cancelled.load(Ordering::Acquire)
+                || coord_session.failed.load(Ordering::Acquire);
+            let final_tree = if !aborted {
                 coord_session.build_tree_snapshot(true)
             } else {
                 None
@@ -1215,23 +1473,23 @@ impl ParallelStorageScanner {
             let files_scanned = coord_session.files_scanned.load(Ordering::Relaxed);
             let folders_scanned = coord_session.folders_scanned.load(Ordering::Relaxed);
             let bytes_scanned = coord_session.bytes_scanned.load(Ordering::Relaxed);
-            let callback = coord_session.callback.as_ref();
-            if let Some(cb) = callback {
+            if let Some(cb) = coord_session.callback.as_ref() {
                 cb(files_scanned, folders_scanned, bytes_scanned, final_tree);
             }
-            // Drop the raw scanner `Session` arena immediately on scan completion so hundreds
-            // of MB of per-directory staging pools are freed right away instead of staying pinned.
-            let mut slot = active_session_slot.lock();
-            if slot
-                .as_ref()
-                .is_some_and(|cur| Arc::ptr_eq(cur, &coord_session))
-            {
-                *slot = None;
-            }
+            // `_cleanup_guard` clears `active_session_slot` on exit (including unwind).
         });
 
-        *self.coordinator.lock() = Some(handle);
-        true
+        match (self.coord_spawner)("ff-storage-coord", coord_body) {
+            Ok(handle) => {
+                *self.coordinator.lock() = Some(handle);
+                true
+            }
+            Err(_) => {
+                session.scanning.store(false, Ordering::Release);
+                *self.active_session.lock() = None;
+                false
+            }
+        }
     }
 
     pub fn cancel(&self) {
@@ -1273,6 +1531,21 @@ impl ParallelStorageScanner {
     /// avoiding per-scan OS thread creation and buffer zero-fill overhead.
     #[must_use]
     pub fn scan_sync(root_path: &str, options: ScanOptions) -> Option<Arc<StorageTree>> {
+        Self::scan_sync_with_pool(
+            root_path,
+            options,
+            ScannerWorkerPool::global(),
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    fn scan_sync_with_pool(
+        root_path: &str,
+        options: ScanOptions,
+        worker_pool: &Arc<ScannerWorkerPool>,
+        #[cfg(test)] dir_fault_hook: Option<ScanDirFaultHook>,
+    ) -> Option<Arc<StorageTree>> {
         let normalized_root = normalize_scan_root(root_path);
         if normalized_root.is_empty() {
             return None;
@@ -1284,7 +1557,13 @@ impl ParallelStorageScanner {
             session,
             workers,
             stealers,
-        } = build_session_and_workers(normalized_root, None, sync_opts)?;
+        } = build_session_and_workers(
+            normalized_root,
+            None,
+            sync_opts,
+            #[cfg(test)]
+            dir_fault_hook,
+        )?;
 
         let mut worker_iter = workers.into_iter().enumerate();
         let (first_idx, first_worker) = worker_iter.next()?;
@@ -1300,35 +1579,70 @@ impl ParallelStorageScanner {
                     completion: Arc::clone(&comp),
                 })
                 .collect();
-            ScannerWorkerPool::global().dispatch(jobs);
-            Some(comp)
+            let unadmitted = worker_pool.dispatch(jobs);
+            if !unadmitted.is_empty() {
+                // Zero pool workers available: settle unadmitted peer tokens and let the
+                // calling thread complete the entire scan serially.
+                for job in unadmitted {
+                    job.completion.signal_one();
+                }
+                None
+            } else {
+                Some(comp)
+            }
         } else {
             None
         };
 
-        let _err_guard =
-            ThreadErrorModeGuard::new(K_SEM_FAILCRITICALERRORS | K_SEM_NOOPENFILEERRORBOX);
-        CALLER_ENUM_BUF.with(|buf_cell| {
-            let mut buf = buf_cell.borrow_mut();
-            if buf.len() != K_ENUM_BUFFER_U64_LEN {
-                buf.resize(K_ENUM_BUFFER_U64_LEN, 0);
+        struct SyncCallerGuard {
+            session: Arc<Session>,
+            completion: Option<Arc<JobCompletion>>,
+            completed_ok: bool,
+        }
+        impl Drop for SyncCallerGuard {
+            fn drop(&mut self) {
+                if !self.completed_ok {
+                    self.session.mark_failed();
+                }
+                if let Some(ref comp) = self.completion {
+                    comp.wait();
+                }
+                self.session.scanning.store(false, Ordering::Release);
             }
-            worker_loop(
-                Arc::clone(&session),
-                first_idx,
-                first_worker,
-                Arc::clone(&stealers),
-                &mut buf,
-            );
-        });
-
-        if let Some(comp) = completion {
-            comp.wait();
         }
 
-        let final_tree = session.build_tree_snapshot(true);
-        session.scanning.store(false, Ordering::Release);
-        final_tree
+        let mut caller_guard = SyncCallerGuard {
+            session: Arc::clone(&session),
+            completion: completion.clone(),
+            completed_ok: false,
+        };
+
+        let _err_guard =
+            ThreadErrorModeGuard::new(K_SEM_FAILCRITICALERRORS | K_SEM_NOOPENFILEERRORBOX);
+        let caller_res = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            CALLER_ENUM_BUF.with(|buf_cell| {
+                let mut buf = buf_cell.borrow_mut();
+                if buf.len() != K_ENUM_BUFFER_U64_LEN {
+                    buf.resize(K_ENUM_BUFFER_U64_LEN, 0);
+                }
+                worker_loop(
+                    Arc::clone(&session),
+                    first_idx,
+                    first_worker,
+                    Arc::clone(&stealers),
+                    &mut buf,
+                );
+            });
+        }));
+        if caller_res.is_ok() {
+            caller_guard.completed_ok = true;
+        }
+        drop(caller_guard);
+
+        if session.failed.load(Ordering::Acquire) || session.cancelled.load(Ordering::Acquire) {
+            return None;
+        }
+        session.build_tree_snapshot(true)
     }
 
     #[must_use]
@@ -1440,5 +1754,201 @@ mod tests {
         assert!(tree.scan_complete);
         assert_eq!(tree.nodes[0].file_count, 8);
         assert_eq!(tree.nodes[0].folder_count, 8);
+    }
+
+    #[test]
+    fn scanner_pool_spawn_failures_worker_panic_and_coord_failure_recover_cleanly() {
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        for i in 0..12usize {
+            let sub = dir.path().join(format!("dir_{i:02}"));
+            std::fs::create_dir_all(&sub).expect("mkdir");
+            for f in 0..3usize {
+                std::fs::write(sub.join(format!("f_{f}.txt")), vec![b'a'; 64]).expect("write");
+            }
+        }
+        let root_str = dir.path().to_string_lossy().into_owned();
+        let serial_ref = ParallelStorageScanner::scan_sync(
+            &root_str,
+            ScanOptions {
+                worker_threads: 1,
+                ..Default::default()
+            },
+        )
+        .expect("serial ref");
+        assert_eq!(serial_ref.nodes[0].file_count, 36);
+        assert_eq!(serial_ref.nodes[0].folder_count, 12);
+
+        // 1. Zero pool workers can start: BOTH sync and async scans finish cleanly matching serial ref!
+        let zero_pool = ScannerWorkerPool::with_spawner(
+            4,
+            Arc::new(|_, _| Err(io::Error::other("simulated zero workers"))),
+        );
+        let sync_zero = ParallelStorageScanner::scan_sync_with_pool(
+            &root_str,
+            ScanOptions {
+                worker_threads: 4,
+                ..Default::default()
+            },
+            &zero_pool,
+            None,
+        )
+        .expect("sync scan with 0 pool workers must finish serially");
+        assert_eq!(
+            sync_zero.nodes[0].file_count,
+            serial_ref.nodes[0].file_count
+        );
+        assert_eq!(
+            sync_zero.nodes[0].folder_count,
+            serial_ref.nodes[0].folder_count
+        );
+        assert_eq!(zero_pool.live_thread_count(), 0);
+
+        let async_scanner_zero = ParallelStorageScanner::with_pool_and_coord_spawner(
+            Arc::clone(&zero_pool),
+            default_thread_spawner(),
+        );
+        let got_tree = Arc::new(Mutex::new(None));
+        let got_clone = Arc::clone(&got_tree);
+        assert!(async_scanner_zero.start_scan(
+            &root_str,
+            Some(Box::new(move |_f, _d, _b, tree| {
+                if let Some(t) = tree
+                    && t.scan_complete
+                {
+                    *got_clone.lock() = Some(t);
+                }
+            })),
+            ScanOptions {
+                worker_threads: 4,
+                emit_progressive_snapshots: false,
+                ..Default::default()
+            },
+        ));
+        async_scanner_zero.wait();
+        let async_zero_tree = got_tree.lock().take().expect("async zero-worker tree");
+        assert_eq!(
+            async_zero_tree.nodes[0].file_count,
+            serial_ref.nodes[0].file_count
+        );
+        assert_eq!(
+            async_zero_tree.nodes[0].folder_count,
+            serial_ref.nodes[0].folder_count
+        );
+
+        // 2. Partial spawn failure (1st fails, 2nd succeeds, 3rd fails) repairs capacity and finishes.
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let att_c = Arc::clone(&attempts);
+        let partial_pool = ScannerWorkerPool::with_spawner(
+            4,
+            Arc::new(move |name, body| {
+                let n = att_c.fetch_add(1, Ordering::AcqRel);
+                if n == 0 || n == 2 {
+                    Err(io::Error::other("simulated partial spawn failure"))
+                } else {
+                    thread::Builder::new().name(name.to_owned()).spawn(body)
+                }
+            }),
+        );
+        let sync_partial = ParallelStorageScanner::scan_sync_with_pool(
+            &root_str,
+            ScanOptions {
+                worker_threads: 4,
+                ..Default::default()
+            },
+            &partial_pool,
+            None,
+        )
+        .expect("partial pool sync scan");
+        assert_eq!(
+            sync_partial.nodes[0].file_count,
+            serial_ref.nodes[0].file_count
+        );
+        assert_eq!(partial_pool.live_thread_count(), 1);
+
+        // 3. Worker panic with queued dirs wakes peers, emits NO final tree, and next scan succeeds!
+        let panic_pool = ScannerWorkerPool::with_spawner(4, default_thread_spawner());
+        let scanner_panic = ParallelStorageScanner::with_pool_and_coord_spawner(
+            Arc::clone(&panic_pool),
+            default_thread_spawner(),
+        );
+        let final_trees_on_panic = Arc::new(Mutex::new(Vec::new()));
+        let ft_c = Arc::clone(&final_trees_on_panic);
+        let panicked_once = Arc::new(AtomicBool::new(false));
+        let po_c = Arc::clone(&panicked_once);
+        let fault_hook: ScanDirFaultHook = Arc::new(move |path| {
+            if path.ends_with("dir_05") && !po_c.swap(true, Ordering::AcqRel) {
+                panic!("injected storage worker failure");
+            }
+        });
+        assert!(scanner_panic.start_scan_internal(
+            &root_str,
+            Some(Box::new(move |_f, _d, _b, tree| {
+                if let Some(t) = tree
+                    && t.scan_complete
+                {
+                    ft_c.lock().push(t);
+                }
+            })),
+            ScanOptions {
+                worker_threads: 4,
+                emit_progressive_snapshots: false,
+                ..Default::default()
+            },
+            Some(fault_hook),
+        ));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wait_thread = thread::spawn(move || {
+            scanner_panic.wait();
+            let _ = tx.send(scanner_panic);
+        });
+        let scanner_panic = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("watchdog: scanner hung after worker panic");
+        wait_thread.join().expect("join");
+        assert!(
+            final_trees_on_panic.lock().is_empty(),
+            "failed scan must never emit a complete final StorageTree"
+        );
+        assert!(!scanner_panic.has_active_session());
+
+        // Subsequent scan on the SAME scanner & pool must succeed with full totals.
+        let recovered_tree = Arc::new(Mutex::new(None));
+        let rec_c = Arc::clone(&recovered_tree);
+        assert!(scanner_panic.start_scan(
+            &root_str,
+            Some(Box::new(move |_f, _d, _b, tree| {
+                if let Some(t) = tree
+                    && t.scan_complete
+                {
+                    *rec_c.lock() = Some(t);
+                }
+            })),
+            ScanOptions {
+                worker_threads: 4,
+                emit_progressive_snapshots: false,
+                ..Default::default()
+            },
+        ));
+        scanner_panic.wait();
+        let rec_tree = recovered_tree.lock().take().expect("recovered final tree");
+        assert_eq!(rec_tree.nodes[0].file_count, serial_ref.nodes[0].file_count);
+        assert_eq!(
+            rec_tree.nodes[0].folder_count,
+            serial_ref.nodes[0].folder_count
+        );
+
+        // 4. Coordinator thread spawn failure must return false without leaking active_session.
+        let bad_coord_scanner = ParallelStorageScanner::with_pool_and_coord_spawner(
+            Arc::clone(&panic_pool),
+            Arc::new(|_, _| Err(io::Error::other("simulated coordinator spawn failure"))),
+        );
+        assert!(!bad_coord_scanner.start_scan(&root_str, None, ScanOptions::default()));
+        assert!(!bad_coord_scanner.has_active_session());
+        assert!(!bad_coord_scanner.is_scanning());
+
+        partial_pool.shutdown_and_join();
+        panic_pool.shutdown_and_join();
     }
 }
