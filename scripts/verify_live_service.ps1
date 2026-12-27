@@ -164,6 +164,13 @@ $binsToVerify = @($expectedServiceExe, $expectedPfEngineExe, $expectedLocalUiExe
 if (Test-Path -LiteralPath $desktopUiExe -PathType Leaf) {
     $binsToVerify += $desktopUiExe
 }
+$localPlusProgramsDir = [IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA 'Programs\FastFilesPlus'))
+foreach ($plusBin in @('FastFilesEngine.exe', 'FastFilesIndexSvc.exe')) {
+    $candidate = Join-Path $localPlusProgramsDir $plusBin
+    if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+        $binsToVerify += $candidate
+    }
+}
 foreach ($binPath in $binsToVerify) {
     if (-not (Test-Path -LiteralPath $binPath -PathType Leaf)) {
         throw "Required deployed binary missing: '$binPath'."
@@ -207,8 +214,10 @@ try {
     $uiProc = [System.Diagnostics.Process]::Start($psi)
 
     $diagLog = Join-Path $lad 'FastFiles\logs\diagnostics.log'
+    $currentSessionId = [System.Diagnostics.Process]::GetCurrentProcess().SessionId
     $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
     $connectedOk = $false
+    $connectDetail = ''
     while ([DateTime]::UtcNow -lt $deadline) {
         if (Test-Path -LiteralPath $diagLog -PathType Leaf) {
             $fs = [IO.FileStream]::new($diagLog, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
@@ -219,9 +228,46 @@ try {
             } finally {
                 $fs.Dispose()
             }
-            if ($text -match 'FFDIAG_ENGINE_CONNECT_SUCCEEDED' -and $text -match [regex]::Escape($expectedPfEngineExe)) {
-                $connectedOk = $true
-                break
+            if ($text -match 'FFDIAG_ENGINE_CONNECT_SUCCEEDED') {
+                if ($text -match [regex]::Escape($expectedPfEngineExe)) {
+                    $connectedOk = $true
+                    $connectDetail = 'fresh-launched'
+                    break
+                }
+                # Normal daily-driver state: FastFilesEngine.exe is already running in this session,
+                # so the UI connects directly to the active session pipe without emitting FFDIAG_ENGINE_LAUNCHED.
+                # Verify that the running session FastFilesEngine.exe matches $expectedPfEngineExe and
+                # holds a valid Authenticode signature matching the workstation pin.
+                $sessionEngines = @(
+                    Get-CimInstance -ClassName Win32_Process -Filter "Name='FastFilesEngine.exe'" -ErrorAction SilentlyContinue |
+                        Where-Object { [int]$_.SessionId -eq $currentSessionId }
+                )
+                if ($sessionEngines.Count -gt 0) {
+                    $allMatch = $true
+                    $enginePids = @()
+                    foreach ($proc in $sessionEngines) {
+                        $rawExe = [string]$proc.ExecutablePath
+                        if ([string]::IsNullOrWhiteSpace($rawExe)) {
+                            $allMatch = $false
+                            break
+                        }
+                        $normExe = Resolve-NormalizedPath -Path $rawExe
+                        if (-not $normExe.Equals($expectedPfEngineExe, [StringComparison]::OrdinalIgnoreCase)) {
+                            throw "Active session FastFilesEngine.exe (PID $($proc.ProcessId)) is running from '$normExe', expected '$expectedPfEngineExe'."
+                        }
+                        $sig = Get-AuthenticodeSignature -FilePath $normExe
+                        if ($sig.Status -ne 'Valid' -or $null -eq $sig.SignerCertificate -or
+                            $sig.SignerCertificate.Thumbprint.ToUpperInvariant() -ne $expectedThumbprint) {
+                            throw "Active session FastFilesEngine.exe (PID $($proc.ProcessId)) failed Authenticode pin check (Status=$($sig.Status))."
+                        }
+                        $enginePids += $proc.ProcessId
+                    }
+                    if ($allMatch) {
+                        $connectedOk = $true
+                        $connectDetail = "existing session engine PID $($enginePids -join ',')"
+                        break
+                    }
+                }
             }
         }
         Start-Sleep -Milliseconds 200
@@ -229,7 +275,7 @@ try {
     if (-not $connectedOk) {
         throw "Timed out waiting for UI '$uiTarget' to connect to '$expectedPfEngineExe'."
     }
-    Write-Host "PASS: Verified '$uiTarget' connected to signed '$expectedPfEngineExe'." -ForegroundColor Green
+    Write-Host "PASS: Verified '$uiTarget' connected to signed '$expectedPfEngineExe' ($connectDetail)." -ForegroundColor Green
 } finally {
     if ($null -ne $uiProc -and -not $uiProc.HasExited) {
         $null = $uiProc.CloseMainWindow()
