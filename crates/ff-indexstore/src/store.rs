@@ -585,8 +585,11 @@ impl Store {
                     Err(_) => false,
                 };
                 os_ok
-                    && match table_has_column(conn, "store_maintenance_meta", "compact_mutation_seq")
-                    {
+                    && match table_has_column(
+                        conn,
+                        "store_maintenance_meta",
+                        "compact_mutation_seq",
+                    ) {
                         Ok(true) => true,
                         Ok(false) => exec_sql(
                             conn,
@@ -1251,7 +1254,11 @@ impl Store {
                 params![key.volume_guid.as_slice(), i64::from(key.serial_number)],
             )
             .is_ok();
-        let row_id = if inserted { conn.last_insert_rowid() } else { 0 };
+        let row_id = if inserted {
+            conn.last_insert_rowid()
+        } else {
+            0
+        };
         if inserted && bump_compact_mutation_seq(conn) && exec_sql(conn, "COMMIT;") {
             Some((VolumeRowId(row_id), true))
         } else {

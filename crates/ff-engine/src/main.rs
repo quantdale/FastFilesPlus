@@ -710,10 +710,8 @@ fn main() {
             .spawn(move || {
                 let monitor_origin = Instant::now();
                 let mut last_conn = ConnectionState::Disconnected;
-                let mut scheduler = CompactRefreshScheduler::new(
-                    Duration::ZERO,
-                    CompactRefreshConfig::default(),
-                );
+                let mut scheduler =
+                    CompactRefreshScheduler::new(Duration::ZERO, CompactRefreshConfig::default());
 
                 while !stop_flag.load(Ordering::Acquire)
                     && !SHUTDOWN_REQUESTED.load(Ordering::Acquire)

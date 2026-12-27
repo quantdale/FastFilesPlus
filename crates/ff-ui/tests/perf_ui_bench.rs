@@ -207,8 +207,11 @@ fn bench_ui_scanner_stalled_consumer() {
             .join(format!("sub_{d:04}"));
         std::fs::create_dir_all(&dir).expect("mkdir");
         for f in 0..30usize {
-            std::fs::write(dir.join(format!("item_{d:04}_{f:02}.txt")), b"hello-storage")
-                .expect("write");
+            std::fs::write(
+                dir.join(format!("item_{d:04}_{f:02}.txt")),
+                b"hello-storage",
+            )
+            .expect("write");
         }
     }
     let root_str = tmp.path().to_string_lossy().into_owned();
@@ -303,9 +306,8 @@ fn bench_ui_scanner_stalled_consumer() {
         ScanEvent, ScanTerminalState, StorageScanDeliverySlot,
     };
 
-    let burst_trees: Vec<Arc<StorageTree>> = (0..6)
-        .map(|_| build_synthetic_tree(200, 30))
-        .collect();
+    let burst_trees: Vec<Arc<StorageTree>> =
+        (0..6).map(|_| build_synthetic_tree(200, 30)).collect();
     let final_burst_tree = build_synthetic_tree(300, 30);
 
     // Uncoalesced burst backlog (6 intermediates + 1 final while UI stalled)

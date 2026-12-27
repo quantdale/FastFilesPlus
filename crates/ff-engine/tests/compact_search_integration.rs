@@ -717,14 +717,10 @@ fn i1_barrier_commit_at_publication_and_out_of_order_builders() {
     }
 
     // Trigger an unrelated mutation so we have a fresh build_gen to build, then start Builder A.
-    assert!(pipe.apply_mft_batch_v2(
-        vol_id,
-        &[make_mft(21, 10, "seed_trigger.txt", 64, false)],
-    ));
+    assert!(pipe.apply_mft_batch_v2(vol_id, &[make_mft(21, 10, "seed_trigger.txt", 64, false)],));
     let pipe_a = Arc::clone(&pipe);
     let cache_a = cache_path.clone();
-    let builder_a =
-        thread::spawn(move || pipe_a.rebuild_compact_index_detailed(Some(&cache_a)));
+    let builder_a = thread::spawn(move || pipe_a.rebuild_compact_index_detailed(Some(&cache_a)));
 
     // Wait until Builder A captured the pre-rename snapshot and paused before publishing.
     entered_hook.wait();
@@ -851,10 +847,7 @@ fn i1_barrier_commit_at_publication_and_out_of_order_builders() {
         });
     }
 
-    assert!(pipe.apply_mft_batch_v2(
-        vol_id,
-        &[make_mft(23, 10, "gen_c_first.rs", 128, false)],
-    ));
+    assert!(pipe.apply_mft_batch_v2(vol_id, &[make_mft(23, 10, "gen_c_first.rs", 128, false)],));
     let pipe_disk_old = Arc::clone(&pipe);
     let cache_disk_old = cache_path.clone();
     let older_saver =
@@ -1320,13 +1313,22 @@ fn i4_disk_save_failure_retains_dirty_state_bounded_fake_clock_retry_and_restart
 
     sched.record_rebuild_outcome(t_build, true, outcome);
     assert!(sched.is_disk_cache_dirty());
-    assert_eq!(sched.next_save_retry_at(), Some(t_build + Duration::from_secs(5)));
+    assert_eq!(
+        sched.next_save_retry_at(),
+        Some(t_build + Duration::from_secs(5))
+    );
 
     // Polling every 250ms before the 5s retry deadline must NOT spin or rebuild.
     for step in 1..20 {
         let t = t_build + Duration::from_millis(step * 250);
         assert_eq!(
-            sched.decide(t, false, 0, pipe.compact_record_count(), cache_path.exists()),
+            sched.decide(
+                t,
+                false,
+                0,
+                pipe.compact_record_count(),
+                cache_path.exists()
+            ),
             CompactRefreshAction::None
         );
     }
@@ -1455,27 +1457,28 @@ fn s1_s2_s3_cold_compact_dirty_live_and_refreshed_compact_order_parity() {
         },
     );
 
-    let make_rec = |frn: u64, parent: u64, name: &str, size: u64, alloc: u64, mtime: u64, is_dir: bool| {
-        let u16_name: Vec<u16> = name.encode_utf16().collect();
-        MftRecordV2 {
-            fixed: MftRecordFixedV2 {
-                file_reference_number: frn,
-                parent_file_reference_number: parent,
-                creation_time: mtime,
-                last_modified_time: mtime,
-                last_access_time: mtime,
-                size_bytes: size,
-                allocated_size_bytes: alloc,
-                file_attributes: if is_dir {
-                    K_FILE_ATTRIBUTE_DIRECTORY
-                } else {
-                    K_FILE_ATTRIBUTE_ARCHIVE
+    let make_rec =
+        |frn: u64, parent: u64, name: &str, size: u64, alloc: u64, mtime: u64, is_dir: bool| {
+            let u16_name: Vec<u16> = name.encode_utf16().collect();
+            MftRecordV2 {
+                fixed: MftRecordFixedV2 {
+                    file_reference_number: frn,
+                    parent_file_reference_number: parent,
+                    creation_time: mtime,
+                    last_modified_time: mtime,
+                    last_access_time: mtime,
+                    size_bytes: size,
+                    allocated_size_bytes: alloc,
+                    file_attributes: if is_dir {
+                        K_FILE_ATTRIBUTE_DIRECTORY
+                    } else {
+                        K_FILE_ATTRIBUTE_ARCHIVE
+                    },
+                    file_name_length_chars: u16_name.len() as u16,
                 },
-                file_name_length_chars: u16_name.len() as u16,
-            },
-            file_name: u16_name,
-        }
-    };
+                file_name: u16_name,
+            }
+        };
 
     assert!(pipe.apply_mft_batch_v2(
         vol_a,

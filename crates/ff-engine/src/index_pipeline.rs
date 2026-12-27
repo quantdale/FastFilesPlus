@@ -1091,8 +1091,7 @@ impl IndexPipeline {
         {
             published.pre_open_loaded = false;
             published.proven_fresh = true;
-            published.covered_generation =
-                self.compact_source_generation.load(Ordering::Acquire);
+            published.covered_generation = self.compact_source_generation.load(Ordering::Acquire);
             return true;
         }
         *guard = None;
@@ -2073,7 +2072,9 @@ impl IndexPipeline {
             return;
         }
         let prev = s.volume_rules.get(&volume_id).cloned();
-        let prev_had_custom_rules = prev.as_ref().is_some_and(|p| !p.enabled || !p.rules.is_empty());
+        let prev_had_custom_rules = prev
+            .as_ref()
+            .is_some_and(|p| !p.enabled || !p.rules.is_empty());
         let compiled = CompiledVolumeRules::from_setting(&setting);
         let normalized_prefix = normalize_volume_prefix_u16(&setting.key);
         let normalized_prefix_str = String::from_utf16_lossy(&normalized_prefix);

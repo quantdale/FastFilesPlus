@@ -271,11 +271,7 @@ impl StorageScanDeliverySlot {
         // Release payload on failed UI wake post so trees are never stranded in memory.
         let mut inner = self.inner.lock();
         inner.wake_posted = false;
-        if inner
-            .pending
-            .as_ref()
-            .is_some_and(|p| p.scan_id == scan_id)
-        {
+        if inner.pending.as_ref().is_some_and(|p| p.scan_id == scan_id) {
             inner.pending = None;
         }
         false
@@ -1722,9 +1718,7 @@ impl ParallelStorageScanner {
                     }
 
                     let now = Instant::now();
-                    let cur_rev = coord_session
-                        .published_dir_revision
-                        .load(Ordering::Acquire);
+                    let cur_rev = coord_session.published_dir_revision.load(Ordering::Acquire);
                     let cadence_due = coord_session.options.emit_progressive_snapshots
                         && if !first_snapshot_sent {
                             now.duration_since(coord_session.start_time) >= first_snapshot_delay
@@ -1806,9 +1800,8 @@ impl ParallelStorageScanner {
 
             *metrics_slot.lock() = LastScanMetrics {
                 intermediate_builds: coord_session.intermediate_builds.load(Ordering::Relaxed),
-                intermediate_build_ms: coord_session
-                    .intermediate_build_us
-                    .load(Ordering::Relaxed) as f64
+                intermediate_build_ms: coord_session.intermediate_build_us.load(Ordering::Relaxed)
+                    as f64
                     / 1000.0,
                 skipped_unchanged_intervals: coord_session
                     .skipped_unchanged_intervals
@@ -2239,9 +2232,7 @@ mod tests {
         assert!(scanner_panic.start_scan_internal(
             &root_str,
             Some(Box::new(move |ev| match ev {
-                ScanEvent::Progress {
-                    tree: Some(t), ..
-                } if t.scan_complete => {
+                ScanEvent::Progress { tree: Some(t), .. } if t.scan_complete => {
                     ft_c.lock().push(t);
                 }
                 ScanEvent::Finished { state, tree, .. } => {
@@ -2720,7 +2711,10 @@ mod tests {
             assert!(async_tree.scan_complete);
 
             assert_eq!(async_tree.nodes.len(), sync_tree.nodes.len());
-            assert_eq!(async_tree.nodes[0].file_count, sync_tree.nodes[0].file_count);
+            assert_eq!(
+                async_tree.nodes[0].file_count,
+                sync_tree.nodes[0].file_count
+            );
             assert_eq!(
                 async_tree.nodes[0].folder_count,
                 sync_tree.nodes[0].folder_count

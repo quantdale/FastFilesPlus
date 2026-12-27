@@ -1096,15 +1096,9 @@ struct ParentFolderMeta {
 }
 
 #[inline]
-fn is_noisy_dir_segment_folded(
-    index: &CompactSearchIndex,
-    dir_rec: &CompactRecord,
-) -> bool {
+fn is_noisy_dir_segment_folded(index: &CompactSearchIndex, dir_rec: &CompactRecord) -> bool {
     let seg = index.name_folded_bytes_at(dir_rec);
-    if matches!(
-        seg,
-        b"winsxs" | b"node_modules" | b".git" | b"$recycle.bin"
-    ) {
+    if matches!(seg, b"winsxs" | b"node_modules" | b".git" | b"$recycle.bin") {
         return true;
     }
     if seg == b"temp"
@@ -1709,7 +1703,10 @@ pub fn search_compact_index(
         Some(p) => p.primary_lower_bytes.clone(),
         None => {
             if primary_term.is_ascii() {
-                primary_term.bytes().map(|b| b.to_ascii_lowercase()).collect()
+                primary_term
+                    .bytes()
+                    .map(|b| b.to_ascii_lowercase())
+                    .collect()
             } else {
                 Vec::new()
             }
@@ -2409,13 +2406,7 @@ fn finalize_scored_hit(
         match ctx.sort_field {
             SortField::Relevance => {
                 let m = folder_cache.get_fast_metrics(ctx.index, rec_idx, rec, ctx.scope_path_str);
-                (
-                    false,
-                    0,
-                    m.folder_noise,
-                    m.out_of_scope,
-                    m.folder_utf16_len,
-                )
+                (false, 0, m.folder_noise, m.out_of_scope, m.folder_utf16_len)
             }
             SortField::Path => {
                 let (is_ascii, upper) =
@@ -2680,7 +2671,8 @@ fn test_single_record(
                 let matched = if name_is_ascii && re.has_exact_folded_fast_path() {
                     re.is_match_folded_ascii_fast(folded)
                 } else {
-                    let raw_utf8 = *raw_utf8_opt.get_or_insert_with(|| raw_name_bytes(ctx.index, rec));
+                    let raw_utf8 =
+                        *raw_utf8_opt.get_or_insert_with(|| raw_name_bytes(ctx.index, rec));
                     re.is_match_folded_and_raw(folded, raw_utf8, name_is_ascii)
                 };
                 if matched == *neg {
@@ -2786,11 +2778,7 @@ const fn is_word_boundary_ascii_bytes(prev: u8, curr: u8) -> bool {
 /// on a separator or camelCase boundary, `Some(Substring)` if any non-boundary occurrence exists,
 /// or `None` if `needle` does not appear at `pos >= 1`.
 #[inline]
-fn classify_non_prefix_match_bytes(
-    folded: &[u8],
-    raw: &[u8],
-    needle: &[u8],
-) -> Option<MatchTier> {
+fn classify_non_prefix_match_bytes(folded: &[u8], raw: &[u8], needle: &[u8]) -> Option<MatchTier> {
     if needle.is_empty() {
         return Some(MatchTier::Substring);
     }
@@ -2843,8 +2831,8 @@ fn classify_record_tier(
             return MatchTier::Prefix as u8;
         }
         let raw = raw_name_bytes(ctx.index, rec);
-        return classify_non_prefix_match_bytes(folded, raw, needle)
-            .unwrap_or(MatchTier::PathOnly) as u8;
+        return classify_non_prefix_match_bytes(folded, raw, needle).unwrap_or(MatchTier::PathOnly)
+            as u8;
     }
     let name_str = ctx.index.name_utf8_at(rec);
     u16_buf.clear();
@@ -3694,7 +3682,17 @@ mod tests {
         );
         proj.upsert(
             vol1,
-            &make_full_entry(111, 13, "\u{212A}ey_foo.txt", false, 150, 2048, true, 210, 110),
+            &make_full_entry(
+                111,
+                13,
+                "\u{212A}ey_foo.txt",
+                false,
+                150,
+                2048,
+                true,
+                210,
+                110,
+            ),
         );
 
         // Volume 2 (D:) with tied names and identical folder shapes for multi-volume tie-breaks
@@ -3784,8 +3782,16 @@ mod tests {
             ("foo", SearchScope::AllIndexedLocations, r"C:\Projects"),
             (".txt", SearchScope::AllIndexedLocations, ""),
             ("ext:txt", SearchScope::AllIndexedLocations, ""),
-            ("regex:(?x)foo#comment", SearchScope::AllIndexedLocations, ""),
-            ("-regex:(?x)foo#comment", SearchScope::AllIndexedLocations, ""),
+            (
+                "regex:(?x)foo#comment",
+                SearchScope::AllIndexedLocations,
+                "",
+            ),
+            (
+                "-regex:(?x)foo#comment",
+                SearchScope::AllIndexedLocations,
+                "",
+            ),
             ("regex:[[:alpha:]]foo", SearchScope::AllIndexedLocations, ""),
             ("regex:key", SearchScope::AllIndexedLocations, ""),
             ("fuzzy:fbr", SearchScope::AllIndexedLocations, ""),

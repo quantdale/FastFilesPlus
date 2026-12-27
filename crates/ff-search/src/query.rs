@@ -4019,7 +4019,10 @@ mod tests {
             let compiled = CompiledRegexFilter::compile(pat)
                 .unwrap_or_else(|| panic!("CompiledRegexFilter failed for {pat}"));
             let q_pos = parse_query(&format!("regex:\"{pat}\""), FilterRegistry::with_defaults());
-            let q_neg = parse_query(&format!("-regex:\"{pat}\""), FilterRegistry::with_defaults());
+            let q_neg = parse_query(
+                &format!("-regex:\"{pat}\""),
+                FilterRegistry::with_defaults(),
+            );
 
             for name in filenames {
                 let expected = oracle.is_match(name);
