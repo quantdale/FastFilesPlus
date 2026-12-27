@@ -2039,3 +2039,410 @@ fn j4_owned_artifact_exclusion_distinguishes_managed_vs_user_locations_and_moves
 
     pipe.close();
 }
+
+/// K1 regression test: partial store stream failures (after 1 row and in volume 2) and lowered
+/// representation limits MUST reject partial output before publication, dirty acknowledgement,
+/// or disk save, keep live search accurate, stop tight retries on permanent capacity limits,
+/// reject uncertain shutdown caches, and converge cleanly on retry + restart.
+#[test]
+fn k1_partial_stream_capacity_limits_live_fallback_scheduler_and_shutdown_after_failure() {
+    use ff_indexstore::compact_index::{CompactBuildError, CompactBuildLimits};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let db_path = tmp.path().join("k1_pipe.db");
+    let cache_path = tmp.path().join("k1_pipe.ffidx");
+    let key_c = VolumeKey::new([0xE1; 16], 1111);
+    let key_d = VolumeKey::new([0xE2; 16], 2222);
+
+    // Seed two volumes and reopen cold so builds stream from SQLite `StoreReadSession`.
+    let (vol_c, vol_d) = {
+        let seed = IndexPipeline::new();
+        assert!(seed.open(&db_path.to_string_lossy(), None));
+        let vc = seed.resolve_volume(&key_c);
+        let vd = seed.resolve_volume(&key_d);
+        assert!(seed.set_volume_available(vc, true, 1));
+        assert!(seed.set_volume_available(vd, true, 1));
+        assert!(seed.apply_mft_batch_v2(
+            vc,
+            &[
+                make_mft(5, 5, "C:", 0, true),
+                make_mft(10, 5, "Proj", 0, true),
+                make_mft(11, 10, "shared_report_a.rs", 200, false),
+                make_mft(12, 10, "shared_report_b.rs", 300, false),
+            ],
+        ));
+        assert!(seed.apply_mft_batch_v2(
+            vd,
+            &[
+                make_mft(5, 5, "D:", 0, true),
+                make_mft(20, 5, "Archive", 0, true),
+                make_mft(21, 20, "shared_report_c.rs", 400, false),
+            ],
+        ));
+        seed.close();
+        (vc, vd)
+    };
+
+    let ordered_search_ids = |p: &IndexPipeline| -> Vec<(i64, u64, String)> {
+        let resp = p.search_indexed(
+            &IndexedSearchRequest {
+                request_id: 1,
+                scope: 3,
+                sort_field: 0,
+                descending: false,
+                max_results: 64,
+                query: "shared_report".encode_utf16().collect(),
+                scope_path: Vec::new(),
+            },
+            None,
+            None,
+        );
+        assert_eq!(resp.status, IndexedSearchStatus::Completed);
+        resp.candidates
+            .into_iter()
+            .map(|c| (c.volume_id, c.id, String::from_utf16_lossy(&c.name)))
+            .collect()
+    };
+
+    let expected_ordered = vec![
+        (vol_c.0, 11, "shared_report_a.rs".to_owned()),
+        (vol_c.0, 12, "shared_report_b.rs".to_owned()),
+        (vol_d.0, 21, "shared_report_c.rs".to_owned()),
+    ];
+
+    let pipe = IndexPipeline::new();
+    assert!(pipe.open(&db_path.to_string_lossy(), None));
+    assert_eq!(pipe.resolve_volume(&key_c), vol_c);
+    assert_eq!(pipe.resolve_volume(&key_d), vol_d);
+    pipe.set_volume_rules(
+        vol_c,
+        VolumeSetting {
+            key: r"C:\".to_owned(),
+            enabled: true,
+            rules: Vec::new(),
+        },
+    );
+    pipe.set_volume_rules(
+        vol_d,
+        VolumeSetting {
+            key: r"D:\".to_owned(),
+            enabled: true,
+            rules: Vec::new(),
+        },
+    );
+    assert!(pipe.is_volume_evicted(vol_c));
+    assert!(pipe.is_volume_evicted(vol_d));
+
+    // 1. Inject mid-stream failure after 1 row in volume C: partial prefix MUST NOT publish or save.
+    pipe.set_compact_test_hooks(CompactTestHooks {
+        stream_fault: Some(Arc::new(move |vid, yielded| vid == vol_c && yielded == 1)),
+        ..Default::default()
+    });
+    let out1 = pipe.rebuild_compact_index_detailed(Some(&cache_path));
+    assert!(!out1.built);
+    assert!(!out1.published);
+    assert_eq!(
+        out1.error,
+        Some(CompactBuildError::StoreReadFailed {
+            volume_row_id: vol_c
+        })
+    );
+    assert!(!out1.save.saved);
+    assert!(!cache_path.exists());
+    assert!(pipe.compact_index_snapshot().is_none());
+    assert!(pipe.compact_refresh_due(1));
+    assert_eq!(ordered_search_ids(&pipe), expected_ordered);
+
+    // 2. Inject failure in volume D AFTER volume C completely succeeded -> still rejected!
+    pipe.set_compact_test_hooks(CompactTestHooks {
+        stream_fault: Some(Arc::new(move |vid, yielded| vid == vol_d && yielded == 0)),
+        ..Default::default()
+    });
+    let out2 = pipe.rebuild_compact_index_detailed(Some(&cache_path));
+    assert!(!out2.built);
+    assert!(!out2.published);
+    assert_eq!(
+        out2.error,
+        Some(CompactBuildError::StoreReadFailed {
+            volume_row_id: vol_d
+        })
+    );
+    assert!(!cache_path.exists());
+    assert!(pipe.compact_index_snapshot().is_none());
+    assert!(pipe.compact_refresh_due(1));
+    assert_eq!(ordered_search_ids(&pipe), expected_ordered);
+
+    // Shutdown preparation while build is failing MUST return Uncertain (never save partial index).
+    assert!(matches!(
+        pipe.prepare_settled_compact_snapshot_for_shutdown(),
+        ShutdownCompactSnapshot::Uncertain
+    ));
+
+    // 3. Lowered capacity limit (max_volume_index = 0 with 2 online volumes) reports permanent
+    //    capacity failure, preserves live search, and stops scheduler from spinning tight retries.
+    pipe.set_compact_test_hooks(CompactTestHooks {
+        build_limits: Some(CompactBuildLimits {
+            max_volume_index: 0,
+            ..CompactBuildLimits::default()
+        }),
+        ..Default::default()
+    });
+    let out_cap = pipe.rebuild_compact_index_detailed(Some(&cache_path));
+    assert!(!out_cap.published);
+    assert!(
+        out_cap
+            .error
+            .is_some_and(CompactBuildError::is_capacity_limit)
+    );
+    assert_eq!(ordered_search_ids(&pipe), expected_ordered);
+
+    let mut sched = CompactRefreshScheduler::new(Duration::ZERO, CompactRefreshConfig::default());
+    let pending = 1u64;
+    assert_eq!(
+        sched.decide(Duration::from_secs(10), false, pending, 0, false),
+        CompactRefreshAction::None
+    );
+    assert_eq!(
+        sched.decide(Duration::from_secs(20), false, pending, 0, false),
+        CompactRefreshAction::Rebuild { persist_disk: true }
+    );
+    sched.record_rebuild_outcome(Duration::from_secs(20), true, out_cap);
+    // Even long after retry max delay, permanent capacity limit MUST NOT retry while source unchanged.
+    assert_eq!(
+        sched.decide(Duration::from_secs(500), false, pending, 0, false),
+        CompactRefreshAction::None
+    );
+    // Once a new mutation changes source state, scheduler unblocks cleanly on the next tick.
+    assert_eq!(
+        sched.decide(Duration::from_secs(501), false, pending + 1, 0, false),
+        CompactRefreshAction::Rebuild { persist_disk: true }
+    );
+
+    // 4. Clean retry following failures succeeds, persists, and matches exhaustive search across restart.
+    pipe.set_compact_test_hooks(CompactTestHooks::default());
+    let out_clean = pipe.rebuild_compact_index_detailed(Some(&cache_path));
+    assert!(out_clean.built);
+    assert!(out_clean.published);
+    assert!(out_clean.error.is_none());
+    assert!(out_clean.save.saved);
+    assert!(!pipe.compact_refresh_due(1));
+    assert_eq!(ordered_search_ids(&pipe), expected_ordered);
+
+    let settled = match pipe.prepare_settled_compact_snapshot_for_shutdown() {
+        ShutdownCompactSnapshot::Settled(s) => s,
+        _ => panic!("expected settled snapshot after clean rebuild"),
+    };
+    pipe.close();
+    assert!(IndexPipeline::persist_compact_cache_settled(
+        &cache_path,
+        &db_path,
+        &settled
+    ));
+
+    let restarted = IndexPipeline::new();
+    assert!(restarted.load_compact_cache_if_fresh(&cache_path, &db_path));
+    assert!(restarted.open(&db_path.to_string_lossy(), None));
+    assert!(restarted.verify_compact_cache_matches_open_store());
+    assert_eq!(ordered_search_ids(&restarted), expected_ordered);
+    restarted.close();
+}
+
+/// K2 regression test:
+/// 1. Pausing a cold build AFTER it acquires its pinned WAL `StoreReadSession` snapshot allows
+///    interactive searches AND concurrent commits to complete immediately before release, and
+///    the older build cannot acknowledge or overwrite the newer commit.
+/// 2. Mixed volume sizes (large unavailable volume + small online volume) keep compact
+///    allocation tightly sized to online entries without over-allocating for offline rows.
+#[test]
+fn k2_paused_cold_build_allows_concurrent_reads_and_commits_and_mixed_volume_sizes() {
+    let tmp = TempDir::new().expect("tempdir");
+    let db_path = tmp.path().join("k2_concurrent.db");
+    let cache_path = tmp.path().join("k2_concurrent.ffidx");
+    let key_online = VolumeKey::new([0xF1; 16], 7001);
+    let key_offline = VolumeKey::new([0xF2; 16], 7002);
+
+    // Seed small online volume (22 rows) + large unavailable volume (4,000 rows).
+    let (vol_online, vol_offline) = {
+        let seed = IndexPipeline::new();
+        assert!(seed.open(&db_path.to_string_lossy(), None));
+        let von = seed.resolve_volume(&key_online);
+        let voff = seed.resolve_volume(&key_offline);
+        assert!(seed.set_volume_available(von, true, 1));
+        assert!(seed.set_volume_available(voff, true, 1));
+
+        let mut on_rows = vec![
+            make_mft(5, 5, "C:", 0, true),
+            make_mft(10, 5, "Active", 0, true),
+        ];
+        for i in 0..20u64 {
+            on_rows.push(make_mft(
+                100 + i,
+                10,
+                &format!("online_doc_{i:02}.rs"),
+                256 + i,
+                false,
+            ));
+        }
+        assert!(seed.apply_mft_batch_v2(von, &on_rows));
+
+        let mut off_rows = vec![
+            make_mft(5, 5, "E:", 0, true),
+            make_mft(10, 5, "ColdArchive", 0, true),
+        ];
+        for i in 0..4000u64 {
+            off_rows.push(make_mft(
+                1000 + i,
+                10,
+                &format!("offline_blob_{i:05}.bin"),
+                4096,
+                false,
+            ));
+        }
+        assert!(seed.apply_mft_batch_v2(voff, &off_rows));
+        assert!(seed.set_volume_available(voff, false, 2));
+        seed.close();
+        (von, voff)
+    };
+
+    let pipe = Arc::new(IndexPipeline::new());
+    assert!(pipe.open(&db_path.to_string_lossy(), None));
+    assert_eq!(pipe.resolve_volume(&key_online), vol_online);
+    assert_eq!(pipe.resolve_volume(&key_offline), vol_offline);
+    pipe.set_volume_rules(
+        vol_online,
+        VolumeSetting {
+            key: r"C:\".to_owned(),
+            enabled: true,
+            rules: Vec::new(),
+        },
+    );
+    pipe.set_volume_rules(
+        vol_offline,
+        VolumeSetting {
+            key: r"E:\".to_owned(),
+            enabled: true,
+            rules: Vec::new(),
+        },
+    );
+    assert!(pipe.is_volume_evicted(vol_online));
+
+    // Pause cold build right after it acquires its pinned WAL read snapshot.
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let armed = Arc::new(AtomicBool::new(true));
+    {
+        let entered = Arc::clone(&entered);
+        let release = Arc::clone(&release);
+        let armed = Arc::clone(&armed);
+        pipe.set_compact_test_hooks(CompactTestHooks {
+            on_after_snapshot_acquired: Some(Arc::new(move |_gen| {
+                if armed.swap(false, Ordering::AcqRel) {
+                    entered.wait();
+                    release.wait();
+                }
+            })),
+            ..Default::default()
+        });
+    }
+
+    let pipe_bg = Arc::clone(&pipe);
+    let cache_bg = cache_path.clone();
+    let builder = thread::spawn(move || pipe_bg.rebuild_compact_index_detailed(Some(&cache_bg)));
+    entered.wait();
+
+    // WHILE the cold build is paused mid-materialization:
+    // 1. Interactive search MUST complete immediately (zero lock wait on `self.state`).
+    let t0 = Instant::now();
+    let live_resp = pipe.search_indexed(
+        &IndexedSearchRequest {
+            request_id: 1,
+            scope: 3,
+            sort_field: 0,
+            descending: false,
+            max_results: 64,
+            query: "online_doc_".encode_utf16().collect(),
+            scope_path: Vec::new(),
+        },
+        None,
+        None,
+    );
+    assert_eq!(live_resp.status, IndexedSearchStatus::Completed);
+    assert_eq!(live_resp.candidates.len(), 20);
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "interactive search must not block behind paused cold build"
+    );
+
+    // 2. Concurrent MFT commit MUST also complete immediately before the cold build resumes!
+    let t_commit = Instant::now();
+    assert!(pipe.apply_mft_batch_v2(
+        vol_online,
+        &[make_mft(
+            500,
+            10,
+            "committed_during_cold_build.rs",
+            512,
+            false
+        )],
+    ));
+    assert!(
+        t_commit.elapsed() < Duration::from_secs(2),
+        "concurrent commit must not block behind paused cold build"
+    );
+
+    // Release the older cold build -> it MUST NOT publish or clear pending mutations.
+    release.wait();
+    let old_out = builder.join().expect("join cold builder");
+    assert!(!old_out.published);
+    assert!(old_out.superseded);
+    assert!(pipe.compact_refresh_due(1));
+
+    // Clean rebuild after release captures all 23 online records (and 0 of the 4,002 offline records!)
+    // without inflating `records.capacity()` for the large unavailable volume.
+    pipe.set_compact_test_hooks(CompactTestHooks::default());
+    let fresh_out = pipe.rebuild_compact_index_detailed(Some(&cache_path));
+    assert!(fresh_out.published);
+    assert!(fresh_out.save.saved);
+    assert!(!pipe.compact_refresh_due(1));
+
+    let snap = pipe
+        .compact_index_snapshot()
+        .expect("fresh compact snapshot");
+    assert_eq!(snap.record_count(), 23);
+    assert_eq!(
+        snap.records.capacity(),
+        23,
+        "compact allocation must match online entries, not large offline volume"
+    );
+
+    let after_resp = pipe.search_indexed(
+        &IndexedSearchRequest {
+            request_id: 2,
+            scope: 3,
+            sort_field: 0,
+            descending: false,
+            max_results: 64,
+            query: "committed_during_cold_build".encode_utf16().collect(),
+            scope_path: Vec::new(),
+        },
+        None,
+        None,
+    );
+    assert_eq!(after_resp.candidates.len(), 1);
+    let offline_resp = pipe.search_indexed(
+        &IndexedSearchRequest {
+            request_id: 3,
+            scope: 3,
+            sort_field: 0,
+            descending: false,
+            max_results: 64,
+            query: "offline_blob".encode_utf16().collect(),
+            scope_path: Vec::new(),
+        },
+        None,
+        None,
+    );
+    assert!(offline_resp.candidates.is_empty());
+
+    pipe.close();
+}

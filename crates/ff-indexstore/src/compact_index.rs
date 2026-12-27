@@ -12,7 +12,88 @@ use crate::flat_hash_map::FlatHashMap;
 use crate::fold_classification::name_requires_candidate_side_set;
 use crate::identity::{EntryKey, FileId, VolumeKey, VolumeRowId};
 use crate::projection::Projection;
-use crate::store::Store;
+use crate::read_session::StoreReadSession;
+use crate::store::{EntryUtf8View, Store};
+
+/// Failure returned by fallible [`CompactSearchIndex`] builders when the source stream
+/// terminates prematurely or exceeds a compact representation limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompactBuildError {
+    /// Underlying SQLite store or read-session stream returned an error (possibly after yielding rows).
+    StoreReadFailed { volume_row_id: VolumeRowId },
+    /// Required volume index exceeded `max_volume_index` (`u16::MAX` in production).
+    VolumeIndexOverflow { volume_index: usize, limit: usize },
+    /// Contiguous UTF-8 name arena offset exceeded `max_name_arena_bytes` (`u32::MAX` in production).
+    NameOffsetOverflow { offset: usize, limit: usize },
+    /// Single entry UTF-8 filename length exceeded `max_name_len_bytes` (`u16::MAX` in production).
+    NameLengthOverflow { length: usize, limit: usize },
+    /// Total record count exceeded `max_records` (`u32::MAX - 1` in production).
+    RecordCountOverflow { count: usize, limit: usize },
+}
+
+impl CompactBuildError {
+    /// Returns `true` when this error reflects a permanent compact format capacity limit
+    /// rather than a retryable I/O read failure.
+    #[must_use]
+    pub const fn is_capacity_limit(self) -> bool {
+        !matches!(self, Self::StoreReadFailed { .. })
+    }
+}
+
+/// Representation bounds enforced during compact index construction.
+/// Production defaults match the wire/struct integer widths; tests may lower limits to
+/// exercise overflow rejection without multi-gigabyte allocations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CompactBuildLimits {
+    pub max_volume_index: usize,
+    pub max_name_arena_bytes: usize,
+    pub max_name_len_bytes: usize,
+    pub max_records: usize,
+}
+
+impl Default for CompactBuildLimits {
+    fn default() -> Self {
+        Self {
+            max_volume_index: u16::MAX as usize,
+            max_name_arena_bytes: u32::MAX as usize,
+            max_name_len_bytes: u16::MAX as usize,
+            max_records: (u32::MAX - 1) as usize,
+        }
+    }
+}
+
+/// Intermediate extracted rows ready for lock-free DFS pre-order, CSR children, trigram,
+/// and extension materialization via [`CompactStaging::finalize`].
+pub struct CompactStaging {
+    volumes: Vec<CompactVolumeInfo>,
+    records: Vec<CompactRecord>,
+    names_utf8: Vec<u8>,
+    key_to_slot: FlatHashMap<EntryKey, u32>,
+    raw_parents: Vec<(VolumeRowId, FileId)>,
+    ext_names: Vec<String>,
+    ext_counts: Vec<u32>,
+    source_db_size: u64,
+    built_epoch: u64,
+}
+
+impl CompactStaging {
+    /// Materializes DFS pre-order layout, CSR children, parallel CSR trigrams, and extension
+    /// postings without holding any store or pipeline lock.
+    #[must_use]
+    pub fn finalize(self) -> CompactSearchIndex {
+        finalize_compact_index(
+            self.volumes,
+            self.records,
+            self.names_utf8,
+            self.key_to_slot,
+            self.raw_parents,
+            self.ext_names,
+            self.ext_counts,
+            self.source_db_size,
+            self.built_epoch,
+        )
+    }
+}
 
 /// Bit flags packed into [`CompactRecord::flags`].
 pub const K_COMPACT_FLAG_IS_DIR: u16 = 1 << 0;
@@ -1190,20 +1271,30 @@ impl CompactSearchIndex {
         path
     }
 
-    /// Builds a [`CompactSearchIndex`] directly from an in-memory [`Projection`] plus resolved
-    /// volume prefixes (`volume_row_id -> (VolumeKey, prefix_utf8, available)`).
-    pub fn build_from_projection(
+    /// Extracts all eligible rows from [`Projection`] into [`CompactStaging`], failing
+    /// explicitly if any representation limit (`limits`) is exceeded. Call [`CompactStaging::finalize`]
+    /// outside the pipeline mutex to complete CPU-heavy DFS/trigram materialization without blocking.
+    pub fn try_extract_from_projection_with_limits(
         projection: &Projection,
         volumes_meta: &[(VolumeRowId, VolumeKey, String, bool)],
         source_db_size: u64,
         built_epoch: u64,
-    ) -> Self {
+        limits: CompactBuildLimits,
+    ) -> Result<CompactStaging, CompactBuildError> {
         let mut vol_index_map: HashMap<VolumeRowId, u16> =
             HashMap::with_capacity(volumes_meta.len());
         let mut volumes: Vec<CompactVolumeInfo> = Vec::with_capacity(volumes_meta.len());
+        let max_vol_idx = limits.max_volume_index.min(u16::MAX as usize);
         for (row_id, key, prefix, available) in volumes_meta {
-            if let Ok(vidx) = u16::try_from(volumes.len()) {
-                vol_index_map.insert(*row_id, vidx);
+            let idx = volumes.len();
+            if *available && !prefix.is_empty() && idx > max_vol_idx {
+                return Err(CompactBuildError::VolumeIndexOverflow {
+                    volume_index: idx,
+                    limit: max_vol_idx,
+                });
+            }
+            if idx <= max_vol_idx {
+                vol_index_map.insert(*row_id, idx as u16);
                 volumes.push(CompactVolumeInfo {
                     row_id: *row_id,
                     key: *key,
@@ -1224,23 +1315,57 @@ impl CompactSearchIndex {
         let mut ext_interner = FastExtInterner::new();
         let mut utf8_scratch = String::with_capacity(128);
         let mut folded_scratch: Vec<u8> = Vec::with_capacity(128);
+        let max_name_offset = limits.max_name_arena_bytes.min(u32::MAX as usize);
+        let max_name_len = limits.max_name_len_bytes.min(u16::MAX as usize);
+        let max_records = limits.max_records.min((u32::MAX - 1) as usize);
+        let mut build_err: Option<CompactBuildError> = None;
 
         projection.for_each_entry_value(|entry| {
+            if build_err.is_some() {
+                return;
+            }
             let Some(&vol_idx) = vol_index_map.get(&entry.volume_row_id) else {
                 return;
             };
+            if records.len() >= max_records {
+                build_err = Some(CompactBuildError::RecordCountOverflow {
+                    count: records.len() + 1,
+                    limit: max_records,
+                });
+                return;
+            }
+            let name_offset_usize = names_utf8.len();
+            if name_offset_usize > max_name_offset {
+                build_err = Some(CompactBuildError::NameOffsetOverflow {
+                    offset: name_offset_usize,
+                    limit: max_name_offset,
+                });
+                return;
+            }
+            let name_offset = name_offset_usize as u32;
             let is_root = entry.parent_frn == entry.frn;
             let name_u16 = projection.names().get(entry.name_id);
-            let Ok(name_offset) = u32::try_from(names_utf8.len()) else {
-                return;
-            };
             let name_is_ascii = entry.name_is_ascii;
             folded_scratch.clear();
             let (name_len, exceptional) = if name_is_ascii {
-                let len = name_u16.len().min(u16::MAX as usize);
+                if name_u16.len() > max_name_len {
+                    build_err = Some(CompactBuildError::NameLengthOverflow {
+                        length: name_u16.len(),
+                        limit: max_name_len,
+                    });
+                    return;
+                }
+                let len = name_u16.len();
+                if name_offset_usize.saturating_add(len) > max_name_offset {
+                    build_err = Some(CompactBuildError::NameOffsetOverflow {
+                        offset: name_offset_usize.saturating_add(len),
+                        limit: max_name_offset,
+                    });
+                    return;
+                }
                 names_utf8.reserve(len);
                 folded_scratch.reserve(len);
-                for &u in &name_u16[..len] {
+                for &u in name_u16 {
                     let b = u as u8;
                     names_utf8.push(b);
                     folded_scratch.push(if b.is_ascii_uppercase() { b + 0x20 } else { b });
@@ -1252,15 +1377,26 @@ impl CompactSearchIndex {
                     utf8_scratch.push(decoded.unwrap_or(char::REPLACEMENT_CHARACTER));
                 }
                 let raw = utf8_scratch.as_bytes();
-                let len = raw.len().min(u16::MAX as usize);
-                let slice = &raw[..len];
-                names_utf8.extend_from_slice(slice);
+                if raw.len() > max_name_len {
+                    build_err = Some(CompactBuildError::NameLengthOverflow {
+                        length: raw.len(),
+                        limit: max_name_len,
+                    });
+                    return;
+                }
+                if name_offset_usize.saturating_add(raw.len()) > max_name_offset {
+                    build_err = Some(CompactBuildError::NameOffsetOverflow {
+                        offset: name_offset_usize.saturating_add(raw.len()),
+                        limit: max_name_offset,
+                    });
+                    return;
+                }
+                names_utf8.extend_from_slice(raw);
                 folded_scratch.extend(
-                    slice
-                        .iter()
+                    raw.iter()
                         .map(|&b| if b.is_ascii_uppercase() { b + 0x20 } else { b }),
                 );
-                (len as u16, name_requires_candidate_side_set(name_u16))
+                (raw.len() as u16, name_requires_candidate_side_set(name_u16))
             };
 
             let is_dir = (entry.attributes & K_FILE_ATTRIBUTE_DIRECTORY) != 0;
@@ -1313,168 +1449,397 @@ impl CompactSearchIndex {
             });
         });
 
-        finalize_compact_index(
+        if let Some(err) = build_err {
+            return Err(err);
+        }
+
+        Ok(CompactStaging {
             volumes,
             records,
             names_utf8,
             key_to_slot,
             raw_parents,
-            ext_interner.ext_names,
-            ext_interner.ext_counts,
+            ext_names: ext_interner.ext_names,
+            ext_counts: ext_interner.ext_counts,
             source_db_size,
             built_epoch,
+        })
+    }
+
+    pub fn try_build_from_projection_with_limits(
+        projection: &Projection,
+        volumes_meta: &[(VolumeRowId, VolumeKey, String, bool)],
+        source_db_size: u64,
+        built_epoch: u64,
+        limits: CompactBuildLimits,
+    ) -> Result<Self, CompactBuildError> {
+        Self::try_extract_from_projection_with_limits(
+            projection,
+            volumes_meta,
+            source_db_size,
+            built_epoch,
+            limits,
+        )
+        .map(CompactStaging::finalize)
+    }
+
+    pub fn try_build_from_projection(
+        projection: &Projection,
+        volumes_meta: &[(VolumeRowId, VolumeKey, String, bool)],
+        source_db_size: u64,
+        built_epoch: u64,
+    ) -> Result<Self, CompactBuildError> {
+        Self::try_build_from_projection_with_limits(
+            projection,
+            volumes_meta,
+            source_db_size,
+            built_epoch,
+            CompactBuildLimits::default(),
         )
     }
 
-    /// Builds a [`CompactSearchIndex`] directly from SQLite [`Store`] in one sequential UTF-8 scan
-    /// per volume (skipping redundant `COUNT(*)` pre-scans and UTF-16 intermediate allocations).
+    /// Builds a [`CompactSearchIndex`] directly from an in-memory [`Projection`] plus resolved
+    /// volume prefixes (`volume_row_id -> (VolumeKey, prefix_utf8, available)`).
+    pub fn build_from_projection(
+        projection: &Projection,
+        volumes_meta: &[(VolumeRowId, VolumeKey, String, bool)],
+        source_db_size: u64,
+        built_epoch: u64,
+    ) -> Self {
+        Self::try_build_from_projection(projection, volumes_meta, source_db_size, built_epoch)
+            .unwrap_or_default()
+    }
+
+    /// Extracts all eligible rows from a SQLite [`Store`] using optional precomputed per-volume
+    /// row counts (avoiding redundant `COUNT(*)` passes) and one sequential UTF-8 scan per
+    /// available volume. Propagates every stream read failure and representation overflow.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_extract_from_store_with_limits(
+        store: &Store,
+        volumes_meta: &[(VolumeRowId, VolumeKey, String, bool)],
+        source_db_size: u64,
+        built_epoch: u64,
+        precomputed_counts: Option<&HashMap<VolumeRowId, u64>>,
+        stream_fault: Option<&(dyn Fn(VolumeRowId, usize) -> bool + Send + Sync)>,
+        limits: CompactBuildLimits,
+    ) -> Result<CompactStaging, CompactBuildError> {
+        let owned_counts;
+        let counts_map = match precomputed_counts {
+            Some(c) => c,
+            None => {
+                owned_counts = store.compute_compact_freshness_digest_and_counts().1;
+                &owned_counts
+            }
+        };
+        try_extract_from_utf8_streamer(
+            volumes_meta,
+            source_db_size,
+            built_epoch,
+            counts_map,
+            limits,
+            |vol_row_id, visitor| {
+                store.for_each_entry_utf8_until_with_fault(vol_row_id, stream_fault, visitor)
+            },
+        )
+    }
+
+    /// Extracts all eligible rows from an independent pinned WAL [`StoreReadSession`] without
+    /// holding the pipeline write lock, reusing snapshot-consistent per-volume counts and
+    /// propagating every read or representation error.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_extract_from_read_session_with_limits(
+        session: &mut StoreReadSession,
+        volumes_meta: &[(VolumeRowId, VolumeKey, String, bool)],
+        source_db_size: u64,
+        built_epoch: u64,
+        precomputed_counts: &HashMap<VolumeRowId, u64>,
+        stream_fault: Option<&(dyn Fn(VolumeRowId, usize) -> bool + Send + Sync)>,
+        limits: CompactBuildLimits,
+    ) -> Result<CompactStaging, CompactBuildError> {
+        try_extract_from_utf8_streamer(
+            volumes_meta,
+            source_db_size,
+            built_epoch,
+            precomputed_counts,
+            limits,
+            |vol_row_id, visitor| {
+                session.for_each_entry_utf8_until_with_fault(vol_row_id, stream_fault, visitor)
+            },
+        )
+    }
+
+    /// Builds a [`CompactSearchIndex`] from SQLite [`Store`] using a single grouped row-count
+    /// reservation pass (excluding unavailable volumes to avoid over-allocation) followed by one
+    /// sequential UTF-8 scan per available volume. Fails explicitly on any read or capacity error.
+    pub fn try_build_from_store_with_limits(
+        store: &Store,
+        volumes_meta: &[(VolumeRowId, VolumeKey, String, bool)],
+        source_db_size: u64,
+        built_epoch: u64,
+        precomputed_counts: Option<&HashMap<VolumeRowId, u64>>,
+        stream_fault: Option<&(dyn Fn(VolumeRowId, usize) -> bool + Send + Sync)>,
+        limits: CompactBuildLimits,
+    ) -> Result<Self, CompactBuildError> {
+        Self::try_extract_from_store_with_limits(
+            store,
+            volumes_meta,
+            source_db_size,
+            built_epoch,
+            precomputed_counts,
+            stream_fault,
+            limits,
+        )
+        .map(CompactStaging::finalize)
+    }
+
+    pub fn try_build_from_store(
+        store: &Store,
+        volumes_meta: &[(VolumeRowId, VolumeKey, String, bool)],
+        source_db_size: u64,
+        built_epoch: u64,
+    ) -> Result<Self, CompactBuildError> {
+        Self::try_build_from_store_with_limits(
+            store,
+            volumes_meta,
+            source_db_size,
+            built_epoch,
+            None,
+            None,
+            CompactBuildLimits::default(),
+        )
+    }
+
+    /// Builds a [`CompactSearchIndex`] from SQLite [`Store`] using grouped per-volume row-count
+    /// reservation (skipping unavailable volumes) followed by one sequential UTF-8 scan per
+    /// available volume (zero UTF-16 intermediate allocations).
     pub fn build_from_store(
         store: &Store,
         volumes_meta: &[(VolumeRowId, VolumeKey, String, bool)],
         source_db_size: u64,
         built_epoch: u64,
     ) -> Self {
-        let mut volumes: Vec<CompactVolumeInfo> = Vec::with_capacity(volumes_meta.len());
-        for (row_id, key, prefix, available) in volumes_meta {
-            volumes.push(CompactVolumeInfo {
-                row_id: *row_id,
-                key: *key,
-                prefix: prefix.clone(),
-                root_idx: u32::MAX,
-                available: *available,
-            });
-        }
-
-        // Exact row-count pre-allocation via `Store::count_entries` for available volumes avoids
-        // both 2x Vec/FlatHashMap growth spikes and permanent over-allocation slack when offline
-        // volumes occupy most of `source_db_size`.
-        let known_rows: u64 = volumes
-            .iter()
-            .filter(|cv| cv.available && !cv.prefix.is_empty())
-            .map(|cv| store.count_entries(cv.row_id))
-            .sum();
-        let est_rows = if known_rows > 0 {
-            (known_rows as usize).clamp(4096, 4_000_000)
-        } else if source_db_size > 0 {
-            ((source_db_size / 210) as usize).clamp(4096, 4_000_000)
-        } else {
-            16_384
-        };
-
-        let mut records: Vec<CompactRecord> = Vec::with_capacity(est_rows);
-        let mut names_utf8: Vec<u8> = Vec::with_capacity(est_rows.saturating_mul(24));
-        let mut key_to_slot: FlatHashMap<EntryKey, u32> = FlatHashMap::new();
-        key_to_slot.reserve(est_rows);
-        let mut raw_parents: Vec<(VolumeRowId, FileId)> = Vec::with_capacity(est_rows);
-
-        let mut ext_interner = FastExtInterner::new();
-        let mut folded_scratch: Vec<u8> = Vec::with_capacity(128);
-
-        for (v_i, vol) in volumes.iter_mut().enumerate() {
-            if !vol.available || vol.prefix.is_empty() {
-                continue;
-            }
-            let Ok(vol_idx) = u16::try_from(v_i) else {
-                break;
-            };
-            let vol_row_id = vol.row_id;
-            let mut u16_scratch: Vec<u16> = Vec::with_capacity(64);
-            let _ = store.for_each_entry_utf8(vol_row_id, |rec| {
-                let is_root = rec.parent_id == rec.id;
-                let Ok(name_offset) = u32::try_from(names_utf8.len()) else {
-                    return;
-                };
-                let name_is_ascii = rec.name_bytes.is_ascii();
-                folded_scratch.clear();
-                let (name_len, exceptional) = if name_is_ascii {
-                    let len = rec.name_bytes.len().min(u16::MAX as usize);
-                    let slice = &rec.name_bytes[..len];
-                    names_utf8.extend_from_slice(slice);
-                    folded_scratch.extend(
-                        slice
-                            .iter()
-                            .map(|&b| if b.is_ascii_uppercase() { b + 0x20 } else { b }),
-                    );
-                    (len as u16, false)
-                } else {
-                    let cow = String::from_utf8_lossy(rec.name_bytes);
-                    let raw = cow.as_bytes();
-                    let len = raw.len().min(u16::MAX as usize);
-                    let slice = &raw[..len];
-                    names_utf8.extend_from_slice(slice);
-                    folded_scratch.extend(
-                        slice
-                            .iter()
-                            .map(|&b| if b.is_ascii_uppercase() { b + 0x20 } else { b }),
-                    );
-                    u16_scratch.clear();
-                    u16_scratch.extend(cow.encode_utf16());
-                    (len as u16, name_requires_candidate_side_set(&u16_scratch))
-                };
-
-                let is_dir = (rec.attributes & K_FILE_ATTRIBUTE_DIRECTORY) != 0;
-
-                let mut flags = 0u16;
-                if is_dir {
-                    flags |= K_COMPACT_FLAG_IS_DIR;
-                }
-                if rec.allocated_size_known {
-                    flags |= K_COMPACT_FLAG_ALLOC_KNOWN;
-                }
-                if name_is_ascii {
-                    flags |= K_COMPACT_FLAG_NAME_ASCII;
-                }
-                if is_root {
-                    flags |= K_COMPACT_FLAG_IS_VOLUME_ROOT;
-                }
-                if exceptional {
-                    flags |= K_COMPACT_FLAG_EXCEPTIONAL_FOLD;
-                }
-
-                let ext_id = if !is_dir && !is_root {
-                    ext_interner.intern(&folded_scratch)
-                } else {
-                    0
-                };
-
-                let char_mask = compute_folded_bytes_char_mask(&folded_scratch, name_is_ascii);
-
-                let slot = records.len() as u32;
-                if is_root {
-                    vol.root_idx = slot;
-                }
-                key_to_slot.insert(EntryKey::new(vol_row_id, rec.id), slot);
-                raw_parents.push((vol_row_id, rec.parent_id));
-                records.push(CompactRecord {
-                    volume_idx: vol_idx,
-                    ext_id,
-                    name_len,
-                    flags,
-                    name_offset,
-                    parent_idx: u32::MAX,
-                    frn_low: rec.id.low,
-                    frn_high: rec.id.high,
-                    size_bytes: rec.size_bytes,
-                    allocated_size_bytes: rec.allocated_size_bytes,
-                    modified_time: rec.last_modified_time,
-                    created_time: rec.creation_time,
-                    char_mask,
-                });
-            });
-        }
-
-        finalize_compact_index(
-            volumes,
-            records,
-            names_utf8,
-            key_to_slot,
-            raw_parents,
-            ext_interner.ext_names,
-            ext_interner.ext_counts,
-            source_db_size,
-            built_epoch,
-        )
+        Self::try_build_from_store(store, volumes_meta, source_db_size, built_epoch)
+            .unwrap_or_default()
     }
+}
+
+fn try_extract_from_utf8_streamer<F>(
+    volumes_meta: &[(VolumeRowId, VolumeKey, String, bool)],
+    source_db_size: u64,
+    built_epoch: u64,
+    counts_by_vol: &HashMap<VolumeRowId, u64>,
+    limits: CompactBuildLimits,
+    mut stream_volume: F,
+) -> Result<CompactStaging, CompactBuildError>
+where
+    F: FnMut(VolumeRowId, &mut dyn FnMut(&EntryUtf8View<'_>) -> bool) -> bool,
+{
+    let max_vol_idx = limits.max_volume_index.min(u16::MAX as usize);
+    let max_name_offset = limits.max_name_arena_bytes.min(u32::MAX as usize);
+    let max_name_len = limits.max_name_len_bytes.min(u16::MAX as usize);
+    let max_records = limits.max_records.min((u32::MAX - 1) as usize);
+
+    let mut volumes: Vec<CompactVolumeInfo> = Vec::with_capacity(volumes_meta.len());
+    for (v_i, (row_id, key, prefix, available)) in volumes_meta.iter().enumerate() {
+        if *available && !prefix.is_empty() && v_i > max_vol_idx {
+            return Err(CompactBuildError::VolumeIndexOverflow {
+                volume_index: v_i,
+                limit: max_vol_idx,
+            });
+        }
+        volumes.push(CompactVolumeInfo {
+            row_id: *row_id,
+            key: *key,
+            prefix: prefix.clone(),
+            root_idx: u32::MAX,
+            available: *available,
+        });
+    }
+
+    // Exact per-volume count reservation from the same snapshot excludes offline/unavailable
+    // volumes so a large unavailable volume never inflates allocation for smaller online volumes.
+    let known_rows: u64 = volumes
+        .iter()
+        .filter(|cv| cv.available && !cv.prefix.is_empty())
+        .map(|cv| counts_by_vol.get(&cv.row_id).copied().unwrap_or(0))
+        .sum();
+    let est_rows = if known_rows > 0 {
+        (known_rows as usize).clamp(64, 4_000_000)
+    } else if source_db_size > 0 && counts_by_vol.is_empty() {
+        ((source_db_size / 210) as usize).clamp(4096, 4_000_000)
+    } else {
+        64
+    };
+
+    let mut records: Vec<CompactRecord> = Vec::with_capacity(est_rows);
+    let mut names_utf8: Vec<u8> = Vec::with_capacity(est_rows.saturating_mul(24));
+    let mut key_to_slot: FlatHashMap<EntryKey, u32> = FlatHashMap::new();
+    key_to_slot.reserve(est_rows);
+    let mut raw_parents: Vec<(VolumeRowId, FileId)> = Vec::with_capacity(est_rows);
+
+    let mut ext_interner = FastExtInterner::new();
+    let mut folded_scratch: Vec<u8> = Vec::with_capacity(128);
+
+    for (v_i, vol) in volumes.iter_mut().enumerate() {
+        if !vol.available || vol.prefix.is_empty() {
+            continue;
+        }
+        if v_i > max_vol_idx {
+            return Err(CompactBuildError::VolumeIndexOverflow {
+                volume_index: v_i,
+                limit: max_vol_idx,
+            });
+        }
+        let vol_idx = v_i as u16;
+        let vol_row_id = vol.row_id;
+        let mut u16_scratch: Vec<u16> = Vec::with_capacity(64);
+        let mut build_err: Option<CompactBuildError> = None;
+
+        let stream_ok = stream_volume(vol_row_id, &mut |rec| {
+            if records.len() >= max_records {
+                build_err = Some(CompactBuildError::RecordCountOverflow {
+                    count: records.len() + 1,
+                    limit: max_records,
+                });
+                return false;
+            }
+            let name_offset_usize = names_utf8.len();
+            if name_offset_usize > max_name_offset {
+                build_err = Some(CompactBuildError::NameOffsetOverflow {
+                    offset: name_offset_usize,
+                    limit: max_name_offset,
+                });
+                return false;
+            }
+            let name_offset = name_offset_usize as u32;
+            let is_root = rec.parent_id == rec.id;
+            let name_is_ascii = rec.name_bytes.is_ascii();
+            folded_scratch.clear();
+            let (name_len, exceptional) = if name_is_ascii {
+                if rec.name_bytes.len() > max_name_len {
+                    build_err = Some(CompactBuildError::NameLengthOverflow {
+                        length: rec.name_bytes.len(),
+                        limit: max_name_len,
+                    });
+                    return false;
+                }
+                let len = rec.name_bytes.len();
+                if name_offset_usize.saturating_add(len) > max_name_offset {
+                    build_err = Some(CompactBuildError::NameOffsetOverflow {
+                        offset: name_offset_usize.saturating_add(len),
+                        limit: max_name_offset,
+                    });
+                    return false;
+                }
+                names_utf8.extend_from_slice(rec.name_bytes);
+                folded_scratch.extend(
+                    rec.name_bytes
+                        .iter()
+                        .map(|&b| if b.is_ascii_uppercase() { b + 0x20 } else { b }),
+                );
+                (len as u16, false)
+            } else {
+                let cow = String::from_utf8_lossy(rec.name_bytes);
+                let raw = cow.as_bytes();
+                if raw.len() > max_name_len {
+                    build_err = Some(CompactBuildError::NameLengthOverflow {
+                        length: raw.len(),
+                        limit: max_name_len,
+                    });
+                    return false;
+                }
+                if name_offset_usize.saturating_add(raw.len()) > max_name_offset {
+                    build_err = Some(CompactBuildError::NameOffsetOverflow {
+                        offset: name_offset_usize.saturating_add(raw.len()),
+                        limit: max_name_offset,
+                    });
+                    return false;
+                }
+                names_utf8.extend_from_slice(raw);
+                folded_scratch.extend(
+                    raw.iter()
+                        .map(|&b| if b.is_ascii_uppercase() { b + 0x20 } else { b }),
+                );
+                u16_scratch.clear();
+                u16_scratch.extend(cow.encode_utf16());
+                (
+                    raw.len() as u16,
+                    name_requires_candidate_side_set(&u16_scratch),
+                )
+            };
+
+            let is_dir = (rec.attributes & K_FILE_ATTRIBUTE_DIRECTORY) != 0;
+
+            let mut flags = 0u16;
+            if is_dir {
+                flags |= K_COMPACT_FLAG_IS_DIR;
+            }
+            if rec.allocated_size_known {
+                flags |= K_COMPACT_FLAG_ALLOC_KNOWN;
+            }
+            if name_is_ascii {
+                flags |= K_COMPACT_FLAG_NAME_ASCII;
+            }
+            if is_root {
+                flags |= K_COMPACT_FLAG_IS_VOLUME_ROOT;
+            }
+            if exceptional {
+                flags |= K_COMPACT_FLAG_EXCEPTIONAL_FOLD;
+            }
+
+            let ext_id = if !is_dir && !is_root {
+                ext_interner.intern(&folded_scratch)
+            } else {
+                0
+            };
+
+            let char_mask = compute_folded_bytes_char_mask(&folded_scratch, name_is_ascii);
+
+            let slot = records.len() as u32;
+            if is_root {
+                vol.root_idx = slot;
+            }
+            key_to_slot.insert(EntryKey::new(vol_row_id, rec.id), slot);
+            raw_parents.push((vol_row_id, rec.parent_id));
+            records.push(CompactRecord {
+                volume_idx: vol_idx,
+                ext_id,
+                name_len,
+                flags,
+                name_offset,
+                parent_idx: u32::MAX,
+                frn_low: rec.id.low,
+                frn_high: rec.id.high,
+                size_bytes: rec.size_bytes,
+                allocated_size_bytes: rec.allocated_size_bytes,
+                modified_time: rec.last_modified_time,
+                created_time: rec.creation_time,
+                char_mask,
+            });
+            true
+        });
+
+        if let Some(err) = build_err {
+            return Err(err);
+        }
+        if !stream_ok {
+            return Err(CompactBuildError::StoreReadFailed {
+                volume_row_id: vol_row_id,
+            });
+        }
+    }
+
+    Ok(CompactStaging {
+        volumes,
+        records,
+        names_utf8,
+        key_to_slot,
+        raw_parents,
+        ext_names: ext_interner.ext_names,
+        ext_counts: ext_interner.ext_counts,
+        source_db_size,
+        built_epoch,
+    })
 }
 
 /// Fast extension interner using `FlatHashMap<u64, u16>` for `<= 8`-byte extensions (99.9%+ of
@@ -2122,5 +2487,201 @@ mod tests {
         assert_eq!(idx.trigrams.values, small.values);
         assert_eq!(idx.trigrams.pruned_keys, small.pruned_keys);
         assert_eq!(idx.trigrams.exceptional, small.exceptional);
+    }
+
+    #[test]
+    fn k1_builders_propagate_stream_failures_and_representation_limits() {
+        use crate::entry_record::EntryChange;
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let db_path = tmp.path().join("k1_store.db");
+        let mut store = Store::new();
+        assert!(store.open(&db_path.to_string_lossy()).opened);
+
+        let key1 = VolumeKey::new([0x11; 16], 101);
+        let key2 = VolumeKey::new([0x22; 16], 202);
+        let (vol1, _) = store.get_or_create_volume(&key1).unwrap();
+        let (vol2, _) = store.get_or_create_volume(&key2).unwrap();
+        assert!(store.set_volume_available(vol1, true, 1).is_some());
+        assert!(store.set_volume_available(vol2, true, 1).is_some());
+
+        let v1_rows = vec![
+            make_rec(5, 5, "C:", true),
+            make_rec(10, 5, "alpha_one.rs", false),
+            make_rec(11, 5, "beta_two.rs", false),
+        ];
+        let v2_rows = vec![
+            make_rec(5, 5, "D:", true),
+            make_rec(20, 5, "gamma_three.rs", false),
+        ];
+        assert!(
+            store.apply_batch(
+                vol1,
+                &v1_rows
+                    .iter()
+                    .cloned()
+                    .map(EntryChange::upsert)
+                    .collect::<Vec<_>>()
+            )
+        );
+        assert!(
+            store.apply_batch(
+                vol2,
+                &v2_rows
+                    .iter()
+                    .cloned()
+                    .map(EntryChange::upsert)
+                    .collect::<Vec<_>>()
+            )
+        );
+
+        let vols = vec![
+            (vol1, key1, "C:".to_owned(), true),
+            (vol2, key2, "D:".to_owned(), true),
+        ];
+
+        // 1. Mid-stream failure after 1 row on volume 1 MUST return StoreReadFailed(vol1).
+        let fail_after_1 = |v: VolumeRowId, yielded: usize| v == vol1 && yielded == 1;
+        let err = CompactSearchIndex::try_build_from_store_with_limits(
+            &store,
+            &vols,
+            0,
+            1,
+            None,
+            Some(&fail_after_1),
+            CompactBuildLimits::default(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            CompactBuildError::StoreReadFailed {
+                volume_row_id: vol1
+            }
+        );
+        assert!(!err.is_capacity_limit());
+
+        // 2. Failure on volume 2 AFTER volume 1 completely succeeded MUST return StoreReadFailed(vol2).
+        let fail_vol2 = |v: VolumeRowId, yielded: usize| v == vol2 && yielded == 0;
+        let err2 = CompactSearchIndex::try_build_from_store_with_limits(
+            &store,
+            &vols,
+            0,
+            1,
+            None,
+            Some(&fail_vol2),
+            CompactBuildLimits::default(),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err2,
+            CompactBuildError::StoreReadFailed {
+                volume_row_id: vol2
+            }
+        );
+
+        // 3. Lowered representation limits trigger explicit capacity errors on BOTH store and projection.
+        let mut proj = Projection::new();
+        for r in &v1_rows {
+            proj.upsert(vol1, r);
+        }
+        for r in &v2_rows {
+            proj.upsert(vol2, r);
+        }
+
+        let low_vol_limit = CompactBuildLimits {
+            max_volume_index: 0,
+            ..CompactBuildLimits::default()
+        };
+        assert_eq!(
+            CompactSearchIndex::try_build_from_store_with_limits(
+                &store,
+                &vols,
+                0,
+                1,
+                None,
+                None,
+                low_vol_limit
+            )
+            .unwrap_err(),
+            CompactBuildError::VolumeIndexOverflow {
+                volume_index: 1,
+                limit: 0
+            }
+        );
+        assert_eq!(
+            CompactSearchIndex::try_build_from_projection_with_limits(
+                &proj,
+                &vols,
+                0,
+                1,
+                low_vol_limit
+            )
+            .unwrap_err(),
+            CompactBuildError::VolumeIndexOverflow {
+                volume_index: 1,
+                limit: 0
+            }
+        );
+
+        let low_name_offset = CompactBuildLimits {
+            max_name_arena_bytes: 16,
+            ..CompactBuildLimits::default()
+        };
+        assert!(matches!(
+            CompactSearchIndex::try_build_from_store_with_limits(
+                &store,
+                &vols,
+                0,
+                1,
+                None,
+                None,
+                low_name_offset
+            ),
+            Err(CompactBuildError::NameOffsetOverflow { .. })
+        ));
+        assert!(matches!(
+            CompactSearchIndex::try_build_from_projection_with_limits(
+                &proj,
+                &vols,
+                0,
+                1,
+                low_name_offset
+            ),
+            Err(CompactBuildError::NameOffsetOverflow { .. })
+        ));
+
+        let low_name_len = CompactBuildLimits {
+            max_name_len_bytes: 8,
+            ..CompactBuildLimits::default()
+        };
+        assert!(matches!(
+            CompactSearchIndex::try_build_from_store_with_limits(
+                &store,
+                &vols,
+                0,
+                1,
+                None,
+                None,
+                low_name_len
+            ),
+            Err(CompactBuildError::NameLengthOverflow { .. })
+        ));
+        assert!(matches!(
+            CompactSearchIndex::try_build_from_projection_with_limits(
+                &proj,
+                &vols,
+                0,
+                1,
+                low_name_len
+            ),
+            Err(CompactBuildError::NameLengthOverflow { .. })
+        ));
+
+        // 4. Clean build succeeds with exact parity between store and projection.
+        let from_store = CompactSearchIndex::try_build_from_store(&store, &vols, 0, 1).unwrap();
+        let from_proj = CompactSearchIndex::try_build_from_projection(&proj, &vols, 0, 1).unwrap();
+        assert_eq!(from_store.record_count(), 5);
+        assert_eq!(from_proj.record_count(), 5);
+        store.close(true);
     }
 }

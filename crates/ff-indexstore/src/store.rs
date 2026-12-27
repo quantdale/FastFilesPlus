@@ -990,64 +990,24 @@ impl Store {
         .unwrap_or(0) as u64
     }
 
+    /// Computes the deterministic 64-bit freshness digest AND exact per-volume row counts
+    /// in a single `GROUP BY volume_id` pass over `entries`, eliminating duplicate `COUNT(*)`
+    /// pre-scans during compact index builds.
+    pub fn compute_compact_freshness_digest_and_counts(
+        &self,
+    ) -> (u64, std::collections::HashMap<VolumeRowId, u64>) {
+        let Some(conn) = self.conn.as_ref() else {
+            return (0, std::collections::HashMap::new());
+        };
+        compute_compact_freshness_digest_and_counts_on_conn(conn)
+    }
+
     /// Computes a deterministic 64-bit freshness digest over the open database's durable
     /// mutation sequence, entry count, and volume metadata (availability, journal ID, resume USN,
     /// scan completion, and rowid watermark) so stale `.ffidx` caches — including same-count
     /// in-place edits and renames — are always detected.
     pub fn compute_compact_freshness_digest(&self) -> u64 {
-        let Some(conn) = self.conn.as_ref() else {
-            return 0;
-        };
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        let mix = |h: &mut u64, v: u64| {
-            *h ^= v;
-            *h = h.wrapping_mul(0x0100_0000_01b3);
-        };
-
-        let mutation_seq: u64 = conn
-            .query_row(
-                "SELECT compact_mutation_seq FROM store_maintenance_meta WHERE id=1;",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap_or(0) as u64;
-        let total_entries: u64 = conn
-            .query_row("SELECT COUNT(*) FROM entries;", [], |row| {
-                row.get::<_, i64>(0)
-            })
-            .unwrap_or(0) as u64;
-        let max_term_rowid: u64 = conn
-            .query_row(
-                "SELECT COALESCE(MAX(term_rowid), 0) FROM entry_name_index_map;",
-                [],
-                |row| row.get::<_, i64>(0),
-            )
-            .unwrap_or(0) as u64;
-        let user_version: u64 = conn
-            .query_row("PRAGMA user_version;", [], |row| row.get::<_, i64>(0))
-            .unwrap_or(0) as u64;
-        mix(&mut h, mutation_seq);
-        mix(&mut h, total_entries);
-        mix(&mut h, max_term_rowid);
-        mix(&mut h, user_version);
-
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT id, serial_number, available, COALESCE(journal_id, 0), resume_usn, \
-             scan_complete, last_reconciliation_time FROM volumes ORDER BY id;",
-        ) && let Ok(mut rows) = stmt.query([])
-        {
-            while let Ok(Some(row)) = rows.next() {
-                mix(&mut h, row.get::<_, i64>(0).unwrap_or(0) as u64);
-                mix(&mut h, row.get::<_, i64>(1).unwrap_or(0) as u64);
-                mix(&mut h, row.get::<_, i64>(2).unwrap_or(0) as u64);
-                mix(&mut h, row.get::<_, i64>(3).unwrap_or(0) as u64);
-                mix(&mut h, row.get::<_, i64>(4).unwrap_or(0) as u64);
-                mix(&mut h, row.get::<_, i64>(5).unwrap_or(0) as u64);
-                mix(&mut h, row.get::<_, i64>(6).unwrap_or(0) as u64);
-            }
-        }
-        // Never return 0 for an open DB so 0 unambiguously means "unstamped / old format".
-        if h == 0 { 1 } else { h }
+        self.compute_compact_freshness_digest_and_counts().0
     }
 
     pub fn analyze<F>(&mut self, should_abort: Option<F>) -> bool
@@ -1594,87 +1554,25 @@ impl Store {
     pub fn for_each_entry_utf8_until(
         &self,
         volume_row_id: VolumeRowId,
-        mut visitor: impl FnMut(&EntryUtf8View<'_>) -> bool,
+        visitor: impl FnMut(&EntryUtf8View<'_>) -> bool,
     ) -> bool {
         let Some(conn) = self.conn.as_ref() else {
             return false;
         };
-        let Ok(mut stmt) = conn.prepare(
-            "SELECT frn_low, frn_high, parent_frn_low, parent_frn_high, name, size_bytes, \
-             allocated_size_bytes, creation_time, last_modified_time, last_access_time, attributes \
-             FROM entries WHERE volume_id=?1;",
-        ) else {
-            return false;
-        };
-        let Ok(mut rows) = stmt.query(params![volume_row_id.0]) else {
-            return false;
-        };
-        loop {
-            match rows.next() {
-                Ok(Some(row)) => {
-                    let Ok(frn_low) = row.get::<_, i64>(0) else {
-                        return false;
-                    };
-                    let Ok(frn_high) = row.get::<_, i64>(1) else {
-                        return false;
-                    };
-                    let Ok(parent_low) = row.get::<_, i64>(2) else {
-                        return false;
-                    };
-                    let Ok(parent_high) = row.get::<_, i64>(3) else {
-                        return false;
-                    };
-                    let Ok(name_ref) = row.get_ref(4) else {
-                        return false;
-                    };
-                    let name_bytes = match name_ref {
-                        rusqlite::types::ValueRef::Text(b) => b,
-                        rusqlite::types::ValueRef::Blob(b) => b,
-                        _ => &[],
-                    };
-                    let Ok(size_bytes) = row.get::<_, i64>(5) else {
-                        return false;
-                    };
-                    let Ok(alloc_col) = row.get::<_, Option<i64>>(6) else {
-                        return false;
-                    };
-                    let (allocated_size_known, allocated_size_bytes) = match alloc_col {
-                        Some(v) => (true, v as u64),
-                        None => (false, 0),
-                    };
-                    let Ok(creation_time) = row.get::<_, i64>(7) else {
-                        return false;
-                    };
-                    let Ok(last_modified_time) = row.get::<_, i64>(8) else {
-                        return false;
-                    };
-                    let Ok(last_access_time) = row.get::<_, i64>(9) else {
-                        return false;
-                    };
-                    let Ok(attributes) = row.get::<_, i64>(10) else {
-                        return false;
-                    };
+        stream_entries_utf8_on_conn(conn, volume_row_id, None, visitor)
+    }
 
-                    let view = EntryUtf8View {
-                        id: FileId::new(frn_low as u64, frn_high as u64),
-                        parent_id: FileId::new(parent_low as u64, parent_high as u64),
-                        name_bytes,
-                        size_bytes: size_bytes as u64,
-                        allocated_size_bytes,
-                        allocated_size_known,
-                        creation_time: creation_time as u64,
-                        last_modified_time: last_modified_time as u64,
-                        last_access_time: last_access_time as u64,
-                        attributes: attributes as u32,
-                    };
-                    if !visitor(&view) {
-                        return true;
-                    }
-                }
-                Ok(None) => return true,
-                Err(_) => return false,
-            }
-        }
+    #[doc(hidden)]
+    pub fn for_each_entry_utf8_until_with_fault(
+        &self,
+        volume_row_id: VolumeRowId,
+        fault: Option<&(dyn Fn(VolumeRowId, usize) -> bool + Send + Sync)>,
+        visitor: impl FnMut(&EntryUtf8View<'_>) -> bool,
+    ) -> bool {
+        let Some(conn) = self.conn.as_ref() else {
+            return false;
+        };
+        stream_entries_utf8_on_conn(conn, volume_row_id, fault, visitor)
     }
 
     pub fn find_entry(&self, volume_row_id: VolumeRowId, frn: FileId) -> Option<EntryRecord> {
@@ -1798,6 +1696,160 @@ fn read_volume_metadata_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<VolumeM
         entry_count: 0,
         last_reconciliation_time,
     })
+}
+
+pub(crate) fn compute_compact_freshness_digest_and_counts_on_conn(
+    conn: &Connection,
+) -> (u64, std::collections::HashMap<VolumeRowId, u64>) {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x0100_0000_01b3);
+    };
+
+    let mutation_seq: u64 = conn
+        .query_row(
+            "SELECT compact_mutation_seq FROM store_maintenance_meta WHERE id=1;",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap_or(0) as u64;
+
+    let mut counts_by_vol = std::collections::HashMap::new();
+    let mut total_entries: u64 = 0;
+    if let Ok(mut stmt) =
+        conn.prepare("SELECT volume_id, COUNT(*) FROM entries GROUP BY volume_id;")
+        && let Ok(mut rows) = stmt.query([])
+    {
+        while let Ok(Some(row)) = rows.next() {
+            let vid = VolumeRowId(row.get::<_, i64>(0).unwrap_or(0));
+            let cnt = row.get::<_, i64>(1).unwrap_or(0).max(0) as u64;
+            counts_by_vol.insert(vid, cnt);
+            total_entries = total_entries.saturating_add(cnt);
+        }
+    }
+
+    let max_term_rowid: u64 = conn
+        .query_row(
+            "SELECT COALESCE(MAX(term_rowid), 0) FROM entry_name_index_map;",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap_or(0) as u64;
+    let user_version: u64 = conn
+        .query_row("PRAGMA user_version;", [], |row| row.get::<_, i64>(0))
+        .unwrap_or(0) as u64;
+    mix(&mut h, mutation_seq);
+    mix(&mut h, total_entries);
+    mix(&mut h, max_term_rowid);
+    mix(&mut h, user_version);
+
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT id, serial_number, available, COALESCE(journal_id, 0), resume_usn, \
+         scan_complete, last_reconciliation_time FROM volumes ORDER BY id;",
+    ) && let Ok(mut rows) = stmt.query([])
+    {
+        while let Ok(Some(row)) = rows.next() {
+            mix(&mut h, row.get::<_, i64>(0).unwrap_or(0) as u64);
+            mix(&mut h, row.get::<_, i64>(1).unwrap_or(0) as u64);
+            mix(&mut h, row.get::<_, i64>(2).unwrap_or(0) as u64);
+            mix(&mut h, row.get::<_, i64>(3).unwrap_or(0) as u64);
+            mix(&mut h, row.get::<_, i64>(4).unwrap_or(0) as u64);
+            mix(&mut h, row.get::<_, i64>(5).unwrap_or(0) as u64);
+            mix(&mut h, row.get::<_, i64>(6).unwrap_or(0) as u64);
+        }
+    }
+    // Never return 0 for an open DB so 0 unambiguously means "unstamped / old format".
+    (if h == 0 { 1 } else { h }, counts_by_vol)
+}
+
+pub(crate) fn stream_entries_utf8_on_conn(
+    conn: &Connection,
+    volume_row_id: VolumeRowId,
+    fault: Option<&(dyn Fn(VolumeRowId, usize) -> bool + Send + Sync)>,
+    mut visitor: impl FnMut(&EntryUtf8View<'_>) -> bool,
+) -> bool {
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT frn_low, frn_high, parent_frn_low, parent_frn_high, name, size_bytes, \
+         allocated_size_bytes, creation_time, last_modified_time, last_access_time, attributes \
+         FROM entries WHERE volume_id=?1;",
+    ) else {
+        return false;
+    };
+    let Ok(mut rows) = stmt.query(params![volume_row_id.0]) else {
+        return false;
+    };
+    let mut yielded = 0usize;
+    loop {
+        if fault.is_some_and(|f| f(volume_row_id, yielded)) {
+            return false;
+        }
+        match rows.next() {
+            Ok(Some(row)) => {
+                let Ok(frn_low) = row.get::<_, i64>(0) else {
+                    return false;
+                };
+                let Ok(frn_high) = row.get::<_, i64>(1) else {
+                    return false;
+                };
+                let Ok(parent_low) = row.get::<_, i64>(2) else {
+                    return false;
+                };
+                let Ok(parent_high) = row.get::<_, i64>(3) else {
+                    return false;
+                };
+                let Ok(name_ref) = row.get_ref(4) else {
+                    return false;
+                };
+                let name_bytes = match name_ref {
+                    rusqlite::types::ValueRef::Text(b) => b,
+                    rusqlite::types::ValueRef::Blob(b) => b,
+                    _ => &[],
+                };
+                let Ok(size_bytes) = row.get::<_, i64>(5) else {
+                    return false;
+                };
+                let Ok(alloc_col) = row.get::<_, Option<i64>>(6) else {
+                    return false;
+                };
+                let (allocated_size_known, allocated_size_bytes) = match alloc_col {
+                    Some(v) => (true, v as u64),
+                    None => (false, 0),
+                };
+                let Ok(creation_time) = row.get::<_, i64>(7) else {
+                    return false;
+                };
+                let Ok(last_modified_time) = row.get::<_, i64>(8) else {
+                    return false;
+                };
+                let Ok(last_access_time) = row.get::<_, i64>(9) else {
+                    return false;
+                };
+                let Ok(attributes) = row.get::<_, i64>(10) else {
+                    return false;
+                };
+
+                let view = EntryUtf8View {
+                    id: FileId::new(frn_low as u64, frn_high as u64),
+                    parent_id: FileId::new(parent_low as u64, parent_high as u64),
+                    name_bytes,
+                    size_bytes: size_bytes as u64,
+                    allocated_size_bytes,
+                    allocated_size_known,
+                    creation_time: creation_time as u64,
+                    last_modified_time: last_modified_time as u64,
+                    last_access_time: last_access_time as u64,
+                    attributes: attributes as u32,
+                };
+                yielded += 1;
+                if !visitor(&view) {
+                    return true;
+                }
+            }
+            Ok(None) => return true,
+            Err(_) => return false,
+        }
+    }
 }
 
 pub(crate) fn read_entry_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<EntryRecord> {

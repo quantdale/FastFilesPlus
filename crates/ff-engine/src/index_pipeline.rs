@@ -14,7 +14,9 @@ use ff_indexstore::compact_cache::{
     read_compact_cache_header, read_db_file_stamp, refresh_compact_cache_db_stamp,
     save_compact_cache, save_compact_cache_with_stamp,
 };
-use ff_indexstore::compact_index::CompactSearchIndex;
+use ff_indexstore::compact_index::{
+    CompactBuildError, CompactBuildLimits, CompactSearchIndex, CompactStaging,
+};
 use ff_indexstore::entry_record::{EntryChange, EntryChangeKind, EntryFieldMask, EntryRecord};
 use ff_indexstore::identity::{EntryKey, FileId, VolumeKey, VolumeRowId};
 use ff_indexstore::projection::{
@@ -558,6 +560,7 @@ pub struct CompactRebuildOutcome {
     pub published: bool,
     pub superseded: bool,
     pub covered_generation: u64,
+    pub error: Option<CompactBuildError>,
     pub save: CompactSaveOutcome,
 }
 
@@ -629,6 +632,7 @@ pub struct CompactRefreshScheduler {
     next_save_retry_at: Option<Duration>,
     rebuild_retry_failures: u32,
     next_rebuild_retry_at: Option<Duration>,
+    capacity_limit_blocked_mutations: Option<u64>,
 }
 
 impl CompactRefreshScheduler {
@@ -647,6 +651,7 @@ impl CompactRefreshScheduler {
             next_save_retry_at: None,
             rebuild_retry_failures: 0,
             next_rebuild_retry_at: None,
+            capacity_limit_blocked_mutations: None,
         }
     }
 
@@ -695,11 +700,15 @@ impl CompactRefreshScheduler {
             self.dirty_since = None;
             self.mutations_quiet_since = None;
             self.last_seen_mutations = 0;
+            self.capacity_limit_blocked_mutations = None;
         } else {
             self.dirty_since.get_or_insert(now);
             if pending_mutations != self.last_seen_mutations {
                 self.last_seen_mutations = pending_mutations;
                 self.mutations_quiet_since = Some(now);
+                if self.capacity_limit_blocked_mutations != Some(pending_mutations) {
+                    self.capacity_limit_blocked_mutations = None;
+                }
             }
             if scanning {
                 self.disk_cache_dirty = true;
@@ -708,6 +717,9 @@ impl CompactRefreshScheduler {
 
         if scan_just_finished && (pending_mutations > 0 || self.disk_cache_dirty) {
             if pending_mutations > 0 {
+                if self.capacity_limit_blocked_mutations == Some(pending_mutations) {
+                    return CompactRefreshAction::None;
+                }
                 return CompactRefreshAction::Rebuild { persist_disk: true };
             }
             if self.next_save_retry_at.is_none_or(|retry| now >= retry) {
@@ -717,6 +729,9 @@ impl CompactRefreshScheduler {
         }
 
         if !scanning && pending_mutations > 0 {
+            if self.capacity_limit_blocked_mutations == Some(pending_mutations) {
+                return CompactRefreshAction::None;
+            }
             if self
                 .next_rebuild_retry_at
                 .is_some_and(|retry_at| now < retry_at)
@@ -774,6 +789,7 @@ impl CompactRefreshScheduler {
             self.last_compact_refresh = now;
             self.rebuild_retry_failures = 0;
             self.next_rebuild_retry_at = None;
+            self.capacity_limit_blocked_mutations = None;
             self.dirty_since = None;
             self.mutations_quiet_since = None;
             self.last_seen_mutations = 0;
@@ -793,6 +809,17 @@ impl CompactRefreshScheduler {
                 self.disk_cache_dirty = true;
             }
         } else if outcome.superseded {
+            if persist_requested {
+                self.disk_cache_dirty = true;
+            }
+        } else if outcome
+            .error
+            .is_some_and(CompactBuildError::is_capacity_limit)
+        {
+            // Permanent compact format/capacity limit: do not spin retries until source
+            // mutations change the dataset; live search continues serving accurate results.
+            self.capacity_limit_blocked_mutations = Some(self.last_seen_mutations);
+            self.next_rebuild_retry_at = None;
             if persist_requested {
                 self.disk_cache_dirty = true;
             }
@@ -826,12 +853,18 @@ impl CompactRefreshScheduler {
 pub type CompactDiskSaveFaultHook = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
 
 #[doc(hidden)]
+pub type CompactStreamFaultHook = Arc<dyn Fn(VolumeRowId, usize) -> bool + Send + Sync>;
+
+#[doc(hidden)]
 #[derive(Clone, Default)]
 pub struct CompactTestHooks {
+    pub on_after_snapshot_acquired: Option<Arc<dyn Fn(u64) + Send + Sync>>,
     pub on_before_publish: Option<Arc<dyn Fn(u64) + Send + Sync>>,
     pub on_before_disk_save: Option<Arc<dyn Fn(u64) + Send + Sync>>,
     pub fail_next_build: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     pub fail_disk_save: Option<CompactDiskSaveFaultHook>,
+    pub stream_fault: Option<CompactStreamFaultHook>,
+    pub build_limits: Option<CompactBuildLimits>,
 }
 
 struct PublishedCompactIndex {
@@ -1208,7 +1241,28 @@ impl IndexPipeline {
             }
         }
 
-        let (built, build_gen, build_lifecycle, hooks) = {
+        enum ExtractedSource {
+            HotStaging {
+                staging: CompactStaging,
+                entries_digest: u64,
+            },
+            ColdReadSession {
+                session: StoreReadSession,
+                vol_tuples: Vec<(VolumeRowId, VolumeKey, String, bool)>,
+                source_db_size: u64,
+                epoch: u64,
+            },
+            ColdInlineStaging {
+                staging: CompactStaging,
+                entries_digest: u64,
+            },
+        }
+
+        // Phase 1 (brief critical section under `self.state`): capture generation, volume set,
+        // and either pin a low-memory WAL `StoreReadSession` (cold on-disk builds) or extract
+        // flat staging rows from `Projection` / in-memory `Store`. Never hold `self.state`
+        // across cold SQLite streaming or CPU-heavy DFS/trigram/extension finalization.
+        let (extracted, file_stamp, build_gen, build_lifecycle, hooks, limits, was_cold_build) = {
             let s = self.state.lock();
             if !s.store.is_open() {
                 return CompactRebuildOutcome::default();
@@ -1221,6 +1275,7 @@ impl IndexPipeline {
                 return CompactRebuildOutcome::default();
             }
             let hooks = s.compact_test_hooks.clone();
+            let limits = hooks.build_limits.unwrap_or_default();
             let build_gen = self.compact_source_generation.load(Ordering::Acquire);
             let build_lifecycle = self.counters.lifecycle_epoch.load(Ordering::Acquire);
             let db_path = s.store.database_path_utf8().to_owned();
@@ -1232,7 +1287,6 @@ impl IndexPipeline {
             }
             let file_stamp = read_db_file_stamp(Path::new(&db_path));
             let source_db_size = file_stamp.map_or(0, |st| st.size_bytes);
-            let entries_digest = s.store.compute_compact_freshness_digest();
             let epoch = self.counters.query_visible_epoch.load(Ordering::Acquire);
             let metas = s.store.get_all_volumes_without_entry_counts();
             let mut vol_tuples: Vec<(VolumeRowId, VolumeKey, String, bool)> =
@@ -1263,13 +1317,43 @@ impl IndexPipeline {
             if vol_tuples.is_empty() {
                 return CompactRebuildOutcome::default();
             }
-            let mut idx = if all_hot && s.projection.entry_count() > 0 {
-                CompactSearchIndex::build_from_projection(
+
+            if all_hot && s.projection.entry_count() > 0 {
+                let entries_digest = s.store.compute_compact_freshness_digest();
+                match CompactSearchIndex::try_extract_from_projection_with_limits(
                     &s.projection,
                     &vol_tuples,
                     source_db_size,
                     epoch,
-                )
+                    limits,
+                ) {
+                    Ok(staging) => (
+                        ExtractedSource::HotStaging {
+                            staging,
+                            entries_digest,
+                        },
+                        file_stamp,
+                        build_gen,
+                        build_lifecycle,
+                        hooks,
+                        limits,
+                        false,
+                    ),
+                    Err(err) => {
+                        if self.compact_mutations_since_build.load(Ordering::Acquire) == 0 {
+                            self.compact_mutations_since_build
+                                .store(1, Ordering::Release);
+                        }
+                        return CompactRebuildOutcome {
+                            built: false,
+                            published: false,
+                            superseded: false,
+                            covered_generation: build_gen,
+                            error: Some(err),
+                            save: CompactSaveOutcome::default(),
+                        };
+                    }
+                }
             } else {
                 // On large cold-projection rebuilds, release any previous large CompactSearchIndex
                 // before allocating the replacement so two ~180+ MiB indices never coexist in RAM
@@ -1286,23 +1370,167 @@ impl IndexPipeline {
                 // Release SQLite's 256 MiB mmap view and 64 MiB page cache BEFORE allocating the
                 // compact index so cold-start peak RSS stays well below 160 MiB on 500k+ corpora.
                 s.store.release_memory_for_cold_build();
-                let streamed = CompactSearchIndex::build_from_store(
-                    &s.store,
+
+                let is_memory_db = db_path.is_empty()
+                    || db_path == ":memory:"
+                    || db_path.starts_with("file::memory:");
+                if !is_memory_db
+                    && let Some(read_session) =
+                        s.store
+                            .open_read_session_with_options(StoreReadSessionOptions {
+                                low_memory_mode: true,
+                                ..Default::default()
+                            })
+                {
+                    // `open_read_session_with_options` already pinned the WAL snapshot via
+                    // `BEGIN; SELECT id FROM volumes LIMIT 1;` while holding `self.state`.
+                    (
+                        ExtractedSource::ColdReadSession {
+                            session: read_session,
+                            vol_tuples,
+                            source_db_size,
+                            epoch,
+                        },
+                        file_stamp,
+                        build_gen,
+                        build_lifecycle,
+                        hooks,
+                        limits,
+                        true,
+                    )
+                } else {
+                    let (entries_digest, counts_by_vol) =
+                        s.store.compute_compact_freshness_digest_and_counts();
+                    match CompactSearchIndex::try_extract_from_store_with_limits(
+                        &s.store,
+                        &vol_tuples,
+                        source_db_size,
+                        epoch,
+                        Some(&counts_by_vol),
+                        hooks.stream_fault.as_deref(),
+                        limits,
+                    ) {
+                        Ok(staging) => {
+                            s.store.shrink_memory();
+                            (
+                                ExtractedSource::ColdInlineStaging {
+                                    staging,
+                                    entries_digest,
+                                },
+                                file_stamp,
+                                build_gen,
+                                build_lifecycle,
+                                hooks,
+                                limits,
+                                true,
+                            )
+                        }
+                        Err(err) => {
+                            s.store.shrink_memory();
+                            if self.compact_mutations_since_build.load(Ordering::Acquire) == 0 {
+                                self.compact_mutations_since_build
+                                    .store(1, Ordering::Release);
+                            }
+                            return CompactRebuildOutcome {
+                                built: false,
+                                published: false,
+                                superseded: false,
+                                covered_generation: build_gen,
+                                error: Some(err),
+                                save: CompactSaveOutcome::default(),
+                            };
+                        }
+                    }
+                }
+            }
+        };
+
+        // Phase 2 (completely unlocked!): concurrent searches and MFT/USN commits progress freely
+        // while cold SQLite streaming and DFS/trigram/extension materialization execute.
+        if let Some(cb) = hooks.on_after_snapshot_acquired.as_ref() {
+            cb(build_gen);
+        }
+
+        let (staging, entries_digest) = match extracted {
+            ExtractedSource::HotStaging {
+                staging,
+                entries_digest,
+            }
+            | ExtractedSource::ColdInlineStaging {
+                staging,
+                entries_digest,
+            } => (staging, entries_digest),
+            ExtractedSource::ColdReadSession {
+                mut session,
+                vol_tuples,
+                source_db_size,
+                epoch,
+            } => {
+                let Some((entries_digest, counts_by_vol)) =
+                    session.compute_compact_freshness_digest_and_counts()
+                else {
+                    drop(session);
+                    if self.compact_mutations_since_build.load(Ordering::Acquire) == 0 {
+                        self.compact_mutations_since_build
+                            .store(1, Ordering::Release);
+                    }
+                    return CompactRebuildOutcome {
+                        built: false,
+                        published: false,
+                        superseded: false,
+                        covered_generation: build_gen,
+                        error: Some(CompactBuildError::StoreReadFailed {
+                            volume_row_id: VolumeRowId(0),
+                        }),
+                        save: CompactSaveOutcome::default(),
+                    };
+                };
+                let extracted_res = CompactSearchIndex::try_extract_from_read_session_with_limits(
+                    &mut session,
                     &vol_tuples,
                     source_db_size,
                     epoch,
+                    &counts_by_vol,
+                    hooks.stream_fault.as_deref(),
+                    limits,
                 );
-                s.store.shrink_memory();
-                streamed
-            };
-            if let Some(st) = file_stamp {
-                idx.source_db_size = st.size_bytes;
-                idx.source_db_mtime_100ns = st.mtime_100ns;
-                idx.source_db_change_counter = st.change_counter;
+                // Release the WAL read snapshot immediately before CPU-heavy finalization so we
+                // never pin WAL checkpoints longer than necessary.
+                drop(session);
+                match extracted_res {
+                    Ok(staging) => (staging, entries_digest),
+                    Err(err) => {
+                        if self.compact_mutations_since_build.load(Ordering::Acquire) == 0 {
+                            self.compact_mutations_since_build
+                                .store(1, Ordering::Release);
+                        }
+                        return CompactRebuildOutcome {
+                            built: false,
+                            published: false,
+                            superseded: false,
+                            covered_generation: build_gen,
+                            error: Some(err),
+                            save: CompactSaveOutcome::default(),
+                        };
+                    }
+                }
             }
-            idx.source_entries_digest = entries_digest;
-            (idx, build_gen, build_lifecycle, hooks)
         };
+
+        let mut built = staging.finalize();
+        if let Some(st) = file_stamp {
+            built.source_db_size = st.size_bytes;
+            built.source_db_mtime_100ns = st.mtime_100ns;
+            built.source_db_change_counter = st.change_counter;
+        }
+        built.source_entries_digest = entries_digest;
+
+        if was_cold_build {
+            let s = self.state.lock();
+            if s.store.is_open() {
+                s.store.shrink_memory();
+            }
+        }
 
         if built.is_empty() {
             return CompactRebuildOutcome::default();
@@ -1313,9 +1541,9 @@ impl IndexPipeline {
             cb(build_gen);
         }
 
-        // Publish and acknowledge dirty state atomically under canonical `state -> compact_index`
-        // lock order. Never allow an older generation to replace a newer one or clear pending
-        // mutations committed after `build_gen` was captured.
+        // Phase 3: Publish and acknowledge dirty state atomically under canonical
+        // `state -> compact_index` lock order. Never allow an older generation to replace a
+        // newer one or clear pending mutations committed after `build_gen` was captured.
         let (published, superseded) = {
             let _s = self.state.lock();
             let mut slot = self.compact_index.write();
@@ -1368,6 +1596,7 @@ impl IndexPipeline {
             published,
             superseded,
             covered_generation: build_gen,
+            error: None,
             save,
         }
     }
@@ -5782,6 +6011,7 @@ fn make_read_session_options(
     StoreReadSessionOptions {
         fault_injector,
         candidate_planner_probe,
+        low_memory_mode: false,
     }
 }
 

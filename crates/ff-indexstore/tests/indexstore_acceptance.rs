@@ -512,6 +512,7 @@ fn read_session_snapshot_isolation_two_stage_admission_and_exception_sideset() {
             candidate_planner_probe: Some(Box::new(move |used, _| {
                 global_flag.store(used, Ordering::Relaxed);
             })),
+            ..Default::default()
         })
         .unwrap();
     let mut hits = Vec::new();
@@ -536,6 +537,7 @@ fn read_session_snapshot_isolation_two_stage_admission_and_exception_sideset() {
             candidate_planner_probe: Some(Box::new(move |used, _| {
                 stage2_flag.store(used, Ordering::Relaxed);
             })),
+            ..Default::default()
         })
         .unwrap();
     let mut stage2_ids = BTreeSet::new();
@@ -559,6 +561,7 @@ fn read_session_snapshot_isolation_two_stage_admission_and_exception_sideset() {
                 point == ReadSessionFaultPoint::CandidateStreamError
             })),
             candidate_planner_probe: None,
+            ..Default::default()
         })
         .unwrap();
     let mut fallback_ids = Vec::new();

@@ -1,6 +1,6 @@
 //! Independent `READONLY` WAL read snapshot (`StoreReadSession`).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
@@ -9,9 +9,10 @@ use crate::entry_record::{EntryRecord, FolderAggregateResult};
 use crate::fold_classification::{current_windows_os_build, host_fold_signature};
 use crate::identity::{FileId, VolumeRowId};
 use crate::store::{
-    candidate_fallback_cap, exec_sql, fold_ascii_utf8, is_in_memory_database_path,
-    query_folder_aggregate, query_sqlite_mmap_size, read_entry_record, testing_global_admission,
-    testing_staged_delivery,
+    EntryUtf8View, candidate_fallback_cap, compute_compact_freshness_digest_and_counts_on_conn,
+    exec_sql, fold_ascii_utf8, is_in_memory_database_path, query_folder_aggregate,
+    query_sqlite_mmap_size, read_entry_record, stream_entries_utf8_on_conn,
+    testing_global_admission, testing_staged_delivery,
 };
 
 const K_MMAP_SIZE_BYTES: i64 = 268_435_456;
@@ -36,6 +37,8 @@ pub type CandidatePlannerProbe = Box<dyn Fn(bool, usize) + Send + Sync>;
 pub struct StoreReadSessionOptions {
     pub fault_injector: Option<ReadSessionFaultInjector>,
     pub candidate_planner_probe: Option<CandidatePlannerProbe>,
+    /// Disables 256 MiB mmap and caps SQLite page cache to 2 MiB for low-RSS cold compact builds.
+    pub low_memory_mode: bool,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -98,7 +101,12 @@ impl StoreReadSession {
             return false;
         }
         if !is_in_memory_database_path(&self.db_path_utf8) {
-            let _ = exec_sql(&conn, &format!("PRAGMA mmap_size={K_MMAP_SIZE_BYTES};"));
+            if self.options.low_memory_mode {
+                let _ = exec_sql(&conn, "PRAGMA mmap_size=0;");
+                let _ = exec_sql(&conn, "PRAGMA cache_size=-2048;");
+            } else {
+                let _ = exec_sql(&conn, &format!("PRAGMA mmap_size={K_MMAP_SIZE_BYTES};"));
+            }
         }
         if self.should_fail(ReadSessionFaultPoint::BeginSnapshot) || !exec_sql(&conn, "BEGIN;") {
             self.conn = Some(conn);
@@ -194,6 +202,52 @@ impl StoreReadSession {
         let host_sig = host_fold_signature() as i64;
         self.candidate_index_usable = fold_sig == host_sig;
         self.candidate_index_usable
+    }
+
+    /// Computes the deterministic freshness digest and exact per-volume entry counts on
+    /// this pinned WAL read snapshot in a single `GROUP BY volume_id` pass.
+    pub fn compute_compact_freshness_digest_and_counts(
+        &mut self,
+    ) -> Option<(u64, HashMap<VolumeRowId, u64>)> {
+        if !self.is_open() {
+            self.failed = true;
+            return None;
+        }
+        if self.should_fail(ReadSessionFaultPoint::DatabaseClosed) {
+            self.failed = true;
+            self.close();
+            return None;
+        }
+        let conn = self.conn.as_ref()?;
+        Some(compute_compact_freshness_digest_and_counts_on_conn(conn))
+    }
+
+    /// Streams entries on `volume_row_id` as zero-allocation UTF-8 views from this pinned
+    /// WAL read snapshot until `visitor` returns `false`.
+    pub fn for_each_entry_utf8_until_with_fault(
+        &mut self,
+        volume_row_id: VolumeRowId,
+        fault: Option<&(dyn Fn(VolumeRowId, usize) -> bool + Send + Sync)>,
+        visitor: impl FnMut(&EntryUtf8View<'_>) -> bool,
+    ) -> bool {
+        if !self.is_open() {
+            self.failed = true;
+            return false;
+        }
+        if self.should_fail(ReadSessionFaultPoint::DatabaseClosed) {
+            self.failed = true;
+            self.close();
+            return false;
+        }
+        let Some(conn) = self.conn.as_ref() else {
+            self.failed = true;
+            return false;
+        };
+        let ok = stream_entries_utf8_on_conn(conn, volume_row_id, fault, visitor);
+        if !ok {
+            self.failed = true;
+        }
+        ok
     }
 
     pub fn for_each_entry_until(

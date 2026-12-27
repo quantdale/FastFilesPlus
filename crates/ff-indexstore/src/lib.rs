@@ -648,6 +648,7 @@ mod tests {
                 candidate_planner_probe: Some(Box::new(move |used, _| {
                     route_flag.store(used, Ordering::Relaxed);
                 })),
+                ..Default::default()
             })
             .expect("open probed session");
 
@@ -670,6 +671,7 @@ mod tests {
                     point == ReadSessionFaultPoint::CandidateStreamError
                 })),
                 candidate_planner_probe: None,
+                ..Default::default()
             })
             .expect("open fault session");
         let mut fallback_hits = Vec::new();
