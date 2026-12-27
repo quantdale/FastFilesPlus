@@ -319,6 +319,7 @@ fn bench_track_a_search_and_cold_start() {
         ("modified_filter", "dm:last7days", 3, ""),
         ("is_folder", "is:folder", 3, ""),
         ("regex_query", "regex:^file_[0-9]+\\.rs$", 3, ""),
+        ("fuzzy", "fuzzy:ffpmain", 3, ""),
         ("folder_scoped", "main", 1, r"C:\Projects"),
         ("miss_query", "zzzznonexistent999", 3, ""),
     ];

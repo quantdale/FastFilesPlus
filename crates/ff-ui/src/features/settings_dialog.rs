@@ -851,7 +851,7 @@ impl SettingsInner {
         let y = owner_rc.top + ((owner_rc.bottom - owner_rc.top) - lay.client_h) / 2;
 
         let self_ptr: *mut SettingsInner = self;
-        let title = to_wide_null("Settings");
+        let title = to_wide_null("FastFiles+ Settings");
         // SAFETY: `self` is heap-pinned inside `SettingsDialog` (`Box<SettingsInner>`) until `Drop`.
         let dlg = unsafe {
             CreateWindowExW(

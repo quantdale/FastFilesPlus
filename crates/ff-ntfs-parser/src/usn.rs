@@ -46,6 +46,86 @@ pub struct DecodedUsnRecord {
     pub file_name: Vec<u16>,
 }
 
+/// Zero-allocation borrowed view of a validated `USN_RECORD_V2` or `USN_RECORD_V3`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UsnRecordView<'a> {
+    /// Total declared `RecordLength` in bytes.
+    pub record_length: u32,
+    /// `MajorVersion` (`2` or `3`).
+    pub major_version: u16,
+    /// `MinorVersion`.
+    pub minor_version: u16,
+    /// Journal Update Sequence Number.
+    pub usn: u64,
+    /// 64-bit NTFS File Reference Number (high 64 bits verified `0` for V3).
+    pub file_reference_number: u64,
+    /// 64-bit NTFS parent directory FRN (high 64 bits verified `0` for V3).
+    pub parent_file_reference_number: u64,
+    /// `USN_REASON_*` bitmask.
+    pub reason: u32,
+    /// `SourceInfo` bitmask.
+    pub source_info: u32,
+    /// `SecurityId`.
+    pub security_id: u32,
+    /// Windows FILETIME timestamp.
+    pub timestamp: u64,
+    /// Win32 file attributes.
+    pub file_attributes: u32,
+    /// Declared `FileNameLength` in bytes (even, `<= 510`).
+    pub file_name_length: u16,
+    /// Declared `FileNameOffset` in bytes from the start of this record.
+    pub file_name_offset: u16,
+    /// Validated even-length (`<= 510` bytes) little-endian UTF-16 filename slice.
+    pub file_name_bytes: &'a [u8],
+}
+
+/// Clears `out` and decodes little-endian UTF-16 code units from `name_bytes`.
+#[inline]
+pub fn decode_usn_file_name_into(name_bytes: &[u8], out: &mut Vec<u16>) {
+    out.clear();
+    let units = name_bytes.len() / 2;
+    out.reserve(units);
+    out.extend(
+        name_bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| u16::from_le_bytes(pair)),
+    );
+}
+
+impl UsnRecordView<'_> {
+    /// Clears `out` and decodes [`Self::file_name_bytes`] into little-endian UTF-16 code units.
+    #[inline]
+    pub fn decode_file_name_into(&self, out: &mut Vec<u16>) {
+        decode_usn_file_name_into(self.file_name_bytes, out);
+    }
+
+    /// Materializes an owned [`DecodedUsnRecord`] from this borrowed view.
+    #[inline]
+    #[must_use]
+    pub fn to_owned_record(&self) -> DecodedUsnRecord {
+        let mut file_name = Vec::with_capacity(self.file_name_bytes.len() / 2);
+        self.decode_file_name_into(&mut file_name);
+        DecodedUsnRecord {
+            record_length: self.record_length,
+            major_version: self.major_version,
+            minor_version: self.minor_version,
+            usn: self.usn,
+            file_reference_number: self.file_reference_number,
+            parent_file_reference_number: self.parent_file_reference_number,
+            reason: self.reason,
+            source_info: self.source_info,
+            security_id: self.security_id,
+            timestamp: self.timestamp,
+            file_attributes: self.file_attributes,
+            file_name_length: self.file_name_length,
+            file_name_offset: self.file_name_offset,
+            file_name,
+        }
+    }
+}
+
 /// Decoded output buffer from `FSCTL_READ_USN_JOURNAL` or `FSCTL_ENUM_USN_DATA`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DecodedUsnBuffer {
@@ -84,7 +164,7 @@ fn le_u64_at(bytes: &[u8], offset: usize) -> u64 {
     ])
 }
 
-#[inline]
+#[inline(always)]
 fn validate_filename_range(
     filename_offset: u16,
     filename_length: u16,
@@ -93,10 +173,8 @@ fn validate_filename_range(
 ) -> Option<(usize, usize)> {
     let off = usize::from(filename_offset);
     let len = usize::from(filename_length);
-    if off < minimum_filename_offset || !len.is_multiple_of(2) {
-        return None;
-    }
-    if len / 2 > MAX_USN_FILE_NAME_CHARS {
+    if off < minimum_filename_offset || !len.is_multiple_of(2) || len > MAX_USN_FILE_NAME_CHARS * 2
+    {
         return None;
     }
     let end = off.checked_add(len)?;
@@ -106,26 +184,23 @@ fn validate_filename_range(
     Some((off, end))
 }
 
-/// Decodes one complete `USN_RECORD_V2` or `USN_RECORD_V3` from `record_bytes`.
+/// Decodes one complete `USN_RECORD_V2` or `USN_RECORD_V3` into a zero-allocation
+/// [`UsnRecordView`] borrowing `record_bytes`.
 ///
 /// The supplied byte slice is treated as untrusted: `RecordLength`, minimum
 /// version-specific prefix size (`60` for V2, `76` for V3), zero high 64 bits
 /// on V3 `FILE_ID_128` FRNs, and filename bounds (`<= 255` UTF-16 chars, even
 /// byte length, within `RecordLength`) are validated before any data is read.
-pub fn decode_usn_record(record_bytes: &[u8]) -> Option<DecodedUsnRecord> {
+#[inline]
+pub fn decode_usn_record_view(record_bytes: &[u8]) -> Option<UsnRecordView<'_>> {
     let common = record_bytes.first_chunk::<USN_COMMON_HEADER_SIZE>()?;
 
     let declared_record_length_u32 = le_u32_at(common, 0);
     let declared_record_length = usize::try_from(declared_record_length_u32).ok()?;
-    if declared_record_length < USN_COMMON_HEADER_SIZE
-        || declared_record_length > record_bytes.len()
-    {
-        return None;
-    }
+    let rec = record_bytes.get(..declared_record_length)?;
 
     let major_version = le_u16_at(common, 4);
     let minor_version = le_u16_at(common, 6);
-    let rec = &record_bytes[..declared_record_length];
 
     let (
         min_filename_offset,
@@ -162,7 +237,7 @@ pub fn decode_usn_record(record_bytes: &[u8]) -> Option<DecodedUsnRecord> {
             let frn_high = le_u64_at(hdr, 16);
             let parent_low = le_u64_at(hdr, 24);
             let parent_high = le_u64_at(hdr, 32);
-            if frn_high != 0 || parent_high != 0 {
+            if (frn_high | parent_high) != 0 {
                 return None;
             }
             (
@@ -188,18 +263,9 @@ pub fn decode_usn_record(record_bytes: &[u8]) -> Option<DecodedUsnRecord> {
         declared_record_length,
         min_filename_offset,
     )?;
+    let file_name_bytes = rec.get(name_start..name_end)?;
 
-    let name_slice = &rec[name_start..name_end];
-    let mut file_name = Vec::with_capacity(name_slice.len() / 2);
-    file_name.extend(
-        name_slice
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&pair| u16::from_le_bytes(pair)),
-    );
-
-    Some(DecodedUsnRecord {
+    Some(UsnRecordView {
         record_length: declared_record_length_u32,
         major_version,
         minor_version,
@@ -213,8 +279,41 @@ pub fn decode_usn_record(record_bytes: &[u8]) -> Option<DecodedUsnRecord> {
         file_attributes,
         file_name_length,
         file_name_offset,
-        file_name,
+        file_name_bytes,
     })
+}
+
+/// Visits every validated `USN_RECORD_V2` / `USN_RECORD_V3` in a full USN IOCTL
+/// output buffer (`[8-byte next_usn] [records...]`) with zero heap allocations.
+///
+/// Returns `Some(next_usn)` if the entire buffer is valid, or `None` on
+/// truncated headers (`< 8` bytes), malformed/unsupported records, or trailing
+/// garbage bytes.
+#[inline]
+pub fn for_each_usn_record_view<F: FnMut(UsnRecordView<'_>)>(
+    buffer: &[u8],
+    mut f: F,
+) -> Option<u64> {
+    let next_usn_bytes = buffer.first_chunk::<8>()?;
+    let next_usn = u64::from_le_bytes(*next_usn_bytes);
+    let mut rest = &buffer[8..];
+
+    while !rest.is_empty() {
+        let view = decode_usn_record_view(rest)?;
+        let step = usize::try_from(view.record_length).ok()?;
+        rest = rest.get(step..)?;
+        f(view);
+    }
+
+    Some(next_usn)
+}
+
+/// Decodes one complete `USN_RECORD_V2` or `USN_RECORD_V3` from `record_bytes`.
+///
+/// Implemented directly on top of [`decode_usn_record_view`] so validation has
+/// a single source of truth.
+pub fn decode_usn_record(record_bytes: &[u8]) -> Option<DecodedUsnRecord> {
+    decode_usn_record_view(record_bytes).map(|view| view.to_owned_record())
 }
 
 /// Decodes a full USN IOCTL output buffer (`[8-byte next_usn] [records...]`).
@@ -222,18 +321,13 @@ pub fn decode_usn_record(record_bytes: &[u8]) -> Option<DecodedUsnRecord> {
 /// Rejects truncated headers (`< 8` bytes), malformed or unsupported records,
 /// and any trailing garbage bytes that do not form a complete valid record.
 pub fn decode_usn_buffer(buffer: &[u8]) -> Option<DecodedUsnBuffer> {
-    let next_usn_bytes = buffer.first_chunk::<8>()?;
-    let next_usn = u64::from_le_bytes(*next_usn_bytes);
-    let mut rest = &buffer[8..];
-    let mut records = Vec::with_capacity(rest.len() / 80);
-
-    while !rest.is_empty() {
-        let record = decode_usn_record(rest)?;
-        let step = usize::try_from(record.record_length).ok()?;
-        rest = rest.get(step..)?;
-        records.push(record);
+    if buffer.len() < 8 {
+        return None;
     }
-
+    let mut records = Vec::with_capacity((buffer.len() - 8) / 80);
+    let next_usn = for_each_usn_record_view(buffer, |view| {
+        records.push(view.to_owned_record());
+    })?;
     Some(DecodedUsnBuffer { next_usn, records })
 }
 
@@ -482,5 +576,80 @@ mod tests {
 
         // Truncated buffer header (< 8 bytes).
         assert!(decode_usn_buffer(&[0u8; 7]).is_none());
+    }
+
+    #[test]
+    fn zero_alloc_view_and_for_each_match_owned_decode() {
+        let r1 = build_v2_record(
+            10,
+            5,
+            100,
+            1,
+            0x0000_0100,
+            0x20,
+            &utf16_str("longer_name.log"),
+            true,
+        );
+        let r2 = build_v3_record(
+            20,
+            0,
+            5,
+            0,
+            200,
+            2,
+            0x0000_0200,
+            0x10,
+            &utf16_str("d"),
+            true,
+        );
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&777u64.to_le_bytes());
+        buf.extend_from_slice(&r1);
+        buf.extend_from_slice(&r2);
+
+        let owned = decode_usn_buffer(&buf).expect("valid owned buffer");
+        let mut scratch = Vec::new();
+        let mut seen = Vec::new();
+        let next_usn = for_each_usn_record_view(&buf, |view| {
+            view.decode_file_name_into(&mut scratch);
+            seen.push((
+                view.major_version,
+                view.usn,
+                view.file_reference_number,
+                view.parent_file_reference_number,
+                view.reason,
+                view.file_attributes,
+                view.file_name_bytes.len(),
+                scratch.clone(),
+            ));
+        })
+        .expect("valid view buffer");
+
+        assert_eq!(next_usn, owned.next_usn);
+        assert_eq!(seen.len(), owned.records.len());
+        for (i, rec) in owned.records.iter().enumerate() {
+            assert_eq!(seen[i].0, rec.major_version);
+            assert_eq!(seen[i].1, rec.usn);
+            assert_eq!(seen[i].2, rec.file_reference_number);
+            assert_eq!(seen[i].3, rec.parent_file_reference_number);
+            assert_eq!(seen[i].4, rec.reason);
+            assert_eq!(seen[i].5, rec.file_attributes);
+            assert_eq!(seen[i].6, rec.file_name.len() * 2);
+            assert_eq!(seen[i].7, rec.file_name);
+        }
+
+        // Rejects truncated header and trailing garbage identically.
+        assert!(for_each_usn_record_view(&[0u8; 7], |_| {}).is_none());
+        let mut bad_tail = buf.clone();
+        bad_tail.extend_from_slice(&[1, 2, 3, 4]);
+        assert!(for_each_usn_record_view(&bad_tail, |_| {}).is_none());
+
+        // Single-record view check on 255-char max and 256-char reject.
+        let max_rec = build_v2_record(1, 5, 10, 0, 0, 0, &vec![b'z' as u16; 255], false);
+        let view = decode_usn_record_view(&max_rec).expect("255 chars valid");
+        assert_eq!(view.file_name_bytes.len(), 510);
+        let over_rec = build_v2_record(1, 5, 10, 0, 0, 0, &vec![b'z' as u16; 256], false);
+        assert!(decode_usn_record_view(&over_rec).is_none());
     }
 }

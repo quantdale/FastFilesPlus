@@ -904,6 +904,47 @@ mod tests {
     }
 
     #[test]
+    fn describe_side_resolves_long_path_recycle_bin_metadata() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let seg = "c".repeat(55);
+        let mut deep = tmp.path().to_path_buf();
+        for _ in 0..5 {
+            deep = deep.join(&seg);
+        }
+        let recycle_sid = deep.join("$Recycle.Bin").join("S-1-5-21-999");
+        let ext_recycle = extended_length_path(&recycle_sid.to_string_lossy());
+        std::fs::create_dir_all(&ext_recycle).expect("create deep dirs");
+
+        let recycled_file = recycle_sid.join("$R123456.txt");
+        let dest_file = deep.join("restored-long.txt");
+        let raw_recycled = recycled_file.to_string_lossy().into_owned();
+        let raw_dest = dest_file.to_string_lossy().into_owned();
+        assert!(raw_dest.len() > 260, "fixture must exceed MAX_PATH");
+
+        std::fs::write(
+            extended_length_path(&raw_recycled),
+            b"recycled-long-21bytes",
+        )
+        .expect("write recycled");
+        std::fs::write(extended_length_path(&raw_dest), b"existing-13by").expect("write dest");
+
+        assert_eq!(
+            resolve_conflict_incoming_display_name(&raw_recycled, &raw_dest),
+            "restored-long.txt"
+        );
+        let src_desc = describe_side(&raw_recycled);
+        let dst_desc = describe_side(&raw_dest);
+        assert!(
+            src_desc.contains("21 B") && !src_desc.contains("Size unknown"),
+            "unexpected src_desc: {src_desc}"
+        );
+        assert!(
+            dst_desc.contains("13 B") && !dst_desc.contains("Size unknown"),
+            "unexpected dst_desc: {dst_desc}"
+        );
+    }
+
+    #[test]
     fn conflict_question_cross_thread_answer_and_stop_abort() {
         let q = FileOperationConflictQuestion::new(r"C:\a.txt".into(), r"C:\b.txt".into());
         let q_clone = Arc::clone(&q);

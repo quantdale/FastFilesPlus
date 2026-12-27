@@ -9,7 +9,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use ff_indexstore::compact_cache::{load_compact_cache, save_compact_cache};
+use ff_indexstore::compact_cache::{
+    is_compact_cache_fresh_for_db, load_compact_cache, load_compact_cache_if_fresh,
+    read_db_file_stamp, refresh_compact_cache_db_stamp, save_compact_cache,
+    save_compact_cache_with_stamp,
+};
 use ff_indexstore::compact_index::CompactSearchIndex;
 use ff_indexstore::entry_record::{EntryChange, EntryChangeKind, EntryFieldMask, EntryRecord};
 use ff_indexstore::identity::{EntryKey, FileId, VolumeKey, VolumeRowId};
@@ -643,11 +647,56 @@ impl IndexPipeline {
             return false;
         }
         *self.compact_index.write() = Some(Arc::new(loaded));
+        self.compact_mutations_since_build
+            .store(0, Ordering::Release);
         true
     }
 
-    /// Rebuilds the lock-free [`CompactSearchIndex`] from live `Projection` (or `Store` if any
-    /// volume was evicted cold), atomically swaps it in, and optionally persists `cache_path`.
+    /// Loads `cache_path` ONLY when its 64-byte header freshness stamp matches `db_path`
+    /// (`size`, `mtime`, SQLite `file_change_counter`, and clean WAL). Returns `false` if missing,
+    /// corrupt, old-format, or stale so stale search results are never served.
+    pub fn load_compact_cache_if_fresh(&self, cache_path: &Path, db_path: &Path) -> bool {
+        let Some(loaded) = load_compact_cache_if_fresh(cache_path, db_path) else {
+            return false;
+        };
+        if loaded.is_empty() {
+            return false;
+        }
+        *self.compact_index.write() = Some(Arc::new(loaded));
+        self.compact_mutations_since_build
+            .store(0, Ordering::Release);
+        true
+    }
+
+    /// Verifies that the currently loaded [`CompactSearchIndex`] matches the open SQLite store's
+    /// live freshness digest. Invalidates and drops the in-memory compact cache on mismatch.
+    pub fn verify_compact_cache_matches_open_store(&self) -> bool {
+        let expected_digest = {
+            let guard = self.compact_index.read();
+            match guard.as_ref() {
+                Some(idx) if !idx.is_empty() && idx.source_entries_digest != 0 => {
+                    idx.source_entries_digest
+                }
+                _ => return false,
+            }
+        };
+        let live_digest = {
+            let s = self.state.lock();
+            if !s.store.is_open() {
+                return false;
+            }
+            s.store.compute_compact_freshness_digest()
+        };
+        if live_digest != 0 && live_digest == expected_digest {
+            return true;
+        }
+        *self.compact_index.write() = None;
+        false
+    }
+
+    /// Rebuilds the lock-free [`CompactSearchIndex`] from live `Projection` (or directly from
+    /// SQLite `Store` with low-RSS unmapping if any volume is cold / `Projection` is empty),
+    /// atomically swaps it in, and optionally persists `cache_path`.
     pub fn rebuild_compact_index(&self, cache_path: Option<&Path>) -> bool {
         if self.counters.shutdown_requested.load(Ordering::Acquire) {
             return false;
@@ -688,7 +737,15 @@ impl IndexPipeline {
                 return false;
             }
             let db_path = s.store.database_path_utf8().to_owned();
-            let source_db_size = std::fs::metadata(&db_path).map_or(0, |m| m.len());
+            if cache_path.is_some() {
+                // Settle any pending WAL pages before reading the on-disk DB freshness stamp so
+                // the saved `fastfiles.ffidx` header matches the settled DB even if the engine
+                // later exits abruptly without running shutdown hooks.
+                let _ = s.store.checkpoint_truncate();
+            }
+            let file_stamp = read_db_file_stamp(Path::new(&db_path));
+            let source_db_size = file_stamp.map_or(0, |st| st.size_bytes);
+            let entries_digest = s.store.compute_compact_freshness_digest();
             let epoch = self.counters.query_visible_epoch.load(Ordering::Acquire);
             let metas = s.store.get_all_volumes_without_entry_counts();
             let mut vol_tuples: Vec<(VolumeRowId, VolumeKey, String, bool)> =
@@ -719,7 +776,7 @@ impl IndexPipeline {
             if vol_tuples.is_empty() {
                 return false;
             }
-            if all_hot && s.projection.entry_count() > 0 {
+            let mut idx = if all_hot && s.projection.entry_count() > 0 {
                 CompactSearchIndex::build_from_projection(
                     &s.projection,
                     &vol_tuples,
@@ -727,8 +784,25 @@ impl IndexPipeline {
                     epoch,
                 )
             } else {
-                CompactSearchIndex::build_from_store(&s.store, &vol_tuples, source_db_size, epoch)
+                // Release SQLite's 256 MiB mmap view and 64 MiB page cache BEFORE allocating the
+                // compact index so cold-start peak RSS stays well below 160 MiB on 500k+ corpora.
+                s.store.release_memory_for_cold_build();
+                let streamed = CompactSearchIndex::build_from_store(
+                    &s.store,
+                    &vol_tuples,
+                    source_db_size,
+                    epoch,
+                );
+                s.store.shrink_memory();
+                streamed
+            };
+            if let Some(st) = file_stamp {
+                idx.source_db_size = st.size_bytes;
+                idx.source_db_mtime_100ns = st.mtime_100ns;
+                idx.source_db_change_counter = st.change_counter;
             }
+            idx.source_entries_digest = entries_digest;
+            idx
         };
 
         if built.is_empty() {
@@ -745,6 +819,48 @@ impl IndexPipeline {
             let _ = save_compact_cache(path, &arc);
         }
         true
+    }
+
+    /// Returns a cloned `Arc` handle to the current in-memory [`CompactSearchIndex`], if any.
+    #[must_use]
+    pub fn compact_index_snapshot(&self) -> Option<Arc<CompactSearchIndex>> {
+        self.compact_index.read().clone()
+    }
+
+    /// Updates `cache_path`'s DB freshness stamp (or writes `cache_path` if missing/outdated)
+    /// against a settled on-disk `db_path` after [`Self::close`].
+    pub fn persist_compact_cache_settled(
+        cache_path: &Path,
+        db_path: &Path,
+        compact: &CompactSearchIndex,
+    ) -> bool {
+        if compact.is_empty() {
+            return false;
+        }
+        let Some(stamp) = read_db_file_stamp(db_path) else {
+            return false;
+        };
+        if stamp.wal_non_empty {
+            return false;
+        }
+        if is_compact_cache_fresh_for_db(cache_path, db_path) {
+            return true;
+        }
+        if compact.source_entries_digest != 0
+            && refresh_compact_cache_db_stamp(cache_path, db_path, compact.source_entries_digest)
+                .unwrap_or(false)
+        {
+            return true;
+        }
+        save_compact_cache_with_stamp(
+            cache_path,
+            compact,
+            stamp.size_bytes,
+            stamp.mtime_100ns,
+            stamp.change_counter,
+            compact.source_entries_digest,
+        )
+        .is_ok()
     }
 
     /// Returns `true` if at least `min_mutations` index mutations occurred since the last
@@ -891,6 +1007,9 @@ impl IndexPipeline {
         let truncate_wal = self.counters.active_durable_readers.load(Ordering::Acquire) == 0;
         s.store.close(truncate_wal);
         s.projection = Projection::new();
+        *self.compact_index.write() = None;
+        self.compact_mutations_since_build
+            .store(0, Ordering::Release);
         s.reconciliation_seen.clear();
         s.volume_rules.clear();
         s.compiled_volume_rules.clear();
@@ -1711,6 +1830,8 @@ impl IndexPipeline {
             return false;
         };
         if visibility_changed {
+            self.compact_mutations_since_build
+                .fetch_add(1, Ordering::Relaxed);
             s.cached_volume_prefixes.remove(&id);
             advance_query_visible_epoch_locked(
                 &mut s,
@@ -1766,6 +1887,8 @@ impl IndexPipeline {
         if !s.store.forget_volume(id) {
             return false;
         }
+        self.compact_mutations_since_build
+            .fetch_add(1, Ordering::Relaxed);
         s.reconciliation_seen.remove(&id);
         s.cached_volume_root_frns.remove(&id);
         s.volume_rules.remove(&id);
@@ -1870,6 +1993,8 @@ impl IndexPipeline {
                 }
                 committed_removals = committed_ids.len();
                 if !committed_ids.is_empty() {
+                    self.compact_mutations_since_build
+                        .fetch_add(committed_ids.len() as u64, Ordering::Relaxed);
                     s.projection.remove_batch(id, &committed_ids, true);
                     searchable_mutation = true;
                 }
@@ -1951,6 +2076,7 @@ impl IndexPipeline {
             }
         }
 
+        let has_compact_index = self.compact_index.read().is_some();
         let mut s = self.state.lock();
         if s.projection.needs_reload(id) {
             let low_watermark = s.projection.low_watermark_bytes();
@@ -1967,7 +2093,10 @@ impl IndexPipeline {
             };
 
             let mut reloaded = false;
-            if max_extra_rows > 0 {
+            // When `CompactSearchIndex` is already the active hot search structure in RAM,
+            // serve bounded directory snapshots from the cold WAL `StoreReadSession` without
+            // re-materializing a duplicate ~170 MiB `Projection` into RAM.
+            if !has_compact_index && max_extra_rows > 0 {
                 let entry_count = s.store.count_entries_up_to(id, max_extra_rows + 1);
                 if entry_count <= max_extra_rows
                     && s.projection.can_reload_volume_within_budget(entry_count)
@@ -2764,12 +2893,17 @@ impl IndexPipeline {
         cancelled: Option<&dyn Fn() -> bool>,
     ) -> IndexedSearchResponse {
         self.notify_user_activity();
-        // Fast lock-free UFFS-inspired CompactSearchIndex path (0.2–5 ms, zero SQLite/mutex):
+        // Fast lock-free UFFS-inspired CompactSearchIndex path (0.2–5 ms, zero SQLite/mutex).
+        // When live mutations (`apply_usn_batch*` / `apply_mft_batch*` / `forget_volume`) have
+        // committed since the last compact build (`compact_mutations_since_build > 0`), fall
+        // through to the live SQLite/Projection read plane so newly created/renamed/deleted
+        // entries are immediately searchable with zero staleness until compact refresh completes.
         let detailed = timings.as_ref().is_some_and(|t| t.detailed_diagnostics);
         let proj_only = timings.as_ref().is_some_and(|t| t.projection_only);
         if !detailed
             && !proj_only
             && !self.compact_bypass_active.load(Ordering::Acquire)
+            && self.compact_mutations_since_build.load(Ordering::Acquire) == 0
             && request.request_id != 0
             && is_indexed_search_scope_valid(request.scope)
             && is_indexed_search_sort_valid(request.sort_field)
@@ -3753,6 +3887,16 @@ impl IndexPipeline {
                                 name_is_ascii: view_name_is_ascii,
                             };
 
+                            let full_view_eval = !folder_needed_for_view;
+                            if full_view_eval
+                                && !is_volume_root
+                                && accumulator.can_pre_prune_before_match()
+                                && !accumulator.would_admit_view(&view)
+                            {
+                                hot_rows_rejected_before_mat += 1;
+                                continue;
+                            }
+
                             let view_start = Instant::now();
                             let view_accepted = if folder_needed_for_view {
                                 search_request
@@ -3767,7 +3911,6 @@ impl IndexPipeline {
                                 continue;
                             }
 
-                            let full_view_eval = !folder_needed_for_view;
                             if full_view_eval && !is_volume_root && !accumulator.admit_view(&view) {
                                 hot_rows_rejected_before_mat += 1;
                                 continue;
@@ -4056,6 +4199,12 @@ impl IndexPipeline {
                                     allocated_size_known: rec.allocated_size_known,
                                     name_is_ascii,
                                 };
+                                if !folder_needed_for_view
+                                    && accumulator.can_pre_prune_before_match()
+                                    && !accumulator.would_admit_view(&view)
+                                {
+                                    continue;
+                                }
                                 let view_accepted = if folder_needed_for_view {
                                     search_request
                                         .query

@@ -279,6 +279,7 @@ pub fn apply_native_explorer_theme(hwnd: HWND, dark: bool, kind: NativeExplorerT
     let set_window_theme: SetWindowThemeFn = unsafe { std::mem::transmute(proc) };
 
     if system_high_contrast() {
+        crate::ui_style::attach_dark_themed_checkbox(hwnd, false);
         let empty = to_wide_null("");
         // SAFETY: Resetting theme name in High Contrast mode.
         unsafe {
@@ -307,6 +308,7 @@ pub fn apply_native_explorer_theme(hwnd: HWND, dark: bool, kind: NativeExplorerT
     unsafe {
         let _ = set_window_theme(hwnd, PCWSTR(wide.as_ptr()), PCWSTR::null());
     }
+    crate::ui_style::attach_dark_themed_checkbox(hwnd, dark);
 }
 
 /// Disables visual styles on a control HWND so custom/owner-draw painting applies.

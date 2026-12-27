@@ -4,13 +4,21 @@
 use std::time::Instant;
 
 use ff_engine::index_pipeline::{IndexPipeline, SearchTimings};
-use ff_indexstore::compact_cache::{load_compact_cache, save_compact_cache};
+use ff_indexstore::compact_cache::{
+    is_compact_cache_fresh_for_db, load_compact_cache, save_compact_cache,
+};
 use ff_indexstore::compact_index::CompactSearchIndex;
 use ff_indexstore::identity::VolumeKey;
-use ff_protocol::records::{MftRecordFixedV2, MftRecordV2};
+use ff_protocol::records::{
+    K_USN_FIELD_MASK_ALL, MftRecordFixedV2, MftRecordV2, UsnDeltaFixedV2, UsnDeltaV2,
+};
 use ff_protocol::settings::VolumeSetting;
 use ff_protocol::ui_protocol::{IndexedSearchRequest, IndexedSearchStatus};
 use tempfile::TempDir;
+
+const K_USN_REASON_FILE_CREATE: u32 = 0x0000_0100;
+const K_USN_REASON_FILE_DELETE: u32 = 0x0000_0200;
+const K_USN_REASON_RENAME_NEW_NAME: u32 = 0x0000_2000;
 
 const K_FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
 const K_FILE_ATTRIBUTE_ARCHIVE: u32 = 0x0000_0020;
@@ -160,6 +168,314 @@ fn compact_index_end_to_end_pipeline_cache_and_filter_chips() {
     );
     assert_eq!(resp_dirs.status, IndexedSearchStatus::Completed);
     assert_eq!(resp_dirs.candidates.len(), 2);
+
+    // 5. Fuzzy subsequence search (`fuzzy:ffrs` -> `FastFiles-rs`, `fuzzy:cgtml` -> `Cargo.toml`)
+    let resp_fuzzy = cold_pipeline.search_indexed(
+        &IndexedSearchRequest {
+            request_id: 5,
+            scope: 3,
+            sort_field: 0,
+            descending: false,
+            max_results: 50,
+            query: "fuzzy:cgtml".encode_utf16().collect(),
+            scope_path: Vec::new(),
+        },
+        None,
+        None,
+    );
+    assert_eq!(resp_fuzzy.status, IndexedSearchStatus::Completed);
+    assert_eq!(resp_fuzzy.candidates.len(), 1);
+    assert_eq!(
+        String::from_utf16_lossy(&resp_fuzzy.candidates[0].name),
+        "Cargo.toml"
+    );
+}
+
+#[test]
+fn low_rss_cold_start_stale_cache_invalidation_usn_updates_and_snapshots() {
+    let tmp = TempDir::new().expect("tempdir");
+    let db_path = tmp.path().join("cold_rss.db");
+    let cache_path = tmp.path().join("cold_rss.ffidx");
+    let vol_key = VolumeKey::new([0x55; 16], 88);
+
+    // Phase 1: Populate DB and close cleanly WITHOUT saving `.ffidx`.
+    {
+        let seed = IndexPipeline::new();
+        assert!(seed.open(&db_path.to_string_lossy(), None));
+        let vol_id = seed.resolve_volume(&vol_key);
+        assert!(seed.set_volume_available(vol_id, true, 1));
+        seed.set_volume_rules(
+            vol_id,
+            VolumeSetting {
+                key: r"D:\".to_owned(),
+                enabled: true,
+                rules: Vec::new(),
+            },
+        );
+        let batch = vec![
+            make_mft(5, 5, "D:", 0, true),
+            make_mft(10, 5, "Projects", 0, true),
+            make_mft(20, 10, "FastFiles_project_main.rs", 12_345, false),
+            make_mft(21, 10, "file_001.rs", 1024, false),
+            make_mft(22, 10, "stale_only_file.txt", 512, false),
+        ];
+        assert!(seed.apply_mft_batch_v2(vol_id, &batch));
+        seed.close();
+    }
+    assert!(!cache_path.exists());
+
+    // Phase 2: Cold open WITHOUT `rebuild_all()` (Projection remains empty/cold) ->
+    // `rebuild_compact_index` streams directly from Store, produces searchable results, and saves `.ffidx`.
+    let cold_pipe = IndexPipeline::new();
+    assert!(cold_pipe.open(&db_path.to_string_lossy(), None));
+    let vol_id = cold_pipe.resolve_volume(&vol_key);
+    cold_pipe.set_volume_rules(
+        vol_id,
+        VolumeSetting {
+            key: r"D:\".to_owned(),
+            enabled: true,
+            rules: Vec::new(),
+        },
+    );
+    assert!(cold_pipe.is_volume_evicted(vol_id));
+    assert_eq!(
+        cold_pipe
+            .get_projection_memory_diagnostics()
+            .estimated_bytes,
+        0,
+        "Projection must remain empty before low-RSS compact build"
+    );
+
+    assert!(cold_pipe.rebuild_compact_index(Some(&cache_path)));
+    assert!(cache_path.exists());
+    assert_eq!(cold_pipe.compact_record_count(), 5);
+    assert!(
+        cold_pipe.is_volume_evicted(vol_id),
+        "rebuild_compact_index must stream from Store without populating Projection"
+    );
+
+    // Search via CompactSearchIndex works (regex prefilter + fuzzy) while Projection is cold.
+    let resp_re = cold_pipe.search_indexed(
+        &IndexedSearchRequest {
+            request_id: 1,
+            scope: 3,
+            sort_field: 0,
+            descending: false,
+            max_results: 50,
+            query: r"regex:^file_[0-9]+\.rs$".encode_utf16().collect(),
+            scope_path: Vec::new(),
+        },
+        None,
+        None,
+    );
+    assert_eq!(resp_re.status, IndexedSearchStatus::Completed);
+    assert_eq!(resp_re.candidates.len(), 1);
+    assert_eq!(
+        String::from_utf16_lossy(&resp_re.candidates[0].name),
+        "file_001.rs"
+    );
+
+    let resp_fz = cold_pipe.search_indexed(
+        &IndexedSearchRequest {
+            request_id: 2,
+            scope: 3,
+            sort_field: 0,
+            descending: false,
+            max_results: 50,
+            query: "fuzzy:ffpmain".encode_utf16().collect(),
+            scope_path: Vec::new(),
+        },
+        None,
+        None,
+    );
+    assert_eq!(resp_fz.status, IndexedSearchStatus::Completed);
+    assert_eq!(resp_fz.candidates.len(), 1);
+    assert_eq!(
+        String::from_utf16_lossy(&resp_fz.candidates[0].name),
+        "FastFiles_project_main.rs"
+    );
+
+    // Bounded directory snapshot export (used by `UiServer::publish_snapshot`) works while
+    // Projection stays cold (does NOT reload the full volume into Projection!).
+    let root_prefix: Vec<u16> = "D:".encode_utf16().collect();
+    let snap = cold_pipe.export_directory_snapshot_bounded_pooled(vol_id, &root_prefix, 64);
+    assert!(
+        snap.len() >= 2,
+        "expected root and Projects dir in bounded snapshot, got {}",
+        snap.len()
+    );
+    assert!(
+        cold_pipe.is_volume_evicted(vol_id),
+        "bounded directory snapshot export must not reload Projection while CompactSearchIndex is active"
+    );
+
+    // Clean shutdown settles DB and stamps `.ffidx` so fresh check passes.
+    let snap_compact = cold_pipe.compact_index_snapshot().expect("compact snap");
+    cold_pipe.close();
+    assert!(IndexPipeline::persist_compact_cache_settled(
+        &cache_path,
+        &db_path,
+        &snap_compact
+    ));
+    assert!(
+        is_compact_cache_fresh_for_db(&cache_path, &db_path),
+        "settled .ffidx must pass pre-open freshness check"
+    );
+
+    // Phase 3: Modify DB while engine is closed (delete `stale_only_file.txt`, add `brand_new.rs`),
+    // keeping `.ffidx` untouched -> Guardrail #3 MUST detect stale `.ffidx` and rebuild!
+    {
+        let writer = IndexPipeline::new();
+        assert!(writer.open(&db_path.to_string_lossy(), None));
+        let vid = writer.resolve_volume(&vol_key);
+        let usn_changes = vec![
+            UsnDeltaV2 {
+                fixed: UsnDeltaFixedV2 {
+                    file_reference_number: 22,
+                    parent_file_reference_number: 10,
+                    usn: 100,
+                    reason: K_USN_REASON_FILE_DELETE,
+                    field_mask: K_USN_FIELD_MASK_ALL,
+                    ..Default::default()
+                },
+                file_name: Vec::new(),
+            },
+            UsnDeltaV2 {
+                fixed: UsnDeltaFixedV2 {
+                    file_reference_number: 23,
+                    parent_file_reference_number: 10,
+                    usn: 101,
+                    reason: K_USN_REASON_FILE_CREATE,
+                    field_mask: K_USN_FIELD_MASK_ALL,
+                    size_bytes: 2048,
+                    file_attributes: K_FILE_ATTRIBUTE_ARCHIVE,
+                    file_name_length_chars: "brand_new.rs".len() as u16,
+                    ..Default::default()
+                },
+                file_name: "brand_new.rs".encode_utf16().collect(),
+            },
+        ];
+        assert!(writer.apply_usn_batch_v2(vid, &usn_changes));
+        writer.close();
+    }
+
+    assert!(
+        !is_compact_cache_fresh_for_db(&cache_path, &db_path),
+        "modified DB must invalidate stale .ffidx before open"
+    );
+
+    let relaunched = IndexPipeline::new();
+    assert!(
+        !relaunched.load_compact_cache_if_fresh(&cache_path, &db_path),
+        "stale .ffidx must be rejected on relaunch"
+    );
+    assert!(relaunched.open(&db_path.to_string_lossy(), None));
+    let vid = relaunched.resolve_volume(&vol_key);
+    relaunched.set_volume_rules(
+        vid,
+        VolumeSetting {
+            key: r"D:\".to_owned(),
+            enabled: true,
+            rules: Vec::new(),
+        },
+    );
+    assert!(!relaunched.verify_compact_cache_matches_open_store());
+    assert!(relaunched.rebuild_compact_index(Some(&cache_path)));
+
+    // Stale deleted file MUST NOT appear; newly added file MUST appear!
+    let resp_stale = relaunched.search_indexed(
+        &IndexedSearchRequest {
+            request_id: 10,
+            scope: 3,
+            sort_field: 0,
+            descending: false,
+            max_results: 50,
+            query: "stale_only_file".encode_utf16().collect(),
+            scope_path: Vec::new(),
+        },
+        None,
+        None,
+    );
+    assert!(resp_stale.candidates.is_empty());
+
+    let resp_new = relaunched.search_indexed(
+        &IndexedSearchRequest {
+            request_id: 11,
+            scope: 3,
+            sort_field: 0,
+            descending: false,
+            max_results: 50,
+            query: "brand_new".encode_utf16().collect(),
+            scope_path: Vec::new(),
+        },
+        None,
+        None,
+    );
+    assert_eq!(resp_new.candidates.len(), 1);
+
+    // Phase 4: Live incremental USN rename on a low-RSS cold-started pipeline MUST be
+    // searchable IMMEDIATELY (even before `rebuild_compact_index` runs) AND trigger refresh!
+    let live_rename = vec![UsnDeltaV2 {
+        fixed: UsnDeltaFixedV2 {
+            file_reference_number: 23,
+            parent_file_reference_number: 10,
+            usn: 102,
+            reason: K_USN_REASON_RENAME_NEW_NAME,
+            field_mask: K_USN_FIELD_MASK_ALL,
+            size_bytes: 2048,
+            file_attributes: K_FILE_ATTRIBUTE_ARCHIVE,
+            file_name_length_chars: "renamed_live.rs".len() as u16,
+            ..Default::default()
+        },
+        file_name: "renamed_live.rs".encode_utf16().collect(),
+    }];
+    assert!(relaunched.apply_usn_batch_v2(vid, &live_rename));
+    assert!(relaunched.compact_refresh_due(1));
+
+    // Immediate search BEFORE compact rebuild must see `renamed_live.rs` and NOT `brand_new.rs`!
+    let resp_live = relaunched.search_indexed(
+        &IndexedSearchRequest {
+            request_id: 12,
+            scope: 3,
+            sort_field: 0,
+            descending: false,
+            max_results: 50,
+            query: "renamed_live".encode_utf16().collect(),
+            scope_path: Vec::new(),
+        },
+        None,
+        None,
+    );
+    assert_eq!(resp_live.status, IndexedSearchStatus::Completed);
+    assert_eq!(resp_live.candidates.len(), 1);
+    assert_eq!(
+        String::from_utf16_lossy(&resp_live.candidates[0].name),
+        "renamed_live.rs"
+    );
+
+    // Refresh compact index and verify it now serves `renamed_live.rs` from CompactSearchIndex.
+    assert!(relaunched.rebuild_compact_index(Some(&cache_path)));
+    assert!(!relaunched.compact_refresh_due(1));
+    let resp_after_refresh = relaunched.search_indexed(
+        &IndexedSearchRequest {
+            request_id: 13,
+            scope: 3,
+            sort_field: 0,
+            descending: false,
+            max_results: 50,
+            query: "fuzzy:rnlive".encode_utf16().collect(),
+            scope_path: Vec::new(),
+        },
+        None,
+        None,
+    );
+    assert_eq!(resp_after_refresh.status, IndexedSearchStatus::Completed);
+    assert_eq!(resp_after_refresh.candidates.len(), 1);
+    assert_eq!(
+        String::from_utf16_lossy(&resp_after_refresh.candidates[0].name),
+        "renamed_live.rs"
+    );
+    relaunched.close();
 }
 
 /// Real-world benchmark against `%LOCALAPPDATA%\FastFiles\fastfiles.db` (run explicitly with

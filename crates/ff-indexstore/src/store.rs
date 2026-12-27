@@ -376,6 +376,38 @@ impl Store {
         }
         self.conn = Some(conn);
 
+        // Configure read-only in-memory pager hints BEFORE PRAGMA quick_check so
+        // startup integrity verification reads through the page cache instead of
+        // issuing uncached 4 KiB ReadFile syscalls. On large persisted databases
+        // (>= 32 MiB), cap cache to 8 MiB and disable mmap_size so `quick_check`
+        // never maps 100+ MiB of SQLite pages into process Working Set alongside
+        // `CompactSearchIndex` (keeps 500k cold-start peak RSS <= 160 MiB).
+        // None of these PRAGMAs write to the database file on disk.
+        let pre_pragma_start = Instant::now();
+        {
+            let conn = self.conn.as_ref().expect("connection open");
+            if is_in_memory_database_path(db_path_utf8) {
+                let _ = exec_sql(conn, "PRAGMA cache_size=-32768; PRAGMA temp_store=MEMORY;");
+            } else {
+                let db_bytes = std::fs::metadata(db_path_utf8).map_or(0, |m| m.len());
+                if db_bytes >= 32 * 1024 * 1024 {
+                    let _ = exec_sql(
+                        conn,
+                        "PRAGMA cache_size=-4096; PRAGMA temp_store=MEMORY; PRAGMA mmap_size=0;",
+                    );
+                } else {
+                    let _ = exec_sql(
+                        conn,
+                        &format!(
+                            "PRAGMA cache_size=-32768; PRAGMA temp_store=MEMORY; PRAGMA mmap_size={};",
+                            K_MMAP_SIZE_BYTES.min(32 * 1024 * 1024)
+                        ),
+                    );
+                }
+            }
+        }
+        result.timings.pragma_config_ms += elapsed_ms(pre_pragma_start);
+
         let integrity_start = Instant::now();
         let verdict = self.run_quick_check_detailed();
         result.timings.integrity_check_ms = elapsed_ms(integrity_start);
@@ -388,20 +420,18 @@ impl Store {
             return result;
         }
 
+        // Configure `synchronous=NORMAL` BEFORE `journal_mode=WAL` so brand-new
+        // databases do not trigger an extra `synchronous=FULL` FlushFileBuffers
+        // stall while writing the initial WAL header page.
         let pragma_start = Instant::now();
         let pragma_ok = {
             let conn = self.conn.as_ref().expect("connection open");
-            let ok = exec_sql(conn, "PRAGMA journal_mode=WAL;")
-                && exec_sql(conn, "PRAGMA synchronous=NORMAL;")
-                && exec_sql(conn, "PRAGMA foreign_keys=ON;")
-                && exec_sql(conn, "PRAGMA cache_size=-65536;")
-                && exec_sql(conn, "PRAGMA temp_store=MEMORY;");
-            if ok && !is_in_memory_database_path(db_path_utf8) {
-                let _ = exec_sql(conn, &format!("PRAGMA mmap_size={K_MMAP_SIZE_BYTES};"));
-            }
-            ok
+            exec_sql(
+                conn,
+                "PRAGMA synchronous=NORMAL; PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON; PRAGMA wal_autocheckpoint=4000;",
+            )
         };
-        result.timings.pragma_config_ms = elapsed_ms(pragma_start);
+        result.timings.pragma_config_ms += elapsed_ms(pragma_start);
         if !pragma_ok {
             self.close(true);
             result.timings.total_ms = elapsed_ms(open_start);
@@ -449,6 +479,10 @@ impl Store {
             }
         };
 
+        let now_seconds = now_epoch_seconds();
+        let current_db_size = database_file_size(db_path_utf8);
+        let mut fresh_empty_initialized = false;
+
         let schema_ok = {
             let conn = self.conn.as_ref().expect("connection open");
             if !candidate_structures_existed && !exec_sql(conn, "BEGIN IMMEDIATE;") {
@@ -456,11 +490,71 @@ impl Store {
             } else {
                 let mut ok = exec_sql(conn, K_SCHEMA_SQL) && exec_sql(conn, K_SCHEMA_V3_SQL);
                 if !candidate_structures_existed {
-                    ok = ok
-                        && exec_sql(conn, "UPDATE entry_name_index_meta SET state=0;")
-                        && exec_sql(conn, "COMMIT;");
-                    if !ok {
-                        let _ = exec_sql(conn, "ROLLBACK;");
+                    if ok {
+                        // Larger FTS5 pages (4 KiB vs 1 KiB default) and relaxed automerge
+                        // reduce B-tree depth and merge amplification during bulk ingestion
+                        // while remaining 100% standard SQLite FTS5 format compatible.
+                        let _ = exec_sql(
+                            conn,
+                            "INSERT INTO entry_name_terms(entry_name_terms, rank) VALUES('pgsz', 4096);",
+                        );
+                        let _ = exec_sql(
+                            conn,
+                            "INSERT INTO entry_name_terms(entry_name_terms, rank) VALUES('automerge', 8);",
+                        );
+                    }
+                    // Fast single-transaction init for brand-new empty databases: avoids 4
+                    // redundant WAL commits during first cold open while keeping identical state.
+                    let is_fresh_empty = ok
+                        && existing_version == 0
+                        && conn
+                            .query_row(
+                                "SELECT (SELECT COUNT(*) FROM volumes) = 0 AND (SELECT COUNT(*) FROM entries) = 0;",
+                                [],
+                                |row| row.get::<_, i32>(0),
+                            )
+                            .unwrap_or(0)
+                            == 1;
+                    if is_fresh_empty {
+                        let fold_start = Instant::now();
+                        let host_sig = host_fold_signature();
+                        result.timings.host_fold_signature_ms += elapsed_ms(fold_start);
+                        result.timings.host_fold_signature = host_sig;
+                        let os_build = current_windows_os_build();
+                        ok = conn
+                            .execute(
+                                "INSERT INTO entry_name_index_meta(volume_id, state, fold_signature, os_build) \
+                                 VALUES(1, 1, ?1, ?2) \
+                                 ON CONFLICT(volume_id) DO UPDATE SET \
+                                 state=1, fold_signature=excluded.fold_signature, os_build=excluded.os_build;",
+                                params![host_sig as i64, os_build],
+                            )
+                            .is_ok()
+                            && conn
+                                .execute(
+                                    "INSERT OR REPLACE INTO store_maintenance_meta \
+                                     (id, last_vacuum_time, last_vacuum_size_bytes) VALUES (1, ?1, ?2);",
+                                    params![now_seconds as i64, current_db_size as i64],
+                                )
+                                .is_ok()
+                            && exec_sql(
+                                conn,
+                                &format!("PRAGMA user_version={K_CURRENT_SCHEMA_VERSION};"),
+                            )
+                            && exec_sql(conn, "COMMIT;");
+                        if ok {
+                            fresh_empty_initialized = true;
+                            result.timings.candidate_index_rebuilt = true;
+                        } else {
+                            let _ = exec_sql(conn, "ROLLBACK;");
+                        }
+                    } else {
+                        ok = ok
+                            && exec_sql(conn, "UPDATE entry_name_index_meta SET state=0;")
+                            && exec_sql(conn, "COMMIT;");
+                        if !ok {
+                            let _ = exec_sql(conn, "ROLLBACK;");
+                        }
                     }
                 }
                 ok
@@ -474,25 +568,27 @@ impl Store {
         }
 
         // Ensure `os_build` column exists before any branch below calls rebuild.
-        let os_build_ready = {
-            let conn = self.conn.as_ref().expect("connection open");
-            match table_has_column(conn, "entry_name_index_meta", "os_build") {
-                Ok(true) => true,
-                Ok(false) => exec_sql(
-                    conn,
-                    "ALTER TABLE entry_name_index_meta ADD COLUMN os_build TEXT NOT NULL DEFAULT '';",
-                ),
-                Err(_) => false,
+        if !fresh_empty_initialized {
+            let os_build_ready = {
+                let conn = self.conn.as_ref().expect("connection open");
+                match table_has_column(conn, "entry_name_index_meta", "os_build") {
+                    Ok(true) => true,
+                    Ok(false) => exec_sql(
+                        conn,
+                        "ALTER TABLE entry_name_index_meta ADD COLUMN os_build TEXT NOT NULL DEFAULT '';",
+                    ),
+                    Err(_) => false,
+                }
+            };
+            if !os_build_ready {
+                self.close(true);
+                result.timings.total_ms = elapsed_ms(open_start);
+                return result;
             }
-        };
-        if !os_build_ready {
-            self.close(true);
-            result.timings.total_ms = elapsed_ms(open_start);
-            return result;
         }
 
-        let mut candidate_index_ready = false;
-        if existing_version == 0 {
+        let mut candidate_index_ready = fresh_empty_initialized;
+        if !fresh_empty_initialized && existing_version == 0 {
             if !Self::timed_rebuild(
                 self.conn.as_ref().expect("connection open"),
                 &mut result.timings,
@@ -625,12 +721,10 @@ impl Store {
         }
 
         self.db_path_utf8 = db_path_utf8.to_owned();
-        let now_seconds = now_epoch_seconds();
-        let current_db_size = database_file_size(&self.db_path_utf8);
         self.last_vacuum_time_seconds = now_seconds;
         self.last_vacuum_size_bytes = current_db_size;
 
-        if let Some(conn) = self.conn.as_ref() {
+        if !fresh_empty_initialized && let Some(conn) = self.conn.as_ref() {
             let meta: Option<(i64, i64)> = conn
                 .query_row(
                     "SELECT last_vacuum_time, last_vacuum_size_bytes FROM store_maintenance_meta WHERE id=1;",
@@ -826,6 +920,89 @@ impl Store {
 
     pub fn query_mmap_size(&self) -> i64 {
         query_sqlite_mmap_size(self.conn.as_ref())
+    }
+
+    /// Unmaps the SQLite mmap window and shrinks the page cache before a one-shot cold
+    /// `CompactSearchIndex::build_from_store` stream so SQLite working-set pages do not stack
+    /// on top of compact index build allocations.
+    pub fn release_memory_for_cold_build(&self) {
+        if let Some(conn) = self.conn.as_ref() {
+            if !is_in_memory_database_path(&self.db_path_utf8) {
+                let _ = exec_sql(conn, "PRAGMA mmap_size=0;");
+            }
+            let _ = exec_sql(conn, "PRAGMA cache_size=-4096;");
+            let _ = exec_sql(conn, "PRAGMA shrink_memory;");
+        }
+    }
+
+    /// Releases unused SQLite page-cache memory back to the OS allocator.
+    pub fn shrink_memory(&self) {
+        if let Some(conn) = self.conn.as_ref() {
+            let _ = exec_sql(conn, "PRAGMA shrink_memory;");
+        }
+    }
+
+    /// Runs a best-effort `PRAGMA wal_checkpoint(TRUNCATE)` so the on-disk DB file stamp
+    /// and `-wal` sibling are settled before stamping `fastfiles.ffidx`.
+    pub fn checkpoint_truncate(&self) -> bool {
+        let Some(conn) = self.conn.as_ref() else {
+            return false;
+        };
+        if is_in_memory_database_path(&self.db_path_utf8) {
+            return true;
+        }
+        exec_sql(conn, "PRAGMA wal_checkpoint(TRUNCATE);")
+    }
+
+    /// Computes a deterministic 64-bit freshness digest over the open database's entry count
+    /// and volume metadata (availability, journal ID, resume USN, scan completion, and rowid
+    /// watermark) so stale `.ffidx` caches are always detected even when DB file size is unchanged.
+    pub fn compute_compact_freshness_digest(&self) -> u64 {
+        let Some(conn) = self.conn.as_ref() else {
+            return 0;
+        };
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix = |h: &mut u64, v: u64| {
+            *h ^= v;
+            *h = h.wrapping_mul(0x0100_0000_01b3);
+        };
+
+        let total_entries: u64 = conn
+            .query_row("SELECT COUNT(*) FROM entries;", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap_or(0) as u64;
+        let max_term_rowid: u64 = conn
+            .query_row(
+                "SELECT COALESCE(MAX(term_rowid), 0) FROM entry_name_index_map;",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap_or(0) as u64;
+        let data_version: u64 = conn
+            .query_row("PRAGMA schema_version;", [], |row| row.get::<_, i64>(0))
+            .unwrap_or(0) as u64;
+        mix(&mut h, total_entries);
+        mix(&mut h, max_term_rowid);
+        mix(&mut h, data_version);
+
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT id, serial_number, available, COALESCE(journal_id, 0), resume_usn, \
+             scan_complete, last_reconciliation_time FROM volumes ORDER BY id;",
+        ) && let Ok(mut rows) = stmt.query([])
+        {
+            while let Ok(Some(row)) = rows.next() {
+                mix(&mut h, row.get::<_, i64>(0).unwrap_or(0) as u64);
+                mix(&mut h, row.get::<_, i64>(1).unwrap_or(0) as u64);
+                mix(&mut h, row.get::<_, i64>(2).unwrap_or(0) as u64);
+                mix(&mut h, row.get::<_, i64>(3).unwrap_or(0) as u64);
+                mix(&mut h, row.get::<_, i64>(4).unwrap_or(0) as u64);
+                mix(&mut h, row.get::<_, i64>(5).unwrap_or(0) as u64);
+                mix(&mut h, row.get::<_, i64>(6).unwrap_or(0) as u64);
+            }
+        }
+        // Never return 0 for an open DB so 0 unambiguously means "unstamped / old format".
+        if h == 0 { 1 } else { h }
     }
 
     pub fn analyze<F>(&mut self, should_abort: Option<F>) -> bool

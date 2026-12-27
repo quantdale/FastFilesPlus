@@ -45,6 +45,7 @@ const K_GLYPH_FILE: &str = "\u{E8A5}";
 const K_GLYPH_CLOSE: &str = "\u{E8BB}";
 const K_GLYPH_CLOUD: &str = "\u{E753}";
 const K_GLYPH_COPY: &str = "\u{E8C8}";
+const K_GLYPH_CHECK: &str = "\u{E73E}";
 
 #[derive(Default)]
 #[allow(clippy::type_complexity)]
@@ -77,6 +78,7 @@ enum HitKind {
     ActionSwitchToDetails,
     PropertyCopy,
     LocationNavigate,
+    LocationCopyBadge,
 }
 
 #[derive(Debug, Clone)]
@@ -194,6 +196,7 @@ pub struct ExplorerInspectorPane {
     drag_grab_offset_y: f32,
     hovered_header: HitKind,
     hovered_body_idx: Option<usize>,
+    copied_payload: Option<String>,
     body_targets: Vec<BodyHitTarget>,
     last_bounds: RectF,
 }
@@ -233,6 +236,7 @@ impl ExplorerInspectorPane {
             drag_grab_offset_y: 0.0,
             hovered_header: HitKind::None,
             hovered_body_idx: None,
+            copied_payload: None,
             body_targets: Vec::new(),
             last_bounds: RectF::default(),
         }
@@ -269,6 +273,7 @@ impl ExplorerInspectorPane {
         }
         self.details_scroll_y = 0.0;
         self.hovered_body_idx = None;
+        self.copied_payload = None;
     }
 
     pub fn update_folder_aggregate(
@@ -1026,15 +1031,110 @@ impl ExplorerInspectorPane {
             if value.is_empty() {
                 continue;
             }
+            let row_top = y;
+            let row_bottom = y + 42.0;
+            let row_content = RectF::new(
+                left - viewport.left,
+                row_top - base_y,
+                right - viewport.left,
+                row_bottom - base_y,
+            );
+            let is_copied = self
+                .copied_payload
+                .as_deref()
+                .is_some_and(|p| p == value.as_str());
+
+            let row_idx = self.body_targets.len();
+            self.body_targets.push(BodyHitTarget {
+                kind,
+                content_rect: row_content,
+                payload: value.clone(),
+            });
+
+            let badge_w = if is_copied { 58.0 } else { 50.0 };
+            let badge_h = 18.0;
+            let badge_rect = RectF::new(right - badge_w, row_top, right, row_top + badge_h);
+            let badge_content = RectF::new(
+                badge_rect.left - viewport.left,
+                badge_rect.top - base_y,
+                badge_rect.right - viewport.left,
+                badge_rect.bottom - base_y,
+            );
+            let badge_idx = if kind == HitKind::LocationNavigate {
+                let idx = self.body_targets.len();
+                self.body_targets.push(BodyHitTarget {
+                    kind: HitKind::LocationCopyBadge,
+                    content_rect: badge_content,
+                    payload: value.clone(),
+                });
+                Some(idx)
+            } else {
+                None
+            };
+
+            let row_hovered = self.hovered_body_idx == Some(row_idx)
+                || (badge_idx.is_some() && self.hovered_body_idx == badge_idx);
+            let badge_hovered = badge_idx.is_some() && self.hovered_body_idx == badge_idx;
+            if row_hovered {
+                fill_round_rect(
+                    ctx,
+                    renderer,
+                    RectF::new(left - 4.0, row_top - 2.0, right + 4.0, row_bottom),
+                    4.0,
+                    theme.hover_overlay,
+                );
+            }
+
+            let label_right = if kind == HitKind::LocationNavigate || row_hovered || is_copied {
+                (badge_rect.left - 4.0).max(left + 20.0)
+            } else {
+                right
+            };
             draw_clipped(
                 ctx,
                 renderer,
                 &cap_fmt,
                 label,
-                RectF::new(left, y, right, y + 18.0),
+                RectF::new(left, row_top, label_right, row_top + 18.0),
                 theme.text_secondary,
             );
-            let val_rect = RectF::new(left, y + 18.0, right - 22.0, y + 38.0);
+
+            if kind == HitKind::LocationNavigate || row_hovered || is_copied {
+                let badge_bg = if is_copied {
+                    theme.selection_soft
+                } else if badge_hovered {
+                    theme.control_hover
+                } else {
+                    theme.control_fill
+                };
+                fill_round_rect(ctx, renderer, badge_rect, 3.0, badge_bg);
+                let badge_fg = if is_copied {
+                    theme.accent
+                } else {
+                    theme.text_secondary
+                };
+                let badge_glyph = if is_copied {
+                    K_GLYPH_CHECK
+                } else {
+                    K_GLYPH_COPY
+                };
+                let badge_text = if is_copied { "Copied" } else { "Copy" };
+                draw_clipped(
+                    ctx,
+                    renderer,
+                    &cap_fmt,
+                    &format!("{badge_glyph} {badge_text}"),
+                    RectF::new(
+                        badge_rect.left + 4.0,
+                        badge_rect.top + 1.0,
+                        badge_rect.right - 2.0,
+                        badge_rect.bottom,
+                    ),
+                    badge_fg,
+                );
+            }
+
+            let val_rect = RectF::new(left, row_top + 18.0, right, row_top + 38.0);
             draw_clipped(
                 ctx,
                 renderer,
@@ -1047,24 +1147,6 @@ impl ExplorerInspectorPane {
                     theme.text
                 },
             );
-            draw_clipped(
-                ctx,
-                renderer,
-                &cap_fmt,
-                K_GLYPH_COPY,
-                RectF::new(right - 18.0, y + 20.0, right, y + 38.0),
-                theme.text_secondary,
-            );
-            self.body_targets.push(BodyHitTarget {
-                kind,
-                content_rect: RectF::new(
-                    left - viewport.left,
-                    y + 16.0 - base_y,
-                    right - viewport.left,
-                    y + 40.0 - base_y,
-                ),
-                payload: value,
-            });
             y += 46.0;
         }
 
@@ -1162,7 +1244,7 @@ impl ExplorerInspectorPane {
                 ctx,
                 renderer,
                 &body_fmt,
-                "Select a file to preview its contents without leaving FastFiles.",
+                "Select a file to preview its contents without leaving FastFiles+.",
                 RectF::new(left, y, right, y + 48.0),
                 theme.text_secondary,
             );
@@ -1394,9 +1476,10 @@ impl ExplorerInspectorPane {
         self.hovered_body_idx = if point_in_rect(header.viewport_rect, x, y) {
             let cx = x - header.viewport_rect.left;
             let cy = y - (header.viewport_rect.top - self.active_scroll_y(self.mode));
+            // Reverse iteration ensures overlaid targets (e.g. LocationCopyBadge) win over row background.
             self.body_targets
                 .iter()
-                .position(|t| point_in_rect(t.content_rect, cx, cy))
+                .rposition(|t| point_in_rect(t.content_rect, cx, cy))
         } else {
             None
         };
@@ -1451,9 +1534,11 @@ impl ExplorerInspectorPane {
         if point_in_rect(header.viewport_rect, x, y) {
             let cx = x - header.viewport_rect.left;
             let cy = y - (header.viewport_rect.top - self.active_scroll_y(self.mode));
+            // Reverse iteration ensures overlaid targets (e.g. LocationCopyBadge) win over row background.
             if let Some(target) = self
                 .body_targets
                 .iter()
+                .rev()
                 .find(|t| point_in_rect(t.content_rect, cx, cy))
                 .cloned()
             {
@@ -1501,7 +1586,8 @@ impl ExplorerInspectorPane {
                             cb(InspectorPaneMode::Details);
                         }
                     }
-                    HitKind::PropertyCopy => {
+                    HitKind::PropertyCopy | HitKind::LocationCopyBadge => {
+                        self.copied_payload = Some(target.payload.clone());
                         if let Some(cb) = &self.callbacks.on_copy_text {
                             cb(&target.payload);
                         }

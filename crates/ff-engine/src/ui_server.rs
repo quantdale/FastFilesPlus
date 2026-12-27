@@ -658,10 +658,14 @@ impl UiServer {
         if self.pipeline.has_indexed_entries() {
             let vols = self.pipeline.get_all_volumes();
             let active_vols: Vec<_> = vols.into_iter().filter(|v| v.available).collect();
+            // Bound initial pre-warmed shared-memory directory export to the top 512 shallow
+            // directories across active volumes (drive roots + top 2-3 levels, ~4-6 MiB) while
+            // deeper directories remain durable and materialize on demand via RequestDirectory.
+            let initial_budget = K_INITIAL_INDEXED_EXPORT_DIRECTORIES.min(512);
             let per_vol_budget = if active_vols.is_empty() {
                 0
             } else {
-                (K_INITIAL_INDEXED_EXPORT_DIRECTORIES / active_vols.len()).max(256)
+                (initial_budget / active_vols.len()).max(128)
             };
             for v in active_vols {
                 if let Some(drive) = self.resolve_drive_letter_cached(&v.key) {

@@ -530,9 +530,12 @@ impl DiskMapView {
             ..Default::default()
         };
         self.treemap.build_layout(tree, &opts);
-        let (bw, bh) = self
-            .treemap
-            .render_into_bgra_bytes(tree, &opts, &mut self.pixel_scratch);
+        let (bw, bh) = ff_ui_win32::treemap_simd::render_treemap_into_bgra_bytes(
+            &self.treemap,
+            tree,
+            &opts,
+            &mut self.pixel_scratch,
+        );
         self.treemap_bitmap = renderer.create_bitmap_from_bgra(bw, bh, &self.pixel_scratch);
         self.baked_key = desired;
         self.refresh_selected_tile_rect();

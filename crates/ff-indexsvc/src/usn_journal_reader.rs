@@ -10,7 +10,7 @@ use std::time::Duration;
 use ff_ntfs_parser::mft::{
     FixupResult, ParsedMftRecord, apply_fixup_and_validate, parse_mft_attributes,
 };
-use ff_ntfs_parser::usn::{DecodedUsnRecord, decode_usn_record};
+use ff_ntfs_parser::usn::{decode_usn_file_name_into, for_each_usn_record_view};
 use ff_protocol::commands::{
     JournalId, JournalRecordBatchHeader, JournalRecordBatchV2Header, JournalRecordBatchV3Header,
     MessageType, UsnJournalOpenedPayload, VolumeId,
@@ -67,8 +67,50 @@ pub enum JournalStreamOutcome {
 }
 
 struct PendingUsnEntry {
-    decoded: DecodedUsnRecord,
+    usn: u64,
+    file_reference_number: u64,
+    parent_file_reference_number: u64,
+    reason: u32,
+    timestamp: u64,
+    file_attributes: u32,
+    file_name_start: usize,
+    file_name_end: usize,
     superseded: bool,
+}
+
+fn collect_deduped_usn_entries(
+    valid_bytes: &[u8],
+    pending_entries: &mut Vec<PendingUsnEntry>,
+    frn_to_pending: &mut HashMap<u64, usize>,
+) -> Option<u64> {
+    pending_entries.clear();
+    frn_to_pending.clear();
+    let mut record_offset = 8usize;
+    for_each_usn_record_view(valid_bytes, |view| {
+        let file_name_start = record_offset + usize::from(view.file_name_offset);
+        let file_name_end = file_name_start + usize::from(view.file_name_length);
+        record_offset += view.record_length as usize;
+
+        let frn = view.file_reference_number;
+        let mut reason = view.reason;
+        if let Some(&prev_idx) = frn_to_pending.get(&frn) {
+            let prev = &mut pending_entries[prev_idx];
+            reason |= prev.reason;
+            prev.superseded = true;
+        }
+        frn_to_pending.insert(frn, pending_entries.len());
+        pending_entries.push(PendingUsnEntry {
+            usn: view.usn,
+            file_reference_number: frn,
+            parent_file_reference_number: view.parent_file_reference_number,
+            reason,
+            timestamp: view.timestamp,
+            file_attributes: view.file_attributes,
+            file_name_start,
+            file_name_end,
+            superseded: false,
+        });
+    })
 }
 
 fn max_journal_batch_records_bytes(negotiated_version: ProtocolVersion) -> usize {
@@ -437,6 +479,7 @@ pub fn run_usn_journal_stream(
     let mut batch: Vec<UsnDeltaV3> = Vec::with_capacity(K_BATCH_SIZE);
     let mut pending_entries: Vec<PendingUsnEntry> = Vec::new();
     let mut frn_to_pending: HashMap<u64, usize> = HashMap::new();
+    let mut name_scratch: Vec<u16> = Vec::with_capacity(255);
     let max_batch_records_bytes = max_journal_batch_records_bytes(negotiated_version);
     let mut latest_usn_in_batch = resume_usn;
     let mut outcome = JournalStreamOutcome::Ended;
@@ -477,36 +520,14 @@ pub fn run_usn_journal_stream(
             break;
         }
 
-        let next_usn = i64::from_le_bytes(read_buffer[0..8].try_into().unwrap_or([0; 8]));
-
-        // Pass 1: parse all valid USN records and deduplicate repeated FRNs.
-        pending_entries.clear();
-        frn_to_pending.clear();
-        let mut offset = 8usize;
-        while offset + 8 <= read_bytes_returned as usize && !should_stop.load(Ordering::Acquire) {
-            let rec_len =
-                u32::from_le_bytes(read_buffer[offset..offset + 4].try_into().unwrap_or([0; 4]))
-                    as usize;
-            if rec_len == 0 || rec_len > (read_bytes_returned as usize) - offset {
-                break;
-            }
-            if let Some(mut decoded) = decode_usn_record(&read_buffer[offset..offset + rec_len]) {
-                let frn = decoded.file_reference_number;
-                if let Some(&prev_idx) = frn_to_pending.get(&frn) {
-                    let prev = &mut pending_entries[prev_idx];
-                    decoded.reason |= prev.decoded.reason;
-                    prev.superseded = true;
-                    frn_to_pending.insert(frn, pending_entries.len());
-                } else {
-                    frn_to_pending.insert(frn, pending_entries.len());
-                }
-                pending_entries.push(PendingUsnEntry {
-                    decoded,
-                    superseded: false,
-                });
-            }
-            offset += rec_len;
-        }
+        // Pass 1: zero-alloc USN view decoding and FRN deduplication.
+        let valid_bytes = &read_buffer[..read_bytes_returned as usize];
+        let Some(next_usn_u64) =
+            collect_deduped_usn_entries(valid_bytes, &mut pending_entries, &mut frn_to_pending)
+        else {
+            break;
+        };
+        let next_usn = next_usn_u64 as i64;
 
         // Pass 2: re-enrich each active FRN at most once via MFT and stream batched deltas.
         let mut write_failed = false;
@@ -518,23 +539,11 @@ pub fn run_usn_journal_stream(
             if entry.superseded {
                 continue;
             }
-            let decoded = &entry.decoded;
-            let mut delta = UsnDeltaV3 {
-                fixed: UsnDeltaFixedV3 {
-                    usn: decoded.usn,
-                    file_reference_number: decoded.file_reference_number,
-                    parent_file_reference_number: decoded.parent_file_reference_number,
-                    reason: decoded.reason,
-                    timestamp: decoded.timestamp,
-                    ..Default::default()
-                },
-                file_name: Vec::new(),
-            };
 
-            let enriched = if (decoded.reason & K_USN_REASON_FILE_DELETE) == 0 {
+            let enriched = if (entry.reason & K_USN_REASON_FILE_DELETE) == 0 {
                 try_reenrich_from_mft(
                     volume_handle.as_raw(),
-                    decoded.file_reference_number,
+                    entry.file_reference_number,
                     record_size,
                     bytes_per_sector,
                     &mut mft_output_buffer,
@@ -544,77 +553,108 @@ pub fn run_usn_journal_stream(
                 None
             };
 
-            if let Some(mft) = enriched {
-                delta.fixed.parent_file_reference_number = mft.parent_file_reference_number;
-                delta.fixed.creation_time = mft.creation_time;
-                delta.fixed.last_modified_time = mft.last_modified_time;
-                delta.fixed.last_access_time = mft.last_access_time;
-                delta.fixed.size_bytes = mft.size_bytes;
-                delta.fixed.allocated_size_bytes = mft.allocated_size_bytes;
-                delta.fixed.file_attributes = mft.file_attributes;
-                delta.file_name = mft.file_name;
-                delta.fixed.field_mask = K_USN_FIELD_PARENT_ID
-                    | K_USN_FIELD_NAME
-                    | K_USN_FIELD_SIZE_BYTES
-                    | K_USN_FIELD_CREATION_TIME
-                    | K_USN_FIELD_LAST_MODIFIED_TIME
-                    | K_USN_FIELD_LAST_ACCESS_TIME
-                    | K_USN_FIELD_ATTRIBUTES
-                    | K_USN_FIELD_ALLOCATED_SIZE_BYTES;
+            let delta = if let Some(mft) = enriched {
+                let name_len_chars = mft.file_name.len() as u16;
+                if !is_file_name_length_valid(name_len_chars) {
+                    continue;
+                }
+                UsnDeltaV3 {
+                    fixed: UsnDeltaFixedV3 {
+                        usn: entry.usn,
+                        file_reference_number: entry.file_reference_number,
+                        parent_file_reference_number: mft.parent_file_reference_number,
+                        reason: entry.reason,
+                        timestamp: entry.timestamp,
+                        creation_time: mft.creation_time,
+                        last_modified_time: mft.last_modified_time,
+                        last_access_time: mft.last_access_time,
+                        size_bytes: mft.size_bytes,
+                        allocated_size_bytes: mft.allocated_size_bytes,
+                        file_attributes: mft.file_attributes,
+                        field_mask: K_USN_FIELD_PARENT_ID
+                            | K_USN_FIELD_NAME
+                            | K_USN_FIELD_SIZE_BYTES
+                            | K_USN_FIELD_CREATION_TIME
+                            | K_USN_FIELD_LAST_MODIFIED_TIME
+                            | K_USN_FIELD_LAST_ACCESS_TIME
+                            | K_USN_FIELD_ATTRIBUTES
+                            | K_USN_FIELD_ALLOCATED_SIZE_BYTES,
+                        file_name_length_chars: name_len_chars,
+                    },
+                    file_name: mft.file_name,
+                }
             } else {
-                delta.fixed.size_bytes = 0;
-                delta.fixed.file_attributes = decoded.file_attributes;
-                delta.fixed.last_modified_time = decoded.timestamp;
-                delta.fixed.field_mask = K_USN_FIELD_PARENT_ID
-                    | K_USN_FIELD_NAME
-                    | K_USN_FIELD_LAST_MODIFIED_TIME
-                    | K_USN_FIELD_ATTRIBUTES;
-                delta.file_name = decoded.file_name.clone();
-            }
-            delta.fixed.file_name_length_chars = delta.file_name.len() as u16;
+                let Some(name_bytes) = valid_bytes.get(entry.file_name_start..entry.file_name_end)
+                else {
+                    continue;
+                };
+                decode_usn_file_name_into(name_bytes, &mut name_scratch);
+                let name_len_chars = name_scratch.len() as u16;
+                if !is_file_name_length_valid(name_len_chars) {
+                    continue;
+                }
+                UsnDeltaV3 {
+                    fixed: UsnDeltaFixedV3 {
+                        usn: entry.usn,
+                        file_reference_number: entry.file_reference_number,
+                        parent_file_reference_number: entry.parent_file_reference_number,
+                        reason: entry.reason,
+                        timestamp: entry.timestamp,
+                        creation_time: 0,
+                        last_modified_time: entry.timestamp,
+                        last_access_time: 0,
+                        size_bytes: 0,
+                        allocated_size_bytes: 0,
+                        file_attributes: entry.file_attributes,
+                        field_mask: K_USN_FIELD_PARENT_ID
+                            | K_USN_FIELD_NAME
+                            | K_USN_FIELD_LAST_MODIFIED_TIME
+                            | K_USN_FIELD_ATTRIBUTES,
+                        file_name_length_chars: name_len_chars,
+                    },
+                    file_name: name_scratch.clone(),
+                }
+            };
 
-            if is_file_name_length_valid(delta.fixed.file_name_length_chars) {
-                let wire_bytes = usn_delta_wire_size_bytes(&delta, negotiated_version);
-                if !batch.is_empty()
-                    && (batch.len() >= K_BATCH_SIZE
-                        || batch.len() >= K_MAX_BATCH_RECORD_COUNT as usize
-                        || wire_bytes
-                            > max_batch_records_bytes.saturating_sub(batch_serialized_bytes))
-                {
-                    if !send_journal_batch(
-                        pipe,
-                        write_mutex,
-                        volume_id,
-                        &batch,
-                        latest_usn_in_batch,
-                        negotiated_version,
-                        transport_failed,
-                    ) {
-                        write_failed = true;
-                        break;
-                    }
-                    batch.clear();
-                    batch_serialized_bytes = 0;
+            let wire_bytes = usn_delta_wire_size_bytes(&delta, negotiated_version);
+            if !batch.is_empty()
+                && (batch.len() >= K_BATCH_SIZE
+                    || batch.len() >= K_MAX_BATCH_RECORD_COUNT as usize
+                    || wire_bytes > max_batch_records_bytes.saturating_sub(batch_serialized_bytes))
+            {
+                if !send_journal_batch(
+                    pipe,
+                    write_mutex,
+                    volume_id,
+                    &batch,
+                    latest_usn_in_batch,
+                    negotiated_version,
+                    transport_failed,
+                ) {
+                    write_failed = true;
+                    break;
                 }
-                batch_serialized_bytes += wire_bytes;
-                latest_usn_in_batch = decoded.usn;
-                batch.push(delta);
-                if batch.len() >= K_BATCH_SIZE {
-                    if !send_journal_batch(
-                        pipe,
-                        write_mutex,
-                        volume_id,
-                        &batch,
-                        latest_usn_in_batch,
-                        negotiated_version,
-                        transport_failed,
-                    ) {
-                        write_failed = true;
-                        break;
-                    }
-                    batch.clear();
-                    batch_serialized_bytes = 0;
+                batch.clear();
+                batch_serialized_bytes = 0;
+            }
+            batch_serialized_bytes += wire_bytes;
+            latest_usn_in_batch = entry.usn;
+            batch.push(delta);
+            if batch.len() >= K_BATCH_SIZE {
+                if !send_journal_batch(
+                    pipe,
+                    write_mutex,
+                    volume_id,
+                    &batch,
+                    latest_usn_in_batch,
+                    negotiated_version,
+                    transport_failed,
+                ) {
+                    write_failed = true;
+                    break;
                 }
+                batch.clear();
+                batch_serialized_bytes = 0;
             }
         }
         if write_failed {
@@ -647,4 +687,63 @@ pub fn run_usn_journal_stream(
     }
 
     outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_v2_record(frn: u64, parent_frn: u64, usn: u64, reason: u32, name: &str) -> Vec<u8> {
+        let units: Vec<u16> = name.encode_utf16().collect();
+        let name_bytes = units.len() * 2;
+        let rec_len = (60 + name_bytes + 7) & !7;
+        let mut buf = vec![0u8; rec_len];
+        buf[0..4].copy_from_slice(&(rec_len as u32).to_le_bytes());
+        buf[4..6].copy_from_slice(&2u16.to_le_bytes());
+        buf[8..16].copy_from_slice(&frn.to_le_bytes());
+        buf[16..24].copy_from_slice(&parent_frn.to_le_bytes());
+        buf[24..32].copy_from_slice(&usn.to_le_bytes());
+        buf[32..40].copy_from_slice(&134_000_000_000_000_000u64.to_le_bytes());
+        buf[40..44].copy_from_slice(&reason.to_le_bytes());
+        buf[52..56].copy_from_slice(&0x20u32.to_le_bytes());
+        buf[56..58].copy_from_slice(&(name_bytes as u16).to_le_bytes());
+        buf[58..60].copy_from_slice(&60u16.to_le_bytes());
+        for (i, u) in units.iter().enumerate() {
+            buf[60 + i * 2..62 + i * 2].copy_from_slice(&u.to_le_bytes());
+        }
+        buf
+    }
+
+    #[test]
+    fn collect_deduped_usn_entries_merges_reasons_and_slices_filenames_zero_alloc() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&9999u64.to_le_bytes());
+        buf.extend_from_slice(&build_v2_record(42, 5, 100, 0x0000_0001, "old_name.tmp"));
+        buf.extend_from_slice(&build_v2_record(99, 5, 150, 0x0000_0100, "other.txt"));
+        buf.extend_from_slice(&build_v2_record(42, 5, 200, 0x0000_0004, "new.log"));
+
+        let mut pending = Vec::new();
+        let mut frn_map = HashMap::new();
+        let next_usn =
+            collect_deduped_usn_entries(&buf, &mut pending, &mut frn_map).expect("valid buffer");
+        assert_eq!(next_usn, 9999);
+        assert_eq!(pending.len(), 3);
+        assert!(pending[0].superseded);
+        assert!(!pending[1].superseded);
+        assert!(!pending[2].superseded);
+        assert_eq!(pending[2].reason, 0x0000_0001 | 0x0000_0004);
+        assert_eq!(pending[2].usn, 200);
+
+        let mut scratch = Vec::with_capacity(255);
+        decode_usn_file_name_into(
+            &buf[pending[1].file_name_start..pending[1].file_name_end],
+            &mut scratch,
+        );
+        assert_eq!(scratch, "other.txt".encode_utf16().collect::<Vec<u16>>());
+        decode_usn_file_name_into(
+            &buf[pending[2].file_name_start..pending[2].file_name_end],
+            &mut scratch,
+        );
+        assert_eq!(scratch, "new.log".encode_utf16().collect::<Vec<u16>>());
+    }
 }

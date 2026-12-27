@@ -76,11 +76,39 @@ pub(crate) fn name_requires_candidate_side_set(name: &[u16]) -> bool {
 /// cross-ASCII fold classification, computed at most once per process.
 pub(crate) fn host_fold_signature() -> u64 {
     *HOST_FOLD_SIGNATURE.get_or_init(|| {
-        for unit in 0x80u32..0x10000u32 {
-            if (0xD800..=0xDFFF).contains(&unit) {
-                continue;
+        const START: u32 = 0x80;
+        const END: u32 = 0x10000;
+        let threads = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(4)
+            .clamp(1, 4);
+        if threads > 1 {
+            let total = (END - START) as usize;
+            let chunk = total.div_ceil(threads);
+            std::thread::scope(|scope| {
+                for t in 0..threads {
+                    let lo = START + (t * chunk) as u32;
+                    if lo >= END {
+                        break;
+                    }
+                    let hi = (lo + chunk as u32).min(END);
+                    scope.spawn(move || {
+                        for unit in lo..hi {
+                            if (0xD800..=0xDFFF).contains(&unit) {
+                                continue;
+                            }
+                            let _ = unit_may_fold_to_ascii(unit as u16);
+                        }
+                    });
+                }
+            });
+        } else {
+            for unit in START..END {
+                if (0xD800..=0xDFFF).contains(&unit) {
+                    continue;
+                }
+                let _ = unit_may_fold_to_ascii(unit as u16);
             }
-            let _ = unit_may_fold_to_ascii(unit as u16);
         }
         let mut hash = 1_469_598_103_934_665_603_u64;
         for slot in &FOLD_PROBE_CACHE {
@@ -133,9 +161,17 @@ const HKEY_LOCAL_MACHINE: isize = -0x7FFF_FFFE; // 0x80000002u32 as i32 as isize
 const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
 const ERROR_SUCCESS: i32 = 0;
 
+static WINDOWS_OS_BUILD: OnceLock<String> = OnceLock::new();
+
 /// Returns the Windows OS build fingerprint (`major.minor.build.UBR`) used to
 /// cache `host_fold_signature` across restarts, or an empty string on failure.
 pub(crate) fn current_windows_os_build() -> String {
+    WINDOWS_OS_BUILD
+        .get_or_init(query_current_windows_os_build)
+        .clone()
+}
+
+fn query_current_windows_os_build() -> String {
     let ntdll_name: [u16; 10] = [
         b'n' as u16,
         b't' as u16,

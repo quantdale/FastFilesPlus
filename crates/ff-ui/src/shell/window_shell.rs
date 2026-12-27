@@ -114,6 +114,7 @@ use crate::features::disk_map_view::DiskMapView;
 use crate::features::file_operations::{
     FileOpPostedEvent, FileOperations, K_WM_APP_FILE_OPERATION_AVAILABILITY,
     K_WM_APP_FILE_OPERATION_CONFLICT, K_WM_APP_FILE_OPERATION_EVENT,
+    describe_file_operation_failure,
 };
 use crate::features::parallel_storage_scanner::{ParallelStorageScanner, ScanOptions};
 use crate::features::quick_actions::{QuickActions, set_quick_actions_dark_theme};
@@ -590,7 +591,7 @@ impl WindowShell {
             uia_tree_dirty: false,
         });
 
-        let title = to_wide_null("FastFiles");
+        let title = to_wide_null("FastFiles+");
         let raw_ptr = Box::into_raw(shell);
         UNADOPTED_SHELL_PTRS.with(|set| {
             set.borrow_mut().insert(raw_ptr as usize);
@@ -5670,17 +5671,66 @@ impl WindowShell {
                     {
                         tc.release_matching_paths(&ev.bridge.affected_paths, 150);
                     }
-                    if ev.bridge.kind == BridgeFileOpEventKind::Completed {
-                        if let Some(first_err) = ev.bridge.failures.first() {
-                            self.set_transient_status(&first_err.details);
-                        } else {
-                            self.execute_action(ShellAction::Refresh);
+                    match ev.bridge.kind {
+                        BridgeFileOpEventKind::Completed => {
+                            if ev.bridge.completed > 0 || ev.bridge.failures.is_empty() {
+                                self.execute_action(ShellAction::Refresh);
+                            }
+                            if let Some(first_err) = ev.bridge.failures.first() {
+                                let msg = if !first_err.details.is_empty() {
+                                    first_err.details.clone()
+                                } else {
+                                    describe_file_operation_failure(first_err.hresult)
+                                };
+                                self.set_transient_status(&msg);
+                            } else {
+                                // Preserve terminal operation caption after refresh (commit 963b247).
+                                let verb = match ev.bridge.operation {
+                                    BridgeFileOpKind::Copy => "Copied",
+                                    BridgeFileOpKind::Move => "Moved",
+                                    BridgeFileOpKind::Delete => "Deleted",
+                                    BridgeFileOpKind::Rename | BridgeFileOpKind::BatchRename => {
+                                        "Renamed"
+                                    }
+                                    BridgeFileOpKind::Restore => "Restored",
+                                    BridgeFileOpKind::CreateFolder
+                                    | BridgeFileOpKind::CreateFile => "Created",
+                                    BridgeFileOpKind::Link => "Created shortcut for",
+                                };
+                                let count = ev.bridge.completed;
+                                let noun = if count == 1 { "item" } else { "items" };
+                                let caption = if ev.bridge.skipped > 0 {
+                                    format!("{verb} {count} {noun} ({} skipped)", ev.bridge.skipped)
+                                } else {
+                                    format!("{verb} {count} {noun}")
+                                };
+                                self.set_transient_status(&caption);
+                            }
                         }
-                    } else if !ev.bridge.current_item.is_empty() {
-                        self.set_transient_status(&format!(
-                            "{} ({}%)",
-                            ev.bridge.current_item, ev.bridge.percent
-                        ));
+                        BridgeFileOpEventKind::Cancelled => {
+                            if ev.bridge.completed > 0 {
+                                self.execute_action(ShellAction::Refresh);
+                            }
+                            let caption = if ev.bridge.completed > 0 {
+                                format!(
+                                    "Operation cancelled ({} of {} completed)",
+                                    ev.bridge.completed, ev.bridge.total
+                                )
+                            } else {
+                                "Operation cancelled".to_owned()
+                            };
+                            self.set_transient_status(&caption);
+                        }
+                        BridgeFileOpEventKind::Queued
+                        | BridgeFileOpEventKind::Started
+                        | BridgeFileOpEventKind::Progress => {
+                            if !ev.bridge.current_item.is_empty() {
+                                self.set_transient_status(&format!(
+                                    "{} ({}%)",
+                                    ev.bridge.current_item, ev.bridge.percent
+                                ));
+                            }
+                        }
                     }
                 }
                 LRESULT(0)

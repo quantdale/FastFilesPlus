@@ -411,10 +411,11 @@ impl CsrTrigramIndex {
             return Self::build_small(records, names_folded);
         }
 
+        let max_threads = if records.len() >= 250_000 { 2 } else { 4 };
         let threads = std::thread::available_parallelism()
             .map(std::num::NonZeroUsize::get)
-            .unwrap_or(4)
-            .clamp(1, 8);
+            .unwrap_or(2)
+            .clamp(1, max_threads);
         let chunk_size = records.len().div_ceil(threads).max(4096);
         let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(threads);
         let mut off = 0usize;
@@ -753,8 +754,17 @@ impl CsrTrigramIndex {
             if term.len() < 3 || !term.iter().all(|&c| c <= 0x7f) {
                 continue;
             }
-            for w in term.windows(3) {
-                query_trigrams.push(pack_trigram_u16(w[0], w[1], w[2]));
+            // Emit non-overlapping strided trigrams (`0, 3, ...`) plus the trailing trigram
+            // (`len - 3`) so every byte of `term` is covered while avoiding redundant highly-
+            // correlated adjacent-trigram intersections (e.g. `"fil"` ∩ `"ile"` before `"le_"`).
+            let mut pos = 0usize;
+            while pos + 3 <= term.len() {
+                query_trigrams.push(pack_trigram_u16(term[pos], term[pos + 1], term[pos + 2]));
+                pos += 3;
+            }
+            let last = term.len() - 3;
+            if last % 3 != 0 {
+                query_trigrams.push(pack_trigram_u16(term[last], term[last + 1], term[last + 2]));
             }
         }
         if query_trigrams.is_empty() {
@@ -942,6 +952,12 @@ impl CsrExtensionIndex {
 pub struct CompactSearchIndex {
     /// Database file size (`fastfiles.db`) when this snapshot was constructed (0 for in-memory).
     pub source_db_size: u64,
+    /// Database file last-write timestamp (Windows FILETIME 100ns ticks) when constructed (0 if unset).
+    pub source_db_mtime_100ns: u64,
+    /// Packed SQLite page-1 `(file_change_counter << 32) | db_size_pages` when constructed (0 if unset).
+    pub source_db_change_counter: u64,
+    /// Deterministic SQLite digest of entry count + `entry_name_index_map` watermark + volume metadata.
+    pub source_entries_digest: u64,
     /// `query_visible_epoch` of `IndexPipeline` when built (0 when loaded from cold binary cache).
     pub built_epoch: u64,
     pub volumes: Vec<CompactVolumeInfo>,
@@ -1201,13 +1217,13 @@ impl CompactSearchIndex {
         let est_rows = projection.entry_count();
         let mut records: Vec<CompactRecord> = Vec::with_capacity(est_rows);
         let mut names_utf8: Vec<u8> = Vec::with_capacity(est_rows.saturating_mul(24));
-        let mut names_folded: Vec<u8> = Vec::with_capacity(est_rows.saturating_mul(24));
         let mut key_to_slot: FlatHashMap<EntryKey, u32> = FlatHashMap::new();
         key_to_slot.reserve(est_rows);
         let mut raw_parents: Vec<(VolumeRowId, FileId)> = Vec::with_capacity(est_rows);
 
         let mut ext_interner = FastExtInterner::new();
         let mut utf8_scratch = String::with_capacity(128);
+        let mut folded_scratch: Vec<u8> = Vec::with_capacity(128);
 
         projection.for_each_entry_value(|entry| {
             let Some(&vol_idx) = vol_index_map.get(&entry.volume_row_id) else {
@@ -1219,14 +1235,15 @@ impl CompactSearchIndex {
                 return;
             };
             let name_is_ascii = entry.name_is_ascii;
+            folded_scratch.clear();
             let (name_len, exceptional) = if name_is_ascii {
                 let len = name_u16.len().min(u16::MAX as usize);
                 names_utf8.reserve(len);
-                names_folded.reserve(len);
+                folded_scratch.reserve(len);
                 for &u in &name_u16[..len] {
                     let b = u as u8;
                     names_utf8.push(b);
-                    names_folded.push(if b.is_ascii_uppercase() { b + 0x20 } else { b });
+                    folded_scratch.push(if b.is_ascii_uppercase() { b + 0x20 } else { b });
                 }
                 (len as u16, false)
             } else {
@@ -1238,7 +1255,7 @@ impl CompactSearchIndex {
                 let len = raw.len().min(u16::MAX as usize);
                 let slice = &raw[..len];
                 names_utf8.extend_from_slice(slice);
-                names_folded.extend(
+                folded_scratch.extend(
                     slice
                         .iter()
                         .map(|&b| if b.is_ascii_uppercase() { b + 0x20 } else { b }),
@@ -1265,15 +1282,13 @@ impl CompactSearchIndex {
                 flags |= K_COMPACT_FLAG_EXCEPTIONAL_FOLD;
             }
 
-            let folded_slice =
-                &names_folded[name_offset as usize..name_offset as usize + name_len as usize];
             let ext_id = if !is_dir && !is_root {
-                ext_interner.intern(folded_slice)
+                ext_interner.intern(&folded_scratch)
             } else {
                 0
             };
 
-            let char_mask = compute_folded_bytes_char_mask(folded_slice, name_is_ascii);
+            let char_mask = compute_folded_bytes_char_mask(&folded_scratch, name_is_ascii);
 
             let slot = records.len() as u32;
             if is_root {
@@ -1302,7 +1317,6 @@ impl CompactSearchIndex {
             volumes,
             records,
             names_utf8,
-            names_folded,
             key_to_slot,
             raw_parents,
             ext_interner.ext_names,
@@ -1331,21 +1345,34 @@ impl CompactSearchIndex {
             });
         }
 
-        // Heuristic pre-allocation from DB size avoids a full `SELECT COUNT(*)` scan before data read.
-        let est_rows = if source_db_size > 0 {
-            ((source_db_size / 256) as usize).clamp(4096, 4_000_000)
+        // Exact row-count pre-allocation from `volumes.entry_count` avoids both a full
+        // `SELECT COUNT(*)` scan and 2x Vec/FlatHashMap over-allocation spikes during cold builds.
+        let known_rows: u64 = store
+            .get_all_volumes_without_entry_counts()
+            .into_iter()
+            .filter(|v| {
+                volumes
+                    .iter()
+                    .any(|cv| cv.row_id == v.row_id && cv.available && !cv.prefix.is_empty())
+            })
+            .map(|v| v.entry_count)
+            .sum();
+        let est_rows = if known_rows > 0 {
+            (known_rows as usize).clamp(4096, 4_000_000)
+        } else if source_db_size > 0 {
+            ((source_db_size / 210) as usize).clamp(4096, 4_000_000)
         } else {
             16_384
         };
 
         let mut records: Vec<CompactRecord> = Vec::with_capacity(est_rows);
         let mut names_utf8: Vec<u8> = Vec::with_capacity(est_rows.saturating_mul(24));
-        let mut names_folded: Vec<u8> = Vec::with_capacity(est_rows.saturating_mul(24));
         let mut key_to_slot: FlatHashMap<EntryKey, u32> = FlatHashMap::new();
         key_to_slot.reserve(est_rows);
         let mut raw_parents: Vec<(VolumeRowId, FileId)> = Vec::with_capacity(est_rows);
 
         let mut ext_interner = FastExtInterner::new();
+        let mut folded_scratch: Vec<u8> = Vec::with_capacity(128);
 
         for (v_i, vol) in volumes.iter_mut().enumerate() {
             if !vol.available || vol.prefix.is_empty() {
@@ -1362,11 +1389,12 @@ impl CompactSearchIndex {
                     return;
                 };
                 let name_is_ascii = rec.name_bytes.is_ascii();
+                folded_scratch.clear();
                 let (name_len, exceptional) = if name_is_ascii {
                     let len = rec.name_bytes.len().min(u16::MAX as usize);
                     let slice = &rec.name_bytes[..len];
                     names_utf8.extend_from_slice(slice);
-                    names_folded.extend(
+                    folded_scratch.extend(
                         slice
                             .iter()
                             .map(|&b| if b.is_ascii_uppercase() { b + 0x20 } else { b }),
@@ -1378,7 +1406,7 @@ impl CompactSearchIndex {
                     let len = raw.len().min(u16::MAX as usize);
                     let slice = &raw[..len];
                     names_utf8.extend_from_slice(slice);
-                    names_folded.extend(
+                    folded_scratch.extend(
                         slice
                             .iter()
                             .map(|&b| if b.is_ascii_uppercase() { b + 0x20 } else { b }),
@@ -1407,15 +1435,13 @@ impl CompactSearchIndex {
                     flags |= K_COMPACT_FLAG_EXCEPTIONAL_FOLD;
                 }
 
-                let folded_slice =
-                    &names_folded[name_offset as usize..name_offset as usize + name_len as usize];
                 let ext_id = if !is_dir && !is_root {
-                    ext_interner.intern(folded_slice)
+                    ext_interner.intern(&folded_scratch)
                 } else {
                     0
                 };
 
-                let char_mask = compute_folded_bytes_char_mask(folded_slice, name_is_ascii);
+                let char_mask = compute_folded_bytes_char_mask(&folded_scratch, name_is_ascii);
 
                 let slot = records.len() as u32;
                 if is_root {
@@ -1445,7 +1471,6 @@ impl CompactSearchIndex {
             volumes,
             records,
             names_utf8,
-            names_folded,
             key_to_slot,
             raw_parents,
             ext_interner.ext_names,
@@ -1541,7 +1566,6 @@ fn finalize_compact_index(
     mut volumes: Vec<CompactVolumeInfo>,
     mut records: Vec<CompactRecord>,
     names_utf8: Vec<u8>,
-    names_folded: Vec<u8>,
     key_to_slot: FlatHashMap<EntryKey, u32>,
     raw_parents: Vec<(VolumeRowId, FileId)>,
     ext_names_unsorted: Vec<String>,
@@ -1666,33 +1690,53 @@ fn finalize_compact_index(
         }
     }
 
-    let mut ordered_records: Vec<CompactRecord> = Vec::with_capacity(n);
+    // Reorder `names_utf8` into DFS order while rewriting `name_offset` & `parent_idx`
+    // directly on `records`, then permute `records` in place via `new_to_old` cycles.
+    // Eliminates a duplicate 36+ MiB `Vec<CompactRecord>` allocation at cold-build peak RSS.
     let mut ordered_names_utf8: Vec<u8> = Vec::with_capacity(names_utf8.len());
-    let mut ordered_names_folded: Vec<u8> = Vec::with_capacity(names_folded.len());
     for &old_idx in &new_to_old {
-        let mut rec = records[old_idx as usize];
+        let rec = &mut records[old_idx as usize];
         if rec.parent_idx != u32::MAX && (rec.parent_idx as usize) < n {
             rec.parent_idx = old_to_new[rec.parent_idx as usize];
         }
         let old_off = rec.name_offset as usize;
         let len = rec.name_len as usize;
-        if len > 0 && old_off + len <= names_utf8.len() && old_off + len <= names_folded.len() {
+        if len > 0 && old_off + len <= names_utf8.len() {
             rec.name_offset = ordered_names_utf8.len() as u32;
             ordered_names_utf8.extend_from_slice(&names_utf8[old_off..old_off + len]);
-            ordered_names_folded.extend_from_slice(&names_folded[old_off..old_off + len]);
         } else {
             rec.name_offset = 0;
             rec.name_len = 0;
         }
-        ordered_records.push(rec);
     }
-    drop(records);
     drop(names_utf8);
-    drop(names_folded);
     drop(old_to_new);
+
+    for start in 0..n {
+        let first_src = new_to_old[start];
+        if first_src == u32::MAX || first_src as usize == start {
+            new_to_old[start] = u32::MAX;
+            continue;
+        }
+        let saved = records[start];
+        let mut dst = start;
+        loop {
+            let src = new_to_old[dst] as usize;
+            new_to_old[dst] = u32::MAX;
+            if src == start {
+                records[dst] = saved;
+                break;
+            }
+            records[dst] = records[src];
+            dst = src;
+        }
+    }
     drop(new_to_old);
+    let mut ordered_records = records;
     let names_utf8 = ordered_names_utf8;
-    let names_folded = ordered_names_folded;
+    // Build `names_folded` via SWAR only AFTER the pre-DFS copies have been freed,
+    // cutting peak cold-build RAM by ~24-30 MiB on 500k+ corpora.
+    let names_folded = crate::compact_cache::fold_ascii_bytes_swar(&names_utf8);
 
     // 4. Build final CSR children index on the DFS-ordered records.
     let mut child_counts = vec![0u32; n];
@@ -1768,6 +1812,9 @@ fn finalize_compact_index(
 
     CompactSearchIndex {
         source_db_size,
+        source_db_mtime_100ns: 0,
+        source_db_change_counter: 0,
+        source_entries_digest: 0,
         built_epoch,
         volumes,
         records: ordered_records,

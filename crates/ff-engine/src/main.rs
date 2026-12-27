@@ -611,11 +611,11 @@ fn main() {
         thread::Builder::new()
             .name("ff-db-init".to_owned())
             .spawn(move || {
-                // Step 0 (~30-60ms): Load persisted UFFS-style binary compact search cache
-                // immediately so full-disk search is hot in RAM BEFORE SQLite quick_check finishes.
-                let cache_loaded = pipe_init.load_compact_cache(&cache_path_init);
-                let cache_matches_db =
-                    cache_loaded && pipe_init.compact_source_db_size() == db_disk_size;
+                // Step 0 (~30-60ms): Load persisted UFFS-style binary compact search cache ONLY
+                // when its 64-byte header freshness stamp matches `fastfiles.db` (size, mtime,
+                // SQLite change_counter, clean WAL) so stale caches are never served.
+                let cache_loaded =
+                    pipe_init.load_compact_cache_if_fresh(&cache_path_init, &db_path_init);
 
                 let opened = open_pipeline_with_retries(&pipe_init, &db_path_init);
                 if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
@@ -633,9 +633,14 @@ fn main() {
                         DiagnosticFormat::Text,
                     );
                 } else {
-                    pipe_init.rebuild_all(|_| {});
+                    // Guardrail #3 low-RSS cold start: keep `Projection` cold on large persisted
+                    // databases instead of duplicating ~170 MiB alongside `CompactSearchIndex`.
+                    // Verify post-open DB digest; if cache was missing/stale/corrupt, stream
+                    // `CompactSearchIndex::build_from_store` directly from SQLite and save `.ffidx`.
+                    let cache_verified =
+                        cache_loaded && pipe_init.verify_compact_cache_matches_open_store();
                     if !SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
-                        if !cache_matches_db {
+                        if !cache_verified {
                             let _ = pipe_init.rebuild_compact_index(Some(&cache_path_init));
                         }
                         srv_init.publish_snapshot();
@@ -705,10 +710,11 @@ fn main() {
                             srv.broadcast_engine_status(PrivilegedPathStatus::Active);
                         }
                     }
-                    // Periodically refresh CompactSearchIndex + persist `fastfiles.ffidx`
-                    // as background crawler / USN batches add new entries.
-                    if last_compact_refresh.elapsed() >= Duration::from_secs(15)
-                        && pipe_mon.compact_refresh_due(25)
+                    // Promptly refresh CompactSearchIndex + persist `fastfiles.ffidx`
+                    // whenever live USN/MFT mutations occur so newly created/renamed/deleted
+                    // files are re-indexed in the lock-free cache within ~1s.
+                    if last_compact_refresh.elapsed() >= Duration::from_secs(1)
+                        && pipe_mon.compact_refresh_due(1)
                     {
                         last_compact_refresh = Instant::now();
                         let _ = pipe_mon.rebuild_compact_index(Some(&cache_mon));
@@ -800,9 +806,13 @@ fn main() {
         let _ = h.join();
     }
 
-    if !compact_cache_path.exists() && pipeline.compact_record_count() > 0 {
-        let _ = pipeline.save_compact_cache_now(&compact_cache_path);
+    // Flush any pending live mutations into `CompactSearchIndex` before closing SQLite, then
+    // capture the snapshot so we can stamp/save `fastfiles.ffidx` against the settled DB file
+    // after `pipeline.close()` completes `PRAGMA optimize` + WAL TRUNCATE checkpoint.
+    if pipeline.compact_refresh_due(1) {
+        let _ = pipeline.rebuild_compact_index(None);
     }
+    let compact_for_shutdown = pipeline.compact_index_snapshot();
 
     pipeline.begin_shutdown();
     if let Some(h) = db_init_handle {
@@ -817,6 +827,14 @@ fn main() {
     in_pipeline_close.store(true, Ordering::Release);
     pipeline.close();
     in_pipeline_close.store(false, Ordering::Release);
+
+    if let Some(compact_snap) = compact_for_shutdown {
+        let _ = IndexPipeline::persist_compact_cache_settled(
+            &compact_cache_path,
+            &db_path,
+            &compact_snap,
+        );
+    }
 
     if let Some(h) = msg_thread {
         let hwnd = MESSAGE_WINDOW_HWND.load(Ordering::Acquire);

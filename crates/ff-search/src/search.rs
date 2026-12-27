@@ -685,11 +685,28 @@ impl<'a> SearchAccumulator<'a> {
         self.add_impl(candidate, materialize, true)
     }
 
-    /// Conservative pre-materialization top-N admission test.
+    /// Returns `true` when the accumulator can soundly pre-prune non-matching candidates
+    /// **before** evaluating query predicates without affecting `truncated` semantics or
+    /// diagnostic counters.
+    #[must_use]
+    pub fn can_pre_prune_before_match(&self) -> bool {
+        !self.response.cancelled
+            && self.response.truncated
+            && self.diagnostics.is_none()
+            && self.request.max_results != 0
+            && self.heap.len() >= self.request.max_results
+            && self.request.candidate_filter.is_none()
+            && !self.request.candidate_filter_requires_folder
+            && !self.folder_needed_for_evaluation
+            && self.request.sort_field != SortField::Path
+    }
+
+    /// Conservative read-only top-N admission test without mutating `truncated`.
     ///
     /// Returns `false` if cancellation was observed or `candidate` is strictly worse
-    /// than the current worst retained result (setting `truncated = true`).
-    pub fn admit_view(&mut self, candidate: &CandidateView<'_>) -> bool {
+    /// than the current worst retained result.
+    #[must_use]
+    pub fn would_admit_view(&self, candidate: &CandidateView<'_>) -> bool {
         if self.response.cancelled {
             return false;
         }
@@ -707,12 +724,52 @@ impl<'a> SearchAccumulator<'a> {
         };
         let worst = &worst_item.result;
         let descending = self.request.descending;
-        let admit = match self.request.sort_field {
+        match self.request.sort_field {
             SortField::Relevance => {
-                let cand_tier = match &self.primary_needle {
-                    Some(needle) => classify_match_view_with_needle(candidate.name, needle),
-                    None => MatchTier::Substring,
+                let worst_noise = worst_item.noise_penalty;
+                let worst_name_len = worst_item.name_utf16_len;
+                let Some(needle) = &self.primary_needle else {
+                    // Empty primary term always classifies as MatchTier::Substring.
+                    if !descending {
+                        return worst_noise > 0 || candidate.name.len() <= worst_name_len;
+                    }
+                    return worst_noise < K_MAX_FOLDER_NOISE_PENALTY
+                        || candidate.name.len() >= worst_name_len;
                 };
+                if !descending && needle.ascii && !needle.folded.is_empty() {
+                    let term_len = needle.folded.len();
+                    let first_folded = u16::from(needle.folded[0]);
+                    let fold_u16 = |ch: u16| -> u16 {
+                        if (b'A' as u16..=b'Z' as u16).contains(&ch) {
+                            ch + (b'a' - b'A') as u16
+                        } else {
+                            ch
+                        }
+                    };
+                    if worst.tier == MatchTier::Exact {
+                        if worst_noise == 0 && candidate.name.len() > worst_name_len {
+                            return false;
+                        }
+                        if candidate.name.len() < term_len
+                            || fold_u16(candidate.name[0]) != first_folded
+                        {
+                            return false;
+                        }
+                    } else if worst.tier == MatchTier::Prefix {
+                        if candidate.name.len() < term_len
+                            || fold_u16(candidate.name[0]) != first_folded
+                        {
+                            return false;
+                        }
+                        if worst_noise == 0
+                            && candidate.name.len() > worst_name_len
+                            && candidate.name.get(term_len) != Some(&(b'.' as u16))
+                        {
+                            return false;
+                        }
+                    }
+                }
+                let cand_tier = classify_match_view_with_needle(candidate.name, needle);
                 let tier_diff = (cand_tier as i32) - (worst.tier as i32);
                 if tier_diff != 0 {
                     if descending {
@@ -720,20 +777,11 @@ impl<'a> SearchAccumulator<'a> {
                     } else {
                         tier_diff <= 0
                     }
+                } else if !descending {
+                    worst_noise > 0 || candidate.name.len() <= worst_name_len
                 } else {
-                    let worst_noise = worst_item.noise_penalty;
-                    let worst_name_len = worst_item.name_utf16_len;
-                    if !descending {
-                        if worst_noise > 0 {
-                            true
-                        } else {
-                            candidate.name.len() <= worst_name_len
-                        }
-                    } else if worst_noise < K_MAX_FOLDER_NOISE_PENALTY {
-                        true
-                    } else {
-                        candidate.name.len() >= worst_name_len
-                    }
+                    worst_noise < K_MAX_FOLDER_NOISE_PENALTY
+                        || candidate.name.len() >= worst_name_len
                 }
             }
             SortField::Name => {
@@ -787,11 +835,22 @@ impl<'a> SearchAccumulator<'a> {
                 }
             }
             SortField::Path => true,
-        };
-        if !admit {
-            self.response.truncated = true;
         }
-        admit
+    }
+
+    /// Conservative pre-materialization top-N admission test.
+    ///
+    /// Returns `false` if cancellation was observed or `candidate` is strictly worse
+    /// than the current worst retained result (setting `truncated = true`).
+    pub fn admit_view(&mut self, candidate: &CandidateView<'_>) -> bool {
+        if self.response.cancelled {
+            return false;
+        }
+        if self.would_admit_view(candidate) {
+            return true;
+        }
+        self.response.truncated = true;
+        false
     }
 
     fn add_impl(
@@ -1530,5 +1589,91 @@ mod tests {
         assert_eq!(view_resp.results[0].candidate.id, 1);
         assert_eq!(diag.matched_rows, 2);
         assert_eq!(diag.match_diag.predicate_evaluations, 3);
+    }
+
+    #[test]
+    fn pre_match_top_n_pruning_preserves_exact_results_and_truncation() {
+        let reg = FilterRegistry::with_defaults();
+        let corpus = vec![
+            make_cand("alpha.txt", r"C:\Work", 500, 4096, true, 1),
+            make_cand("alpha_a.txt", r"C:\Work", 400, 4096, true, 2),
+            make_cand("alpha_bb.txt", r"C:\Work", 300, 4096, true, 3),
+            make_cand("zz_alpha_long.txt", r"C:\Work", 100, 4096, true, 4),
+            make_cand("beta_nomatch.txt", r"C:\Work", 50, 4096, true, 5),
+            make_cand("alpha.longextension", r"C:\Work", 200, 4096, true, 6),
+            make_cand("alpha_ccc.txt", r"C:\Work", 900, 4096, true, 7),
+        ];
+
+        for &(sort_field, descending) in &[
+            (SortField::Relevance, false),
+            (SortField::Name, false),
+            (SortField::Name, true),
+            (SortField::Size, false),
+            (SortField::Size, true),
+            (SortField::AllocatedSize, false),
+            (SortField::Path, false),
+        ] {
+            let req = SearchRequest {
+                query: parse_query("alpha", reg),
+                sort_field,
+                descending,
+                max_results: 2,
+                ..Default::default()
+            };
+            let baseline = execute_search(&corpus, &req, None);
+
+            let mut acc = SearchAccumulator::new(&req, None, None);
+            let mut pre_pruned = 0usize;
+            for c in &corpus {
+                let mut buf = Vec::new();
+                let view = CandidateView::from_candidate(c, &mut buf);
+                if acc.can_pre_prune_before_match() && !acc.would_admit_view(&view) {
+                    pre_pruned += 1;
+                    continue;
+                }
+                if !req.query.matches_view(&view, None) {
+                    continue;
+                }
+                if !acc.admit_view(&view) {
+                    continue;
+                }
+                acc.add_view_matched(c.clone(), None);
+            }
+            let actual = acc.finish();
+            assert_eq!(
+                actual.truncated, baseline.truncated,
+                "truncated mismatch for {sort_field:?} desc={descending}"
+            );
+            assert_eq!(
+                actual.results, baseline.results,
+                "results mismatch for {sort_field:?} desc={descending}"
+            );
+            if sort_field == SortField::Path {
+                assert_eq!(pre_pruned, 0, "Path sort must never pre-prune");
+            }
+        }
+
+        // Before truncation (exact capacity matches, no overflow), `can_pre_prune_before_match`
+        // must remain `false` so non-matching rows cannot falsely trigger truncation.
+        let req_exact = SearchRequest {
+            query: parse_query("alpha", reg),
+            sort_field: SortField::Relevance,
+            max_results: 2,
+            ..Default::default()
+        };
+        let mut acc = SearchAccumulator::new(&req_exact, None, None);
+        acc.add_view_matched(corpus[0].clone(), None);
+        acc.add_view_matched(corpus[1].clone(), None);
+        assert!(!acc.can_pre_prune_before_match());
+        // Adding a 3rd match triggers truncation and enables pre-pruning.
+        acc.add_view_matched(corpus[2].clone(), None);
+        assert!(acc.can_pre_prune_before_match());
+        // Diagnostics enabled must disable pre-pruning.
+        let mut diag = SearchDiagnostics::default();
+        let mut acc_diag = SearchAccumulator::new(&req_exact, None, Some(&mut diag));
+        acc_diag.add_view_matched(corpus[0].clone(), None);
+        acc_diag.add_view_matched(corpus[1].clone(), None);
+        acc_diag.add_view_matched(corpus[2].clone(), None);
+        assert!(!acc_diag.can_pre_prune_before_match());
     }
 }

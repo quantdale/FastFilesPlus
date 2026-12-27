@@ -1,7 +1,7 @@
 //! Search query tokenizer, `FilterRegistry`, `Candidate`/`CandidateView`, and `parse_query`.
 
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use regex::RegexBuilder;
@@ -1292,8 +1292,994 @@ pub fn kind_extensions_for(canonical_kind: &str) -> Option<&'static [&'static st
     }
 }
 
+const SWAR_LO: u64 = 0x0101_0101_0101_0101;
+const SWAR_HI: u64 = 0x8080_8080_8080_8080;
+
+#[inline(always)]
+const fn swar_splat(b: u8) -> u64 {
+    (b as u64).wrapping_mul(SWAR_LO)
+}
+
+#[inline(always)]
+const fn swar_eq_mask(word: u64, splat: u64) -> u64 {
+    let x = word ^ splat;
+    x.wrapping_sub(SWAR_LO) & !x & SWAR_HI
+}
+
+/// SWAR 8-bytes-at-a-time substring search on pre-folded ASCII byte slices.
+#[inline]
+fn swar_contains_folded_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    let nlen = needle.len();
+    if nlen == 0 {
+        return true;
+    }
+    let hlen = haystack.len();
+    if hlen < nlen {
+        return false;
+    }
+    let first = needle[0];
+    let first_splat = swar_splat(first);
+    if nlen == 1 {
+        let mut i = 0usize;
+        while i + 8 <= hlen {
+            let w = u64::from_le_bytes([
+                haystack[i],
+                haystack[i + 1],
+                haystack[i + 2],
+                haystack[i + 3],
+                haystack[i + 4],
+                haystack[i + 5],
+                haystack[i + 6],
+                haystack[i + 7],
+            ]);
+            if swar_eq_mask(w, first_splat) != 0 {
+                return true;
+            }
+            i += 8;
+        }
+        return haystack[i..].contains(&first);
+    }
+
+    let last_offset = nlen - 1;
+    let last = needle[last_offset];
+    let last_splat = swar_splat(last);
+    let search_len = hlen - last_offset;
+    let mut i = 0usize;
+    while i + 8 <= search_len {
+        let w_first = u64::from_le_bytes([
+            haystack[i],
+            haystack[i + 1],
+            haystack[i + 2],
+            haystack[i + 3],
+            haystack[i + 4],
+            haystack[i + 5],
+            haystack[i + 6],
+            haystack[i + 7],
+        ]);
+        let w_last = u64::from_le_bytes([
+            haystack[i + last_offset],
+            haystack[i + last_offset + 1],
+            haystack[i + last_offset + 2],
+            haystack[i + last_offset + 3],
+            haystack[i + last_offset + 4],
+            haystack[i + last_offset + 5],
+            haystack[i + last_offset + 6],
+            haystack[i + last_offset + 7],
+        ]);
+        let mut mask = swar_eq_mask(w_first, first_splat) & swar_eq_mask(w_last, last_splat);
+        if mask != 0 {
+            if nlen == 2 {
+                return true;
+            }
+            while mask != 0 {
+                let lane = (mask.trailing_zeros() >> 3) as usize;
+                let start = i + lane;
+                if haystack[start + 1..start + last_offset] == needle[1..last_offset] {
+                    return true;
+                }
+                mask &= mask - 1;
+            }
+        }
+        i += 8;
+    }
+    while i < search_len {
+        if haystack[i] == first
+            && haystack[i + last_offset] == last
+            && (nlen == 2 || haystack[i + 1..i + last_offset] == needle[1..last_offset])
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Conservative mandatory-literal prefilter extracted from a case-insensitive regex pattern.
+///
+/// Guarantees zero false negatives for ASCII filenames: returns empty when any top-level
+/// alternation exists or no mandatory pure-ASCII literal run can be proven.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RegexPrefilter {
+    pub prefix_folded: Vec<u8>,
+    pub suffix_folded: Vec<u8>,
+    pub required_literals: Vec<Vec<u8>>,
+}
+
+impl RegexPrefilter {
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.prefix_folded.is_empty()
+            && self.suffix_folded.is_empty()
+            && self.required_literals.is_empty()
+    }
+
+    /// Returns all mandatory folded ASCII literal runs (prefix, suffix, and interior runs).
+    #[must_use]
+    pub fn mandatory_runs(&self) -> Vec<String> {
+        let mut out = Vec::with_capacity(
+            usize::from(!self.prefix_folded.is_empty())
+                + usize::from(!self.suffix_folded.is_empty())
+                + self.required_literals.len(),
+        );
+        if !self.prefix_folded.is_empty() {
+            out.push(String::from_utf8_lossy(&self.prefix_folded).into_owned());
+        }
+        for lit in &self.required_literals {
+            if !lit.is_empty() {
+                out.push(String::from_utf8_lossy(lit).into_owned());
+            }
+        }
+        if !self.suffix_folded.is_empty() {
+            out.push(String::from_utf8_lossy(&self.suffix_folded).into_owned());
+        }
+        out
+    }
+
+    /// Evaluates the prefilter against a pre-folded ASCII byte slice (`'A'..='Z'` already lowered).
+    #[inline]
+    #[must_use]
+    pub fn might_match_folded_bytes(&self, folded: &[u8]) -> bool {
+        if !self.prefix_folded.is_empty() && !folded.starts_with(&self.prefix_folded) {
+            return false;
+        }
+        if !self.suffix_folded.is_empty() && !folded.ends_with(&self.suffix_folded) {
+            return false;
+        }
+        for lit in &self.required_literals {
+            if !swar_contains_folded_bytes(folded, lit) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Evaluates the prefilter against an un-folded ASCII byte slice without heap allocation
+    /// for typical filenames (`<= 256` bytes).
+    #[inline]
+    #[must_use]
+    pub fn might_match_ascii_bytes(&self, raw_ascii: &[u8]) -> bool {
+        if self.is_empty() {
+            return true;
+        }
+        if !self.prefix_folded.is_empty()
+            && (raw_ascii.len() < self.prefix_folded.len()
+                || !raw_ascii[..self.prefix_folded.len()].eq_ignore_ascii_case(&self.prefix_folded))
+        {
+            return false;
+        }
+        if !self.suffix_folded.is_empty() {
+            let slen = self.suffix_folded.len();
+            if raw_ascii.len() < slen
+                || !raw_ascii[raw_ascii.len() - slen..].eq_ignore_ascii_case(&self.suffix_folded)
+            {
+                return false;
+            }
+        }
+        if self.required_literals.is_empty() {
+            return true;
+        }
+        if raw_ascii.len() <= 256 {
+            let mut stack_buf = [0u8; 256];
+            for (dst, &src) in stack_buf.iter_mut().zip(raw_ascii.iter()) {
+                *dst = src.to_ascii_lowercase();
+            }
+            let folded = &stack_buf[..raw_ascii.len()];
+            return self
+                .required_literals
+                .iter()
+                .all(|lit| swar_contains_folded_bytes(folded, lit));
+        }
+        let folded: Vec<u8> = raw_ascii.iter().map(u8::to_ascii_lowercase).collect();
+        self.required_literals
+            .iter()
+            .all(|lit| swar_contains_folded_bytes(&folded, lit))
+    }
+
+    /// Evaluates the prefilter against a UTF-16 slice (fast-rejects only when `name_is_ascii`).
+    #[inline]
+    #[must_use]
+    pub fn might_match_u16(&self, name: &[u16], name_is_ascii: bool) -> bool {
+        if self.is_empty() || !name_is_ascii {
+            return true;
+        }
+        if name.len() <= 256 {
+            let mut stack_buf = [0u8; 256];
+            for (dst, &src) in stack_buf.iter_mut().zip(name.iter()) {
+                *dst = (src as u8).to_ascii_lowercase();
+            }
+            return self.might_match_folded_bytes(&stack_buf[..name.len()]);
+        }
+        let folded: Vec<u8> = name
+            .iter()
+            .map(|&u| (u as u8).to_ascii_lowercase())
+            .collect();
+        self.might_match_folded_bytes(&folded)
+    }
+}
+
+const fn is_escapable_literal_punct(ch: char) -> bool {
+    matches!(
+        ch,
+        '.' | '-'
+            | '_'
+            | '\\'
+            | '/'
+            | '+'
+            | '*'
+            | '?'
+            | '('
+            | ')'
+            | '['
+            | ']'
+            | '{'
+            | '}'
+            | '^'
+            | '$'
+            | '|'
+    )
+}
+
+const fn is_regex_meta_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '^' | '$' | '\\' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|'
+    )
+}
+
+/// Skips an optional regex quantifier (`*`, `+`, `?`, `{m,n}`) and optional lazy `?` starting at `idx`.
+fn skip_optional_quantifier(chars: &[char], mut idx: usize) -> usize {
+    let n = chars.len();
+    if idx >= n {
+        return idx;
+    }
+    match chars[idx] {
+        '*' | '+' | '?' => {
+            idx += 1;
+            if idx < n && chars[idx] == '?' {
+                idx += 1;
+            }
+        }
+        '{' => {
+            idx += 1;
+            while idx < n && chars[idx] != '}' {
+                idx += 1;
+            }
+            if idx < n && chars[idx] == '}' {
+                idx += 1;
+            }
+            if idx < n && chars[idx] == '?' {
+                idx += 1;
+            }
+        }
+        _ => {}
+    }
+    idx
+}
+
+/// Extracts a structured [`RegexPrefilter`] (anchored prefix/suffix + required folded ASCII
+/// literals) from a top-level non-alternating regex pattern. Zero false negatives.
+#[must_use]
+pub fn extract_regex_prefilter_detailed(pattern: &str) -> RegexPrefilter {
+    let mut prefilter = RegexPrefilter::default();
+    if pattern.is_empty() {
+        return prefilter;
+    }
+
+    struct Run {
+        folded: Vec<u8>,
+        starts_at_anchor: bool,
+        ends_at_anchor: bool,
+    }
+
+    let chars: Vec<char> = pattern.chars().collect();
+    let n = chars.len();
+    // Conservative guard: inline flag groups like `(?m)` can alter `^`/`$` semantics, so disable
+    // anchor specialization when any `(?` group is present (runs remain interior required literals).
+    let allow_anchors = !pattern.contains("(?");
+
+    let mut runs: Vec<Run> = Vec::new();
+    let mut current: Vec<u8> = Vec::new();
+    let mut current_starts_at_anchor = false;
+    let mut anchored_start = false;
+
+    let flush_run = |runs: &mut Vec<Run>,
+                     current: &mut Vec<u8>,
+                     starts_at_anchor: &mut bool,
+                     ends_at_anchor: bool| {
+        if !current.is_empty() {
+            runs.push(Run {
+                folded: std::mem::take(current),
+                starts_at_anchor: *starts_at_anchor,
+                ends_at_anchor,
+            });
+        }
+        *starts_at_anchor = false;
+    };
+
+    let mut i = 0usize;
+    while i < n {
+        let ch = chars[i];
+        if ch == '|' {
+            // Top-level alternation: no single literal is mandatory across all branches.
+            return RegexPrefilter::default();
+        }
+        if ch == '^' {
+            flush_run(
+                &mut runs,
+                &mut current,
+                &mut current_starts_at_anchor,
+                false,
+            );
+            if i == 0 && allow_anchors {
+                anchored_start = true;
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '$' {
+            flush_run(
+                &mut runs,
+                &mut current,
+                &mut current_starts_at_anchor,
+                allow_anchors && i + 1 == n,
+            );
+            i += 1;
+            continue;
+        }
+        if ch == '[' {
+            flush_run(
+                &mut runs,
+                &mut current,
+                &mut current_starts_at_anchor,
+                false,
+            );
+            i += 1;
+            if i < n && chars[i] == '^' {
+                i += 1;
+            }
+            if i < n && chars[i] == ']' {
+                i += 1;
+            }
+            while i < n {
+                if chars[i] == '\\' && i + 1 < n {
+                    i += 2;
+                } else if chars[i] == ']' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            i = skip_optional_quantifier(&chars, i);
+            continue;
+        }
+        if ch == '(' {
+            flush_run(
+                &mut runs,
+                &mut current,
+                &mut current_starts_at_anchor,
+                false,
+            );
+            let mut depth = 1usize;
+            i += 1;
+            while i < n && depth > 0 {
+                if chars[i] == '\\' && i + 1 < n {
+                    i += 2;
+                } else if chars[i] == '[' {
+                    i += 1;
+                    if i < n && chars[i] == '^' {
+                        i += 1;
+                    }
+                    if i < n && chars[i] == ']' {
+                        i += 1;
+                    }
+                    while i < n && chars[i] != ']' {
+                        if chars[i] == '\\' && i + 1 < n {
+                            i += 2;
+                        } else {
+                            i += 1;
+                        }
+                    }
+                    if i < n {
+                        i += 1;
+                    }
+                } else if chars[i] == '(' {
+                    depth += 1;
+                    i += 1;
+                } else if chars[i] == ')' {
+                    depth -= 1;
+                    i += 1;
+                } else {
+                    i += 1;
+                }
+            }
+            i = skip_optional_quantifier(&chars, i);
+            continue;
+        }
+        if ch == '{' {
+            flush_run(
+                &mut runs,
+                &mut current,
+                &mut current_starts_at_anchor,
+                false,
+            );
+            i = skip_optional_quantifier(&chars, i);
+            continue;
+        }
+        if matches!(ch, '.' | '*' | '+' | '?' | '}' | ')') {
+            flush_run(
+                &mut runs,
+                &mut current,
+                &mut current_starts_at_anchor,
+                false,
+            );
+            i += 1;
+            continue;
+        }
+
+        let (lit, is_lit, next_idx) = if ch == '\\' {
+            if i + 1 < n && is_escapable_literal_punct(chars[i + 1]) {
+                (chars[i + 1], true, i + 2)
+            } else {
+                flush_run(
+                    &mut runs,
+                    &mut current,
+                    &mut current_starts_at_anchor,
+                    false,
+                );
+                if i + 1 >= n {
+                    break;
+                }
+                let esc = chars[i + 1];
+                let mut advance = i + 2;
+                match esc {
+                    'x' => {
+                        if advance < n && chars[advance] == '{' {
+                            advance = skip_optional_quantifier(&chars, advance);
+                        } else {
+                            advance = (advance + 2).min(n);
+                        }
+                    }
+                    'u' => {
+                        if advance < n && chars[advance] == '{' {
+                            advance = skip_optional_quantifier(&chars, advance);
+                        } else {
+                            advance = (advance + 4).min(n);
+                        }
+                    }
+                    'U' => {
+                        if advance < n && chars[advance] == '{' {
+                            advance = skip_optional_quantifier(&chars, advance);
+                        } else {
+                            advance = (advance + 8).min(n);
+                        }
+                    }
+                    'p' | 'P' => {
+                        if advance < n && chars[advance] == '{' {
+                            advance = skip_optional_quantifier(&chars, advance);
+                        } else if advance < n {
+                            advance += 1;
+                        }
+                    }
+                    _ => {}
+                }
+                i = skip_optional_quantifier(&chars, advance);
+                continue;
+            }
+        } else if !is_regex_meta_char(ch) {
+            (ch, true, i + 1)
+        } else {
+            ('\0', false, i + 1)
+        };
+
+        if !is_lit || !lit.is_ascii() {
+            flush_run(
+                &mut runs,
+                &mut current,
+                &mut current_starts_at_anchor,
+                false,
+            );
+            i = skip_optional_quantifier(&chars, next_idx);
+            continue;
+        }
+
+        let quant = chars.get(next_idx).copied().unwrap_or('\0');
+        if matches!(quant, '*' | '?' | '{') {
+            // Possibly zero occurrences -> NOT mandatory.
+            flush_run(
+                &mut runs,
+                &mut current,
+                &mut current_starts_at_anchor,
+                false,
+            );
+            i = skip_optional_quantifier(&chars, next_idx);
+            continue;
+        }
+        if current.is_empty() && anchored_start && i == 1 {
+            current_starts_at_anchor = true;
+        }
+        current.push((lit as u8).to_ascii_lowercase());
+        if quant == '+' {
+            // At least one occurrence is mandatory, then break the contiguous run.
+            flush_run(
+                &mut runs,
+                &mut current,
+                &mut current_starts_at_anchor,
+                false,
+            );
+            i = skip_optional_quantifier(&chars, next_idx);
+            continue;
+        }
+        i = next_idx;
+    }
+    flush_run(
+        &mut runs,
+        &mut current,
+        &mut current_starts_at_anchor,
+        false,
+    );
+
+    for run in runs {
+        if run.starts_at_anchor && prefilter.prefix_folded.is_empty() {
+            prefilter.prefix_folded = run.folded;
+        } else if run.ends_at_anchor && prefilter.suffix_folded.is_empty() {
+            prefilter.suffix_folded = run.folded;
+        } else {
+            prefilter.required_literals.push(run.folded);
+        }
+    }
+    prefilter
+}
+
+/// Extracts mandatory lowercase ASCII literal runs from a non-alternating top-level regex pattern.
+#[must_use]
+pub fn extract_regex_prefilter(pattern: &str) -> Vec<String> {
+    extract_regex_prefilter_detailed(pattern).mandatory_runs()
+}
+
+/// Ordered case-insensitive ASCII subsequence match returning `true` if every byte in
+/// `folded_needle` appears in order in `folded_haystack`.
+#[inline]
+#[must_use]
+pub fn fuzzy_subsequence_matches_bytes(folded_haystack: &[u8], folded_needle: &[u8]) -> bool {
+    if folded_needle.is_empty() {
+        return true;
+    }
+    if folded_haystack.len() < folded_needle.len() {
+        return false;
+    }
+    let mut ni = 0usize;
+    let mut target = folded_needle[0];
+    let nlen = folded_needle.len();
+    for &hb in folded_haystack {
+        if hb == target {
+            ni += 1;
+            if ni == nlen {
+                return true;
+            }
+            target = folded_needle[ni];
+        }
+    }
+    false
+}
+
+#[inline]
+const fn is_fuzzy_sep(b: u8) -> bool {
+    matches!(b, b'_' | b'-' | b'.' | b' ' | b'\\' | b'/')
+}
+
+/// Ordered case-insensitive ASCII subsequence match with position, word-boundary, camelCase,
+/// and consecutive-run scoring.
+///
+/// Returns `Some(rank_tier)` in `0..=250` where **smaller values indicate better matches**
+/// (`0` = exact match), or `None` when `folded_needle` is not a subsequence of `folded_haystack`.
+#[inline]
+#[must_use]
+pub fn fuzzy_subsequence_score_bytes(
+    folded_haystack: &[u8],
+    raw_haystack: &[u8],
+    folded_needle: &[u8],
+) -> Option<u8> {
+    let nlen = folded_needle.len();
+    if nlen == 0 {
+        return Some(200);
+    }
+    let hlen = folded_haystack.len();
+    if hlen < nlen {
+        return None;
+    }
+    if folded_haystack == folded_needle {
+        return Some(0);
+    }
+
+    let mut ni = 0usize;
+    let mut target = folded_needle[0];
+    let mut first_pos = 0usize;
+    let mut prev_pos: Option<usize> = None;
+    let mut score: i32 = 0;
+
+    for (hi, &hb) in folded_haystack.iter().enumerate() {
+        if hb != target {
+            continue;
+        }
+        // Prefer an upcoming word-boundary occurrence of the same character when we are not
+        // extending a consecutive run and another exact boundary hit exists shortly ahead.
+        let at_boundary = hi == 0
+            || is_fuzzy_sep(folded_haystack[hi - 1])
+            || (hi < raw_haystack.len()
+                && raw_haystack[hi - 1].is_ascii_lowercase()
+                && raw_haystack[hi].is_ascii_uppercase());
+        if ni == 0 {
+            first_pos = hi;
+            if hi == 0 {
+                score += 24;
+            } else if at_boundary {
+                score += 14;
+            }
+        } else if let Some(pp) = prev_pos {
+            if hi == pp + 1 {
+                score += 14;
+            } else {
+                let gap = (hi - pp - 1) as i32;
+                score -= gap.min(12) * 2;
+                if at_boundary {
+                    score += 14;
+                }
+            }
+        }
+        prev_pos = Some(hi);
+        ni += 1;
+        if ni == nlen {
+            // Reward compact spans and short leading offset / filename length.
+            let span = (hi - first_pos + 1) as i32;
+            let extra_span = (span - nlen as i32).max(0);
+            let leading = (first_pos as i32).min(24);
+            let excess_len = ((hlen - nlen) as i32).min(48) / 2;
+            score -= leading + extra_span + excess_len;
+            // Normalize so stronger matches map to smaller rank tiers in `1..=250`.
+            let max_bonus = 24 + ((nlen.saturating_sub(1) as i32) * 14);
+            let deficit = (max_bonus - score).clamp(1, 250);
+            return Some(deficit as u8);
+        }
+        target = folded_needle[ni];
+    }
+    None
+}
+
+/// Canonical case-insensitive ordered subsequence match over UTF-8 strings.
+#[must_use]
+pub fn fuzzy_subsequence_matches_str(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if haystack.is_ascii() && needle.is_ascii() {
+        let hb = haystack.as_bytes();
+        let nb = needle.as_bytes();
+        if hb.len() < nb.len() {
+            return false;
+        }
+        let mut ni = 0usize;
+        let mut target = nb[0].to_ascii_lowercase();
+        for &b in hb {
+            if b.to_ascii_lowercase() == target {
+                ni += 1;
+                if ni == nb.len() {
+                    return true;
+                }
+                target = nb[ni].to_ascii_lowercase();
+            }
+        }
+        return false;
+    }
+    let needle_chars: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
+    if needle_chars.is_empty() {
+        return true;
+    }
+    let mut ni = 0usize;
+    let mut target = needle_chars[0];
+    for ch in haystack.chars().flat_map(char::to_lowercase) {
+        if ch == target {
+            ni += 1;
+            if ni == needle_chars.len() {
+                return true;
+            }
+            target = needle_chars[ni];
+        }
+    }
+    false
+}
+
+fn fuzzy_subsequence_matches_u16(
+    haystack: &[u16],
+    name_is_ascii: bool,
+    needle_folded_ascii: Option<&[u8]>,
+    needle_lower_chars: &[char],
+) -> bool {
+    if let Some(nb) = needle_folded_ascii
+        && name_is_ascii
+    {
+        if nb.is_empty() {
+            return true;
+        }
+        if haystack.len() < nb.len() {
+            return false;
+        }
+        let mut ni = 0usize;
+        let mut target = nb[0];
+        for &u in haystack {
+            if (u as u8).to_ascii_lowercase() == target {
+                ni += 1;
+                if ni == nb.len() {
+                    return true;
+                }
+                target = nb[ni];
+            }
+        }
+        return false;
+    }
+    if needle_lower_chars.is_empty() {
+        return true;
+    }
+    let mut ni = 0usize;
+    let mut target = needle_lower_chars[0];
+    for decoded in char::decode_utf16(haystack.iter().copied()) {
+        let ch = decoded.unwrap_or(char::REPLACEMENT_CHARACTER);
+        for lower in ch.to_lowercase() {
+            if lower == target {
+                ni += 1;
+                if ni == needle_lower_chars.len() {
+                    return true;
+                }
+                target = needle_lower_chars[ni];
+            }
+        }
+    }
+    false
+}
+
+/// Exact zero-allocation fast matcher for anchored pure-ASCII regexes of the form
+/// `^<literal_prefix><single_ascii_class_quantifier><literal_suffix>$` (e.g.
+/// `^file_[0-9]+\.rs$`, `^log_\d+\.txt$`, `^report_.*\.pdf$`).
+///
+/// Matches pre-folded lowercase ASCII filenames in ~5 ns with zero `regex` pool overhead,
+/// guaranteed 100% equivalent to `regex::bytes::Regex` with `case_insensitive(true), unicode(false)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ExactAnchoredClassMatcher {
+    prefix_folded: Vec<u8>,
+    suffix_folded: Vec<u8>,
+    /// 128-bit bitmap of permitted folded-ASCII bytes in the middle span.
+    class_mask: [u64; 2],
+    min_middle_len: usize,
+}
+
+impl ExactAnchoredClassMatcher {
+    #[inline]
+    fn set_ascii_bit(mask: &mut [u64; 2], b: u8) {
+        if b < 128 {
+            let folded = b.to_ascii_lowercase();
+            mask[(folded >> 6) as usize] |= 1u64 << (folded & 63);
+        }
+    }
+
+    #[inline]
+    fn matches_folded_ascii(&self, folded: &[u8]) -> bool {
+        let min_total = self.prefix_folded.len() + self.suffix_folded.len() + self.min_middle_len;
+        if folded.len() < min_total {
+            return false;
+        }
+        if !folded.starts_with(&self.prefix_folded) || !folded.ends_with(&self.suffix_folded) {
+            return false;
+        }
+        let middle = &folded[self.prefix_folded.len()..folded.len() - self.suffix_folded.len()];
+        let lo = self.class_mask[0];
+        let hi = self.class_mask[1];
+        for &b in middle {
+            if b >= 128 {
+                return false;
+            }
+            let word = if b < 64 { lo } else { hi };
+            if (word & (1u64 << (b & 63))) == 0 {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn try_compile(pattern: &str) -> Option<Self> {
+        let bytes = pattern.as_bytes();
+        if bytes.len() < 3 || bytes[0] != b'^' || *bytes.last()? != b'$' {
+            return None;
+        }
+        if !pattern.is_ascii() || pattern.contains("(?") {
+            return None;
+        }
+        let inner = &bytes[1..bytes.len() - 1];
+        let n = inner.len();
+        let mut i = 0usize;
+
+        let parse_literal_run = |idx: &mut usize| -> Option<Vec<u8>> {
+            let mut out = Vec::new();
+            while *idx < n {
+                let b = inner[*idx];
+                if b == b'\\' {
+                    if *idx + 1 >= n {
+                        return None;
+                    }
+                    let next = inner[*idx + 1];
+                    if !is_escapable_literal_punct(next as char) {
+                        break;
+                    }
+                    // Reject quantified literals (e.g. `\.+` or `\.?`).
+                    if *idx + 2 < n && matches!(inner[*idx + 2], b'*' | b'+' | b'?' | b'{') {
+                        return None;
+                    }
+                    out.push(next.to_ascii_lowercase());
+                    *idx += 2;
+                } else if !is_regex_meta_char(b as char) {
+                    if *idx + 1 < n && matches!(inner[*idx + 1], b'*' | b'+' | b'?' | b'{') {
+                        return None;
+                    }
+                    out.push(b.to_ascii_lowercase());
+                    *idx += 1;
+                } else {
+                    break;
+                }
+            }
+            Some(out)
+        };
+
+        let prefix_folded = parse_literal_run(&mut i)?;
+        if i >= n {
+            return None;
+        }
+
+        // Parse a single middle ASCII character class: `.`, `\d`, `\w`, or `[...]` (non-negated).
+        let mut class_mask = [0u64; 2];
+        match inner[i] {
+            b'.' => {
+                for b in 0u8..128 {
+                    if b != b'\n' {
+                        Self::set_ascii_bit(&mut class_mask, b);
+                    }
+                }
+                i += 1;
+            }
+            b'\\' => {
+                if i + 1 >= n {
+                    return None;
+                }
+                match inner[i + 1] {
+                    b'd' => {
+                        for b in b'0'..=b'9' {
+                            Self::set_ascii_bit(&mut class_mask, b);
+                        }
+                    }
+                    b'w' => {
+                        for b in b'0'..=b'9' {
+                            Self::set_ascii_bit(&mut class_mask, b);
+                        }
+                        for b in b'a'..=b'z' {
+                            Self::set_ascii_bit(&mut class_mask, b);
+                        }
+                        Self::set_ascii_bit(&mut class_mask, b'_');
+                    }
+                    _ => return None,
+                }
+                i += 2;
+            }
+            b'[' => {
+                i += 1;
+                if i >= n || inner[i] == b'^' {
+                    return None;
+                }
+                let mut empty = true;
+                while i < n && inner[i] != b']' {
+                    let ch = if inner[i] == b'\\' {
+                        if i + 1 >= n {
+                            return None;
+                        }
+                        let esc = inner[i + 1];
+                        if !is_escapable_literal_punct(esc as char) {
+                            return None;
+                        }
+                        i += 2;
+                        esc
+                    } else {
+                        let c = inner[i];
+                        if c == b'[' {
+                            return None;
+                        }
+                        i += 1;
+                        c
+                    };
+                    if i + 1 < n && inner[i] == b'-' && inner[i + 1] != b']' {
+                        i += 1; // skip '-'
+                        let end_ch = if inner[i] == b'\\' {
+                            if i + 1 >= n {
+                                return None;
+                            }
+                            let esc = inner[i + 1];
+                            if !is_escapable_literal_punct(esc as char) {
+                                return None;
+                            }
+                            i += 2;
+                            esc
+                        } else {
+                            let c = inner[i];
+                            i += 1;
+                            c
+                        };
+                        if ch > end_ch {
+                            return None;
+                        }
+                        for b in ch..=end_ch {
+                            Self::set_ascii_bit(&mut class_mask, b);
+                        }
+                    } else {
+                        Self::set_ascii_bit(&mut class_mask, ch);
+                    }
+                    empty = false;
+                }
+                if empty || i >= n || inner[i] != b']' {
+                    return None;
+                }
+                i += 1; // skip ']'
+            }
+            _ => return None,
+        }
+
+        // Parse quantifier on the middle class: `+` or `*` (with optional lazy `?`).
+        if i >= n {
+            return None;
+        }
+        let min_middle_len = match inner[i] {
+            b'+' => 1,
+            b'*' => 0,
+            _ => return None,
+        };
+        i += 1;
+        if i < n && inner[i] == b'?' {
+            i += 1;
+        }
+
+        let suffix_folded = parse_literal_run(&mut i)?;
+        if i != n {
+            return None;
+        }
+
+        Some(Self {
+            prefix_folded,
+            suffix_folded,
+            class_mask,
+            min_middle_len,
+        })
+    }
+}
+
 /// Compiled case-insensitive regex matcher that evaluates UTF-8 byte slices directly
-/// without UTF-16 decoding or per-record `String` allocation.
+/// without UTF-16 decoding or per-record `String` allocation, accelerated by a conservative
+/// mandatory-literal [`RegexPrefilter`].
 ///
 /// For pure-ASCII regex patterns without Unicode property/escape syntax, uses a fast
 /// ASCII-only `regex::bytes::Regex` (`unicode(false)`) on ASCII filenames and lazily
@@ -1301,18 +2287,43 @@ pub fn kind_extensions_for(canonical_kind: &str) -> Option<&'static [&'static st
 #[derive(Clone, Debug)]
 pub struct CompiledRegexFilter {
     pattern: String,
+    prefilter: RegexPrefilter,
+    exact_anchored_class: Option<ExactAnchoredClassMatcher>,
     ascii_fast: Option<regex::bytes::Regex>,
     unicode_re: Arc<OnceLock<Option<regex::bytes::Regex>>>,
 }
 
 impl CompiledRegexFilter {
     /// Compiles a `regex:` filter pattern using the exact same bounds and case-insensitive
-    /// semantics as [`FilterRegistry::with_defaults`].
+    /// semantics as [`FilterRegistry::with_defaults`], memoizing up to 64 recent patterns so
+    /// interactive queries avoid paying multi-millisecond `regex` NFA/DFA build costs per search.
     #[must_use]
     pub fn compile(pattern: &str) -> Option<Self> {
         if pattern.is_empty() || pattern.encode_utf16().count() > 256 {
             return None;
         }
+        static CACHE: OnceLock<Mutex<Vec<(String, CompiledRegexFilter)>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(Vec::with_capacity(64)));
+        if let Ok(guard) = cache.lock()
+            && let Some((_, hit)) = guard.iter().rev().find(|(k, _)| k == pattern)
+        {
+            return Some(hit.clone());
+        }
+
+        let built = Self::compile_uncached(pattern)?;
+        if let Ok(mut guard) = cache.lock() {
+            if let Some(pos) = guard.iter().position(|(k, _)| k == pattern) {
+                guard.remove(pos);
+            } else if guard.len() >= 64 {
+                guard.remove(0);
+            }
+            guard.push((pattern.to_owned(), built.clone()));
+        }
+        Some(built)
+    }
+
+    fn compile_uncached(pattern: &str) -> Option<Self> {
+        let prefilter = extract_regex_prefilter_detailed(pattern);
         let pure_ascii_pattern = pattern.is_ascii()
             && !pattern.contains("\\x")
             && !pattern.contains("\\u")
@@ -1321,6 +2332,7 @@ impl CompiledRegexFilter {
             && !pattern.contains("(?");
 
         if pure_ascii_pattern {
+            let exact_anchored_class = ExactAnchoredClassMatcher::try_compile(pattern);
             let ascii_re = regex::bytes::RegexBuilder::new(pattern)
                 .case_insensitive(true)
                 .unicode(false)
@@ -1328,6 +2340,8 @@ impl CompiledRegexFilter {
                 .ok()?;
             return Some(Self {
                 pattern: pattern.to_owned(),
+                prefilter,
+                exact_anchored_class,
                 ascii_fast: Some(ascii_re),
                 unicode_re: Arc::new(OnceLock::new()),
             });
@@ -1345,43 +2359,100 @@ impl CompiledRegexFilter {
         let _ = cell.set(Some(bytes_re));
         Some(Self {
             pattern: pattern.to_owned(),
+            prefilter,
+            exact_anchored_class: None,
             ascii_fast: None,
             unicode_re: Arc::new(cell),
         })
     }
 
-    /// Creates a thread-private matcher instance with its own internal regex cache pool so
-    /// parallel search workers never contend on shared `regex` pool atomics/locks.
+    /// Returns the extracted conservative mandatory-literal prefilter for this regex.
+    #[inline]
+    #[must_use]
+    pub fn prefilter(&self) -> &RegexPrefilter {
+        &self.prefilter
+    }
+
+    /// Returns a lightweight worker handle (`regex::bytes::Regex` uses per-thread lock-free
+    /// cache slots internally, so cloning avoids paying full regex compilation per worker).
     #[must_use]
     pub fn clone_for_worker(&self) -> Self {
-        if self.ascii_fast.is_some() {
-            let ascii_re = regex::bytes::RegexBuilder::new(&self.pattern)
-                .case_insensitive(true)
-                .unicode(false)
-                .build()
-                .ok();
-            return Self {
-                pattern: self.pattern.clone(),
-                ascii_fast: ascii_re,
-                unicode_re: Arc::new(OnceLock::new()),
-            };
+        self.clone()
+    }
+
+    /// Returns `true` when ASCII filenames can be matched directly against pre-folded bytes
+    /// without reading the original-case UTF-8 arena or invoking the full regex engine.
+    #[inline]
+    #[must_use]
+    pub fn has_exact_folded_fast_path(&self) -> bool {
+        self.exact_anchored_class.is_some()
+    }
+
+    /// Evaluates the exact folded-ASCII fast path (valid when [`Self::has_exact_folded_fast_path`]
+    /// is `true` and the filename is pure ASCII).
+    #[inline]
+    #[must_use]
+    pub fn is_match_folded_ascii_fast(&self, folded_bytes: &[u8]) -> bool {
+        self.exact_anchored_class
+            .as_ref()
+            .is_some_and(|exact| exact.matches_folded_ascii(folded_bytes))
+    }
+
+    /// Evaluates the prefilter against pre-folded bytes (when `name_is_ascii`) before invoking
+    /// the regex engine on `utf8_bytes`.
+    #[inline]
+    #[must_use]
+    pub fn is_match_folded_and_raw(
+        &self,
+        folded_bytes: &[u8],
+        utf8_bytes: &[u8],
+        name_is_ascii: bool,
+    ) -> bool {
+        if name_is_ascii {
+            if let Some(ref exact) = self.exact_anchored_class {
+                return exact.matches_folded_ascii(folded_bytes);
+            }
+            if !self.prefilter.might_match_folded_bytes(folded_bytes) {
+                return false;
+            }
         }
-        let unicode_re = regex::bytes::RegexBuilder::new(&self.pattern)
-            .case_insensitive(true)
-            .build()
-            .ok();
-        let cell = OnceLock::new();
-        let _ = cell.set(unicode_re);
-        Self {
-            pattern: self.pattern.clone(),
-            ascii_fast: None,
-            unicode_re: Arc::new(cell),
-        }
+        self.run_regex_bytes(utf8_bytes, name_is_ascii)
     }
 
     #[inline]
     #[must_use]
     pub fn is_match_bytes(&self, utf8_bytes: &[u8], name_is_ascii: bool) -> bool {
+        if name_is_ascii && !self.prefilter.might_match_ascii_bytes(utf8_bytes) {
+            return false;
+        }
+        self.run_regex_bytes(utf8_bytes, name_is_ascii)
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_match_str(&self, name: &str) -> bool {
+        self.is_match_bytes(name.as_bytes(), name.is_ascii())
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn is_match_u16(&self, name: &[u16], name_is_ascii: bool) -> bool {
+        if name_is_ascii && !self.prefilter.might_match_u16(name, true) {
+            return false;
+        }
+        if name_is_ascii && name.len() <= 256 {
+            let mut buf = [0u8; 256];
+            for (dst, &src) in buf.iter_mut().zip(name.iter()) {
+                *dst = src as u8;
+            }
+            return self.run_regex_bytes(&buf[..name.len()], true);
+        }
+        let owned = String::from_utf16_lossy(name);
+        self.run_regex_bytes(owned.as_bytes(), name_is_ascii)
+    }
+
+    #[inline]
+    fn run_regex_bytes(&self, utf8_bytes: &[u8], name_is_ascii: bool) -> bool {
         if name_is_ascii && let Some(ref re) = self.ascii_fast {
             return re.is_match(utf8_bytes);
         }
@@ -1816,31 +2887,64 @@ fn build_default_registry() -> FilterRegistry {
         "regex",
         FilterDefinition {
             parse_value: Arc::new(|v| {
-                if v.is_empty() || v.encode_utf16().count() > 256 {
-                    return None;
-                }
-                RegexBuilder::new(v).case_insensitive(true).build().ok()?;
+                CompiledRegexFilter::compile(v)?;
                 Some(FilterValue::Text(v.to_string()))
             }),
             make_predicate: Arc::new(|v| {
                 let FilterValue::Text(pat) = v else {
                     return Arc::new(|_| false);
                 };
-                let Ok(compiled) = RegexBuilder::new(pat).case_insensitive(true).build() else {
+                let Some(compiled) = CompiledRegexFilter::compile(pat) else {
                     return Arc::new(|_| false);
                 };
-                Arc::new(move |c| compiled.is_match(&c.name))
+                Arc::new(move |c| compiled.is_match_str(&c.name))
             }),
             make_view_predicate: Some(Arc::new(|v| {
                 let FilterValue::Text(pat) = v else {
                     return Arc::new(|_| false);
                 };
-                let Ok(compiled) = RegexBuilder::new(pat).case_insensitive(true).build() else {
+                let Some(compiled) = CompiledRegexFilter::compile(pat) else {
                     return Arc::new(|_| false);
                 };
+                Arc::new(move |c| compiled.is_match_u16(c.name, c.name_is_ascii))
+            })),
+        },
+    );
+
+    defaults.register(
+        "fuzzy",
+        FilterDefinition {
+            parse_value: Arc::new(|v| {
+                if v.is_empty() || v.encode_utf16().count() > 128 {
+                    return None;
+                }
+                Some(FilterValue::Text(v.to_string()))
+            }),
+            make_predicate: Arc::new(|v| {
+                let FilterValue::Text(term) = v else {
+                    return Arc::new(|_| false);
+                };
+                let needle = term.clone();
+                Arc::new(move |c| fuzzy_subsequence_matches_str(&c.name, &needle))
+            }),
+            make_view_predicate: Some(Arc::new(|v| {
+                let FilterValue::Text(term) = v else {
+                    return Arc::new(|_| false);
+                };
+                let needle_folded_ascii = if term.is_ascii() {
+                    Some(term.to_ascii_lowercase().into_bytes())
+                } else {
+                    None
+                };
+                let needle_lower_chars: Vec<char> =
+                    term.chars().flat_map(char::to_lowercase).collect();
                 Arc::new(move |c| {
-                    let name = String::from_utf16_lossy(c.name);
-                    compiled.is_match(&name)
+                    fuzzy_subsequence_matches_u16(
+                        c.name,
+                        c.name_is_ascii,
+                        needle_folded_ascii.as_deref(),
+                        &needle_lower_chars,
+                    )
                 })
             })),
         },
@@ -2189,6 +3293,23 @@ pub fn parse_query(text: &str, registry: &FilterRegistry) -> Query {
                                         .push(fold_ascii_to_u16_vec(&dot_ext));
                                 }
                             }
+                        } else if normalized_key == "regex"
+                            && !negated
+                            && !has_or
+                            && let Some(s) = string_val
+                        {
+                            for run in extract_regex_prefilter(s) {
+                                if run.len() >= 3 && run.is_ascii() {
+                                    query
+                                        .folded_ascii_literal_terms
+                                        .push(fold_ascii_to_u16_vec(&run));
+                                }
+                            }
+                        } else if normalized_key == "fuzzy"
+                            && !negated
+                            && let Some(s) = string_val
+                        {
+                            query.highlight_terms.push(s.to_string());
                         } else if is_category_macro_key(&normalized_key)
                             && !negated
                             && let Some(s) = string_val
@@ -2674,5 +3795,122 @@ mod tests {
         check_parity(&corpus, r"src\ui\SearchPanel", &[1]);
         check_parity(&corpus, "src/ui/SearchPanel", &[1]);
         check_parity(&corpus, "src/ui/README", &[3]);
+    }
+
+    #[test]
+    fn regex_prefilter_extraction_and_zero_false_negatives() {
+        assert_eq!(
+            extract_regex_prefilter(r"^file_[0-9]+\.rs$"),
+            vec!["file_".to_string(), ".rs".to_string()]
+        );
+        let detailed = extract_regex_prefilter_detailed(r"^file_[0-9]+\.rs$");
+        assert_eq!(detailed.prefix_folded, b"file_");
+        assert_eq!(detailed.suffix_folded, b".rs");
+        assert!(detailed.required_literals.is_empty());
+
+        // Top-level alternation -> empty prefilter.
+        assert!(extract_regex_prefilter("alpha|beta").is_empty());
+
+        // Optional / zero-min quantifiers must not emit mandatory literals.
+        assert!(extract_regex_prefilter("a*b?c{0,3}").is_empty());
+        assert_eq!(
+            extract_regex_prefilter(r"^foo[0-9]{2,4}bar$"),
+            vec!["foo".to_string(), "bar".to_string()]
+        );
+
+        // Plus quantifier keeps 1 mandatory char then breaks run.
+        assert_eq!(
+            extract_regex_prefilter(r"ab+cd"),
+            vec!["ab".to_string(), "cd".to_string()]
+        );
+
+        // Groups and non-literal escapes must not produce false literal runs.
+        assert_eq!(
+            extract_regex_prefilter(r"(foo|bar)_test_\d+\.log$"),
+            vec!["_test_".to_string(), ".log".to_string()]
+        );
+        assert!(extract_regex_prefilter(r"\x41\u0042").is_empty());
+
+        // Query parser feeds mandatory regex runs >= 3 chars into `folded_ascii_literal_terms`.
+        let reg = FilterRegistry::with_defaults();
+        let q = parse_query(r"regex:^file_[0-9]+\.rs$", reg);
+        assert_eq!(q.folded_ascii_literal_terms.len(), 2);
+
+        // Parity check across regex edge cases.
+        let corpus = vec![
+            make_cand("file_42.rs", r"C:\Work", 10, 4096, true, false, 1),
+            make_cand("FILE_007.RS", r"C:\Work", 10, 4096, true, false, 2),
+            make_cand("file_abc.rs", r"C:\Work", 10, 4096, true, false, 3),
+            make_cand("other_file_1.rs", r"C:\Work", 10, 4096, true, false, 4),
+            make_cand("foo123bar", r"C:\Work", 10, 4096, true, false, 5),
+        ];
+        check_parity(&corpus, r"regex:^file_[0-9]+\.rs$", &[1, 2]);
+        check_parity(&corpus, r"regex:^foo[0-9]{2,4}bar$", &[5]);
+        check_parity(&corpus, r"regex:file_42|foo123", &[1, 5]);
+    }
+
+    #[test]
+    fn fuzzy_filter_subsequence_matching_scoring_and_parity() {
+        let corpus = vec![
+            make_cand(
+                "FastFiles_project_main.rs",
+                r"C:\Projects",
+                100,
+                4096,
+                true,
+                false,
+                1,
+            ),
+            make_cand("main.rs", r"C:\Projects", 100, 4096, true, false, 2),
+            make_cand(
+                "project_config_main.toml",
+                r"C:\Projects",
+                100,
+                4096,
+                true,
+                false,
+                3,
+            ),
+            make_cand(
+                "Caf\u{00E9}_Report_Final.md",
+                r"C:\Docs",
+                100,
+                4096,
+                true,
+                false,
+                4,
+            ),
+            make_cand("unrelated.bin", r"C:\Tmp", 100, 4096, true, false, 5),
+        ];
+
+        check_parity(&corpus, "fuzzy:ffpmain", &[1]);
+        check_parity(&corpus, "fuzzy:prjmain", &[1, 3]);
+        check_parity(&corpus, "fuzzy:prjmain ext:rs", &[1]);
+        check_parity(&corpus, "fuzzy:prjmain -ext:rs", &[3]);
+        check_parity(&corpus, "fuzzy:caf\u{00E9}fin", &[4]);
+        check_parity(&corpus, "!fuzzy:main", &[4, 5]);
+
+        // Empty `fuzzy:` is invalid and matches nothing.
+        let reg = FilterRegistry::with_defaults();
+        let bad = parse_query("fuzzy:", reg);
+        assert_eq!(bad.invalid_filters, vec!["fuzzy"]);
+        for c in &corpus {
+            assert!(!bad.matches(c));
+        }
+
+        // Scoring ranks tighter word-boundary matches strictly better (smaller tier) than loose gaps.
+        let tight = fuzzy_subsequence_score_bytes(
+            b"fastfiles_project_main.rs",
+            b"FastFiles_project_main.rs",
+            b"ffpmain",
+        )
+        .expect("tight match");
+        let loose = fuzzy_subsequence_score_bytes(
+            b"x_f_xxx_f_xxx_p_xxx_m_xxx_a_xxx_i_xxx_n.txt",
+            b"x_f_xxx_f_xxx_p_xxx_m_xxx_a_xxx_i_xxx_n.txt",
+            b"ffpmain",
+        )
+        .expect("loose match");
+        assert!(tight < loose, "tight={tight} should beat loose={loose}");
     }
 }

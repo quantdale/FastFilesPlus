@@ -8,7 +8,8 @@
 use std::fs;
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::windows::ffi::OsStrExt;
-use std::path::Path;
+use std::os::windows::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 
 use windows_sys::Win32::Storage::FileSystem::{
     MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
@@ -291,7 +292,7 @@ impl<W: Write> HashingWriter<W> {
 
 /// SWAR 8-bytes-at-a-time ASCII lowercase fold (`'A'..='Z'` -> `'a'..='z'`), preserving all
 /// non-ASCII UTF-8 bytes verbatim, writing directly without pre-zeroing the output buffer.
-fn fold_ascii_bytes_swar(src: &[u8]) -> Vec<u8> {
+pub(crate) fn fold_ascii_bytes_swar(src: &[u8]) -> Vec<u8> {
     let len = src.len();
     let mut dst: Vec<u8> = Vec::with_capacity(len);
     let spare = &mut dst.spare_capacity_mut()[..len];
@@ -339,8 +340,173 @@ fn atomic_replace_windows(src: &Path, dst: &Path) -> io::Result<()> {
     }
 }
 
+/// On-disk freshness fingerprint for a SQLite database file (`fastfiles.db` + `-wal`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct DbFileStamp {
+    pub size_bytes: u64,
+    pub mtime_100ns: u64,
+    /// Packed SQLite page-1 header `(file_change_counter << 32) | db_size_pages`.
+    pub change_counter: u64,
+    /// `true` if a non-empty `-wal` sibling exists (uncheckpointed writes pending).
+    pub wal_non_empty: bool,
+}
+
+/// Decoded 64-byte v3 header of a `fastfiles.ffidx` file.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct CompactCacheHeader {
+    pub record_count: u32,
+    pub source_db_size: u64,
+    pub source_db_mtime_100ns: u64,
+    pub source_db_change_counter: u64,
+    pub source_entries_digest: u64,
+}
+
+/// Reads the lightweight on-disk freshness stamp of `db_path` (metadata + 32-byte SQLite header +
+/// sibling `-wal` size check) without opening SQLite.
+pub fn read_db_file_stamp(db_path: &Path) -> Option<DbFileStamp> {
+    let meta = fs::metadata(db_path).ok()?;
+    let size_bytes = meta.len();
+    let mtime_100ns = meta.last_write_time();
+    let mut change_counter = 0u64;
+    if size_bytes >= 32
+        && let Ok(mut f) = fs::File::open(db_path)
+    {
+        let mut hdr = [0u8; 32];
+        if f.read_exact(&mut hdr).is_ok() {
+            let file_change = u32::from_be_bytes([hdr[24], hdr[25], hdr[26], hdr[27]]);
+            let page_count = u32::from_be_bytes([hdr[28], hdr[29], hdr[30], hdr[31]]);
+            change_counter = (u64::from(file_change) << 32) | u64::from(page_count);
+        }
+    }
+    let mut wal_os = db_path.as_os_str().to_os_string();
+    wal_os.push("-wal");
+    let wal_path = PathBuf::from(wal_os);
+    let wal_non_empty = fs::metadata(&wal_path).is_ok_and(|m| m.len() > 0);
+    Some(DbFileStamp {
+        size_bytes,
+        mtime_100ns,
+        change_counter,
+        wal_non_empty,
+    })
+}
+
+/// Reads and validates the 64-byte header of a `fastfiles.ffidx` v3 file (< 0.1 ms).
+pub fn read_compact_cache_header(cache_path: &Path) -> Option<CompactCacheHeader> {
+    let mut file = fs::File::open(cache_path).ok()?;
+    let file_len = usize::try_from(file.metadata().ok()?.len()).ok()?;
+    if file_len < K_HEADER_BYTES {
+        return None;
+    }
+    let mut header = [0u8; K_HEADER_BYTES];
+    file.read_exact(&mut header).ok()?;
+    if &header[0..8] != K_CACHE_MAGIC {
+        return None;
+    }
+    let version = u32::from_le_bytes(header[8..12].try_into().ok()?);
+    if version != K_CACHE_VERSION {
+        return None;
+    }
+    let record_count = u32::from_le_bytes(header[12..16].try_into().ok()?);
+    let source_db_size = u64::from_le_bytes(header[16..24].try_into().ok()?);
+    let payload_len = usize::try_from(u64::from_le_bytes(header[24..32].try_into().ok()?)).ok()?;
+    if file_len != K_HEADER_BYTES.checked_add(payload_len)? {
+        return None;
+    }
+    let source_db_mtime_100ns = u64::from_le_bytes(header[40..48].try_into().ok()?);
+    let source_db_change_counter = u64::from_le_bytes(header[48..56].try_into().ok()?);
+    let source_entries_digest = u64::from_le_bytes(header[56..64].try_into().ok()?);
+    Some(CompactCacheHeader {
+        record_count,
+        source_db_size,
+        source_db_mtime_100ns,
+        source_db_change_counter,
+        source_entries_digest,
+    })
+}
+
+/// Returns `true` iff `cache_path` has a valid v3 header whose on-disk DB freshness stamp
+/// (`size`, `mtime`, SQLite `file_change_counter`, and clean WAL) matches `db_path`.
+/// Rejects old-format headers (where `mtime == 0`), stale caches, and WAL-dirty databases.
+pub fn is_compact_cache_fresh_for_db(cache_path: &Path, db_path: &Path) -> bool {
+    let Some(header) = read_compact_cache_header(cache_path) else {
+        return false;
+    };
+    let Some(stamp) = read_db_file_stamp(db_path) else {
+        return false;
+    };
+    !stamp.wal_non_empty
+        && header.record_count > 0
+        && header.source_db_size == stamp.size_bytes
+        && header.source_db_mtime_100ns != 0
+        && header.source_db_mtime_100ns == stamp.mtime_100ns
+        && header.source_db_change_counter == stamp.change_counter
+        && header.source_entries_digest != 0
+}
+
+/// Updates the 64-byte DB freshness stamp inside an existing `fastfiles.ffidx` file in place
+/// after `Store::close()` settles `fastfiles.db` (e.g. `PRAGMA optimize` + WAL TRUNCATE) so the
+/// next launch gets a verified instant warm hit without re-serializing the entire payload.
+pub fn refresh_compact_cache_db_stamp(
+    cache_path: &Path,
+    db_path: &Path,
+    expected_entries_digest: u64,
+) -> io::Result<bool> {
+    if expected_entries_digest == 0 {
+        return Ok(false);
+    }
+    let Some(stamp) = read_db_file_stamp(db_path) else {
+        return Ok(false);
+    };
+    if stamp.wal_non_empty {
+        return Ok(false);
+    }
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(cache_path)?;
+    let mut header = [0u8; K_HEADER_BYTES];
+    file.read_exact(&mut header)?;
+    if &header[0..8] != K_CACHE_MAGIC {
+        return Ok(false);
+    }
+    let version = u32::from_le_bytes(header[8..12].try_into().unwrap_or([0; 4]));
+    if version != K_CACHE_VERSION {
+        return Ok(false);
+    }
+    let stored_digest = u64::from_le_bytes(header[56..64].try_into().unwrap_or([0; 8]));
+    if stored_digest != expected_entries_digest {
+        return Ok(false);
+    }
+    header[16..24].copy_from_slice(&stamp.size_bytes.to_le_bytes());
+    header[40..48].copy_from_slice(&stamp.mtime_100ns.to_le_bytes());
+    header[48..56].copy_from_slice(&stamp.change_counter.to_le_bytes());
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(&header)?;
+    file.flush()?;
+    Ok(true)
+}
+
 /// Atomically writes `index` to `path` via streaming sibling `.tmp` file + `MoveFileExW`.
 pub fn save_compact_cache(path: &Path, index: &CompactSearchIndex) -> io::Result<()> {
+    save_compact_cache_with_stamp(
+        path,
+        index,
+        index.source_db_size,
+        index.source_db_mtime_100ns,
+        index.source_db_change_counter,
+        index.source_entries_digest,
+    )
+}
+
+/// Atomically writes `index` to `path` with explicit DB freshness header fields.
+pub fn save_compact_cache_with_stamp(
+    path: &Path,
+    index: &CompactSearchIndex,
+    source_db_size: u64,
+    source_db_mtime_100ns: u64,
+    source_db_change_counter: u64,
+    source_entries_digest: u64,
+) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
@@ -409,9 +575,12 @@ pub fn save_compact_cache(path: &Path, index: &CompactSearchIndex) -> io::Result
         header[0..8].copy_from_slice(K_CACHE_MAGIC);
         header[8..12].copy_from_slice(&K_CACHE_VERSION.to_le_bytes());
         header[12..16].copy_from_slice(&(index.records.len() as u32).to_le_bytes());
-        header[16..24].copy_from_slice(&index.source_db_size.to_le_bytes());
+        header[16..24].copy_from_slice(&source_db_size.to_le_bytes());
         header[24..32].copy_from_slice(&payload_len.to_le_bytes());
         header[32..40].copy_from_slice(&checksum.to_le_bytes());
+        header[40..48].copy_from_slice(&source_db_mtime_100ns.to_le_bytes());
+        header[48..56].copy_from_slice(&source_db_change_counter.to_le_bytes());
+        header[56..64].copy_from_slice(&source_entries_digest.to_le_bytes());
         file.seek(SeekFrom::Start(0))?;
         file.write_all(&header)?;
         file.flush()?;
@@ -456,6 +625,9 @@ pub fn load_compact_cache(path: &Path) -> Option<CompactSearchIndex> {
     let source_db_size = u64::from_le_bytes(header[16..24].try_into().ok()?);
     let payload_len = usize::try_from(u64::from_le_bytes(header[24..32].try_into().ok()?)).ok()?;
     let expected_checksum = u64::from_le_bytes(header[32..40].try_into().ok()?);
+    let source_db_mtime_100ns = u64::from_le_bytes(header[40..48].try_into().ok()?);
+    let source_db_change_counter = u64::from_le_bytes(header[48..56].try_into().ok()?);
+    let source_entries_digest = u64::from_le_bytes(header[56..64].try_into().ok()?);
     if file_len != K_HEADER_BYTES.checked_add(payload_len)? {
         return None;
     }
@@ -543,6 +715,9 @@ pub fn load_compact_cache(path: &Path) -> Option<CompactSearchIndex> {
 
     Some(CompactSearchIndex {
         source_db_size,
+        source_db_mtime_100ns,
+        source_db_change_counter,
+        source_entries_digest,
         built_epoch: 0,
         volumes,
         records,
@@ -564,6 +739,18 @@ pub fn load_compact_cache(path: &Path) -> Option<CompactSearchIndex> {
             values: ext_values,
         },
     })
+}
+
+/// Loads `cache_path` ONLY when its header freshness stamp matches `db_path` (size, mtime,
+/// SQLite `file_change_counter`, and clean WAL). Returns `None` if missing, corrupt, or stale.
+pub fn load_compact_cache_if_fresh(
+    cache_path: &Path,
+    db_path: &Path,
+) -> Option<CompactSearchIndex> {
+    if !is_compact_cache_fresh_for_db(cache_path, db_path) {
+        return None;
+    }
+    load_compact_cache(cache_path)
 }
 
 struct StreamReader<R> {

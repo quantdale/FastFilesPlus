@@ -144,7 +144,7 @@ pub const fn resolve_preview_state_presentation(
         }),
         PreviewState::Unsupported => Some(PreviewStatePresentation {
             title: "No preview available",
-            message: "FastFiles cannot display a preview of this file type.",
+            message: "FastFiles+ cannot display a preview of this file type.",
         }),
         PreviewState::Ready => None,
     }

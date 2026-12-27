@@ -3,13 +3,14 @@
 //! Run with:
 //! `cargo test --profile release-test -p ff-ntfs-parser --test perf_ntfs_bench -- --ignored --nocapture`
 
+use std::hint::black_box;
 use std::time::Instant;
 
 use ff_ntfs_parser::mft::{
     FILE_RECORD_IN_USE_FLAG, FixupResult, UPDATE_SEQUENCE_STRIDE, apply_fixup_and_validate,
     parse_mft_attributes,
 };
-use ff_ntfs_parser::usn::decode_usn_buffer;
+use ff_ntfs_parser::usn::{decode_usn_buffer, for_each_usn_record_view};
 
 fn median(samples: &mut [f64]) -> f64 {
     samples.sort_by(f64::total_cmp);
@@ -210,14 +211,14 @@ fn bench_ntfs_mft_and_usn_throughput() {
         MFT_RECORDS as f64 / (mft_med / 1000.0)
     );
 
-    // USN V2
+    // USN V2 (owned)
     const USN_RECORDS: usize = 100_000;
     let usn_v2 = build_synthetic_usn_v2_buffer(USN_RECORDS);
     let usn_v2_mb = usn_v2.len() as f64 / (1024.0 * 1024.0);
     let mut v2_ms = Vec::with_capacity(7);
     for _ in 0..7 {
         let t = Instant::now();
-        let decoded = decode_usn_buffer(&usn_v2).expect("decode v2");
+        let decoded = decode_usn_buffer(black_box(&usn_v2)).expect("decode v2");
         assert_eq!(decoded.records.len(), USN_RECORDS);
         v2_ms.push(t.elapsed().as_secs_f64() * 1000.0);
     }
@@ -228,13 +229,38 @@ fn bench_ntfs_mft_and_usn_throughput() {
         USN_RECORDS as f64 / (v2_med / 1000.0)
     );
 
-    // USN V3
+    // USN V2 (zero-alloc view)
+    let mut v2_view_ms = Vec::with_capacity(7);
+    for _ in 0..7 {
+        let t = Instant::now();
+        let mut count = 0usize;
+        let mut checksum = 0u64;
+        let next_usn = for_each_usn_record_view(black_box(&usn_v2), |view| {
+            count += 1;
+            checksum = checksum.wrapping_add(
+                view.usn ^ view.file_reference_number ^ (view.file_name_bytes.len() as u64),
+            );
+        })
+        .expect("decode v2 view");
+        assert_eq!(count, USN_RECORDS);
+        assert_eq!(next_usn, 123_456_789);
+        assert!(black_box(checksum) > 0);
+        v2_view_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+    }
+    let v2_view_med = median(&mut v2_view_ms);
+    println!(
+        "BENCH_METRIC track=B name=ntfs_usn_v2_view_decode_100k median_ms={v2_view_med:.2} mb_per_sec={:.1} recs_per_sec={:.0}",
+        usn_v2_mb / (v2_view_med / 1000.0),
+        USN_RECORDS as f64 / (v2_view_med / 1000.0)
+    );
+
+    // USN V3 (owned)
     let usn_v3 = build_synthetic_usn_v3_buffer(USN_RECORDS);
     let usn_v3_mb = usn_v3.len() as f64 / (1024.0 * 1024.0);
     let mut v3_ms = Vec::with_capacity(7);
     for _ in 0..7 {
         let t = Instant::now();
-        let decoded = decode_usn_buffer(&usn_v3).expect("decode v3");
+        let decoded = decode_usn_buffer(black_box(&usn_v3)).expect("decode v3");
         assert_eq!(decoded.records.len(), USN_RECORDS);
         v3_ms.push(t.elapsed().as_secs_f64() * 1000.0);
     }
@@ -243,5 +269,30 @@ fn bench_ntfs_mft_and_usn_throughput() {
         "BENCH_METRIC track=B name=ntfs_usn_v3_decode_100k median_ms={v3_med:.2} mb_per_sec={:.1} recs_per_sec={:.0}",
         usn_v3_mb / (v3_med / 1000.0),
         USN_RECORDS as f64 / (v3_med / 1000.0)
+    );
+
+    // USN V3 (zero-alloc view)
+    let mut v3_view_ms = Vec::with_capacity(7);
+    for _ in 0..7 {
+        let t = Instant::now();
+        let mut count = 0usize;
+        let mut checksum = 0u64;
+        let next_usn = for_each_usn_record_view(black_box(&usn_v3), |view| {
+            count += 1;
+            checksum = checksum.wrapping_add(
+                view.usn ^ view.file_reference_number ^ (view.file_name_bytes.len() as u64),
+            );
+        })
+        .expect("decode v3 view");
+        assert_eq!(count, USN_RECORDS);
+        assert_eq!(next_usn, 123_456_789);
+        assert!(black_box(checksum) > 0);
+        v3_view_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+    }
+    let v3_view_med = median(&mut v3_view_ms);
+    println!(
+        "BENCH_METRIC track=B name=ntfs_usn_v3_view_decode_100k median_ms={v3_view_med:.2} mb_per_sec={:.1} recs_per_sec={:.0}",
+        usn_v3_mb / (v3_view_med / 1000.0),
+        USN_RECORDS as f64 / (v3_view_med / 1000.0)
     );
 }

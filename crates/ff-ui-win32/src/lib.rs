@@ -10,6 +10,7 @@ pub mod raii {
     pub use crate::guards::*;
 }
 pub mod shared_snapshot_view;
+pub mod treemap_simd;
 pub mod ui_style;
 pub mod uia_bridge;
 pub mod util;

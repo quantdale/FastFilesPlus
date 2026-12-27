@@ -19,8 +19,9 @@ use ff_protocol::ui_protocol::{
 };
 use ff_search::query::{
     Candidate, CandidateView, CompiledRegexFilter, DateFilter, FilterRegistry, Query, SizeFilter,
-    eval_date_filter, eval_size_filter, kind_extensions_for, normalize_kind_name,
-    parse_date_filter_value, parse_query, parse_size_filter_value, split_extensions,
+    eval_date_filter, eval_size_filter, fuzzy_subsequence_score_bytes, kind_extensions_for,
+    normalize_kind_name, parse_date_filter_value, parse_query, parse_size_filter_value,
+    split_extensions,
 };
 use ff_search::search::{SearchScope, SortField};
 
@@ -242,10 +243,13 @@ struct CompactQueryPlan {
     literals: Vec<(Vec<u8>, bool)>,
     globs: Vec<(Vec<u8>, bool)>,
     regexes: Vec<(CompiledRegexFilter, bool)>,
+    fuzzy_terms: Vec<(Vec<u8>, bool)>,
     /// Primary display/ranking term (lowercase ASCII bytes).
     primary_lower_bytes: Vec<u8>,
     /// Positive folded ASCII literal terms (as UTF-16 slices for `CsrTrigramIndex` + `char_mask`).
     folded_ascii_literal_terms: Vec<Vec<u16>>,
+    /// Additional required 64-bit `char_mask` bits (from `fuzzy:` terms and short regex runs).
+    extra_char_mask: u64,
     /// True when the plan has only metadata + extension checks (no name byte scan needed).
     metadata_only: bool,
     /// True when the single positive literal needle is the sole predicate (fastest path).
@@ -380,8 +384,10 @@ impl CompactQueryPlan {
             literals: Vec::new(),
             globs: Vec::new(),
             regexes: Vec::new(),
+            fuzzy_terms: Vec::new(),
             primary_lower_bytes: Vec::new(),
             folded_ascii_literal_terms: Vec::new(),
+            extra_char_mask: 0,
             metadata_only: false,
             single_ascii_literal: None,
         };
@@ -518,7 +524,34 @@ impl CompactQueryPlan {
                     }
                     "regex" => {
                         let compiled = CompiledRegexFilter::compile(value)?;
+                        if !negated {
+                            let pf = compiled.prefilter();
+                            let mut push_run = |run: &[u8]| {
+                                if !run.is_empty() {
+                                    plan.extra_char_mask |= compute_needle_char_mask(run);
+                                    if run.len() >= 3 {
+                                        plan.folded_ascii_literal_terms
+                                            .push(run.iter().map(|&b| u16::from(b)).collect());
+                                    }
+                                }
+                            };
+                            push_run(&pf.prefix_folded);
+                            for lit in &pf.required_literals {
+                                push_run(lit);
+                            }
+                            push_run(&pf.suffix_folded);
+                        }
                         plan.regexes.push((compiled, negated));
+                    }
+                    "fuzzy" => {
+                        if value.is_empty() || value.len() > 128 || !value.is_ascii() {
+                            return None;
+                        }
+                        let lower = value.to_ascii_lowercase().into_bytes();
+                        if !negated {
+                            plan.extra_char_mask |= compute_needle_char_mask(&lower);
+                        }
+                        plan.fuzzy_terms.push((lower, negated));
                     }
                     "video" | "pic" | "image" | "audio" | "doc" | "code" | "zip" | "archive"
                     | "exe" => {
@@ -550,8 +583,10 @@ impl CompactQueryPlan {
             plan.push_ascii_name_term(&token, negated)?;
         }
 
-        plan.metadata_only =
-            plan.literals.is_empty() && plan.globs.is_empty() && plan.regexes.is_empty();
+        plan.metadata_only = plan.literals.is_empty()
+            && plan.globs.is_empty()
+            && plan.regexes.is_empty()
+            && plan.fuzzy_terms.is_empty();
 
         if plan.require_dir.is_none()
             && plan.size_filters.is_empty()
@@ -562,6 +597,7 @@ impl CompactQueryPlan {
             && plan.ext_clauses.is_empty()
             && plan.globs.is_empty()
             && plan.regexes.is_empty()
+            && plan.fuzzy_terms.is_empty()
             && plan.literals.len() == 1
             && !plan.literals[0].1
         {
@@ -888,8 +924,9 @@ pub fn search_compact_index(
         }
     };
 
-    // Build required 64-bit char_mask across all positive ASCII literal terms.
-    let mut required_char_mask = 0u64;
+    // Build required 64-bit char_mask across all positive ASCII literal terms, fuzzy terms,
+    // and mandatory regex prefilter runs.
+    let mut required_char_mask = plan.as_ref().map_or(0, |p| p.extra_char_mask);
     if !has_or {
         for term in folded_terms {
             if !term.is_empty() && term.iter().all(|&c| c <= 0x7f) {
@@ -1744,10 +1781,12 @@ fn test_single_record(
             });
         }
 
-        // 3g. General byte-native compound plan (multi-token literals, ASCII globs, regex, negations)
+        // 3g. General byte-native compound plan (multi-token literals, ASCII globs, regex, fuzzy, negations)
         let name_u64 = name_prefix_u64(folded);
-        // When there is no primary term, all hits have `tier = 2` -> check name cutoff BEFORE regex/glob!
+        // When there is no primary term and no positive fuzzy term, all hits have `tier = 2` ->
+        // check name cutoff BEFORE regex/glob!
         if ctx.primary_lower_bytes.is_empty()
+            && plan.fuzzy_terms.is_empty()
             && cutoff.rejects_hit(2, name_u64, sort_u64, ctx.sort_field, ctx.descending)
         {
             return None;
@@ -1816,22 +1855,67 @@ fn test_single_record(
         }
 
         // Evaluate compiled byte regexes directly on `names_utf8` using worker-private instances
-        // (zero UTF-16, zero String alloc, zero cross-thread regex Pool contention!).
+        // (zero UTF-16, zero String alloc, zero cross-thread regex Pool contention!), pre-filtered
+        // by mandatory prefix/suffix/SWAR literals before invoking the regex engine.
         if let Some(regexes) = worker_regexes
             && !regexes.is_empty()
         {
-            let start = rec.name_offset as usize;
-            let end = start.saturating_add(rec.name_len as usize);
-            let raw_utf8 = ctx.index.names_utf8.get(start..end).unwrap_or(&[]);
             let is_ascii = rec.name_is_ascii();
+            let mut raw_utf8_opt: Option<&[u8]> = None;
             for (re, neg) in regexes {
-                if re.is_match_bytes(raw_utf8, is_ascii) == *neg {
+                let matched = if is_ascii && re.has_exact_folded_fast_path() {
+                    re.is_match_folded_ascii_fast(folded)
+                } else {
+                    let raw_utf8 = *raw_utf8_opt.get_or_insert_with(|| {
+                        let start = rec.name_offset as usize;
+                        let end = start.saturating_add(rec.name_len as usize);
+                        ctx.index.names_utf8.get(start..end).unwrap_or(&[])
+                    });
+                    re.is_match_folded_and_raw(folded, raw_utf8, is_ascii)
+                };
+                if matched == *neg {
                     return None;
                 }
             }
         }
 
-        let tier = classify_tier_bytes(folded, ctx.primary_lower_bytes);
+        // Evaluate `fuzzy:<term>` ordered subsequence terms (already pre-pruned via `char_mask`).
+        let mut best_fuzzy_tier: Option<u8> = None;
+        if !plan.fuzzy_terms.is_empty() {
+            if rec.is_exceptional_fold() {
+                if !matches_parsed_query_view(
+                    ctx.index,
+                    rec_idx,
+                    rec,
+                    ctx.parsed(),
+                    u16_buf,
+                    dir_cache,
+                ) {
+                    return None;
+                }
+            } else {
+                let start = rec.name_offset as usize;
+                let end = start.saturating_add(rec.name_len as usize);
+                let raw_utf8 = ctx.index.names_utf8.get(start..end).unwrap_or(&[]);
+                for (needle, neg) in &plan.fuzzy_terms {
+                    let score = fuzzy_subsequence_score_bytes(folded, raw_utf8, needle);
+                    if score.is_some() == *neg {
+                        return None;
+                    }
+                    if !neg && let Some(s) = score {
+                        best_fuzzy_tier = Some(best_fuzzy_tier.map_or(s, |prev| prev.min(s)));
+                    }
+                }
+            }
+        }
+
+        let tier = if ctx.primary_lower_bytes.is_empty()
+            && let Some(ft) = best_fuzzy_tier
+        {
+            ft
+        } else {
+            classify_tier_bytes(folded, ctx.primary_lower_bytes)
+        };
         if cutoff.rejects_hit(tier, name_u64, sort_u64, ctx.sort_field, ctx.descending) {
             return None;
         }
@@ -2362,12 +2446,13 @@ mod tests {
             assert!(name.ends_with(".rs"), "unexpected kind:code match: {name}");
         }
 
-        // Verify regex + metadata + negation + glob + recursive folder scope + sort orders.
+        // Verify regex + metadata + negation + glob + recursive folder scope + fuzzy + sort orders.
         let queries = [
             ("regex:^file_[0-9]+\\.rs$", 3u8, "", 0u8, false),
             ("size:>10mb -ext:zip", 3, "", 3, true),
             ("is:folder", 3, "", 0, false),
             ("file_*.rs", 1, r"C:\Work\Sub", 0, false),
+            ("fuzzy:fl001rs", 3, "", 0, false),
             ("a", 3, "", 0, false),
             ("café", 3, "", 0, false),
             ("kind:image OR kind:archive", 3, "", 0, false),

@@ -83,6 +83,9 @@ pub fn resolve_effective_theme(
     let win_bg = ff_ui_win32::ui_style::from_d2d_color(ff_ui_win32::ui_style::sys_color_d2d(
         windows::Win32::Graphics::Gdi::COLOR_WINDOW,
     ));
+    let btn_face = ff_ui_win32::ui_style::from_d2d_color(ff_ui_win32::ui_style::sys_color_d2d(
+        windows::Win32::Graphics::Gdi::COLOR_BTNFACE,
+    ));
     let win_text = ff_ui_win32::ui_style::from_d2d_color(ff_ui_win32::ui_style::sys_color_d2d(
         windows::Win32::Graphics::Gdi::COLOR_WINDOWTEXT,
     ));
@@ -97,18 +100,27 @@ pub fn resolve_effective_theme(
     ));
     hc.background = win_bg;
     hc.surface = win_bg;
-    hc.surface_elevated = win_bg;
-    hc.surface_subtle = win_bg;
+    hc.surface_elevated = btn_face;
+    hc.surface_subtle = btn_face;
+    hc.mica_fallback = win_bg;
+    hc.mica_plate = btn_face;
+    hc.mica_plate_opaque = btn_face;
     hc.content_layer = win_bg;
     hc.content_layer_opaque = win_bg;
-    hc.card_fill = win_bg;
+    hc.card_fill = btn_face;
     hc.card_stroke = win_text;
-    hc.control_fill = win_bg;
+    hc.control_fill = btn_face;
     hc.control_hover = hi_bg;
     hc.control_press = hi_bg;
     hc.control_stroke = win_text;
+    hc.input_active_bg = win_bg;
+    hc.tab_active_fill = win_bg;
+    hc.tab_inactive_hover = hi_bg;
     hc.border = win_text;
     hc.divider_subtle = win_text;
+    hc.search_border = win_text;
+    hc.search_text = win_text;
+    hc.search_placeholder = gray_text;
     hc.text = win_text;
     hc.text_secondary = win_text;
     hc.text_tertiary = gray_text;
@@ -116,11 +128,21 @@ pub fn resolve_effective_theme(
     hc.text_on_accent = hi_text;
     hc.accent = hi_bg;
     hc.accent_hover = hi_bg;
+    hc.selection_soft = hi_bg;
     hc.selection_fill = hi_bg;
-    hc.selection_stroke = hi_text;
-    hc.focus_stroke = hi_text;
+    hc.selection_stroke = win_text;
+    hc.focus_stroke = win_text;
     hc.hover_overlay = hi_bg;
     hc.press_overlay = hi_bg;
+    hc.drop_target_stroke = hi_bg;
+    hc.info = hi_bg;
+    hc.success = hi_bg;
+    hc.warning = win_text;
+    hc.error = win_text;
+    hc.badge_active_bg = btn_face;
+    hc.badge_active_text = win_text;
+    hc.badge_degraded_bg = btn_face;
+    hc.badge_degraded_text = win_text;
     hc.folder_glyph = hi_bg;
     hc.file_glyph = win_text;
     hc.drive_bar_normal = hi_bg;

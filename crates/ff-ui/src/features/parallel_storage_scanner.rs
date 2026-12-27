@@ -1,8 +1,11 @@
-//! Work-stealing `crossbeam-deque` directory scanner over a 4096-chunk directory
-//! pool using `FileFullDirectoryInfo` (256 KiB 8-byte aligned buffer) with
-//! `FindFirstFileExW` fallback, `FILE_FLAG_OPEN_NO_RECALL`, reparse-point loop
-//! guard, and cloud-placeholder-safe attributes (`ParallelStorageScanner.*`).
+//! Work-stealing `crossbeam-deque` directory scanner over a lazy 2-level chunked
+//! directory pool using `FileFullDirectoryInfo` (64 KiB 8-byte aligned reusable
+//! per-worker buffer in a persistent scanner worker pool) with `FindFirstFileExW`
+//! fallback, `FILE_FLAG_OPEN_NO_RECALL`, reparse-point loop guard, and
+//! cloud-placeholder-safe attributes (`ParallelStorageScanner.*`).
 
+use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -42,13 +45,20 @@ const K_ATTR_CLOUD_PLACEHOLDER_MASK: u32 =
 const K_ATTR_SPARSE_OR_COMPRESSED_MASK: u32 =
     FILE_ATTRIBUTE_SPARSE_FILE.0 | FILE_ATTRIBUTE_COMPRESSED.0;
 
-/// 256 KiB 8-byte aligned directory enumeration buffer (`32768 * u64`).
-const K_ENUM_BUFFER_U64_LEN: usize = (256 * 1024) / std::mem::size_of::<u64>();
+/// 64 KiB 8-byte aligned directory enumeration buffer (`8192 * u64`), reused across scans
+/// inside the persistent scanner worker pool.
+const K_ENUM_BUFFER_U64_LEN: usize = (64 * 1024) / std::mem::size_of::<u64>();
 const K_ENUM_BUFFER_BYTES: u32 = (K_ENUM_BUFFER_U64_LEN * std::mem::size_of::<u64>()) as u32;
 
-const K_CHUNK_SHIFT: usize = 10;
-const K_CHUNK_SIZE: usize = 1 << K_CHUNK_SHIFT; // 1024 dirs per chunk
-const K_MAX_CHUNKS: usize = 4096; // up to 4,194,304 directories
+/// 2-level lazy directory pool: 64 groups x 256 chunks x 256 dirs = 4,194,304 directories.
+/// Small scans (< 256 dirs) allocate only 1 group (2 KiB) + 1 chunk (~16 KiB).
+const K_CHUNK_SHIFT: usize = 8;
+const K_CHUNK_SIZE: usize = 1 << K_CHUNK_SHIFT; // 256 dirs per chunk
+const K_GROUP_SHIFT: usize = 8;
+const K_GROUP_SIZE: usize = 1 << K_GROUP_SHIFT; // 256 chunks per group (65,536 dirs)
+const K_MAX_GROUPS: usize = 64; // 64 * 65,536 = 4,194,304 dirs
+const K_MAX_CHUNKS: usize = K_MAX_GROUPS * K_GROUP_SIZE;
+const K_MAX_POOL_THREADS: usize = 16;
 
 /// Configuration for [`ParallelStorageScanner`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,12 +114,22 @@ struct DirChunk {
 impl DirChunk {
     fn new() -> Self {
         let mut items = Vec::with_capacity(K_CHUNK_SIZE);
-        for _ in 0..K_CHUNK_SIZE {
-            items.push(ScannedDirectory::default());
-        }
+        items.resize_with(K_CHUNK_SIZE, ScannedDirectory::default);
         Self {
             items: items.into_boxed_slice(),
         }
+    }
+}
+
+struct ChunkGroup {
+    chunks: [AtomicPtr<ScannedDirectory>; K_GROUP_SIZE],
+}
+
+impl ChunkGroup {
+    fn new() -> Box<Self> {
+        Box::new(Self {
+            chunks: std::array::from_fn(|_| AtomicPtr::new(std::ptr::null_mut())),
+        })
     }
 }
 
@@ -119,22 +139,28 @@ struct WorkItem {
     ext_path_w: Vec<u16>,
 }
 
+struct PoolOwnedStorage {
+    // Stable heap addresses required because `DirPool::groups` holds raw pointers into each group.
+    #[allow(clippy::vec_box)]
+    groups: Vec<Box<ChunkGroup>>,
+    chunks: Vec<DirChunk>,
+}
+
 struct DirPool {
-    chunks: Vec<AtomicPtr<ScannedDirectory>>,
-    owned: Mutex<Vec<DirChunk>>,
+    groups: [AtomicPtr<ChunkGroup>; K_MAX_GROUPS],
+    owned: Mutex<PoolOwnedStorage>,
     allocated_dirs: AtomicU32,
     any_partial: AtomicBool,
 }
 
 impl DirPool {
     fn new() -> Self {
-        let mut chunks = Vec::with_capacity(K_MAX_CHUNKS);
-        for _ in 0..K_MAX_CHUNKS {
-            chunks.push(AtomicPtr::new(std::ptr::null_mut()));
-        }
         Self {
-            chunks,
-            owned: Mutex::new(Vec::new()),
+            groups: std::array::from_fn(|_| AtomicPtr::new(std::ptr::null_mut())),
+            owned: Mutex::new(PoolOwnedStorage {
+                groups: Vec::new(),
+                chunks: Vec::new(),
+            }),
             allocated_dirs: AtomicU32::new(0),
             any_partial: AtomicBool::new(false),
         }
@@ -157,11 +183,23 @@ impl DirPool {
         let last_chunk = (last_id as usize) >> K_CHUNK_SHIFT;
 
         for c in first_chunk..=last_chunk {
-            if self.chunks[c].load(Ordering::Relaxed).is_null() {
+            let group_idx = c >> K_GROUP_SHIFT;
+            let in_group = c & (K_GROUP_SIZE - 1);
+            let mut group_ptr = self.groups[group_idx].load(Ordering::Relaxed);
+            if group_ptr.is_null() {
+                let mut group = ChunkGroup::new();
+                group_ptr = &raw mut *group;
+                owned.groups.push(group);
+                self.groups[group_idx].store(group_ptr, Ordering::Release);
+            }
+            // SAFETY: `group_ptr` points to a heap-allocated `Box<ChunkGroup>` owned by
+            // `owned.groups` for the lifetime of `DirPool`.
+            let group_ref = unsafe { &*group_ptr };
+            if group_ref.chunks[in_group].load(Ordering::Relaxed).is_null() {
                 let mut chunk = DirChunk::new();
                 let raw = chunk.items.as_mut_ptr();
-                owned.push(chunk);
-                self.chunks[c].store(raw, Ordering::Release);
+                owned.chunks.push(chunk);
+                group_ref.chunks[in_group].store(raw, Ordering::Release);
             }
         }
         self.allocated_dirs
@@ -171,18 +209,149 @@ impl DirPool {
 
     fn get_dir(&self, dir_id: u32) -> Option<&ScannedDirectory> {
         let chunk_idx = (dir_id as usize) >> K_CHUNK_SHIFT;
-        if chunk_idx >= K_MAX_CHUNKS {
+        let group_idx = chunk_idx >> K_GROUP_SHIFT;
+        if group_idx >= K_MAX_GROUPS {
             return None;
         }
-        let ptr = self.chunks[chunk_idx].load(Ordering::Acquire);
-        if ptr.is_null() {
+        let group_ptr = self.groups[group_idx].load(Ordering::Acquire);
+        if group_ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `group_ptr` points to a heap-allocated `Box<ChunkGroup>` owned by `self.owned`
+        // for the lifetime of `DirPool`.
+        let group_ref = unsafe { &*group_ptr };
+        let in_group = chunk_idx & (K_GROUP_SIZE - 1);
+        let chunk_ptr = group_ref.chunks[in_group].load(Ordering::Acquire);
+        if chunk_ptr.is_null() {
             return None;
         }
         let offset = (dir_id as usize) & (K_CHUNK_SIZE - 1);
-        // SAFETY: `ptr` points to the heap-allocated `Box<[ScannedDirectory]>` of length `K_CHUNK_SIZE`
-        // owned by `self.owned` for the lifetime of `DirPool`, and `offset < K_CHUNK_SIZE`.
-        Some(unsafe { &*ptr.add(offset) })
+        // SAFETY: `chunk_ptr` points to the heap-allocated `Box<[ScannedDirectory]>` of length
+        // `K_CHUNK_SIZE` owned by `self.owned` for the lifetime of `DirPool`, and `offset < K_CHUNK_SIZE`.
+        Some(unsafe { &*chunk_ptr.add(offset) })
     }
+}
+
+struct JobCompletion {
+    remaining: AtomicU32,
+    lock: Mutex<()>,
+    cv: Condvar,
+}
+
+impl JobCompletion {
+    fn new(count: u32) -> Arc<Self> {
+        Arc::new(Self {
+            remaining: AtomicU32::new(count),
+            lock: Mutex::new(()),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn signal_one(&self) {
+        if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let _g = self.lock.lock();
+            self.cv.notify_all();
+        }
+    }
+
+    fn wait(&self) {
+        if self.remaining.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let mut g = self.lock.lock();
+        while self.remaining.load(Ordering::Acquire) > 0 {
+            self.cv.wait(&mut g);
+        }
+    }
+}
+
+struct PoolJob {
+    session: Arc<Session>,
+    worker_idx: usize,
+    local_worker: Worker<WorkItem>,
+    stealers: Arc<[Stealer<WorkItem>]>,
+    completion: Arc<JobCompletion>,
+}
+
+struct PoolState {
+    queue: VecDeque<PoolJob>,
+    total_threads: usize,
+    idle_threads: usize,
+}
+
+/// Persistent lightweight scanner worker pool keeping pre-warmed OS threads and
+/// reusable 64 KiB `FileFullDirectoryInfo` buffers across scans.
+struct ScannerWorkerPool {
+    state: Mutex<PoolState>,
+    cv: Condvar,
+}
+
+impl ScannerWorkerPool {
+    fn global() -> &'static Self {
+        static POOL: OnceLock<ScannerWorkerPool> = OnceLock::new();
+        POOL.get_or_init(|| ScannerWorkerPool {
+            state: Mutex::new(PoolState {
+                queue: VecDeque::new(),
+                total_threads: 0,
+                idle_threads: 0,
+            }),
+            cv: Condvar::new(),
+        })
+    }
+
+    fn dispatch(&'static self, jobs: Vec<PoolJob>) {
+        if jobs.is_empty() {
+            return;
+        }
+        let needed = jobs.len();
+        let mut to_spawn = 0usize;
+        {
+            let mut st = self.state.lock();
+            st.queue.extend(jobs);
+            if st.idle_threads < needed && st.total_threads < K_MAX_POOL_THREADS {
+                let deficit = needed - st.idle_threads;
+                to_spawn = deficit.min(K_MAX_POOL_THREADS - st.total_threads);
+                st.total_threads += to_spawn;
+            }
+            self.cv.notify_all();
+        }
+        for _ in 0..to_spawn {
+            let _ = thread::Builder::new()
+                .name("ff-storage-scan".to_owned())
+                .spawn(move || self.worker_main());
+        }
+    }
+
+    fn worker_main(&'static self) {
+        let _err_guard =
+            ThreadErrorModeGuard::new(K_SEM_FAILCRITICALERRORS | K_SEM_NOOPENFILEERRORBOX);
+        let mut aligned_buf = vec![0u64; K_ENUM_BUFFER_U64_LEN];
+
+        loop {
+            let job = {
+                let mut st = self.state.lock();
+                st.idle_threads += 1;
+                while st.queue.is_empty() {
+                    self.cv.wait(&mut st);
+                }
+                st.idle_threads -= 1;
+                st.queue.pop_front().expect("queue non-empty")
+            };
+
+            worker_loop(
+                job.session,
+                job.worker_idx,
+                job.local_worker,
+                job.stealers,
+                &mut aligned_buf,
+            );
+            job.completion.signal_one();
+        }
+    }
+}
+
+thread_local! {
+    static CALLER_ENUM_BUF: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
 }
 
 struct CoordState {
@@ -482,6 +651,10 @@ fn scan_directory_fallback(
             let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
 
             if !(is_dir && is_reparse) {
+                if local_entries.is_empty() {
+                    local_entries.reserve(16);
+                    local_names.reserve(256);
+                }
                 let name_offset = local_names.len() as u32;
                 let copy_len = name_slice.len().min(usize::from(u16::MAX));
                 local_names.extend_from_slice(&name_slice[..copy_len]);
@@ -576,7 +749,7 @@ fn scan_single_directory(
         if session.cancelled.load(Ordering::Relaxed) {
             break;
         }
-        // SAFETY: `aligned_buf` is 8-byte aligned (`u64`) and `K_ENUM_BUFFER_BYTES` (256 KiB) wide.
+        // SAFETY: `aligned_buf` is 8-byte aligned (`u64`) and `K_ENUM_BUFFER_BYTES` (64 KiB) wide.
         let res = unsafe {
             GetFileInformationByHandleEx(
                 h_dir.as_raw(),
@@ -633,6 +806,10 @@ fn scan_single_directory(
                 let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
 
                 if !(is_dir && is_reparse) {
+                    if local_entries.is_empty() {
+                        local_entries.reserve(16);
+                        local_names.reserve(256);
+                    }
                     let name_offset = local_names.len() as u32;
                     let copy_len = name_slice.len().min(usize::from(u16::MAX));
                     local_names.extend_from_slice(&name_slice[..copy_len]);
@@ -686,22 +863,13 @@ fn publish_directory(
     mut local_entries: Vec<ScannedEntry>,
     dir_partial: bool,
 ) {
-    let mut subdirs: Vec<(usize, Vec<u16>)> = Vec::new();
     let mut file_count = 0u64;
-    let mut folder_count = 0u64;
+    let mut folder_count = 0u32;
     let mut byte_sum = 0u64;
 
-    for (idx, entry) in local_entries.iter().enumerate() {
+    for entry in &local_entries {
         if (entry.flags & K_STORAGE_FLAG_DIR) != 0 {
             folder_count += 1;
-            let start = entry.name_offset as usize;
-            let end = start
-                .saturating_add(entry.name_len as usize)
-                .min(local_names.len());
-            subdirs.push((
-                idx,
-                join_child_path_u16(&item.ext_path_w, &local_names[start..end]),
-            ));
         } else {
             file_count += 1;
             byte_sum = byte_sum.saturating_add(entry.logical_bytes);
@@ -709,18 +877,26 @@ fn publish_directory(
     }
 
     let mut child_work = Vec::new();
-    if !subdirs.is_empty()
+    if folder_count > 0
         && !session.cancelled.load(Ordering::Relaxed)
-        && let Some(first_dir_id) = session.pool.allocate_range(subdirs.len() as u32)
+        && let Some(first_dir_id) = session.pool.allocate_range(folder_count)
     {
-        child_work.reserve(subdirs.len());
-        for (k, (entry_idx, sub_path_w)) in subdirs.into_iter().enumerate() {
-            let child_id = first_dir_id + k as u32;
-            local_entries[entry_idx].child_dir_id = child_id;
-            child_work.push(WorkItem {
-                dir_id: child_id,
-                ext_path_w: sub_path_w,
-            });
+        child_work.reserve(folder_count as usize);
+        let mut next_child_id = first_dir_id;
+        for entry in &mut local_entries {
+            if (entry.flags & K_STORAGE_FLAG_DIR) != 0 {
+                let start = entry.name_offset as usize;
+                let end = start
+                    .saturating_add(entry.name_len as usize)
+                    .min(local_names.len());
+                let child_id = next_child_id;
+                next_child_id += 1;
+                entry.child_dir_id = child_id;
+                child_work.push(WorkItem {
+                    dir_id: child_id,
+                    ext_path_w: join_child_path_u16(&item.ext_path_w, &local_names[start..end]),
+                });
+            }
         }
     }
 
@@ -733,16 +909,24 @@ fn publish_directory(
         });
     }
 
-    session
-        .files_scanned
-        .fetch_add(file_count, Ordering::Relaxed);
-    session
-        .folders_scanned
-        .fetch_add(folder_count, Ordering::Relaxed);
-    session.bytes_scanned.fetch_add(byte_sum, Ordering::Relaxed);
-    session
-        .total_name_u16
-        .fetch_add(name_u16_len, Ordering::Relaxed);
+    if file_count > 0 {
+        session
+            .files_scanned
+            .fetch_add(file_count, Ordering::Relaxed);
+    }
+    if folder_count > 0 {
+        session
+            .folders_scanned
+            .fetch_add(u64::from(folder_count), Ordering::Relaxed);
+    }
+    if byte_sum > 0 {
+        session.bytes_scanned.fetch_add(byte_sum, Ordering::Relaxed);
+    }
+    if name_u16_len > 0 {
+        session
+            .total_name_u16
+            .fetch_add(name_u16_len, Ordering::Relaxed);
+    }
 
     if !child_work.is_empty() {
         // Increment outstanding_tasks BEFORE decrementing parent to eliminate termination race.
@@ -780,17 +964,15 @@ fn worker_loop(
     worker_idx: usize,
     local_worker: Worker<WorkItem>,
     stealers: Arc<[Stealer<WorkItem>]>,
+    aligned_buf: &mut [u64],
 ) {
-    let _err_guard = ThreadErrorModeGuard::new(K_SEM_FAILCRITICALERRORS | K_SEM_NOOPENFILEERRORBOX);
-    let mut aligned_buf = vec![0u64; K_ENUM_BUFFER_U64_LEN];
-
     loop {
         if session.cancelled.load(Ordering::Relaxed) {
             break;
         }
         // Lock-free fast path: pop from local LIFO deque.
         if let Some(item) = local_worker.pop() {
-            scan_single_directory(&session, &local_worker, item, &mut aligned_buf);
+            scan_single_directory(&session, &local_worker, item, aligned_buf);
             if session.outstanding_tasks.fetch_sub(1, Ordering::AcqRel) == 1 {
                 session.mark_done();
             }
@@ -799,7 +981,7 @@ fn worker_loop(
         // Lock-free work-stealing path across immutable `Arc<[Stealer<_>]>`.
         let gen_before_steal = session.work_generation.load(Ordering::SeqCst);
         if let Some(item) = try_steal_work(worker_idx, &stealers) {
-            scan_single_directory(&session, &local_worker, item, &mut aligned_buf);
+            scan_single_directory(&session, &local_worker, item, aligned_buf);
             if session.outstanding_tasks.fetch_sub(1, Ordering::AcqRel) == 1 {
                 session.mark_done();
             }
@@ -825,6 +1007,74 @@ fn worker_loop(
         }
         session.idle_waiters.fetch_sub(1, Ordering::SeqCst);
     }
+}
+
+fn resolve_worker_count(options: ScanOptions) -> usize {
+    let hw = thread::available_parallelism()
+        .map(|n| n.get() as u32)
+        .unwrap_or(4);
+    let count = if options.worker_threads > 0 {
+        options.worker_threads.clamp(1, K_MAX_POOL_THREADS as u32)
+    } else {
+        hw.clamp(4, 8)
+    };
+    count as usize
+}
+
+struct SessionSetup {
+    session: Arc<Session>,
+    workers: Vec<Worker<WorkItem>>,
+    stealers: Arc<[Stealer<WorkItem>]>,
+}
+
+fn build_session_and_workers(
+    normalized_root: String,
+    callback: Option<ScanProgressCallback>,
+    options: ScanOptions,
+) -> Option<SessionSetup> {
+    let worker_count = resolve_worker_count(options);
+    let session = Arc::new(Session {
+        root_path: normalized_root.clone(),
+        options,
+        callback,
+        cancelled: AtomicBool::new(false),
+        scanning: AtomicBool::new(true),
+        files_scanned: AtomicU64::new(0),
+        folders_scanned: AtomicU64::new(0),
+        bytes_scanned: AtomicU64::new(0),
+        total_name_u16: AtomicU64::new(0),
+        outstanding_tasks: AtomicI64::new(1),
+        work_generation: AtomicU64::new(0),
+        idle_waiters: AtomicU32::new(0),
+        coord_mutex: Mutex::new(CoordState { done: false }),
+        work_cv: Condvar::new(),
+        progress_cv: Condvar::new(),
+        pool: DirPool::new(),
+        start_time: Instant::now(),
+    });
+
+    session.pool.allocate_range(1)?;
+
+    let mut workers: Vec<Worker<WorkItem>> = Vec::with_capacity(worker_count);
+    let mut stealers_vec: Vec<Stealer<WorkItem>> = Vec::with_capacity(worker_count);
+    for _ in 0..worker_count {
+        let w = Worker::new_lifo();
+        stealers_vec.push(w.stealer());
+        workers.push(w);
+    }
+    let root_ext = extended_length_path(&normalized_root);
+    let mut root_ext_w: Vec<u16> = Vec::with_capacity(root_ext.len() + 1);
+    root_ext_w.extend(root_ext.encode_utf16());
+    workers[0].push(WorkItem {
+        dir_id: 0,
+        ext_path_w: root_ext_w,
+    });
+    let stealers: Arc<[Stealer<WorkItem>]> = Arc::from(stealers_vec.into_boxed_slice());
+    Some(SessionSetup {
+        session,
+        workers,
+        stealers,
+    })
 }
 
 /// Multi-threaded work-stealing storage scanner feeding `StorageTree`.
@@ -864,65 +1114,32 @@ impl ParallelStorageScanner {
         let _lc = self.lifecycle_lock.lock();
         self.cancel_and_join_locked();
 
-        let hw = thread::available_parallelism()
-            .map(|n| n.get() as u32)
-            .unwrap_or(4);
-        let worker_count = if options.worker_threads > 0 {
-            options.worker_threads.clamp(1, 16)
-        } else {
-            hw.clamp(4, 8)
-        };
-
-        let session = Arc::new(Session {
-            root_path: normalized_root.clone(),
-            options,
-            callback,
-            cancelled: AtomicBool::new(false),
-            scanning: AtomicBool::new(true),
-            files_scanned: AtomicU64::new(0),
-            folders_scanned: AtomicU64::new(0),
-            bytes_scanned: AtomicU64::new(0),
-            total_name_u16: AtomicU64::new(0),
-            outstanding_tasks: AtomicI64::new(1),
-            work_generation: AtomicU64::new(0),
-            idle_waiters: AtomicU32::new(0),
-            coord_mutex: Mutex::new(CoordState { done: false }),
-            work_cv: Condvar::new(),
-            progress_cv: Condvar::new(),
-            pool: DirPool::new(),
-            start_time: Instant::now(),
-        });
-
-        if session.pool.allocate_range(1).is_none() {
+        let Some(SessionSetup {
+            session,
+            workers,
+            stealers,
+        }) = build_session_and_workers(normalized_root, callback, options)
+        else {
             return false;
-        }
-
-        let mut workers: Vec<Worker<WorkItem>> = Vec::with_capacity(worker_count as usize);
-        let mut stealers_vec: Vec<Stealer<WorkItem>> = Vec::with_capacity(worker_count as usize);
-        for _ in 0..worker_count {
-            let w = Worker::new_lifo();
-            stealers_vec.push(w.stealer());
-            workers.push(w);
-        }
-        let root_ext = extended_length_path(&normalized_root);
-        let mut root_ext_w: Vec<u16> = Vec::with_capacity(root_ext.len() + 1);
-        root_ext_w.extend(root_ext.encode_utf16());
-        workers[0].push(WorkItem {
-            dir_id: 0,
-            ext_path_w: root_ext_w,
-        });
-        let stealers: Arc<[Stealer<WorkItem>]> = Arc::from(stealers_vec.into_boxed_slice());
+        };
 
         *self.active_session.lock() = Some(Arc::clone(&session));
 
         let coord_session = Arc::clone(&session);
         let handle = thread::spawn(move || {
-            let mut worker_handles = Vec::with_capacity(workers.len());
-            for (idx, w) in workers.into_iter().enumerate() {
-                let s = Arc::clone(&coord_session);
-                let st = Arc::clone(&stealers);
-                worker_handles.push(thread::spawn(move || worker_loop(s, idx, w, st)));
-            }
+            let completion = JobCompletion::new(workers.len() as u32);
+            let jobs: Vec<PoolJob> = workers
+                .into_iter()
+                .enumerate()
+                .map(|(idx, w)| PoolJob {
+                    session: Arc::clone(&coord_session),
+                    worker_idx: idx,
+                    local_worker: w,
+                    stealers: Arc::clone(&stealers),
+                    completion: Arc::clone(&completion),
+                })
+                .collect();
+            ScannerWorkerPool::global().dispatch(jobs);
 
             let progress_step = Duration::from_millis(u64::from(
                 coord_session.options.progress_interval_ms.max(50),
@@ -979,9 +1196,7 @@ impl ParallelStorageScanner {
                 }
             }
 
-            for h in worker_handles {
-                let _ = h.join();
-            }
+            completion.wait();
 
             let was_cancelled = coord_session.cancelled.load(Ordering::Relaxed);
             let final_tree = if !was_cancelled {
@@ -1037,27 +1252,68 @@ impl ParallelStorageScanner {
     }
 
     /// Synchronous convenience scan returning the finalized [`StorageTree`].
+    ///
+    /// Executes worker 0 on the calling thread (with a reusable thread-local 64 KiB
+    /// buffer) and dispatches workers `1..N` onto the persistent scanner worker pool,
+    /// avoiding per-scan OS thread creation and buffer zero-fill overhead.
     #[must_use]
     pub fn scan_sync(root_path: &str, options: ScanOptions) -> Option<Arc<StorageTree>> {
-        let result: Arc<Mutex<Option<Arc<StorageTree>>>> = Arc::new(Mutex::new(None));
-        let res_clone = Arc::clone(&result);
-        let scanner = Self::new();
-        let mut sync_opts = options;
-        sync_opts.emit_progressive_snapshots = false;
-        let ok = scanner.start_scan(
-            root_path,
-            Some(Box::new(move |_f, _d, _b, tree| {
-                if let Some(t) = tree {
-                    *res_clone.lock() = Some(t);
-                }
-            })),
-            sync_opts,
-        );
-        if !ok {
+        let normalized_root = normalize_scan_root(root_path);
+        if normalized_root.is_empty() {
             return None;
         }
-        scanner.wait();
-        result.lock().take()
+        let mut sync_opts = options;
+        sync_opts.emit_progressive_snapshots = false;
+
+        let SessionSetup {
+            session,
+            workers,
+            stealers,
+        } = build_session_and_workers(normalized_root, None, sync_opts)?;
+
+        let mut worker_iter = workers.into_iter().enumerate();
+        let (first_idx, first_worker) = worker_iter.next()?;
+        let peer_count = worker_iter.len() as u32;
+        let completion = if peer_count > 0 {
+            let comp = JobCompletion::new(peer_count);
+            let jobs: Vec<PoolJob> = worker_iter
+                .map(|(idx, w)| PoolJob {
+                    session: Arc::clone(&session),
+                    worker_idx: idx,
+                    local_worker: w,
+                    stealers: Arc::clone(&stealers),
+                    completion: Arc::clone(&comp),
+                })
+                .collect();
+            ScannerWorkerPool::global().dispatch(jobs);
+            Some(comp)
+        } else {
+            None
+        };
+
+        let _err_guard =
+            ThreadErrorModeGuard::new(K_SEM_FAILCRITICALERRORS | K_SEM_NOOPENFILEERRORBOX);
+        CALLER_ENUM_BUF.with(|buf_cell| {
+            let mut buf = buf_cell.borrow_mut();
+            if buf.len() != K_ENUM_BUFFER_U64_LEN {
+                buf.resize(K_ENUM_BUFFER_U64_LEN, 0);
+            }
+            worker_loop(
+                Arc::clone(&session),
+                first_idx,
+                first_worker,
+                Arc::clone(&stealers),
+                &mut buf,
+            );
+        });
+
+        if let Some(comp) = completion {
+            comp.wait();
+        }
+
+        let final_tree = session.build_tree_snapshot(true);
+        session.scanning.store(false, Ordering::Release);
+        final_tree
     }
 
     #[must_use]
@@ -1132,5 +1388,38 @@ mod tests {
         // Whereas FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS DOES set it.
         let flags_recall = compute_entry_flags(K_ATTR_RECALL_ON_DATA_ACCESS, false, false);
         assert_ne!(flags_recall & K_STORAGE_FLAG_CLOUD_PLACEHOLDER, 0);
+    }
+
+    #[test]
+    fn async_start_scan_and_progressive_snapshot_completion() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for i in 0..8 {
+            let sub = dir.path().join(format!("d_{i}"));
+            std::fs::create_dir_all(&sub).expect("mkdir");
+            std::fs::write(sub.join("f.txt"), b"abc").expect("write");
+        }
+        let final_tree: Arc<Mutex<Option<Arc<StorageTree>>>> = Arc::new(Mutex::new(None));
+        let holder = Arc::clone(&final_tree);
+        let scanner = ParallelStorageScanner::new();
+        assert!(scanner.start_scan(
+            &dir.path().to_string_lossy(),
+            Some(Box::new(move |_f, _d, _b, tree| {
+                if let Some(t) = tree
+                    && t.scan_complete
+                {
+                    *holder.lock() = Some(t);
+                }
+            })),
+            ScanOptions {
+                worker_threads: 4,
+                emit_progressive_snapshots: true,
+                ..Default::default()
+            },
+        ));
+        scanner.wait();
+        let tree = final_tree.lock().take().expect("final tree");
+        assert!(tree.scan_complete);
+        assert_eq!(tree.nodes[0].file_count, 8);
+        assert_eq!(tree.nodes[0].folder_count, 8);
     }
 }

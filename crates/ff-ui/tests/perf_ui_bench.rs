@@ -12,8 +12,10 @@ use ff_ui::features::parallel_storage_scanner::{ParallelStorageScanner, ScanOpti
 use ff_ui::shell::file_list_view::FileListView;
 use ff_ui_core::explorer_types::{ExplorerFileItem, ExplorerSortField};
 use ff_ui_core::storage::{
-    K_STORAGE_FLAG_ALLOCATED_KNOWN, K_STORAGE_FLAG_DIR, StorageNode, StorageTree,
+    CushionTreemap, K_STORAGE_FLAG_ALLOCATED_KNOWN, K_STORAGE_FLAG_DIR, StorageNode, StorageTree,
+    TreemapLayoutOptions,
 };
+use ff_ui_win32::treemap_simd::render_treemap_into_bgra_bytes;
 use tempfile::TempDir;
 
 fn median(samples: &mut [f64]) -> f64 {
@@ -145,5 +147,36 @@ fn bench_ui_scanner_sort_and_disk_map() {
     println!(
         "BENCH_METRIC track=C name=disk_map_set_tree_100k median_ms={:.2}",
         median(&mut set_tree_ms)
+    );
+
+    // 4. CushionTreemap 4-wide SSE2 + MT horizontal-stripe rasterizer on 250k-node tree at 1920x1080 (5 runs)
+    let tree_250k = build_synthetic_tree(1000, 250);
+    let tm_opts = TreemapLayoutOptions {
+        width: 1920.0,
+        height: 1080.0,
+        dark_theme: true,
+        show_folder_headers: true,
+        ..Default::default()
+    };
+    let mut treemap = CushionTreemap::new();
+    treemap.build_layout(&tree_250k, &tm_opts);
+    let mut bgra_buf = Vec::new();
+    // Warm up buffer allocation once (matches steady-state DiskMapView::pixel_scratch).
+    let (w0, h0) = render_treemap_into_bgra_bytes(&treemap, &tree_250k, &tm_opts, &mut bgra_buf);
+    assert_eq!((w0, h0), (1920, 1080));
+
+    let mut render_ms = Vec::with_capacity(5);
+    for _ in 0..5 {
+        let t = Instant::now();
+        let (bw, bh) =
+            render_treemap_into_bgra_bytes(&treemap, &tree_250k, &tm_opts, &mut bgra_buf);
+        render_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+        assert_eq!((bw, bh), (1920, 1080));
+    }
+    let render_med = median(&mut render_ms);
+    println!(
+        "BENCH_METRIC track=C name=cushion_treemap_simd_render_1080p median_ms={render_med:.2} nodes={} leaf_tiles={}",
+        tree_250k.nodes.len(),
+        treemap.leaf_tiles().len()
     );
 }
