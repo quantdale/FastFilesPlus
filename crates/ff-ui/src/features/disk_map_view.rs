@@ -491,6 +491,11 @@ impl DiskMapView {
         self.tree.as_ref()
     }
 
+    #[must_use]
+    pub fn is_scanning(&self) -> bool {
+        self.scanning
+    }
+
     /// Re-bakes the BGRA8 `CushionTreemap` GPU bitmap when needed, honoring the
     /// 100 ms resize debounce while scaling the existing bitmap smoothly in the interim.
     pub fn rebake_if_needed(

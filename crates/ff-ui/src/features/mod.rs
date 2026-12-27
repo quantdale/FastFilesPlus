@@ -36,7 +36,11 @@ pub use file_operations::{
 };
 pub use new_file_writer::{NewFileWriteResult, NewFileWriter};
 pub use ole_drag_drop::OleDragDrop;
-pub use parallel_storage_scanner::{ParallelStorageScanner, ScanOptions, ScanProgressCallback};
+pub use parallel_storage_scanner::{
+    LastScanMetrics, ParallelStorageScanner, PendingStorageScanUpdate, ScanEvent,
+    ScanEventCallback, ScanOptions, ScanProgressCallback, ScanTerminalState,
+    StorageScanDeliverySlot,
+};
 pub use preview_controller::PreviewController;
 pub use quick_actions::{ProcessLaunchSpec, QuickActions};
 pub use quick_look_window::QuickLookWindow;

@@ -40,7 +40,7 @@ use ff_ui_core::navigation::{
     parse_navigation_path,
 };
 use ff_ui_core::seams::uia_identity::uia_hash_str;
-use ff_ui_core::storage::{BoundedStorageTreeCache, StorageTree};
+use ff_ui_core::storage::BoundedStorageTreeCache;
 use ff_ui_core::ui_theme::{RectF, UiDensityProfile, get_ui_theme};
 use ff_ui_core::uia::{UiaEventKind, UiaEventNotification, UiaOwnerState};
 use ff_ui_win32::d2d_renderer::D2DRenderer;
@@ -116,7 +116,9 @@ use crate::features::file_operations::{
     K_WM_APP_FILE_OPERATION_CONFLICT, K_WM_APP_FILE_OPERATION_EVENT,
     format_file_op_terminal_status,
 };
-use crate::features::parallel_storage_scanner::{ParallelStorageScanner, ScanOptions};
+use crate::features::parallel_storage_scanner::{
+    ParallelStorageScanner, ScanOptions, ScanTerminalState, StorageScanDeliverySlot,
+};
 use crate::features::quick_actions::{QuickActions, set_quick_actions_dark_theme};
 use crate::features::quick_look_window::QuickLookWindow;
 use crate::features::shell_context_menu::ShellContextMenu;
@@ -274,16 +276,6 @@ enum ShellAction {
     RequestRepaint,
 }
 
-struct StorageScanUpdate {
-    scan_id: u64,
-    scope_key: String,
-    scanning: bool,
-    files: u64,
-    folders: u64,
-    bytes: u64,
-    tree: Option<Arc<StorageTree>>,
-}
-
 struct FolderAggregateResultMsg {
     folder_path: String,
     found: bool,
@@ -420,6 +412,7 @@ pub struct WindowShell {
     disk_map: DiskMapView,
     storage_analysis: StorageAnalysisView,
     scanner: ParallelStorageScanner,
+    storage_scan_delivery: Arc<StorageScanDeliverySlot>,
     storage_tree_cache: BoundedStorageTreeCache,
     active_storage_scan_scope: Option<String>,
     active_storage_scan_id: u64,
@@ -562,6 +555,7 @@ impl WindowShell {
             disk_map: DiskMapView::new(),
             storage_analysis: StorageAnalysisView::new(),
             scanner: ParallelStorageScanner::new(),
+            storage_scan_delivery: Arc::new(StorageScanDeliverySlot::new()),
             storage_tree_cache: BoundedStorageTreeCache::single_scope(),
             active_storage_scan_scope: None,
             active_storage_scan_id: 0,
@@ -1663,8 +1657,10 @@ impl WindowShell {
             ShellAction::StartStorageScan(scope) => self.start_storage_scan(&scope),
             ShellAction::CancelStorageScan => {
                 self.scanner.cancel();
-                self.active_storage_scan_id = self.active_storage_scan_id.wrapping_add(1);
+                self.active_storage_scan_id = self.active_storage_scan_id.wrapping_add(1).max(1);
                 self.active_storage_scan_scope = None;
+                self.storage_scan_delivery
+                    .invalidate(self.active_storage_scan_id);
                 self.disk_map.set_scan_progress(false, 0, 0, 0);
                 self.storage_analysis.set_scan_progress(false, 0, 0, 0);
                 self.request_repaint();
@@ -2026,38 +2022,39 @@ impl WindowShell {
             }
         }
 
+        self.storage_scan_delivery.begin_scan(scan_id);
+
         let hwnd_val = self.hwnd.0 as usize;
-        self.scanner.start_scan(
+        let delivery = Arc::clone(&self.storage_scan_delivery);
+        let started = self.scanner.start_scan_events(
             &target,
-            Some(Box::new(move |files, folders, bytes, tree| {
-                let done = tree.as_ref().is_some_and(|t| t.scan_complete);
-                let payload = Box::into_raw(Box::new(StorageScanUpdate {
-                    scan_id,
-                    scope_key: scope_key.clone(),
-                    scanning: !done,
-                    files,
-                    folders,
-                    bytes,
-                    tree,
-                }));
-                // SAFETY: Posting heap-owned `StorageScanUpdate` to main window; freed on failure.
-                if unsafe {
-                    PostMessageW(
-                        Some(HWND(hwnd_val as *mut c_void)),
-                        K_WM_APP_STORAGE_SCAN_EVENT,
-                        WPARAM(0),
-                        LPARAM(payload as isize),
-                    )
-                    .is_err()
-                } {
-                    // SAFETY: Reclaiming payload on failed `PostMessageW`.
+            Some(Box::new(move |event| {
+                let _ = delivery.publish(scan_id, &scope_key, event, || {
+                    // SAFETY: Posting wake-only notification (`LPARAM(0)`) to main window;
+                    // coalesced payload lives in `StorageScanDeliverySlot`.
                     unsafe {
-                        drop(Box::from_raw(payload));
+                        PostMessageW(
+                            Some(HWND(hwnd_val as *mut c_void)),
+                            K_WM_APP_STORAGE_SCAN_EVENT,
+                            WPARAM(0),
+                            LPARAM(0),
+                        )
+                        .is_ok()
                     }
-                }
+                });
             })),
             ScanOptions::default(),
         );
+        if !started {
+            self.active_storage_scan_id = self.active_storage_scan_id.wrapping_add(1).max(1);
+            self.active_storage_scan_scope = None;
+            self.storage_scan_delivery
+                .invalidate(self.active_storage_scan_id);
+            self.disk_map.set_scan_progress(false, 0, 0, 0);
+            self.storage_analysis.set_scan_progress(false, 0, 0, 0);
+            self.set_transient_status("Could not start storage scan.");
+            self.request_repaint();
+        }
     }
 
     fn any_visible_pane_is_storage_view(&self) -> bool {
@@ -2082,6 +2079,8 @@ impl WindowShell {
         if self.active_storage_scan_scope.is_some() {
             self.active_storage_scan_id = self.active_storage_scan_id.wrapping_add(1).max(1);
             self.active_storage_scan_scope = None;
+            self.storage_scan_delivery
+                .invalidate(self.active_storage_scan_id);
             self.scanner.cancel();
         }
         if !self.storage_tree_cache.is_empty()
@@ -4325,6 +4324,7 @@ impl WindowShell {
         self.marquee_timer_active = false;
         self.drop_target = None;
         self.preview_host.clear();
+        self.storage_scan_delivery.destroy();
         self.scanner.cancel_and_wait();
         self.archive_worker.cancel_and_join();
         self.gallery_view.stop_scan();
@@ -4384,14 +4384,7 @@ impl WindowShell {
                 }
             }
         });
-        drain_owned_messages_on_destroy(self.hwnd, K_WM_APP_STORAGE_SCAN_EVENT, |m| {
-            if m.lParam.0 != 0 {
-                // SAFETY: `WindowShell` scan callback boxed `StorageScanUpdate` into `LPARAM`.
-                unsafe {
-                    drop(Box::from_raw(m.lParam.0 as *mut StorageScanUpdate));
-                }
-            }
-        });
+        drain_owned_messages_on_destroy(self.hwnd, K_WM_APP_STORAGE_SCAN_EVENT, |_| {});
         drain_owned_messages_on_destroy(self.hwnd, K_WM_APP_ARCHIVE_DONE, |m| {
             if m.lParam.0 != 0 {
                 // SAFETY: `ArchiveWorker` callback boxed `ArchiveOperationResult` into `LPARAM`.
@@ -5759,55 +5752,56 @@ impl WindowShell {
                 LRESULT(0)
             }
             K_WM_APP_STORAGE_SCAN_EVENT => {
-                if lparam.0 != 0 {
-                    // SAFETY: Reclaiming boxed `StorageScanUpdate`.
-                    let update = unsafe { Box::from_raw(lparam.0 as *mut StorageScanUpdate) };
-                    if update.scan_id == self.active_storage_scan_id
-                        && self.any_visible_pane_is_storage_view()
+                if let Some(update) = self.storage_scan_delivery.take_pending()
+                    && update.scan_id == self.active_storage_scan_id
+                    && self.any_visible_pane_is_storage_view()
+                {
+                    let is_terminal = update.terminal.is_some();
+                    let still_scanning = !is_terminal;
+                    let scope_matches = self.displayed_storage_scope == update.scope_key;
+                    if is_terminal
+                        && self.active_storage_scan_scope.as_deref()
+                            == Some(update.scope_key.as_str())
                     {
-                        let scope_matches = self.displayed_storage_scope == update.scope_key;
-                        if let Some(tree) = update.tree {
-                            let is_final = !update.scanning;
-                            self.storage_tree_cache
-                                .insert(update.scope_key.clone(), Arc::clone(&tree));
-                            if is_final
-                                && self.active_storage_scan_scope.as_deref()
-                                    == Some(update.scope_key.as_str())
-                            {
-                                self.active_storage_scan_scope = None;
-                            }
-                            if scope_matches {
-                                self.disk_map.set_scan_progress(
-                                    update.scanning,
-                                    update.files,
-                                    update.folders,
-                                    update.bytes,
-                                );
-                                self.storage_analysis.set_scan_progress(
-                                    update.scanning,
-                                    update.files,
-                                    update.folders,
-                                    update.bytes,
-                                );
-                                self.disk_map.set_tree(Some(Arc::clone(&tree)));
-                                self.storage_analysis.set_tree(Some(tree));
-                            }
-                        } else if scope_matches {
+                        self.active_storage_scan_scope = None;
+                    }
+                    if let Some(tree) = update.tree {
+                        self.storage_tree_cache
+                            .insert(update.scope_key.clone(), Arc::clone(&tree));
+                        if scope_matches {
                             self.disk_map.set_scan_progress(
-                                update.scanning,
+                                still_scanning,
                                 update.files,
                                 update.folders,
                                 update.bytes,
                             );
                             self.storage_analysis.set_scan_progress(
-                                update.scanning,
+                                still_scanning,
                                 update.files,
                                 update.folders,
                                 update.bytes,
                             );
+                            self.disk_map.set_tree(Some(Arc::clone(&tree)));
+                            self.storage_analysis.set_tree(Some(tree));
                         }
-                        self.request_repaint();
+                    } else if scope_matches {
+                        self.disk_map.set_scan_progress(
+                            still_scanning,
+                            update.files,
+                            update.folders,
+                            update.bytes,
+                        );
+                        self.storage_analysis.set_scan_progress(
+                            still_scanning,
+                            update.files,
+                            update.folders,
+                            update.bytes,
+                        );
                     }
+                    if update.terminal == Some(ScanTerminalState::Failed) && scope_matches {
+                        self.set_transient_status("Storage scan failed.");
+                    }
+                    self.request_repaint();
                 }
                 LRESULT(0)
             }

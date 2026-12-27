@@ -180,3 +180,245 @@ fn bench_ui_scanner_sort_and_disk_map() {
         treemap.leaf_tiles().len()
     );
 }
+
+fn estimate_storage_tree_bytes(tree: &StorageTree) -> usize {
+    tree.nodes.capacity() * std::mem::size_of::<StorageNode>()
+        + tree.name_pool.capacity() * std::mem::size_of::<u16>()
+        + tree.extensions.capacity() * std::mem::size_of::<String>()
+        + tree.extension_breakdown.capacity() * 32
+}
+
+/// Async progressive scanner benchmark with a deliberately stalled UI consumer.
+/// Measures intermediate tree build count, peak live pending trees, peak retained tree bytes,
+/// first useful snapshot latency, and total scan latency across multiple runs.
+#[test]
+#[ignore]
+fn bench_ui_scanner_stalled_consumer() {
+    use parking_lot::Mutex;
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    let tmp = TempDir::new().expect("tempdir");
+    for d in 0..300usize {
+        let dir = tmp
+            .path()
+            .join(format!("bucket_{:02}", d % 12))
+            .join(format!("sub_{d:04}"));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        for f in 0..30usize {
+            std::fs::write(dir.join(format!("item_{d:04}_{f:02}.txt")), b"hello-storage")
+                .expect("write");
+        }
+    }
+    let root_str = tmp.path().to_string_lossy().into_owned();
+    let opts = ScanOptions {
+        worker_threads: 4,
+        progress_interval_ms: 50,
+        snapshot_interval_ms: 100,
+        use_allocated_for_order: false,
+        emit_progressive_snapshots: true,
+    };
+
+    // Measure uncoalesced queue baseline (one boxed payload per callback while UI is stalled).
+    let mut uncoalesced_ms = Vec::new();
+    let mut uncoalesced_peak_trees = 0usize;
+    let mut uncoalesced_peak_bytes = 0usize;
+    let mut uncoalesced_total_trees = 0usize;
+    let mut uncoalesced_first_view_ms = 0.0f64;
+
+    type UncoalescedScanQueue = Arc<Mutex<VecDeque<(u64, u64, u64, Option<Arc<StorageTree>>)>>>;
+    for _ in 0..3 {
+        let queue: UncoalescedScanQueue = Arc::new(Mutex::new(VecDeque::new()));
+        let peak_trees = Arc::new(AtomicUsize::new(0));
+        let peak_bytes = Arc::new(AtomicUsize::new(0));
+        let total_trees = Arc::new(AtomicUsize::new(0));
+        let first_view_us = Arc::new(AtomicUsize::new(0));
+
+        let scanner = ParallelStorageScanner::new();
+        let t0 = Instant::now();
+        let q_cb = Arc::clone(&queue);
+        let pt_cb = Arc::clone(&peak_trees);
+        let pb_cb = Arc::clone(&peak_bytes);
+        let tt_cb = Arc::clone(&total_trees);
+        let fv_cb = Arc::clone(&first_view_us);
+
+        assert!(scanner.start_scan(
+            &root_str,
+            Some(Box::new(move |files, folders, bytes, tree| {
+                if tree.is_some() {
+                    tt_cb.fetch_add(1, Ordering::Relaxed);
+                    let elapsed_us = t0.elapsed().as_micros().min(usize::MAX as u128) as usize;
+                    let _ = fv_cb.compare_exchange(
+                        0,
+                        elapsed_us.max(1),
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    );
+                }
+                let mut q = q_cb.lock();
+                q.push_back((files, folders, bytes, tree));
+                let live_trees = q.iter().filter(|x| x.3.is_some()).count();
+                let live_bytes: usize = q
+                    .iter()
+                    .filter_map(|x| x.3.as_ref())
+                    .map(|t| estimate_storage_tree_bytes(t))
+                    .sum();
+                pt_cb.fetch_max(live_trees, Ordering::Relaxed);
+                pb_cb.fetch_max(live_bytes, Ordering::Relaxed);
+                // Simulate a stalled UI thread unable to drain messages for 120ms per tick.
+                std::thread::sleep(Duration::from_millis(20));
+            })),
+            opts,
+        ));
+        scanner.wait();
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        // Drain UI queue after stall ends.
+        let mut final_tree = None;
+        while let Some((_, _, _, t)) = queue.lock().pop_front() {
+            if t.is_some() {
+                final_tree = t;
+            }
+        }
+        assert!(final_tree.as_ref().is_some_and(|t| t.scan_complete));
+        uncoalesced_ms.push(elapsed_ms);
+        uncoalesced_peak_trees = uncoalesced_peak_trees.max(peak_trees.load(Ordering::Relaxed));
+        uncoalesced_peak_bytes = uncoalesced_peak_bytes.max(peak_bytes.load(Ordering::Relaxed));
+        uncoalesced_total_trees = uncoalesced_total_trees.max(total_trees.load(Ordering::Relaxed));
+        uncoalesced_first_view_ms = first_view_us.load(Ordering::Relaxed) as f64 / 1000.0;
+    }
+
+    println!(
+        "BENCH_METRIC track=C name=stalled_ui_uncoalesced_300d_9000f median_ms={:.2} first_view_ms={:.2} total_trees={} peak_pending_trees={} peak_pending_kib={:.1}",
+        median(&mut uncoalesced_ms),
+        uncoalesced_first_view_ms,
+        uncoalesced_total_trees,
+        uncoalesced_peak_trees,
+        uncoalesced_peak_bytes as f64 / 1024.0,
+    );
+
+    // Measure bounded coalesced `StorageScanDeliverySlot` under an identical stalled UI pump
+    // (including synthetic 6-interval progressive burst + real async scan metrics).
+    use ff_ui::features::parallel_storage_scanner::{
+        ScanEvent, ScanTerminalState, StorageScanDeliverySlot,
+    };
+
+    let burst_trees: Vec<Arc<StorageTree>> = (0..6)
+        .map(|_| build_synthetic_tree(200, 30))
+        .collect();
+    let final_burst_tree = build_synthetic_tree(300, 30);
+
+    // Uncoalesced burst backlog (6 intermediates + 1 final while UI stalled)
+    let mut uncoalesced_burst = VecDeque::new();
+    let mut uncoalesced_burst_peak_trees = 0usize;
+    let mut uncoalesced_burst_peak_bytes = 0usize;
+    for t in &burst_trees {
+        uncoalesced_burst.push_back(Arc::clone(t));
+        uncoalesced_burst_peak_trees = uncoalesced_burst_peak_trees.max(uncoalesced_burst.len());
+        let bytes: usize = uncoalesced_burst
+            .iter()
+            .map(|x| estimate_storage_tree_bytes(x))
+            .sum();
+        uncoalesced_burst_peak_bytes = uncoalesced_burst_peak_bytes.max(bytes);
+    }
+    uncoalesced_burst.push_back(Arc::clone(&final_burst_tree));
+    uncoalesced_burst_peak_trees = uncoalesced_burst_peak_trees.max(uncoalesced_burst.len());
+    uncoalesced_burst_peak_bytes = uncoalesced_burst_peak_bytes.max(
+        uncoalesced_burst
+            .iter()
+            .map(|x| estimate_storage_tree_bytes(x))
+            .sum(),
+    );
+    uncoalesced_burst.clear();
+
+    // Coalesced `StorageScanDeliverySlot` burst backlog (identical 6 intermediates + 1 final while UI stalled)
+    let slot = StorageScanDeliverySlot::new();
+    slot.begin_scan(1);
+    let mut coalesced_wakes = 0usize;
+    let mut coalesced_peak_trees = 0usize;
+    for (i, t) in burst_trees.iter().enumerate() {
+        let _ = slot.publish(
+            1,
+            "c:\\test",
+            ScanEvent::Progress {
+                files: ((i + 1) * 1000) as u64,
+                folders: ((i + 1) * 40) as u64,
+                bytes: ((i + 1) * 1024 * 1024) as u64,
+                tree: Some(Arc::clone(t)),
+            },
+            || {
+                coalesced_wakes += 1;
+                true
+            },
+        );
+        coalesced_peak_trees = coalesced_peak_trees.max(slot.pending_tree_count());
+    }
+    let _ = slot.publish(
+        1,
+        "c:\\test",
+        ScanEvent::Finished {
+            state: ScanTerminalState::Completed,
+            files: 9000,
+            folders: 300,
+            bytes: 10 * 1024 * 1024,
+            tree: Some(Arc::clone(&final_burst_tree)),
+        },
+        || {
+            coalesced_wakes += 1;
+            true
+        },
+    );
+    coalesced_peak_trees = coalesced_peak_trees.max(slot.pending_tree_count());
+    let coalesced_peak_bytes = estimate_storage_tree_bytes(&final_burst_tree);
+    let delivered = slot.take_pending().expect("terminal delivered");
+    assert_eq!(delivered.terminal, Some(ScanTerminalState::Completed));
+    assert_eq!(coalesced_peak_trees, 1);
+    assert_eq!(coalesced_wakes, 1);
+
+    // Real async scan through `start_scan_events` + `StorageScanDeliverySlot`
+    let mut coalesced_ms = Vec::new();
+    let mut last_metrics = Default::default();
+    for _ in 0..3 {
+        let delivery = Arc::new(StorageScanDeliverySlot::new());
+        delivery.begin_scan(1);
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let scanner = ParallelStorageScanner::new();
+        let t0 = Instant::now();
+        let del_cb = Arc::clone(&delivery);
+        let w_cb = Arc::clone(&wakes);
+        assert!(scanner.start_scan_events(
+            &root_str,
+            Some(Box::new(move |ev| {
+                let _ = del_cb.publish(1, "root", ev, || {
+                    w_cb.fetch_add(1, Ordering::Relaxed);
+                    true
+                });
+            })),
+            opts,
+        ));
+        scanner.wait();
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let pending = delivery.take_pending().expect("final delivered");
+        assert_eq!(pending.terminal, Some(ScanTerminalState::Completed));
+        assert!(pending.tree.as_ref().is_some_and(|t| t.scan_complete));
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        coalesced_ms.push(elapsed_ms);
+        last_metrics = scanner.last_scan_metrics();
+    }
+
+    println!(
+        "BENCH_METRIC track=C name=stalled_ui_burst_comparison uncoalesced_peak_trees={} uncoalesced_peak_kib={:.1} coalesced_peak_trees={} coalesced_peak_kib={:.1} coalesced_wakes={}",
+        uncoalesced_burst_peak_trees,
+        uncoalesced_burst_peak_bytes as f64 / 1024.0,
+        coalesced_peak_trees,
+        coalesced_peak_bytes as f64 / 1024.0,
+        coalesced_wakes,
+    );
+    println!(
+        "BENCH_METRIC track=C name=stalled_ui_coalesced_300d_9000f median_ms={:.2} intermediate_builds={} intermediate_build_ms={:.2} skipped_unchanged={}",
+        median(&mut coalesced_ms),
+        last_metrics.intermediate_builds,
+        last_metrics.intermediate_build_ms,
+        last_metrics.skipped_unchanged_intervals,
+    );
+}

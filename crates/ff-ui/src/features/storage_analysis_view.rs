@@ -391,6 +391,11 @@ impl StorageAnalysisView {
         self.tree.as_ref()
     }
 
+    #[must_use]
+    pub fn is_scanning(&self) -> bool {
+        self.scanning
+    }
+
     pub fn set_active_category_filter(&mut self, category_index: i8) {
         if self.active_category_filter != category_index {
             self.active_category_filter = category_index;

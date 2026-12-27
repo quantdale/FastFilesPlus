@@ -85,7 +85,227 @@ impl Default for ScanOptions {
     }
 }
 
+/// Explicit terminal outcome for an asynchronous [`ParallelStorageScanner`] run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanTerminalState {
+    Completed,
+    Cancelled,
+    Failed,
+}
+
+/// Event delivered by [`ParallelStorageScanner::start_scan_events`].
+#[derive(Debug, Clone)]
+pub enum ScanEvent {
+    Progress {
+        files: u64,
+        folders: u64,
+        bytes: u64,
+        tree: Option<Arc<StorageTree>>,
+    },
+    Finished {
+        state: ScanTerminalState,
+        files: u64,
+        folders: u64,
+        bytes: u64,
+        tree: Option<Arc<StorageTree>>,
+    },
+}
+
+/// Diagnostic metrics from the most recent completed or cancelled scan.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct LastScanMetrics {
+    pub intermediate_builds: u64,
+    pub intermediate_build_ms: f64,
+    pub skipped_unchanged_intervals: u64,
+}
+
+/// Coalesced storage scan update awaiting delivery to the UI thread.
+#[derive(Debug, Clone)]
+pub struct PendingStorageScanUpdate {
+    pub scan_id: u64,
+    pub scope_key: String,
+    pub files: u64,
+    pub folders: u64,
+    pub bytes: u64,
+    pub tree: Option<Arc<StorageTree>>,
+    pub terminal: Option<ScanTerminalState>,
+}
+
+struct DeliveryInner {
+    active_scan_id: u64,
+    destroyed: bool,
+    wake_posted: bool,
+    pending: Option<PendingStorageScanUpdate>,
+}
+
+/// Per-window bounded latest-value mailbox for storage scan updates.
+///
+/// Guarantees:
+/// - At most ONE pending `Arc<StorageTree>` and ONE outstanding UI wake message at any time.
+/// - Newer progress counters merge monotonically without dropping an undelivered tree.
+/// - Terminal states (`Completed`, `Cancelled`, `Failed`) have priority over progress events.
+/// - Synchronized take-and-rearm prevents lost wakes under concurrent producer/UI interleaving.
+/// - Payloads are immediately released on stale scan ID, post failure, scan replacement, or destroy.
+pub struct StorageScanDeliverySlot {
+    inner: Mutex<DeliveryInner>,
+}
+
+impl Default for StorageScanDeliverySlot {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl StorageScanDeliverySlot {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(DeliveryInner {
+                active_scan_id: 0,
+                destroyed: false,
+                wake_posted: false,
+                pending: None,
+            }),
+        }
+    }
+
+    /// Arms the slot for `scan_id`, dropping any superseded pending tree from prior scans.
+    pub fn begin_scan(&self, scan_id: u64) {
+        let mut inner = self.inner.lock();
+        inner.active_scan_id = scan_id;
+        inner.pending = None;
+    }
+
+    /// Invalidates any in-flight scan updates and drops any pending tree immediately.
+    pub fn invalidate(&self, new_scan_id: u64) {
+        let mut inner = self.inner.lock();
+        inner.active_scan_id = new_scan_id;
+        inner.pending = None;
+    }
+
+    /// Permanently disables publication and releases any pending payload on window teardown.
+    pub fn destroy(&self) {
+        let mut inner = self.inner.lock();
+        inner.destroyed = true;
+        inner.pending = None;
+        inner.wake_posted = false;
+    }
+
+    /// Publishes `event` for `scan_id`, coalescing into the single pending slot and invoking
+    /// `post_wake` at most once while a wake is already outstanding.
+    pub fn publish(
+        &self,
+        scan_id: u64,
+        scope_key: &str,
+        event: ScanEvent,
+        post_wake: impl FnOnce() -> bool,
+    ) -> bool {
+        let (files, folders, bytes, new_tree, new_terminal) = match event {
+            ScanEvent::Progress {
+                files,
+                folders,
+                bytes,
+                tree,
+            } => (files, folders, bytes, tree, None),
+            ScanEvent::Finished {
+                state,
+                files,
+                folders,
+                bytes,
+                tree,
+            } => (files, folders, bytes, tree, Some(state)),
+        };
+
+        let should_post = {
+            let mut inner = self.inner.lock();
+            if inner.destroyed || scan_id != inner.active_scan_id {
+                return false;
+            }
+            if let Some(existing) = inner.pending.as_mut() {
+                // Terminal state wins: never let a late progress event downgrade a terminal event.
+                if existing.terminal.is_some() && new_terminal.is_none() {
+                    return true;
+                }
+                existing.files = existing.files.max(files);
+                existing.folders = existing.folders.max(folders);
+                existing.bytes = existing.bytes.max(bytes);
+                if new_tree.is_some() {
+                    existing.tree = new_tree;
+                } else if matches!(
+                    new_terminal,
+                    Some(ScanTerminalState::Cancelled | ScanTerminalState::Failed)
+                ) {
+                    existing.tree = None;
+                }
+                if new_terminal.is_some() {
+                    existing.terminal = new_terminal;
+                }
+            } else {
+                inner.pending = Some(PendingStorageScanUpdate {
+                    scan_id,
+                    scope_key: scope_key.to_owned(),
+                    files,
+                    folders,
+                    bytes,
+                    tree: new_tree,
+                    terminal: new_terminal,
+                });
+            }
+
+            if inner.wake_posted {
+                false
+            } else {
+                inner.wake_posted = true;
+                true
+            }
+        };
+
+        if !should_post {
+            return true;
+        }
+
+        if post_wake() {
+            return true;
+        }
+
+        // Release payload on failed UI wake post so trees are never stranded in memory.
+        let mut inner = self.inner.lock();
+        inner.wake_posted = false;
+        if inner
+            .pending
+            .as_ref()
+            .is_some_and(|p| p.scan_id == scan_id)
+        {
+            inner.pending = None;
+        }
+        false
+    }
+
+    /// Synchronously takes the coalesced update and rearms wake posting under the same lock
+    /// so no concurrent producer update can be stranded without a wake.
+    #[must_use]
+    pub fn take_pending(&self) -> Option<PendingStorageScanUpdate> {
+        let mut inner = self.inner.lock();
+        inner.wake_posted = false;
+        inner.pending.take()
+    }
+
+    /// Returns `1` if a pending `Arc<StorageTree>` is currently buffered, `0` otherwise.
+    #[must_use]
+    pub fn pending_tree_count(&self) -> usize {
+        let inner = self.inner.lock();
+        usize::from(inner.pending.as_ref().is_some_and(|p| p.tree.is_some()))
+    }
+
+    /// Returns `true` if a UI wake notification is currently in flight.
+    #[must_use]
+    pub fn has_wake_posted(&self) -> bool {
+        self.inner.lock().wake_posted
+    }
+}
+
 pub type ScanProgressCallback = Box<dyn Fn(u64, u64, u64, Option<Arc<StorageTree>>) + Send + Sync>;
+pub type ScanEventCallback = Box<dyn Fn(ScanEvent) + Send + Sync>;
 
 #[derive(Debug, Clone, Default)]
 struct ScannedEntry {
@@ -489,7 +709,7 @@ type ScanDirFaultHook = Arc<dyn Fn(&str) + Send + Sync>;
 struct Session {
     root_path: String,
     options: ScanOptions,
-    callback: Option<ScanProgressCallback>,
+    callback: Option<ScanEventCallback>,
     cancelled: AtomicBool,
     failed: AtomicBool,
     scanning: AtomicBool,
@@ -497,6 +717,10 @@ struct Session {
     folders_scanned: AtomicU64,
     bytes_scanned: AtomicU64,
     total_name_u16: AtomicU64,
+    published_dir_revision: AtomicU64,
+    intermediate_builds: AtomicU64,
+    intermediate_build_us: AtomicU64,
+    skipped_unchanged_intervals: AtomicU64,
     outstanding_tasks: AtomicI64,
     work_generation: AtomicU64,
     idle_waiters: AtomicU32,
@@ -592,6 +816,13 @@ impl Session {
             let mut added = 0u32;
 
             for entry in &dir_data.entries {
+                if !is_final
+                    && (added & 255) == 0
+                    && (self.cancelled.load(Ordering::Relaxed)
+                        || self.outstanding_tasks.load(Ordering::Relaxed) == 0)
+                {
+                    return None;
+                }
                 let start = entry.name_offset as usize;
                 let end = start
                     .saturating_add(entry.name_len as usize)
@@ -921,7 +1152,12 @@ fn scan_single_directory(
         let mut offset = 0usize;
         let max_bytes = K_ENUM_BUFFER_BYTES as usize;
         let name_field_off = std::mem::offset_of!(FILE_FULL_DIR_INFO, FileName);
+        let mut parsed_in_chunk = 0u32;
         loop {
+            if (parsed_in_chunk & 63) == 0 && session.cancelled.load(Ordering::Relaxed) {
+                break;
+            }
+            parsed_in_chunk = parsed_in_chunk.wrapping_add(1);
             if offset + std::mem::size_of::<FILE_FULL_DIR_INFO>() > max_bytes {
                 break;
             }
@@ -1020,7 +1256,10 @@ fn publish_directory(
     {
         child_work.reserve(folder_count as usize);
         let mut next_child_id = first_dir_id;
-        for entry in &mut local_entries {
+        for (idx, entry) in local_entries.iter_mut().enumerate() {
+            if (idx & 255) == 0 && session.cancelled.load(Ordering::Relaxed) {
+                break;
+            }
             if (entry.flags & K_STORAGE_FLAG_DIR) != 0 {
                 let start = entry.name_offset as usize;
                 let end = start
@@ -1038,12 +1277,19 @@ fn publish_directory(
     }
 
     let name_u16_len = local_names.len() as u64;
-    if let Some(dir_slot) = session.pool.get_dir(item.dir_id) {
-        let _ = dir_slot.data.set(ScannedDirData {
-            name_pool: local_names,
-            entries: local_entries,
-            partial: dir_partial,
-        });
+    if let Some(dir_slot) = session.pool.get_dir(item.dir_id)
+        && dir_slot
+            .data
+            .set(ScannedDirData {
+                name_pool: local_names,
+                entries: local_entries,
+                partial: dir_partial,
+            })
+            .is_ok()
+    {
+        session
+            .published_dir_revision
+            .fetch_add(1, Ordering::Release);
     }
 
     if file_count > 0 {
@@ -1180,7 +1426,7 @@ struct SessionSetup {
 
 fn build_session_and_workers(
     normalized_root: String,
-    callback: Option<ScanProgressCallback>,
+    callback: Option<ScanEventCallback>,
     options: ScanOptions,
     #[cfg(test)] dir_fault_hook: Option<ScanDirFaultHook>,
 ) -> Option<SessionSetup> {
@@ -1196,6 +1442,10 @@ fn build_session_and_workers(
         folders_scanned: AtomicU64::new(0),
         bytes_scanned: AtomicU64::new(0),
         total_name_u16: AtomicU64::new(0),
+        published_dir_revision: AtomicU64::new(0),
+        intermediate_builds: AtomicU64::new(0),
+        intermediate_build_us: AtomicU64::new(0),
+        skipped_unchanged_intervals: AtomicU64::new(0),
         outstanding_tasks: AtomicI64::new(1),
         work_generation: AtomicU64::new(0),
         idle_waiters: AtomicU32::new(0),
@@ -1254,6 +1504,7 @@ impl Drop for ActiveSessionCleanupGuard {
 pub struct ParallelStorageScanner {
     lifecycle_lock: Mutex<()>,
     active_session: Arc<Mutex<Option<Arc<Session>>>>,
+    last_metrics: Arc<Mutex<LastScanMetrics>>,
     coordinator: Mutex<Option<JoinHandle<()>>>,
     worker_pool: Arc<ScannerWorkerPool>,
     coord_spawner: ThreadSpawnFn,
@@ -1271,6 +1522,7 @@ impl ParallelStorageScanner {
         Self {
             lifecycle_lock: Mutex::new(()),
             active_session: Arc::new(Mutex::new(None)),
+            last_metrics: Arc::new(Mutex::new(LastScanMetrics::default())),
             coordinator: Mutex::new(None),
             worker_pool: Arc::clone(ScannerWorkerPool::global()),
             coord_spawner: default_thread_spawner(),
@@ -1285,10 +1537,17 @@ impl ParallelStorageScanner {
         Self {
             lifecycle_lock: Mutex::new(()),
             active_session: Arc::new(Mutex::new(None)),
+            last_metrics: Arc::new(Mutex::new(LastScanMetrics::default())),
             coordinator: Mutex::new(None),
             worker_pool,
             coord_spawner,
         }
+    }
+
+    /// Returns diagnostic snapshot-build metrics from the most recent scan.
+    #[must_use]
+    pub fn last_scan_metrics(&self) -> LastScanMetrics {
+        *self.last_metrics.lock()
     }
 
     /// Returns `true` while an active scan session arena is retained.
@@ -1303,6 +1562,35 @@ impl ParallelStorageScanner {
         callback: Option<ScanProgressCallback>,
         options: ScanOptions,
     ) -> bool {
+        let wrapped: Option<ScanEventCallback> = callback.map(|cb| {
+            Box::new(move |ev: ScanEvent| match ev {
+                ScanEvent::Progress {
+                    files,
+                    folders,
+                    bytes,
+                    tree,
+                }
+                | ScanEvent::Finished {
+                    files,
+                    folders,
+                    bytes,
+                    tree,
+                    ..
+                } => cb(files, folders, bytes, tree),
+            }) as ScanEventCallback
+        });
+        self.start_scan_events(root_path, wrapped, options)
+    }
+
+    /// Starts an asynchronous storage scan delivering explicit [`ScanEvent::Progress`] and
+    /// [`ScanEvent::Finished`] notifications (including explicit `Completed`, `Cancelled`, and
+    /// `Failed` terminal states).
+    pub fn start_scan_events(
+        &self,
+        root_path: &str,
+        callback: Option<ScanEventCallback>,
+        options: ScanOptions,
+    ) -> bool {
         self.start_scan_internal(
             root_path,
             callback,
@@ -1315,7 +1603,7 @@ impl ParallelStorageScanner {
     fn start_scan_internal(
         &self,
         root_path: &str,
-        callback: Option<ScanProgressCallback>,
+        callback: Option<ScanEventCallback>,
         options: ScanOptions,
         #[cfg(test)] dir_fault_hook: Option<ScanDirFaultHook>,
     ) -> bool {
@@ -1343,8 +1631,10 @@ impl ParallelStorageScanner {
         };
 
         *self.active_session.lock() = Some(Arc::clone(&session));
+        *self.last_metrics.lock() = LastScanMetrics::default();
 
         let active_session_slot = Arc::clone(&self.active_session);
+        let metrics_slot = Arc::clone(&self.last_metrics);
         let coord_session = Arc::clone(&session);
         let worker_pool = Arc::clone(&self.worker_pool);
 
@@ -1399,21 +1689,22 @@ impl ParallelStorageScanner {
                 }
             } else {
                 let progress_step = Duration::from_millis(u64::from(
-                    coord_session.options.progress_interval_ms.max(50),
+                    coord_session.options.progress_interval_ms.max(10),
                 ));
                 let snapshot_step = Duration::from_millis(u64::from(
-                    coord_session.options.snapshot_interval_ms.max(100),
+                    coord_session.options.snapshot_interval_ms.max(10),
                 ));
                 let first_snapshot_delay = Duration::from_millis(u64::from(
-                    coord_session.options.snapshot_interval_ms.min(250),
+                    coord_session.options.snapshot_interval_ms.clamp(10, 250),
                 ));
 
                 let mut last_progress = Instant::now();
-                let mut last_snapshot = Instant::now();
+                let mut last_snapshot_finished_at = coord_session.start_time;
+                let mut last_snapshot_revision = 0u64;
                 let mut first_snapshot_sent = false;
 
                 loop {
-                    let wait_dur = Duration::from_millis(25);
+                    let wait_dur = Duration::from_millis(10);
                     {
                         let mut cs = coord_session.coord_mutex.lock();
                         if !cs.done
@@ -1431,50 +1722,111 @@ impl ParallelStorageScanner {
                     }
 
                     let now = Instant::now();
-                    let need_snapshot = coord_session.options.emit_progressive_snapshots
-                        && (if !first_snapshot_sent {
+                    let cur_rev = coord_session
+                        .published_dir_revision
+                        .load(Ordering::Acquire);
+                    let cadence_due = coord_session.options.emit_progressive_snapshots
+                        && if !first_snapshot_sent {
                             now.duration_since(coord_session.start_time) >= first_snapshot_delay
                         } else {
-                            now.duration_since(last_snapshot) >= snapshot_step
-                        });
+                            now.duration_since(last_snapshot_finished_at) >= snapshot_step
+                        };
+
+                    let need_snapshot = if cadence_due {
+                        if cur_rev > last_snapshot_revision {
+                            true
+                        } else {
+                            coord_session
+                                .skipped_unchanged_intervals
+                                .fetch_add(1, Ordering::Relaxed);
+                            // Advance cadence timer so unchanged intervals don't spin every 10ms.
+                            last_snapshot_finished_at = now;
+                            false
+                        }
+                    } else {
+                        false
+                    };
 
                     let need_progress = now.duration_since(last_progress) >= progress_step;
                     if (need_snapshot || need_progress)
                         && let Some(cb) = coord_session.callback.as_ref()
                     {
                         let snapshot = if need_snapshot {
-                            first_snapshot_sent = true;
-                            last_snapshot = now;
-                            coord_session.build_tree_snapshot(false)
+                            let build_start = Instant::now();
+                            let built = coord_session.build_tree_snapshot(false);
+                            let finished_at = Instant::now();
+                            let elapsed_us =
+                                finished_at.duration_since(build_start).as_micros() as u64;
+                            // Time subsequent intermediate builds from completion so slow builds
+                            // never become immediately due again.
+                            last_snapshot_finished_at = finished_at;
+                            if built.is_some() {
+                                first_snapshot_sent = true;
+                                last_snapshot_revision = cur_rev;
+                                coord_session
+                                    .intermediate_builds
+                                    .fetch_add(1, Ordering::Relaxed);
+                                coord_session
+                                    .intermediate_build_us
+                                    .fetch_add(elapsed_us, Ordering::Relaxed);
+                            }
+                            built
                         } else {
                             None
                         };
-                        last_progress = now;
-                        cb(
-                            coord_session.files_scanned.load(Ordering::Relaxed),
-                            coord_session.folders_scanned.load(Ordering::Relaxed),
-                            coord_session.bytes_scanned.load(Ordering::Relaxed),
-                            snapshot,
-                        );
+                        last_progress = Instant::now();
+                        cb(ScanEvent::Progress {
+                            files: coord_session.files_scanned.load(Ordering::Relaxed),
+                            folders: coord_session.folders_scanned.load(Ordering::Relaxed),
+                            bytes: coord_session.bytes_scanned.load(Ordering::Relaxed),
+                            tree: snapshot,
+                        });
                     }
                 }
             }
 
             completion.wait();
 
-            let aborted = coord_session.cancelled.load(Ordering::Acquire)
-                || coord_session.failed.load(Ordering::Acquire);
-            let final_tree = if !aborted {
+            let failed = coord_session.failed.load(Ordering::Acquire);
+            let cancelled = coord_session.cancelled.load(Ordering::Acquire);
+            let final_tree = if !failed && !cancelled {
                 coord_session.build_tree_snapshot(true)
             } else {
                 None
             };
+            let terminal_state = if failed {
+                ScanTerminalState::Failed
+            } else if cancelled {
+                ScanTerminalState::Cancelled
+            } else if final_tree.is_some() {
+                ScanTerminalState::Completed
+            } else {
+                ScanTerminalState::Failed
+            };
+
+            *metrics_slot.lock() = LastScanMetrics {
+                intermediate_builds: coord_session.intermediate_builds.load(Ordering::Relaxed),
+                intermediate_build_ms: coord_session
+                    .intermediate_build_us
+                    .load(Ordering::Relaxed) as f64
+                    / 1000.0,
+                skipped_unchanged_intervals: coord_session
+                    .skipped_unchanged_intervals
+                    .load(Ordering::Relaxed),
+            };
+
             coord_session.scanning.store(false, Ordering::Release);
             let files_scanned = coord_session.files_scanned.load(Ordering::Relaxed);
             let folders_scanned = coord_session.folders_scanned.load(Ordering::Relaxed);
             let bytes_scanned = coord_session.bytes_scanned.load(Ordering::Relaxed);
             if let Some(cb) = coord_session.callback.as_ref() {
-                cb(files_scanned, folders_scanned, bytes_scanned, final_tree);
+                cb(ScanEvent::Finished {
+                    state: terminal_state,
+                    files: files_scanned,
+                    folders: folders_scanned,
+                    bytes: bytes_scanned,
+                    tree: final_tree,
+                });
             }
             // `_cleanup_guard` clears `active_session_slot` on exit (including unwind).
         });
@@ -1875,6 +2227,8 @@ mod tests {
         );
         let final_trees_on_panic = Arc::new(Mutex::new(Vec::new()));
         let ft_c = Arc::clone(&final_trees_on_panic);
+        let terminal_on_panic = Arc::new(Mutex::new(None));
+        let tp_c = Arc::clone(&terminal_on_panic);
         let panicked_once = Arc::new(AtomicBool::new(false));
         let po_c = Arc::clone(&panicked_once);
         let fault_hook: ScanDirFaultHook = Arc::new(move |path| {
@@ -1884,12 +2238,21 @@ mod tests {
         });
         assert!(scanner_panic.start_scan_internal(
             &root_str,
-            Some(Box::new(move |_f, _d, _b, tree| {
-                if let Some(t) = tree
-                    && t.scan_complete
-                {
+            Some(Box::new(move |ev| match ev {
+                ScanEvent::Progress {
+                    tree: Some(t), ..
+                } if t.scan_complete => {
                     ft_c.lock().push(t);
                 }
+                ScanEvent::Finished { state, tree, .. } => {
+                    *tp_c.lock() = Some(state);
+                    if let Some(t) = tree
+                        && t.scan_complete
+                    {
+                        ft_c.lock().push(t);
+                    }
+                }
+                _ => {}
             })),
             ScanOptions {
                 worker_threads: 4,
@@ -1907,6 +2270,11 @@ mod tests {
             .recv_timeout(Duration::from_secs(5))
             .expect("watchdog: scanner hung after worker panic");
         wait_thread.join().expect("join");
+        assert_eq!(
+            *terminal_on_panic.lock(),
+            Some(ScanTerminalState::Failed),
+            "worker panic must emit explicit ScanTerminalState::Failed"
+        );
         assert!(
             final_trees_on_panic.lock().is_empty(),
             "failed scan must never emit a complete final StorageTree"
@@ -1950,5 +2318,440 @@ mod tests {
 
         partial_pool.shutdown_and_join();
         panic_pool.shutdown_and_join();
+    }
+
+    #[test]
+    fn u1_unchanged_revision_skips_duplicate_builds_and_wide_dir_cancellable() {
+        use std::sync::Barrier;
+        use std::sync::atomic::AtomicUsize;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sub_a = dir.path().join("sub_a");
+        let sub_b = dir.path().join("sub_b");
+        std::fs::create_dir_all(&sub_a).expect("mkdir a");
+        std::fs::create_dir_all(&sub_b).expect("mkdir b");
+        for i in 0..20 {
+            std::fs::write(sub_a.join(format!("a_{i:02}.txt")), b"alpha").expect("write");
+            std::fs::write(sub_b.join(format!("b_{i:02}.txt")), b"beta").expect("write");
+        }
+        let root_str = dir.path().to_string_lossy().into_owned();
+
+        // Pause the single worker inside `sub_b` AFTER root + `sub_a` have published, so
+        // multiple 20ms snapshot intervals elapse with ZERO newly published directory data!
+        let entered_b = Arc::new(Barrier::new(2));
+        let release_b = Arc::new(Barrier::new(2));
+        let hook_fired = Arc::new(AtomicBool::new(false));
+        let entered_c = Arc::clone(&entered_b);
+        let release_c = Arc::clone(&release_b);
+        let fired_c = Arc::clone(&hook_fired);
+        let pause_hook: ScanDirFaultHook = Arc::new(move |path| {
+            if path.ends_with("sub_b") && !fired_c.swap(true, Ordering::AcqRel) {
+                entered_c.wait();
+                release_c.wait();
+            }
+        });
+
+        let pool = ScannerWorkerPool::with_spawner(1, default_thread_spawner());
+        let scanner = ParallelStorageScanner::with_pool_and_coord_spawner(
+            Arc::clone(&pool),
+            default_thread_spawner(),
+        );
+        let progress_events = Arc::new(AtomicUsize::new(0));
+        let intermediate_trees = Arc::new(AtomicUsize::new(0));
+        let final_state = Arc::new(Mutex::new(None));
+        let pe_c = Arc::clone(&progress_events);
+        let it_c = Arc::clone(&intermediate_trees);
+        let fs_c = Arc::clone(&final_state);
+
+        assert!(scanner.start_scan_internal(
+            &root_str,
+            Some(Box::new(move |ev| match ev {
+                ScanEvent::Progress { tree, .. } => {
+                    pe_c.fetch_add(1, Ordering::Relaxed);
+                    if tree.is_some() {
+                        it_c.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                ScanEvent::Finished { state, .. } => {
+                    *fs_c.lock() = Some(state);
+                }
+            })),
+            ScanOptions {
+                worker_threads: 1,
+                progress_interval_ms: 15,
+                snapshot_interval_ms: 20,
+                use_allocated_for_order: false,
+                emit_progressive_snapshots: true,
+            },
+            Some(pause_hook),
+        ));
+
+        entered_b.wait();
+        // Hold worker for ~140ms (several 20ms snapshot intervals) while no new dirs publish.
+        thread::sleep(Duration::from_millis(140));
+        let progress_during_stall = progress_events.load(Ordering::Relaxed);
+        let trees_during_stall = intermediate_trees.load(Ordering::Relaxed);
+        release_b.wait();
+        scanner.wait();
+
+        let metrics = scanner.last_scan_metrics();
+        assert_eq!(*final_state.lock(), Some(ScanTerminalState::Completed));
+        assert!(
+            progress_during_stall >= 2,
+            "progress counters must keep ticking independently during unchanged intervals"
+        );
+        assert!(
+            trees_during_stall <= 1,
+            "unchanged directory revision must not build duplicate intermediate trees (got {trees_during_stall})"
+        );
+        assert!(
+            metrics.skipped_unchanged_intervals >= 1,
+            "expected >= 1 skipped unchanged interval, got {}",
+            metrics.skipped_unchanged_intervals
+        );
+        pool.shutdown_and_join();
+    }
+
+    #[test]
+    fn u2_u3_delivery_slot_coalescing_terminal_priority_post_failure_destroy_and_both_views() {
+        use crate::features::{DiskMapView, StorageAnalysisView};
+        use crate::shell_bridge::{DiskMapHost, StorageAnalysisHost};
+        use std::sync::atomic::AtomicUsize;
+
+        let make_tree = |complete: bool, files: u64| -> Arc<StorageTree> {
+            let mut t = StorageTree::new();
+            t.root_path = r"C:\Test".to_owned();
+            let (off, len) = t.append_name("Test");
+            t.nodes.push(StorageNode {
+                parent_idx: u32::MAX,
+                name_offset: off,
+                name_len: len,
+                flags: K_STORAGE_FLAG_DIR | K_STORAGE_FLAG_ALLOCATED_KNOWN,
+                file_count: files as u32,
+                ..Default::default()
+            });
+            t.scan_complete = complete;
+            Arc::new(t)
+        };
+
+        let slot = Arc::new(StorageScanDeliverySlot::new());
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let allow_post = Arc::new(AtomicBool::new(true));
+
+        let post_fn = || {
+            let w = Arc::clone(&wakes);
+            let ok = Arc::clone(&allow_post);
+            move || {
+                if ok.load(Ordering::Acquire) {
+                    w.fetch_add(1, Ordering::AcqRel);
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+
+        // 1. Stalled UI pump across multiple snapshots: at most 1 pending tree & 1 wake,
+        //    superseded trees dropped immediately, monotonic counters, progress preserves tree.
+        slot.begin_scan(1);
+        let t1 = make_tree(false, 10);
+        let w1 = Arc::downgrade(&t1);
+        assert!(slot.publish(
+            1,
+            r"c:\test",
+            ScanEvent::Progress {
+                files: 10,
+                folders: 2,
+                bytes: 1000,
+                tree: Some(t1),
+            },
+            post_fn()
+        ));
+        assert_eq!(wakes.load(Ordering::Acquire), 1);
+        assert_eq!(slot.pending_tree_count(), 1);
+
+        let t2 = make_tree(false, 25);
+        let w2 = Arc::downgrade(&t2);
+        assert!(slot.publish(
+            1,
+            r"c:\test",
+            ScanEvent::Progress {
+                files: 25,
+                folders: 4,
+                bytes: 2500,
+                tree: Some(t2),
+            },
+            post_fn()
+        ));
+        // Old intermediate tree `t1` MUST be released immediately upon replacement!
+        assert!(w1.upgrade().is_none(), "superseded tree must be dropped");
+        assert_eq!(slot.pending_tree_count(), 1);
+        assert_eq!(wakes.load(Ordering::Acquire), 1);
+
+        // Newer counter-only progress (including regressed counters test) preserves `t2` & monotonicity.
+        assert!(slot.publish(
+            1,
+            r"c:\test",
+            ScanEvent::Progress {
+                files: 20, // regressed
+                folders: 5,
+                bytes: 3000,
+                tree: None,
+            },
+            post_fn()
+        ));
+        assert!(w2.upgrade().is_some(), "undelivered tree must be preserved");
+        assert_eq!(wakes.load(Ordering::Acquire), 1);
+
+        // Terminal Completed replaces intermediate tree and wins over any late progress.
+        let t_final = make_tree(true, 40);
+        assert!(slot.publish(
+            1,
+            r"c:\test",
+            ScanEvent::Finished {
+                state: ScanTerminalState::Completed,
+                files: 40,
+                folders: 6,
+                bytes: 4000,
+                tree: Some(Arc::clone(&t_final)),
+            },
+            post_fn()
+        ));
+        assert!(w2.upgrade().is_none());
+        assert!(slot.publish(
+            1,
+            r"c:\test",
+            ScanEvent::Progress {
+                files: 41,
+                folders: 6,
+                bytes: 4100,
+                tree: None,
+            },
+            post_fn()
+        ));
+
+        let delivered = slot.take_pending().expect("pending terminal update");
+        assert_eq!(delivered.terminal, Some(ScanTerminalState::Completed));
+        assert_eq!(delivered.files, 40);
+        assert_eq!(delivered.folders, 6);
+        assert_eq!(delivered.bytes, 4000);
+        assert!(delivered.tree.as_ref().is_some_and(|t| t.scan_complete));
+        assert!(!slot.has_wake_posted());
+        assert_eq!(slot.pending_tree_count(), 0);
+
+        // 2. Post failure releases pending tree immediately and resets wake_posted.
+        allow_post.store(false, Ordering::Release);
+        let t_fail_post = make_tree(false, 5);
+        let w_fail_post = Arc::downgrade(&t_fail_post);
+        assert!(!slot.publish(
+            1,
+            r"c:\test",
+            ScanEvent::Progress {
+                files: 5,
+                folders: 1,
+                bytes: 500,
+                tree: Some(t_fail_post),
+            },
+            post_fn()
+        ));
+        assert!(
+            w_fail_post.upgrade().is_none(),
+            "failed post must release pending tree immediately"
+        );
+        assert!(!slot.has_wake_posted());
+        allow_post.store(true, Ordering::Release);
+
+        // 3. No-tree termination (Failed) + rejected start clear BOTH DiskMapView & StorageAnalysisView!
+        let mut disk_map = DiskMapView::new();
+        let mut storage_analysis = StorageAnalysisView::new();
+        disk_map.set_scan_progress(true, 10, 2, 1000);
+        storage_analysis.set_scan_progress(true, 10, 2, 1000);
+        assert!(disk_map.is_scanning());
+        assert!(storage_analysis.is_scanning());
+
+        slot.begin_scan(2);
+        assert!(slot.publish(
+            2,
+            r"c:\test",
+            ScanEvent::Finished {
+                state: ScanTerminalState::Failed,
+                files: 10,
+                folders: 2,
+                bytes: 1000,
+                tree: None,
+            },
+            post_fn()
+        ));
+        let fail_update = slot.take_pending().expect("failed terminal update");
+        assert_eq!(fail_update.terminal, Some(ScanTerminalState::Failed));
+        assert!(fail_update.tree.is_none());
+        let still_scanning = fail_update.terminal.is_none();
+        disk_map.set_scan_progress(
+            still_scanning,
+            fail_update.files,
+            fail_update.folders,
+            fail_update.bytes,
+        );
+        storage_analysis.set_scan_progress(
+            still_scanning,
+            fail_update.files,
+            fail_update.folders,
+            fail_update.bytes,
+        );
+        assert!(!disk_map.is_scanning());
+        assert!(!storage_analysis.is_scanning());
+
+        // 4. Stale scan ID rejection & window destroy release ownership cleanly.
+        slot.begin_scan(3);
+        let t_stale = make_tree(false, 99);
+        let w_stale = Arc::downgrade(&t_stale);
+        assert!(!slot.publish(
+            2, // stale scan_id
+            r"c:\test",
+            ScanEvent::Progress {
+                files: 99,
+                folders: 1,
+                bytes: 99,
+                tree: Some(t_stale),
+            },
+            post_fn()
+        ));
+        assert!(w_stale.upgrade().is_none());
+
+        let t_destroy = make_tree(false, 50);
+        let w_destroy = Arc::downgrade(&t_destroy);
+        assert!(slot.publish(
+            3,
+            r"c:\test",
+            ScanEvent::Progress {
+                files: 50,
+                folders: 2,
+                bytes: 500,
+                tree: Some(t_destroy),
+            },
+            post_fn()
+        ));
+        slot.destroy();
+        assert!(w_destroy.upgrade().is_none());
+        assert_eq!(slot.pending_tree_count(), 0);
+        assert!(slot.take_pending().is_none());
+    }
+
+    #[test]
+    fn u1_u2_u3_async_progressive_matches_sync_totals_and_rankings_on_wide_and_deep_trees() {
+        use std::sync::atomic::AtomicUsize;
+
+        // 1. Fixed wide tree (400 files in one dir) + 2. Fixed deep tree (depth 12 x 3 branches)
+        let wide_dir = tempfile::tempdir().expect("wide");
+        for i in 0..400usize {
+            let ext = match i % 4 {
+                0 => "rs",
+                1 => "txt",
+                2 => "bin",
+                _ => "log",
+            };
+            let payload = vec![b'x'; (i % 17 + 1) * 64];
+            std::fs::write(wide_dir.path().join(format!("wide_{i:04}.{ext}")), payload)
+                .expect("write wide");
+        }
+
+        let deep_dir = tempfile::tempdir().expect("deep");
+        let mut cur = deep_dir.path().to_path_buf();
+        for depth in 0..12usize {
+            cur = cur.join(format!("lvl_{depth:02}"));
+            std::fs::create_dir_all(&cur).expect("mkdir deep");
+            for b in 0..3usize {
+                let branch = cur.join(format!("br_{b}"));
+                std::fs::create_dir_all(&branch).expect("mkdir branch");
+                std::fs::write(
+                    branch.join(format!("deep_{depth:02}_{b}.dat")),
+                    vec![b'd'; (depth + 1) * (b + 1) * 128],
+                )
+                .expect("write deep");
+            }
+        }
+
+        for root in [wide_dir.path(), deep_dir.path()] {
+            let root_str = root.to_string_lossy().into_owned();
+            let sync_tree = ParallelStorageScanner::scan_sync(
+                &root_str,
+                ScanOptions {
+                    worker_threads: 4,
+                    emit_progressive_snapshots: false,
+                    ..Default::default()
+                },
+            )
+            .expect("sync tree");
+
+            let slot = Arc::new(StorageScanDeliverySlot::new());
+            slot.begin_scan(1);
+            let wakes = Arc::new(AtomicUsize::new(0));
+            let peak_pending = Arc::new(AtomicUsize::new(0));
+            let scanner = ParallelStorageScanner::new();
+
+            let s_cb = Arc::clone(&slot);
+            let w_cb = Arc::clone(&wakes);
+            let pp_cb = Arc::clone(&peak_pending);
+            assert!(scanner.start_scan_events(
+                &root_str,
+                Some(Box::new(move |ev| {
+                    let _ = s_cb.publish(1, "scope", ev, || {
+                        w_cb.fetch_add(1, Ordering::AcqRel);
+                        true
+                    });
+                    pp_cb.fetch_max(s_cb.pending_tree_count(), Ordering::Relaxed);
+                })),
+                ScanOptions {
+                    worker_threads: 4,
+                    progress_interval_ms: 10,
+                    snapshot_interval_ms: 15,
+                    use_allocated_for_order: false,
+                    emit_progressive_snapshots: true,
+                },
+            ));
+            // UI pump stays completely paused until scan finishes -> bounded backlog <= 1 tree!
+            scanner.wait();
+            assert!(peak_pending.load(Ordering::Relaxed) <= 1);
+            assert_eq!(wakes.load(Ordering::Acquire), 1);
+
+            let pending = slot.take_pending().expect("terminal delivery");
+            assert_eq!(pending.terminal, Some(ScanTerminalState::Completed));
+            let async_tree = pending.tree.expect("final async tree");
+            assert!(async_tree.scan_complete);
+
+            assert_eq!(async_tree.nodes.len(), sync_tree.nodes.len());
+            assert_eq!(async_tree.nodes[0].file_count, sync_tree.nodes[0].file_count);
+            assert_eq!(
+                async_tree.nodes[0].folder_count,
+                sync_tree.nodes[0].folder_count
+            );
+            assert_eq!(
+                async_tree.nodes[0].logical_bytes,
+                sync_tree.nodes[0].logical_bytes
+            );
+            assert_eq!(
+                async_tree.extension_breakdown.len(),
+                sync_tree.extension_breakdown.len()
+            );
+            assert_eq!(
+                async_tree.top_largest_files.len(),
+                sync_tree.top_largest_files.len()
+            );
+            assert_eq!(
+                async_tree.top_largest_folders.len(),
+                sync_tree.top_largest_folders.len()
+            );
+            let async_top_sizes: Vec<u64> = async_tree
+                .top_largest_files
+                .iter()
+                .map(|&idx| async_tree.nodes[idx as usize].logical_bytes)
+                .collect();
+            let sync_top_sizes: Vec<u64> = sync_tree
+                .top_largest_files
+                .iter()
+                .map(|&idx| sync_tree.nodes[idx as usize].logical_bytes)
+                .collect();
+            assert_eq!(async_top_sizes, sync_top_sizes);
+        }
     }
 }
