@@ -58,7 +58,8 @@ CREATE INDEX IF NOT EXISTS idx_entries_parent ON entries(volume_id, parent_frn_l
 CREATE TABLE IF NOT EXISTS store_maintenance_meta (
   id INTEGER PRIMARY KEY CHECK (id = 1),
   last_vacuum_time INTEGER NOT NULL DEFAULT 0,
-  last_vacuum_size_bytes INTEGER NOT NULL DEFAULT 0
+  last_vacuum_size_bytes INTEGER NOT NULL DEFAULT 0,
+  compact_mutation_seq INTEGER NOT NULL DEFAULT 0
 );";
 
 const K_MIGRATE_V1_TO_V2_SQL: &str = "ALTER TABLE entries ADD COLUMN allocated_size_bytes INTEGER;";
@@ -532,8 +533,12 @@ impl Store {
                             .is_ok()
                             && conn
                                 .execute(
-                                    "INSERT OR REPLACE INTO store_maintenance_meta \
-                                     (id, last_vacuum_time, last_vacuum_size_bytes) VALUES (1, ?1, ?2);",
+                                    "INSERT INTO store_maintenance_meta \
+                                     (id, last_vacuum_time, last_vacuum_size_bytes, compact_mutation_seq) \
+                                     VALUES (1, ?1, ?2, 0) \
+                                     ON CONFLICT(id) DO UPDATE SET \
+                                     last_vacuum_time=excluded.last_vacuum_time, \
+                                     last_vacuum_size_bytes=excluded.last_vacuum_size_bytes;",
                                     params![now_seconds as i64, current_db_size as i64],
                                 )
                                 .is_ok()
@@ -567,20 +572,30 @@ impl Store {
             return result;
         }
 
-        // Ensure `os_build` column exists before any branch below calls rebuild.
+        // Ensure `os_build` and `compact_mutation_seq` columns exist on existing databases.
         if !fresh_empty_initialized {
-            let os_build_ready = {
+            let schema_cols_ready = {
                 let conn = self.conn.as_ref().expect("connection open");
-                match table_has_column(conn, "entry_name_index_meta", "os_build") {
+                let os_ok = match table_has_column(conn, "entry_name_index_meta", "os_build") {
                     Ok(true) => true,
                     Ok(false) => exec_sql(
                         conn,
                         "ALTER TABLE entry_name_index_meta ADD COLUMN os_build TEXT NOT NULL DEFAULT '';",
                     ),
                     Err(_) => false,
-                }
+                };
+                os_ok
+                    && match table_has_column(conn, "store_maintenance_meta", "compact_mutation_seq")
+                    {
+                        Ok(true) => true,
+                        Ok(false) => exec_sql(
+                            conn,
+                            "ALTER TABLE store_maintenance_meta ADD COLUMN compact_mutation_seq INTEGER NOT NULL DEFAULT 0;",
+                        ),
+                        Err(_) => false,
+                    }
             };
-            if !os_build_ready {
+            if !schema_cols_ready {
                 self.close(true);
                 result.timings.total_ms = elapsed_ms(open_start);
                 return result;
@@ -742,7 +757,11 @@ impl Store {
                 }
             } else {
                 let _ = conn.execute(
-                    "INSERT OR REPLACE INTO store_maintenance_meta (id, last_vacuum_time, last_vacuum_size_bytes) VALUES (1, ?1, ?2);",
+                    "INSERT INTO store_maintenance_meta (id, last_vacuum_time, last_vacuum_size_bytes, compact_mutation_seq) \
+                     VALUES (1, ?1, ?2, 0) \
+                     ON CONFLICT(id) DO UPDATE SET \
+                     last_vacuum_time=excluded.last_vacuum_time, \
+                     last_vacuum_size_bytes=excluded.last_vacuum_size_bytes;",
                     params![self.last_vacuum_time_seconds as i64, self.last_vacuum_size_bytes as i64],
                 );
             }
@@ -954,9 +973,24 @@ impl Store {
         exec_sql(conn, "PRAGMA wal_checkpoint(TRUNCATE);")
     }
 
-    /// Computes a deterministic 64-bit freshness digest over the open database's entry count
-    /// and volume metadata (availability, journal ID, resume USN, scan completion, and rowid
-    /// watermark) so stale `.ffidx` caches are always detected even when DB file size is unchanged.
+    /// Returns the durable monotonic content/visibility mutation sequence persisted in SQLite.
+    #[must_use]
+    pub fn compact_mutation_seq(&self) -> u64 {
+        let Some(conn) = self.conn.as_ref() else {
+            return 0;
+        };
+        conn.query_row(
+            "SELECT compact_mutation_seq FROM store_maintenance_meta WHERE id=1;",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap_or(0) as u64
+    }
+
+    /// Computes a deterministic 64-bit freshness digest over the open database's durable
+    /// mutation sequence, entry count, and volume metadata (availability, journal ID, resume USN,
+    /// scan completion, and rowid watermark) so stale `.ffidx` caches — including same-count
+    /// in-place edits and renames — are always detected.
     pub fn compute_compact_freshness_digest(&self) -> u64 {
         let Some(conn) = self.conn.as_ref() else {
             return 0;
@@ -967,6 +1001,13 @@ impl Store {
             *h = h.wrapping_mul(0x0100_0000_01b3);
         };
 
+        let mutation_seq: u64 = conn
+            .query_row(
+                "SELECT compact_mutation_seq FROM store_maintenance_meta WHERE id=1;",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap_or(0) as u64;
         let total_entries: u64 = conn
             .query_row("SELECT COUNT(*) FROM entries;", [], |row| {
                 row.get::<_, i64>(0)
@@ -979,12 +1020,13 @@ impl Store {
                 |row| row.get::<_, i64>(0),
             )
             .unwrap_or(0) as u64;
-        let data_version: u64 = conn
-            .query_row("PRAGMA schema_version;", [], |row| row.get::<_, i64>(0))
+        let user_version: u64 = conn
+            .query_row("PRAGMA user_version;", [], |row| row.get::<_, i64>(0))
             .unwrap_or(0) as u64;
+        mix(&mut h, mutation_seq);
         mix(&mut h, total_entries);
         mix(&mut h, max_term_rowid);
-        mix(&mut h, data_version);
+        mix(&mut h, user_version);
 
         if let Ok(mut stmt) = conn.prepare(
             "SELECT id, serial_number, available, COALESCE(journal_id, 0), resume_usn, \
@@ -1080,7 +1122,11 @@ impl Store {
         self.last_vacuum_size_bytes = database_file_size(&self.db_path_utf8);
         if let Some(conn) = self.conn.as_ref() {
             let _ = conn.execute(
-                "INSERT OR REPLACE INTO store_maintenance_meta (id, last_vacuum_time, last_vacuum_size_bytes) VALUES (1, ?1, ?2);",
+                "INSERT INTO store_maintenance_meta (id, last_vacuum_time, last_vacuum_size_bytes, compact_mutation_seq) \
+                 VALUES (1, ?1, ?2, 0) \
+                 ON CONFLICT(id) DO UPDATE SET \
+                 last_vacuum_time=excluded.last_vacuum_time, \
+                 last_vacuum_size_bytes=excluded.last_vacuum_size_bytes;",
                 params![self.last_vacuum_time_seconds as i64, self.last_vacuum_size_bytes as i64],
             );
         }
@@ -1170,7 +1216,11 @@ impl Store {
         *last_vacuum_time_seconds = now_epoch_seconds;
         *last_vacuum_size_bytes = database_file_size(db_path_utf8);
         let _ = conn.execute(
-            "INSERT OR REPLACE INTO store_maintenance_meta (id, last_vacuum_time, last_vacuum_size_bytes) VALUES (1, ?1, ?2);",
+            "INSERT INTO store_maintenance_meta (id, last_vacuum_time, last_vacuum_size_bytes, compact_mutation_seq) \
+             VALUES (1, ?1, ?2, 0) \
+             ON CONFLICT(id) DO UPDATE SET \
+             last_vacuum_time=excluded.last_vacuum_time, \
+             last_vacuum_size_bytes=excluded.last_vacuum_size_bytes;",
             params![*last_vacuum_time_seconds as i64, *last_vacuum_size_bytes as i64],
         );
         true
@@ -1192,12 +1242,22 @@ impl Store {
             return Some((VolumeRowId(id), false));
         }
 
-        conn.execute(
-            "INSERT INTO volumes(volume_guid, serial_number, available, last_seen_time) VALUES (?1,?2,1,0);",
-            params![key.volume_guid.as_slice(), i64::from(key.serial_number)],
-        )
-        .ok()?;
-        Some((VolumeRowId(conn.last_insert_rowid()), true))
+        if !exec_sql(conn, "BEGIN IMMEDIATE;") {
+            return None;
+        }
+        let inserted = conn
+            .execute(
+                "INSERT INTO volumes(volume_guid, serial_number, available, last_seen_time) VALUES (?1,?2,1,0);",
+                params![key.volume_guid.as_slice(), i64::from(key.serial_number)],
+            )
+            .is_ok();
+        let row_id = if inserted { conn.last_insert_rowid() } else { 0 };
+        if inserted && bump_compact_mutation_seq(conn) && exec_sql(conn, "COMMIT;") {
+            Some((VolumeRowId(row_id), true))
+        } else {
+            let _ = exec_sql(conn, "ROLLBACK;");
+            None
+        }
     }
 
     pub fn get_volume_metadata(&self, volume_row_id: VolumeRowId) -> Option<VolumeMetadata> {
@@ -1257,12 +1317,29 @@ impl Store {
             )
             .ok()?;
         let visibility_changed = (current_avail != 0) != available;
+        if visibility_changed {
+            if !exec_sql(conn, "BEGIN IMMEDIATE;") {
+                return None;
+            }
+            let ok = conn
+                .execute(
+                    "UPDATE volumes SET available=?1, last_seen_time=?2 WHERE id=?3;",
+                    params![i32::from(available), now_timestamp as i64, volume_row_id.0],
+                )
+                .is_ok()
+                && bump_compact_mutation_seq(conn);
+            if ok && exec_sql(conn, "COMMIT;") {
+                return Some(true);
+            }
+            let _ = exec_sql(conn, "ROLLBACK;");
+            return None;
+        }
         conn.execute(
             "UPDATE volumes SET available=?1, last_seen_time=?2 WHERE id=?3;",
             params![i32::from(available), now_timestamp as i64, volume_row_id.0],
         )
         .ok()?;
-        Some(visibility_changed)
+        Some(false)
     }
 
     pub fn set_journal_position(
@@ -1358,6 +1435,9 @@ impl Store {
                 .execute("DELETE FROM volumes WHERE id=?1;", params![volume_row_id.0])
                 .is_ok();
         }
+        if ok {
+            ok = bump_compact_mutation_seq(conn);
+        }
         if ok && exec_sql(conn, "COMMIT;") {
             true
         } else {
@@ -1379,7 +1459,7 @@ impl Store {
             return false;
         }
 
-        let ok = apply_batch_inner(conn, volume_row_id, changes);
+        let ok = apply_batch_inner(conn, volume_row_id, changes) && bump_compact_mutation_seq(conn);
         if !ok {
             let _ = exec_sql(conn, "ROLLBACK;");
             return false;
@@ -1735,6 +1815,15 @@ pub(crate) fn fold_ascii_utf8(utf8: &str) -> String {
 
 pub(crate) fn exec_sql(conn: &Connection, sql: &str) -> bool {
     conn.execute_batch(sql).is_ok()
+}
+
+fn bump_compact_mutation_seq(conn: &Connection) -> bool {
+    conn.execute(
+        "INSERT INTO store_maintenance_meta (id, compact_mutation_seq) VALUES (1, 1) \
+         ON CONFLICT(id) DO UPDATE SET compact_mutation_seq = compact_mutation_seq + 1;",
+        [],
+    )
+    .is_ok()
 }
 
 pub(crate) fn is_in_memory_database_path(path: &str) -> bool {

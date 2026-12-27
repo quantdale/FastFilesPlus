@@ -1,9 +1,15 @@
 //! Integration tests and real-scale benchmark for the UFFS-inspired `CompactSearchIndex`
 //! and `fastfiles.ffidx` binary cache wired through `IndexPipeline`.
 
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier};
+use std::thread;
+use std::time::{Duration, Instant};
 
-use ff_engine::index_pipeline::{IndexPipeline, SearchTimings};
+use ff_engine::index_pipeline::{
+    CompactRefreshAction, CompactRefreshConfig, CompactRefreshScheduler, CompactTestHooks,
+    IndexPipeline, SearchTimings, ShutdownCompactSnapshot,
+};
 use ff_indexstore::compact_cache::{
     is_compact_cache_fresh_for_db, load_compact_cache, save_compact_cache,
 };
@@ -654,6 +660,761 @@ fn cold_volume_mft_usn_and_repeated_compact_rebuilds_stay_memory_bounded() {
     );
     assert_eq!(pipe.get_projection_memory_diagnostics().estimated_bytes, 0);
     pipe.close();
+}
+
+/// Regression test for Change 6 (I1):
+/// 1. Concurrent rename committing between compact snapshot capture and publication is immediately
+///    visible to search and cannot have its pending mutation cleared by the older build.
+/// 2. Out-of-order older builders finishing late cannot replace a newer generation in memory OR
+///    on disk (both before publication and before disk replacement).
+#[test]
+fn i1_barrier_commit_at_publication_and_out_of_order_builders() {
+    let tmp = TempDir::new().expect("tempdir");
+    let db_path = tmp.path().join("i1.db");
+    let cache_path = tmp.path().join("i1.ffidx");
+    let vol_key = VolumeKey::new([0xA1; 16], 101);
+
+    let pipe = Arc::new(IndexPipeline::new());
+    assert!(pipe.open(&db_path.to_string_lossy(), None));
+    let vol_id = pipe.resolve_volume(&vol_key);
+    assert!(pipe.set_volume_available(vol_id, true, 1));
+    pipe.set_volume_rules(
+        vol_id,
+        VolumeSetting {
+            key: r"C:\".to_owned(),
+            enabled: true,
+            rules: Vec::new(),
+        },
+    );
+    assert!(pipe.apply_mft_batch_v2(
+        vol_id,
+        &[
+            make_mft(5, 5, "C:", 0, true),
+            make_mft(10, 5, "Docs", 0, true),
+            make_mft(20, 10, "before_rename_alpha.txt", 128, false),
+        ],
+    ));
+    assert!(pipe.rebuild_compact_index(Some(&cache_path)));
+    assert!(!pipe.compact_refresh_due(1));
+
+    // --- Part A: Commit between capture and publication ---
+    let entered_hook = Arc::new(Barrier::new(2));
+    let release_hook = Arc::new(Barrier::new(2));
+    let hook_armed = Arc::new(AtomicBool::new(true));
+    {
+        let entered = Arc::clone(&entered_hook);
+        let release = Arc::clone(&release_hook);
+        let armed = Arc::clone(&hook_armed);
+        pipe.set_compact_test_hooks(CompactTestHooks {
+            on_before_publish: Some(Arc::new(move |_gen| {
+                if armed.swap(false, Ordering::AcqRel) {
+                    entered.wait();
+                    release.wait();
+                }
+            })),
+            ..Default::default()
+        });
+    }
+
+    // Trigger an unrelated mutation so we have a fresh build_gen to build, then start Builder A.
+    assert!(pipe.apply_mft_batch_v2(
+        vol_id,
+        &[make_mft(21, 10, "seed_trigger.txt", 64, false)],
+    ));
+    let pipe_a = Arc::clone(&pipe);
+    let cache_a = cache_path.clone();
+    let builder_a =
+        thread::spawn(move || pipe_a.rebuild_compact_index_detailed(Some(&cache_a)));
+
+    // Wait until Builder A captured the pre-rename snapshot and paused before publishing.
+    entered_hook.wait();
+
+    // Commit rename while Builder A is paused between capture and publish.
+    assert!(pipe.apply_usn_batch_v2(
+        vol_id,
+        &[UsnDeltaV2 {
+            fixed: UsnDeltaFixedV2 {
+                file_reference_number: 20,
+                parent_file_reference_number: 10,
+                usn: 50,
+                reason: K_USN_REASON_RENAME_NEW_NAME,
+                field_mask: K_USN_FIELD_MASK_ALL,
+                size_bytes: 128,
+                file_attributes: K_FILE_ATTRIBUTE_ARCHIVE,
+                file_name_length_chars: "after_rename_beta.txt".len() as u16,
+                ..Default::default()
+            },
+            file_name: "after_rename_beta.txt".encode_utf16().collect(),
+        }],
+    ));
+
+    // Search beginning immediately after commit sees new name and NOT old name.
+    let search = |q: &str| {
+        pipe.search_indexed(
+            &IndexedSearchRequest {
+                request_id: 1,
+                scope: 3,
+                sort_field: 0,
+                descending: false,
+                max_results: 50,
+                query: q.encode_utf16().collect(),
+                scope_path: Vec::new(),
+            },
+            None,
+            None,
+        )
+    };
+    assert_eq!(search("after_rename_beta").candidates.len(), 1);
+    assert!(search("before_rename_alpha").candidates.is_empty());
+
+    // Release Builder A -> older build must NOT publish or clear the outstanding rename!
+    release_hook.wait();
+    let outcome_a = builder_a.join().expect("join builder A");
+    assert!(outcome_a.built);
+    assert!(!outcome_a.published);
+    assert!(outcome_a.superseded);
+    assert!(
+        pipe.compact_refresh_due(1),
+        "older build must never clear pending mutations committed after capture"
+    );
+    assert_eq!(search("after_rename_beta").candidates.len(), 1);
+    assert!(search("before_rename_alpha").candidates.is_empty());
+
+    // --- Part B: Newer builder publishes & saves BEFORE older builder finishes ---
+    let entered_b = Arc::new(Barrier::new(2));
+    let release_b = Arc::new(Barrier::new(2));
+    let armed_b = Arc::new(AtomicBool::new(true));
+    {
+        let entered = Arc::clone(&entered_b);
+        let release = Arc::clone(&release_b);
+        let armed = Arc::clone(&armed_b);
+        pipe.set_compact_test_hooks(CompactTestHooks {
+            on_before_publish: Some(Arc::new(move |_gen| {
+                if armed.swap(false, Ordering::AcqRel) {
+                    entered.wait();
+                    release.wait();
+                }
+            })),
+            ..Default::default()
+        });
+    }
+
+    let pipe_old = Arc::clone(&pipe);
+    let cache_old = cache_path.clone();
+    let older_builder =
+        thread::spawn(move || pipe_old.rebuild_compact_index_detailed(Some(&cache_old)));
+    entered_b.wait();
+
+    // Commit a newer file and let a newer builder publish + save to disk first.
+    assert!(pipe.apply_mft_batch_v2(
+        vol_id,
+        &[make_mft(22, 10, "newer_generation_only.rs", 256, false)],
+    ));
+    let newer_outcome = pipe.rebuild_compact_index_detailed(Some(&cache_path));
+    assert!(newer_outcome.published);
+    assert!(newer_outcome.save.saved);
+    let newer_gen = newer_outcome.covered_generation;
+
+    // Now release the older builder -> cannot replace newer generation in memory or on disk.
+    release_b.wait();
+    let older_outcome = older_builder.join().expect("join older");
+    assert!(!older_outcome.published);
+    assert!(older_outcome.superseded);
+    assert!(!older_outcome.save.saved);
+    assert_eq!(pipe.compact_published_generation(), Some(newer_gen));
+    assert_eq!(search("newer_generation_only").candidates.len(), 1);
+    let on_disk = load_compact_cache(&cache_path).expect("reload disk cache");
+    assert!(
+        on_disk
+            .records
+            .iter()
+            .any(|r| on_disk.name_utf8_at(r) == "newer_generation_only.rs"),
+        "older builder must not overwrite newer generation on disk"
+    );
+
+    // --- Part C: Older builder publishes, then pauses BEFORE disk save while newer saves ---
+    let entered_c = Arc::new(Barrier::new(2));
+    let release_c = Arc::new(Barrier::new(2));
+    let armed_c = Arc::new(AtomicBool::new(true));
+    {
+        let entered = Arc::clone(&entered_c);
+        let release = Arc::clone(&release_c);
+        let armed = Arc::clone(&armed_c);
+        pipe.set_compact_test_hooks(CompactTestHooks {
+            on_before_disk_save: Some(Arc::new(move |_gen| {
+                if armed.swap(false, Ordering::AcqRel) {
+                    entered.wait();
+                    release.wait();
+                }
+            })),
+            ..Default::default()
+        });
+    }
+
+    assert!(pipe.apply_mft_batch_v2(
+        vol_id,
+        &[make_mft(23, 10, "gen_c_first.rs", 128, false)],
+    ));
+    let pipe_disk_old = Arc::clone(&pipe);
+    let cache_disk_old = cache_path.clone();
+    let older_saver =
+        thread::spawn(move || pipe_disk_old.rebuild_compact_index_detailed(Some(&cache_disk_old)));
+    entered_c.wait();
+
+    // Commit gen C2, publish, and save to disk BEFORE older_saver reaches disk save.
+    assert!(pipe.apply_mft_batch_v2(
+        vol_id,
+        &[make_mft(24, 10, "gen_c_newest_on_disk.rs", 128, false)],
+    ));
+    let newest_disk_outcome = pipe.rebuild_compact_index_detailed(Some(&cache_path));
+    assert!(newest_disk_outcome.published);
+    assert!(newest_disk_outcome.save.saved);
+
+    release_c.wait();
+    let older_save_outcome = older_saver.join().expect("join older saver");
+    assert!(older_save_outcome.published);
+    assert!(older_save_outcome.save.skipped_superseded);
+    assert!(!older_save_outcome.save.saved);
+
+    let on_disk_final = load_compact_cache(&cache_path).expect("reload disk cache");
+    assert!(
+        on_disk_final
+            .records
+            .iter()
+            .any(|r| on_disk_final.name_utf8_at(r) == "gen_c_newest_on_disk.rs"),
+        "older disk save finishing late must never replace newer cache on disk"
+    );
+
+    pipe.set_compact_test_hooks(CompactTestHooks::default());
+    pipe.close();
+}
+
+/// Regression test for Change 6 (I2):
+/// Building a two-volume index while volume B is disabled and then re-enabling B without any
+/// file mutation MUST immediately expose matching entries on both volumes in all-locations search.
+#[test]
+fn i2_reenabling_volume_without_file_mutation_exposes_both_volumes() {
+    let tmp = TempDir::new().expect("tempdir");
+    let db_path = tmp.path().join("i2.db");
+    let cache_path = tmp.path().join("i2.ffidx");
+
+    let pipe = IndexPipeline::new();
+    assert!(pipe.open(&db_path.to_string_lossy(), None));
+
+    let vol_a = pipe.resolve_volume(&VolumeKey::new([0xB1; 16], 201));
+    let vol_b = pipe.resolve_volume(&VolumeKey::new([0xB2; 16], 202));
+    assert!(pipe.set_volume_available(vol_a, true, 1));
+    assert!(pipe.set_volume_available(vol_b, true, 1));
+
+    pipe.set_volume_rules(
+        vol_a,
+        VolumeSetting {
+            key: r"C:\".to_owned(),
+            enabled: true,
+            rules: Vec::new(),
+        },
+    );
+    pipe.set_volume_rules(
+        vol_b,
+        VolumeSetting {
+            key: r"D:\".to_owned(),
+            enabled: true,
+            rules: Vec::new(),
+        },
+    );
+    assert!(pipe.apply_mft_batch_v2(
+        vol_a,
+        &[
+            make_mft(5, 5, "C:", 0, true),
+            make_mft(10, 5, "Work", 0, true),
+            make_mft(11, 10, "quarterly_budget_2026.xlsx", 4096, false),
+        ],
+    ));
+    assert!(pipe.apply_mft_batch_v2(
+        vol_b,
+        &[
+            make_mft(5, 5, "D:", 0, true),
+            make_mft(10, 5, "Backup", 0, true),
+            make_mft(12, 10, "quarterly_budget_2026.xlsx", 4096, false),
+            make_mft(13, 10, "volume_b_exclusive.txt", 512, false),
+        ],
+    ));
+
+    // Disable volume B, then build compact index (omits volume B).
+    pipe.set_volume_rules(
+        vol_b,
+        VolumeSetting {
+            key: r"D:\".to_owned(),
+            enabled: false,
+            rules: Vec::new(),
+        },
+    );
+    assert!(pipe.rebuild_compact_index(Some(&cache_path)));
+    assert_eq!(pipe.compact_record_count(), 3);
+
+    // Re-enable volume B WITHOUT any file mutation.
+    pipe.set_volume_rules(
+        vol_b,
+        VolumeSetting {
+            key: r"D:\".to_owned(),
+            enabled: true,
+            rules: Vec::new(),
+        },
+    );
+    assert!(
+        pipe.compact_refresh_due(1),
+        "re-enabling a previously omitted volume must mark compact refresh due"
+    );
+
+    let search_all = |q: &str| {
+        pipe.search_indexed(
+            &IndexedSearchRequest {
+                request_id: 1,
+                scope: 3,
+                sort_field: 0,
+                descending: false,
+                max_results: 50,
+                query: q.encode_utf16().collect(),
+                scope_path: Vec::new(),
+            },
+            None,
+            None,
+        )
+    };
+
+    // Immediately before any rebuild, all-locations search MUST return both A and B matches.
+    let resp_shared_before = search_all("quarterly_budget_2026");
+    assert_eq!(resp_shared_before.status, IndexedSearchStatus::Completed);
+    assert_eq!(
+        resp_shared_before.candidates.len(),
+        2,
+        "all-locations search must include both A and B immediately after re-enabling B"
+    );
+    let resp_b_before = search_all("volume_b_exclusive");
+    assert_eq!(resp_b_before.candidates.len(), 1);
+
+    // Rebuild now covers both volumes; fast compact search must return both volumes too.
+    assert!(pipe.rebuild_compact_index(Some(&cache_path)));
+    assert!(!pipe.compact_refresh_due(1));
+    assert_eq!(pipe.compact_record_count(), 7);
+
+    let resp_shared_after = search_all("quarterly_budget_2026");
+    assert_eq!(resp_shared_after.status, IndexedSearchStatus::Completed);
+    assert_eq!(resp_shared_after.candidates.len(), 2);
+    assert_eq!(search_all("volume_b_exclusive").candidates.len(), 1);
+
+    pipe.close();
+}
+
+/// Regression test for Change 6 (I3):
+/// Covers late same-count edit, failed final shutdown rebuild, unproven v3 cache rejection,
+/// dirty WAL fallback, clean warm startup, first search before full initialization, and
+/// preserving 0-byte cold Projection across startup rule registration.
+#[test]
+fn i3_restart_late_same_count_edit_failed_shutdown_rebuild_dirty_wal_and_warm_startup() {
+    let tmp = TempDir::new().expect("tempdir");
+    let db_path = tmp.path().join("i3.db");
+    let cache_path = tmp.path().join("i3.ffidx");
+    let vol_key = VolumeKey::new([0xC3; 16], 303);
+
+    let make_req = |q: &str| IndexedSearchRequest {
+        request_id: 1,
+        scope: 3,
+        sort_field: 0,
+        descending: false,
+        max_results: 50,
+        query: q.encode_utf16().collect(),
+        scope_path: Vec::new(),
+    };
+
+    // Phase 1: Seed DB and cleanly settle shutdown v4 cache.
+    {
+        let p = IndexPipeline::new();
+        assert!(p.open(&db_path.to_string_lossy(), None));
+        let vid = p.resolve_volume(&vol_key);
+        assert!(p.set_volume_available(vid, true, 1));
+        p.set_volume_rules(
+            vid,
+            VolumeSetting {
+                key: r"C:\".to_owned(),
+                enabled: true,
+                rules: Vec::new(),
+            },
+        );
+        assert!(p.apply_mft_batch_v2(
+            vid,
+            &[
+                make_mft(5, 5, "C:", 0, true),
+                make_mft(10, 5, "Notes", 0, true),
+                make_mft(20, 10, "same_count_alpha.txt", 1024, false),
+            ],
+        ));
+        let settled = match p.prepare_settled_compact_snapshot_for_shutdown() {
+            ShutdownCompactSnapshot::Settled(snap) => snap,
+            _ => panic!("expected settled compact snapshot"),
+        };
+        p.close();
+        assert!(IndexPipeline::persist_compact_cache_settled(
+            &cache_path,
+            &db_path,
+            &settled
+        ));
+    }
+
+    // Phase 2: Clean warm startup -> pre-open first search succeeds immediately AND registering
+    // default volume rules after open does NOT invalidate the warm cache or duplicate Projection.
+    {
+        let warm = IndexPipeline::new();
+        assert!(
+            warm.load_compact_cache_if_fresh(&cache_path, &db_path),
+            "clean v4 cache must load before DB open"
+        );
+        let pre_open_resp = warm.search_indexed(&make_req("same_count_alpha"), None, None);
+        assert_eq!(pre_open_resp.status, IndexedSearchStatus::Completed);
+        assert_eq!(pre_open_resp.candidates.len(), 1);
+
+        assert!(warm.open(&db_path.to_string_lossy(), None));
+        assert!(warm.verify_compact_cache_matches_open_store());
+        let vid = warm.resolve_volume(&vol_key);
+        warm.set_volume_rules(
+            vid,
+            VolumeSetting {
+                key: r"C:\".to_owned(),
+                enabled: true,
+                rules: Vec::new(),
+            },
+        );
+        assert!(
+            !warm.compact_refresh_due(1),
+            "registering already-covered default rules on warm startup must not force rebuild"
+        );
+        assert_eq!(
+            warm.get_projection_memory_diagnostics().estimated_bytes,
+            0,
+            "warm startup must keep Projection cold without duplicate RAM"
+        );
+        warm.close();
+    }
+
+    // Phase 3: Late same-count in-place rename + failed final shutdown rebuild.
+    {
+        let p = IndexPipeline::new();
+        assert!(p.open(&db_path.to_string_lossy(), None));
+        let vid = p.resolve_volume(&vol_key);
+        p.set_volume_rules(
+            vid,
+            VolumeSetting {
+                key: r"C:\".to_owned(),
+                enabled: true,
+                rules: Vec::new(),
+            },
+        );
+        assert!(p.rebuild_compact_index(Some(&cache_path)));
+
+        // Commit a same-count in-place rename (FRN 20: alpha -> omega, exact same COUNT(*)).
+        assert!(p.apply_usn_batch_v2(
+            vid,
+            &[UsnDeltaV2 {
+                fixed: UsnDeltaFixedV2 {
+                    file_reference_number: 20,
+                    parent_file_reference_number: 10,
+                    usn: 77,
+                    reason: K_USN_REASON_RENAME_NEW_NAME,
+                    field_mask: K_USN_FIELD_MASK_ALL,
+                    size_bytes: 1024,
+                    file_attributes: K_FILE_ATTRIBUTE_ARCHIVE,
+                    file_name_length_chars: "same_count_omega.txt".len() as u16,
+                    ..Default::default()
+                },
+                file_name: "same_count_omega.txt".encode_utf16().collect(),
+            }],
+        ));
+
+        // Inject final shutdown rebuild failure.
+        p.set_compact_test_hooks(CompactTestHooks {
+            fail_next_build: Some(Arc::new(|| true)),
+            ..Default::default()
+        });
+        assert!(matches!(
+            p.prepare_settled_compact_snapshot_for_shutdown(),
+            ShutdownCompactSnapshot::Uncertain
+        ));
+        p.close();
+        // Even if the obsolete `.ffidx` file is NOT deleted (simulating hard crash before unlink),
+        // it was NOT restamped, so restart MUST reject it before open!
+    }
+
+    // Phase 4: Restart BEFORE full initialization must NEVER serve `same_count_alpha.txt`!
+    {
+        let restarted = IndexPipeline::new();
+        assert!(
+            !restarted.load_compact_cache_if_fresh(&cache_path, &db_path),
+            "obsolete cache after late same-count edit and failed rebuild must be rejected"
+        );
+        // First search before open completes returns Unavailable, never stale alpha.
+        let before_init = restarted.search_indexed(&make_req("same_count_alpha"), None, None);
+        assert_eq!(before_init.status, IndexedSearchStatus::Unavailable);
+        assert!(before_init.candidates.is_empty());
+
+        assert!(restarted.open(&db_path.to_string_lossy(), None));
+        let vid = restarted.resolve_volume(&vol_key);
+        restarted.set_volume_rules(
+            vid,
+            VolumeSetting {
+                key: r"C:\".to_owned(),
+                enabled: true,
+                rules: Vec::new(),
+            },
+        );
+        assert!(!restarted.verify_compact_cache_matches_open_store());
+        assert!(restarted.rebuild_compact_index(Some(&cache_path)));
+
+        assert!(
+            restarted
+                .search_indexed(&make_req("same_count_alpha"), None, None)
+                .candidates
+                .is_empty()
+        );
+        let omega = restarted.search_indexed(&make_req("same_count_omega"), None, None);
+        assert_eq!(omega.candidates.len(), 1);
+
+        let settled = match restarted.prepare_settled_compact_snapshot_for_shutdown() {
+            ShutdownCompactSnapshot::Settled(snap) => snap,
+            _ => panic!("expected settled snapshot"),
+        };
+        restarted.close();
+        assert!(IndexPipeline::persist_compact_cache_settled(
+            &cache_path,
+            &db_path,
+            &settled
+        ));
+    }
+
+    // Phase 5: Dirty WAL fallback -> non-empty `-wal` rejects pre-open cache.
+    {
+        let mut wal_os = db_path.as_os_str().to_os_string();
+        wal_os.push("-wal");
+        let wal_path = std::path::PathBuf::from(wal_os);
+        std::fs::write(&wal_path, b"dirty-wal-bytes").expect("write dirty wal");
+        let dirty = IndexPipeline::new();
+        assert!(
+            !dirty.load_compact_cache_if_fresh(&cache_path, &db_path),
+            "non-empty WAL must prevent pre-open cache load"
+        );
+        let _ = std::fs::remove_file(&wal_path);
+    }
+
+    // Phase 6: Unproven legacy v3 (`FFIDX003`) cache is rejected on startup even if size/mtime match.
+    {
+        let mut raw = std::fs::read(&cache_path).expect("read v4 cache");
+        raw[0..8].copy_from_slice(b"FFIDX003");
+        raw[8..12].copy_from_slice(&3u32.to_le_bytes());
+        std::fs::write(&cache_path, &raw).expect("write v3 cache");
+
+        let legacy = IndexPipeline::new();
+        assert!(
+            !legacy.load_compact_cache_if_fresh(&cache_path, &db_path),
+            "unproven legacy v3 cache must be rejected on startup"
+        );
+    }
+}
+
+/// Regression test for Change 6 (I4):
+/// When an in-memory build succeeds but disk replacement fails, search remains correct,
+/// dirty disk state is retained with bounded fake-clock retry backoff (no 250ms spin, no
+/// rebuild-to-retry), and once disk replacement becomes possible a delayed retry persists
+/// the cache without any further user mutation and survives restart.
+#[test]
+fn i4_disk_save_failure_retains_dirty_state_bounded_fake_clock_retry_and_restart() {
+    let tmp = TempDir::new().expect("tempdir");
+    let db_path = tmp.path().join("i4.db");
+    let cache_path = tmp.path().join("i4.ffidx");
+    let vol_key = VolumeKey::new([0xD4; 16], 404);
+
+    let pipe = IndexPipeline::new();
+    assert!(pipe.open(&db_path.to_string_lossy(), None));
+    let vid = pipe.resolve_volume(&vol_key);
+    assert!(pipe.set_volume_available(vid, true, 1));
+    pipe.set_volume_rules(
+        vid,
+        VolumeSetting {
+            key: r"C:\".to_owned(),
+            enabled: true,
+            rules: Vec::new(),
+        },
+    );
+    assert!(pipe.apply_mft_batch_v2(
+        vid,
+        &[
+            make_mft(5, 5, "C:", 0, true),
+            make_mft(10, 5, "Data", 0, true),
+            make_mft(20, 10, "persisted_after_retry.rs", 2048, false),
+        ],
+    ));
+
+    let fail_save = Arc::new(AtomicBool::new(true));
+    let save_attempts = Arc::new(AtomicUsize::new(0));
+    {
+        let fail_flag = Arc::clone(&fail_save);
+        let attempts = Arc::clone(&save_attempts);
+        pipe.set_compact_test_hooks(CompactTestHooks {
+            fail_disk_save: Some(Arc::new(move |_p| {
+                attempts.fetch_add(1, Ordering::AcqRel);
+                fail_flag.load(Ordering::Acquire)
+            })),
+            ..Default::default()
+        });
+    }
+
+    let cfg = CompactRefreshConfig::default();
+    let mut sched = CompactRefreshScheduler::new(Duration::ZERO, cfg);
+
+    // Observe mutation at t=0, wait through quiesce (3s) + cooldown (2s).
+    assert_eq!(
+        sched.decide(
+            Duration::from_secs(0),
+            false,
+            pipe.compact_pending_mutations(),
+            pipe.compact_record_count(),
+            cache_path.exists()
+        ),
+        CompactRefreshAction::None
+    );
+    let t_build = Duration::from_secs(4);
+    assert_eq!(
+        sched.decide(
+            t_build,
+            false,
+            pipe.compact_pending_mutations(),
+            pipe.compact_record_count(),
+            cache_path.exists()
+        ),
+        CompactRefreshAction::Rebuild { persist_disk: true }
+    );
+
+    // Build succeeds in memory, disk replacement fails.
+    let outcome = pipe.rebuild_compact_index_detailed(Some(&cache_path));
+    assert!(outcome.built);
+    assert!(outcome.published);
+    assert!(outcome.save.attempted);
+    assert!(!outcome.save.saved);
+    assert_eq!(pipe.compact_pending_mutations(), 0);
+    assert!(!cache_path.exists());
+
+    // Search is immediately correct from in-memory compact index despite disk write failure.
+    let resp = pipe.search_indexed(
+        &IndexedSearchRequest {
+            request_id: 1,
+            scope: 3,
+            sort_field: 0,
+            descending: false,
+            max_results: 50,
+            query: "persisted_after_retry".encode_utf16().collect(),
+            scope_path: Vec::new(),
+        },
+        None,
+        None,
+    );
+    assert_eq!(resp.status, IndexedSearchStatus::Completed);
+    assert_eq!(resp.candidates.len(), 1);
+
+    sched.record_rebuild_outcome(t_build, true, outcome);
+    assert!(sched.is_disk_cache_dirty());
+    assert_eq!(sched.next_save_retry_at(), Some(t_build + Duration::from_secs(5)));
+
+    // Polling every 250ms before the 5s retry deadline must NOT spin or rebuild.
+    for step in 1..20 {
+        let t = t_build + Duration::from_millis(step * 250);
+        assert_eq!(
+            sched.decide(t, false, 0, pipe.compact_record_count(), cache_path.exists()),
+            CompactRefreshAction::None
+        );
+    }
+
+    // At t = t_build + 5s (no further user mutations), scheduler triggers SaveOnly (no rebuild).
+    let t_retry1 = t_build + Duration::from_secs(5);
+    assert_eq!(
+        sched.decide(
+            t_retry1,
+            false,
+            0,
+            pipe.compact_record_count(),
+            cache_path.exists()
+        ),
+        CompactRefreshAction::SaveOnly
+    );
+    let save1 = pipe.save_compact_cache_now_detailed(&cache_path);
+    assert!(save1.attempted && !save1.saved);
+    sched.record_save_outcome(t_retry1, save1);
+    assert!(sched.is_disk_cache_dirty());
+    // Exponential backoff doubled from 5s -> 10s.
+    assert_eq!(
+        sched.next_save_retry_at(),
+        Some(t_retry1 + Duration::from_secs(10))
+    );
+
+    // Disk replacement becomes possible (still zero further user mutations).
+    fail_save.store(false, Ordering::Release);
+    assert_eq!(
+        sched.decide(
+            t_retry1 + Duration::from_secs(9),
+            false,
+            0,
+            pipe.compact_record_count(),
+            cache_path.exists()
+        ),
+        CompactRefreshAction::None
+    );
+
+    let t_retry2 = t_retry1 + Duration::from_secs(10);
+    assert_eq!(
+        sched.decide(
+            t_retry2,
+            false,
+            0,
+            pipe.compact_record_count(),
+            cache_path.exists()
+        ),
+        CompactRefreshAction::SaveOnly
+    );
+    let save2 = pipe.save_compact_cache_now_detailed(&cache_path);
+    assert!(save2.attempted && save2.saved);
+    sched.record_save_outcome(t_retry2, save2);
+    assert!(!sched.is_disk_cache_dirty());
+    assert_eq!(sched.next_save_retry_at(), None);
+    assert!(cache_path.exists());
+    assert_eq!(save_attempts.load(Ordering::Acquire), 3);
+
+    // Cleanly settle shutdown and verify restart warm-loads the persisted cache.
+    pipe.set_compact_test_hooks(CompactTestHooks::default());
+    let settled = match pipe.prepare_settled_compact_snapshot_for_shutdown() {
+        ShutdownCompactSnapshot::Settled(snap) => snap,
+        _ => panic!("expected settled snapshot"),
+    };
+    pipe.close();
+    assert!(IndexPipeline::persist_compact_cache_settled(
+        &cache_path,
+        &db_path,
+        &settled
+    ));
+
+    let restarted = IndexPipeline::new();
+    assert!(restarted.load_compact_cache_if_fresh(&cache_path, &db_path));
+    let restart_resp = restarted.search_indexed(
+        &IndexedSearchRequest {
+            request_id: 2,
+            scope: 3,
+            sort_field: 0,
+            descending: false,
+            max_results: 50,
+            query: "persisted_after_retry".encode_utf16().collect(),
+            scope_path: Vec::new(),
+        },
+        None,
+        None,
+    );
+    assert_eq!(restart_resp.status, IndexedSearchStatus::Completed);
+    assert_eq!(restart_resp.candidates.len(), 1);
 }
 
 /// Real-world benchmark against `%LOCALAPPDATA%\FastFiles\fastfiles.db` (run explicitly with

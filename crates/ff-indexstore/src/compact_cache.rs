@@ -1,4 +1,4 @@
-//! Atomic binary disk cache (`fastfiles.ffidx`) for [`CompactSearchIndex`] (format v3).
+//! Atomic binary disk cache (`fastfiles.ffidx`) for [`CompactSearchIndex`] (format v4).
 //!
 //! Enables fast cold-start search readiness across 1M+ entries without waiting for SQLite
 //! `PRAGMA quick_check` or row-by-row projection rebuilds. Uses streaming bulk little-endian
@@ -10,6 +10,7 @@ use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows_sys::Win32::Storage::FileSystem::{
     MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
@@ -20,10 +21,12 @@ use crate::compact_index::{
 };
 use crate::identity::{VolumeKey, VolumeRowId};
 
-const K_CACHE_MAGIC: &[u8; 8] = b"FFIDX003";
-const K_CACHE_VERSION: u32 = 3;
+const K_CACHE_MAGIC: &[u8; 8] = b"FFIDX004";
+const K_CACHE_VERSION: u32 = 4;
 const K_HEADER_BYTES: usize = 64;
 const K_RECORD_WIRE_BYTES: usize = 72;
+
+static NEXT_TMP_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const _: () = assert!(std::mem::size_of::<CompactRecord>() == K_RECORD_WIRE_BYTES);
 
@@ -510,7 +513,8 @@ pub fn save_compact_cache_with_stamp(
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let tmp_path = path.with_extension(format!("ffidx.tmp.{}", std::process::id()));
+    let tmp_seq = NEXT_TMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = path.with_extension(format!("ffidx.tmp.{}.{tmp_seq}", std::process::id()));
     let write_res = (|| -> io::Result<()> {
         let file = fs::File::create(&tmp_path)?;
         let mut buf_writer = BufWriter::with_capacity(256 * 1024, file);
@@ -1057,10 +1061,67 @@ mod tests {
         fs::write(&cache_path, &raw).expect("write truncated");
         assert!(load_compact_cache(&cache_path).is_none());
 
-        // Old v2 magic -> must reject cleanly.
+        // Old v2 and unproven v3 magics -> must reject cleanly.
         let mut old_magic = vec![0u8; 128];
         old_magic[0..8].copy_from_slice(b"FFIDX002");
         fs::write(&cache_path, &old_magic).expect("write v2");
         assert!(load_compact_cache(&cache_path).is_none());
+
+        old_magic[0..8].copy_from_slice(b"FFIDX003");
+        old_magic[8..12].copy_from_slice(&3u32.to_le_bytes());
+        fs::write(&cache_path, &old_magic).expect("write v3");
+        assert!(load_compact_cache(&cache_path).is_none());
+        assert!(read_compact_cache_header(&cache_path).is_none());
+    }
+
+    #[test]
+    fn same_count_in_place_edit_changes_store_freshness_digest() {
+        let tmp = TempDir::new().expect("tempdir");
+        let db_path = tmp.path().join("same_count.db");
+        let mut store = crate::store::Store::new();
+        assert!(store.open(&db_path.to_string_lossy()).opened);
+        let (vol_id, _) = store
+            .get_or_create_volume(&VolumeKey::new([0x12; 16], 42))
+            .expect("vol");
+        let initial = vec![
+            crate::entry_record::EntryChange::upsert(EntryRecord {
+                id: crate::identity::FileId::from_ntfs(5),
+                parent_id: crate::identity::FileId::from_ntfs(5),
+                name: "C:".encode_utf16().collect(),
+                attributes: 0x10,
+                ..Default::default()
+            }),
+            crate::entry_record::EntryChange::upsert(EntryRecord {
+                id: crate::identity::FileId::from_ntfs(10),
+                parent_id: crate::identity::FileId::from_ntfs(5),
+                name: "alpha_file.txt".encode_utf16().collect(),
+                size_bytes: 100,
+                attributes: 0x20,
+                ..Default::default()
+            }),
+        ];
+        assert!(store.apply_batch(vol_id, &initial));
+        let digest_before = store.compute_compact_freshness_digest();
+        let seq_before = store.compact_mutation_seq();
+
+        // Same-count in-place rename (same FRN, same term_rowid, same entry count).
+        let rename = vec![crate::entry_record::EntryChange::upsert(EntryRecord {
+            id: crate::identity::FileId::from_ntfs(10),
+            parent_id: crate::identity::FileId::from_ntfs(5),
+            name: "omega_file.txt".encode_utf16().collect(),
+            size_bytes: 100,
+            attributes: 0x20,
+            ..Default::default()
+        })];
+        assert!(store.apply_batch(vol_id, &rename));
+        let digest_after = store.compute_compact_freshness_digest();
+        let seq_after = store.compact_mutation_seq();
+
+        assert!(seq_after > seq_before);
+        assert_ne!(
+            digest_before, digest_after,
+            "same-count in-place rename must change compact freshness digest"
+        );
+        store.close(true);
     }
 }

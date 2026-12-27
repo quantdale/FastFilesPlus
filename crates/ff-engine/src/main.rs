@@ -11,7 +11,10 @@ use std::time::{Duration, Instant};
 use ff_engine::background_crawler::BackgroundVolumeCrawler;
 use ff_engine::directory_watcher::DirectoryWatcher;
 use ff_engine::idle_manager::IdleManager;
-use ff_engine::index_pipeline::IndexPipeline;
+use ff_engine::index_pipeline::{
+    CompactRefreshAction, CompactRefreshConfig, CompactRefreshScheduler, IndexPipeline,
+    ShutdownCompactSnapshot,
+};
 use ff_engine::privileged_connection::{ConnectionState, PrivilegedConnection, UnavailableReason};
 use ff_engine::snapshot_publisher::SnapshotPublisher;
 use ff_engine::ui_server::UiServer;
@@ -482,6 +485,7 @@ fn main() {
     // persisted databases (tens/hundreds of MiB), start the UI pipe first so the UI
     // connects in <50ms, immediately load the binary `fastfiles.ffidx` compact search
     // cache (~40ms) for instant sub-5ms search, and open SQLite in the background.
+    let initial_disk_save_failed = Arc::new(AtomicBool::new(false));
     let db_disk_size = std::fs::metadata(&db_path).map_or(0, |m| m.len());
     let open_sync = db_disk_size < 1024 * 1024;
     let mut db_opened = false;
@@ -500,7 +504,10 @@ fn main() {
             );
         } else {
             pipeline.rebuild_all(|_| {});
-            let _ = pipeline.rebuild_compact_index(Some(&compact_cache_path));
+            let outcome = pipeline.rebuild_compact_index_detailed(Some(&compact_cache_path));
+            if outcome.published && outcome.save.attempted && !outcome.save.saved {
+                initial_disk_save_failed.store(true, Ordering::Release);
+            }
         }
     }
 
@@ -608,12 +615,14 @@ fn main() {
         let db_path_init = db_path.clone();
         let cache_path_init = compact_cache_path.clone();
         let install_dir_init = install_dir.clone();
+        let init_save_failed = Arc::clone(&initial_disk_save_failed);
         thread::Builder::new()
             .name("ff-db-init".to_owned())
             .spawn(move || {
                 // Step 0 (~30-60ms): Load persisted UFFS-style binary compact search cache ONLY
-                // when its 64-byte header freshness stamp matches `fastfiles.db` (size, mtime,
-                // SQLite change_counter, clean WAL) so stale caches are never served.
+                // when its 64-byte v4 header freshness stamp matches `fastfiles.db` (size, mtime,
+                // SQLite change_counter, clean WAL, non-zero digest) so unproven/stale caches
+                // are never served before DB initialization completes.
                 let cache_loaded =
                     pipe_init.load_compact_cache_if_fresh(&cache_path_init, &db_path_init);
 
@@ -641,7 +650,11 @@ fn main() {
                         cache_loaded && pipe_init.verify_compact_cache_matches_open_store();
                     if !SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
                         if !cache_verified {
-                            let _ = pipe_init.rebuild_compact_index(Some(&cache_path_init));
+                            let outcome =
+                                pipe_init.rebuild_compact_index_detailed(Some(&cache_path_init));
+                            if outcome.published && outcome.save.attempted && !outcome.save.saved {
+                                init_save_failed.store(true, Ordering::Release);
+                            }
                         }
                         srv_init.publish_snapshot();
                     }
@@ -691,28 +704,25 @@ fn main() {
         let vm = Arc::clone(&volume_manager);
         let pipe_mon = Arc::clone(&pipeline);
         let cache_mon = compact_cache_path.clone();
+        let init_save_failed_mon = Arc::clone(&initial_disk_save_failed);
         thread::Builder::new()
             .name("ff-engine-status-mon".to_owned())
             .spawn(move || {
-                const K_COMPACT_QUIESCE_DELAY: Duration = Duration::from_secs(3);
-                const K_COMPACT_LARGE_REBUILD_COOLDOWN: Duration = Duration::from_secs(30);
-                const K_COMPACT_SMALL_REBUILD_COOLDOWN: Duration = Duration::from_secs(2);
-                const K_COMPACT_MAX_DIRTY_DELAY: Duration = Duration::from_secs(60);
-                const K_COMPACT_DISK_PERSIST_INTERVAL: Duration = Duration::from_secs(10 * 60);
-                const K_COMPACT_LARGE_RECORD_THRESHOLD: usize = 10_000;
-
+                let monitor_origin = Instant::now();
                 let mut last_conn = ConnectionState::Disconnected;
-                let mut was_scanning = false;
-                let mut last_compact_refresh = Instant::now();
-                let mut last_disk_persist = Instant::now();
-                let mut last_seen_mutations = 0u64;
-                let mut mutations_quiet_since: Option<Instant> = None;
-                let mut dirty_since: Option<Instant> = None;
-                let mut disk_cache_dirty = false;
+                let mut scheduler = CompactRefreshScheduler::new(
+                    Duration::ZERO,
+                    CompactRefreshConfig::default(),
+                );
 
                 while !stop_flag.load(Ordering::Acquire)
                     && !SHUTDOWN_REQUESTED.load(Ordering::Acquire)
                 {
+                    let now = monitor_origin.elapsed();
+                    if init_save_failed_mon.swap(false, Ordering::AcqRel) {
+                        scheduler.mark_disk_save_failed(now);
+                    }
+
                     let cur = conn.current_state();
                     if cur != last_conn {
                         last_conn = cur;
@@ -726,82 +736,29 @@ fn main() {
                     }
 
                     let scanning = vm.has_active_scan();
-                    let scan_just_finished = was_scanning && !scanning;
-                    was_scanning = scanning;
-
                     let pending = pipe_mon.compact_pending_mutations();
-                    if pending == 0 {
-                        dirty_since = None;
-                        mutations_quiet_since = None;
-                        last_seen_mutations = 0;
-                    } else {
-                        dirty_since.get_or_insert_with(Instant::now);
-                        if pending != last_seen_mutations {
-                            last_seen_mutations = pending;
-                            mutations_quiet_since = Some(Instant::now());
-                        }
-                        if scanning {
-                            disk_cache_dirty = true;
-                        }
-                    }
+                    let record_count = pipe_mon.compact_record_count();
+                    let cache_exists = cache_mon.exists();
 
-                    // Defer heavy CompactSearchIndex rebuilds and `.ffidx` disk writes while an
-                    // active MFT scan is streaming so we never starve scan batches or trigger a
-                    // self-sustaining 1-second `.ffidx` rewrite loop. Rebuild + persist once on
-                    // scan completion, and coalesce steady-state USN refreshes with cooldowns.
-                    if scan_just_finished && (pending > 0 || disk_cache_dirty) {
-                        let _ = pipe_mon.rebuild_compact_index(Some(&cache_mon));
-                        let now = Instant::now();
-                        last_compact_refresh = now;
-                        last_disk_persist = now;
-                        disk_cache_dirty = false;
-                        dirty_since = None;
-                        mutations_quiet_since = None;
-                        last_seen_mutations = 0;
-                    } else if !scanning && pending > 0 {
-                        let cooldown = if pipe_mon.compact_record_count()
-                            >= K_COMPACT_LARGE_RECORD_THRESHOLD
-                        {
-                            K_COMPACT_LARGE_REBUILD_COOLDOWN
-                        } else {
-                            K_COMPACT_SMALL_REBUILD_COOLDOWN
-                        };
-                        let quiet_ready = mutations_quiet_since
-                            .is_some_and(|t| t.elapsed() >= K_COMPACT_QUIESCE_DELAY);
-                        let max_delay_ready =
-                            dirty_since.is_some_and(|t| t.elapsed() >= K_COMPACT_MAX_DIRTY_DELAY);
-                        if last_compact_refresh.elapsed() >= cooldown
-                            && (quiet_ready || max_delay_ready)
-                        {
-                            let persist_disk = last_disk_persist.elapsed()
-                                >= K_COMPACT_DISK_PERSIST_INTERVAL
-                                || !cache_mon.exists();
+                    match scheduler.decide(now, scanning, pending, record_count, cache_exists) {
+                        CompactRefreshAction::None => {}
+                        CompactRefreshAction::Rebuild { persist_disk } => {
                             let persist_arg = if persist_disk {
                                 Some(cache_mon.as_path())
                             } else {
                                 None
                             };
-                            let _ = pipe_mon.rebuild_compact_index(persist_arg);
-                            let now = Instant::now();
-                            last_compact_refresh = now;
-                            if persist_disk {
-                                last_disk_persist = now;
-                                disk_cache_dirty = false;
-                            } else {
-                                disk_cache_dirty = true;
-                            }
-                            dirty_since = None;
-                            mutations_quiet_since = None;
-                            last_seen_mutations = 0;
+                            let outcome = pipe_mon.rebuild_compact_index_detailed(persist_arg);
+                            scheduler.record_rebuild_outcome(
+                                monitor_origin.elapsed(),
+                                persist_disk,
+                                outcome,
+                            );
                         }
-                    } else if !scanning
-                        && pending == 0
-                        && disk_cache_dirty
-                        && last_disk_persist.elapsed() >= K_COMPACT_DISK_PERSIST_INTERVAL
-                        && pipe_mon.save_compact_cache_now(&cache_mon)
-                    {
-                        last_disk_persist = Instant::now();
-                        disk_cache_dirty = false;
+                        CompactRefreshAction::SaveOnly => {
+                            let outcome = pipe_mon.save_compact_cache_now_detailed(&cache_mon);
+                            scheduler.record_save_outcome(monitor_origin.elapsed(), outcome);
+                        }
                     }
                     thread::sleep(Duration::from_millis(250));
                 }
@@ -890,14 +847,9 @@ fn main() {
         let _ = h.join();
     }
 
-    // Flush any pending live mutations into `CompactSearchIndex` before closing SQLite, then
-    // capture the snapshot so we can stamp/save `fastfiles.ffidx` against the settled DB file
-    // after `pipeline.close()` completes `PRAGMA optimize` + WAL TRUNCATE checkpoint.
-    if pipeline.compact_refresh_due(1) {
-        let _ = pipeline.rebuild_compact_index(None);
-    }
-    let compact_for_shutdown = pipeline.compact_index_snapshot();
-
+    // Quiesce all writers and background producers BEFORE capturing the final settled compact
+    // snapshot so no late commit can slip in after the snapshot is built or restamp an obsolete
+    // cache with the final DB header.
     pipeline.begin_shutdown();
     if let Some(h) = db_init_handle {
         let _ = h.join();
@@ -908,16 +860,27 @@ fn main() {
     volume_manager.stop();
     watcher.unwatch_all();
     snapshot_publisher.stop();
+
+    let compact_for_shutdown = pipeline.prepare_settled_compact_snapshot_for_shutdown();
+
     in_pipeline_close.store(true, Ordering::Release);
     pipeline.close();
     in_pipeline_close.store(false, Ordering::Release);
 
-    if let Some(compact_snap) = compact_for_shutdown {
-        let _ = IndexPipeline::persist_compact_cache_settled(
-            &compact_cache_path,
-            &db_path,
-            &compact_snap,
-        );
+    match compact_for_shutdown {
+        ShutdownCompactSnapshot::Settled(compact_snap) => {
+            let _ = IndexPipeline::persist_compact_cache_settled(
+                &compact_cache_path,
+                &db_path,
+                &compact_snap,
+            );
+        }
+        ShutdownCompactSnapshot::Uncertain => {
+            // Never restamp an obsolete cache when coverage is uncertain or final rebuild failed;
+            // remove any stale on-disk cache so restart rebuilds cleanly from SQLite.
+            let _ = std::fs::remove_file(&compact_cache_path);
+        }
+        ShutdownCompactSnapshot::StoreNotOpen => {}
     }
 
     if let Some(h) = msg_thread {

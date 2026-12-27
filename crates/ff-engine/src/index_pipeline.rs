@@ -3,7 +3,7 @@
 //! snapshot exports, folder aggregates, store maintenance, and reconciliation.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::thread;
@@ -11,8 +11,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ff_indexstore::compact_cache::{
     is_compact_cache_fresh_for_db, load_compact_cache, load_compact_cache_if_fresh,
-    read_db_file_stamp, refresh_compact_cache_db_stamp, save_compact_cache,
-    save_compact_cache_with_stamp,
+    read_compact_cache_header, read_db_file_stamp, refresh_compact_cache_db_stamp,
+    save_compact_cache, save_compact_cache_with_stamp,
 };
 use ff_indexstore::compact_index::CompactSearchIndex;
 use ff_indexstore::entry_record::{EntryChange, EntryChangeKind, EntryFieldMask, EntryRecord};
@@ -540,10 +540,315 @@ impl CompiledVolumeRules {
     }
 }
 
+/// Separate disk-persistence outcome for `fastfiles.ffidx` saves.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct CompactSaveOutcome {
+    pub attempted: bool,
+    pub saved: bool,
+    pub skipped_superseded: bool,
+}
+
+/// Separate build, memory-publication, and disk-persistence outcome for
+/// [`IndexPipeline::rebuild_compact_index_detailed`].
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct CompactRebuildOutcome {
+    pub built: bool,
+    pub published: bool,
+    pub superseded: bool,
+    pub covered_generation: u64,
+    pub save: CompactSaveOutcome,
+}
+
+/// Final quiesced shutdown compact-cache readiness verdict.
+pub enum ShutdownCompactSnapshot {
+    /// Store was never open; leave any existing cache file untouched.
+    StoreNotOpen,
+    /// Store was open and this snapshot is proven to cover the final quiesced DB state.
+    Settled(Arc<CompactSearchIndex>),
+    /// Store was open, but final coverage is uncertain (rebuild failed, empty, or bypass active).
+    Uncertain,
+}
+
+/// Action selected by [`CompactRefreshScheduler::decide`] for a tick.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum CompactRefreshAction {
+    None,
+    Rebuild { persist_disk: bool },
+    SaveOnly,
+}
+
+/// Timing and retry configuration for [`CompactRefreshScheduler`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct CompactRefreshConfig {
+    pub quiesce_delay: Duration,
+    pub large_rebuild_cooldown: Duration,
+    pub small_rebuild_cooldown: Duration,
+    pub max_dirty_delay: Duration,
+    pub disk_persist_interval: Duration,
+    pub large_record_threshold: usize,
+    pub save_retry_initial_delay: Duration,
+    pub save_retry_max_delay: Duration,
+    pub rebuild_retry_initial_delay: Duration,
+    pub rebuild_retry_max_delay: Duration,
+}
+
+impl Default for CompactRefreshConfig {
+    fn default() -> Self {
+        Self {
+            quiesce_delay: Duration::from_secs(3),
+            large_rebuild_cooldown: Duration::from_secs(30),
+            small_rebuild_cooldown: Duration::from_secs(2),
+            max_dirty_delay: Duration::from_secs(60),
+            disk_persist_interval: Duration::from_secs(10 * 60),
+            large_record_threshold: 10_000,
+            save_retry_initial_delay: Duration::from_secs(5),
+            save_retry_max_delay: Duration::from_secs(5 * 60),
+            rebuild_retry_initial_delay: Duration::from_secs(5),
+            rebuild_retry_max_delay: Duration::from_secs(60),
+        }
+    }
+}
+
+/// Deterministic, fake-clock-testable scheduler for compact index rebuilds and bounded-retry
+/// `.ffidx` disk persistence. Retains failed disk-save work independently of pending mutations
+/// so a failed write never drops scheduled persistence, never retries every 250 ms, and never
+/// rebuilds the in-memory index merely to retry saving.
+#[derive(Clone, Debug)]
+pub struct CompactRefreshScheduler {
+    config: CompactRefreshConfig,
+    was_scanning: bool,
+    last_compact_refresh: Duration,
+    last_disk_persist: Duration,
+    last_seen_mutations: u64,
+    mutations_quiet_since: Option<Duration>,
+    dirty_since: Option<Duration>,
+    disk_cache_dirty: bool,
+    save_retry_failures: u32,
+    next_save_retry_at: Option<Duration>,
+    rebuild_retry_failures: u32,
+    next_rebuild_retry_at: Option<Duration>,
+}
+
+impl CompactRefreshScheduler {
+    #[must_use]
+    pub fn new(now: Duration, config: CompactRefreshConfig) -> Self {
+        Self {
+            config,
+            was_scanning: false,
+            last_compact_refresh: now,
+            last_disk_persist: now,
+            last_seen_mutations: 0,
+            mutations_quiet_since: None,
+            dirty_since: None,
+            disk_cache_dirty: false,
+            save_retry_failures: 0,
+            next_save_retry_at: None,
+            rebuild_retry_failures: 0,
+            next_rebuild_retry_at: None,
+        }
+    }
+
+    /// Marks disk persistence pending (e.g., if initial startup build succeeded in memory
+    /// while disk write failed) and schedules a bounded retry if not already scheduled.
+    pub fn mark_disk_save_failed(&mut self, now: Duration) {
+        self.disk_cache_dirty = true;
+        self.save_retry_failures = self.save_retry_failures.saturating_add(1);
+        let delay = Self::bounded_backoff(
+            self.config.save_retry_initial_delay,
+            self.config.save_retry_max_delay,
+            self.save_retry_failures,
+        );
+        self.next_save_retry_at = Some(now.saturating_add(delay));
+    }
+
+    #[must_use]
+    pub fn is_disk_cache_dirty(&self) -> bool {
+        self.disk_cache_dirty
+    }
+
+    #[must_use]
+    pub fn next_save_retry_at(&self) -> Option<Duration> {
+        self.next_save_retry_at
+    }
+
+    fn bounded_backoff(initial: Duration, max: Duration, failures: u32) -> Duration {
+        let shift = failures.saturating_sub(1).min(16);
+        let mult = 1u32.checked_shl(shift).unwrap_or(u32::MAX);
+        initial.saturating_mul(mult).min(max)
+    }
+
+    #[must_use]
+    pub fn decide(
+        &mut self,
+        now: Duration,
+        scanning: bool,
+        pending_mutations: u64,
+        compact_record_count: usize,
+        cache_file_exists: bool,
+    ) -> CompactRefreshAction {
+        let scan_just_finished = self.was_scanning && !scanning;
+        self.was_scanning = scanning;
+
+        if pending_mutations == 0 {
+            self.dirty_since = None;
+            self.mutations_quiet_since = None;
+            self.last_seen_mutations = 0;
+        } else {
+            self.dirty_since.get_or_insert(now);
+            if pending_mutations != self.last_seen_mutations {
+                self.last_seen_mutations = pending_mutations;
+                self.mutations_quiet_since = Some(now);
+            }
+            if scanning {
+                self.disk_cache_dirty = true;
+            }
+        }
+
+        if scan_just_finished && (pending_mutations > 0 || self.disk_cache_dirty) {
+            if pending_mutations > 0 {
+                return CompactRefreshAction::Rebuild { persist_disk: true };
+            }
+            if self.next_save_retry_at.is_none_or(|retry| now >= retry) {
+                return CompactRefreshAction::SaveOnly;
+            }
+            return CompactRefreshAction::None;
+        }
+
+        if !scanning && pending_mutations > 0 {
+            if self
+                .next_rebuild_retry_at
+                .is_some_and(|retry_at| now < retry_at)
+            {
+                return CompactRefreshAction::None;
+            }
+            let cooldown = if compact_record_count >= self.config.large_record_threshold {
+                self.config.large_rebuild_cooldown
+            } else {
+                self.config.small_rebuild_cooldown
+            };
+            let quiet_ready = self
+                .mutations_quiet_since
+                .is_some_and(|t| now.saturating_sub(t) >= self.config.quiesce_delay);
+            let max_delay_ready = self
+                .dirty_since
+                .is_some_and(|t| now.saturating_sub(t) >= self.config.max_dirty_delay);
+            if now.saturating_sub(self.last_compact_refresh) >= cooldown
+                && (quiet_ready || max_delay_ready)
+            {
+                let retry_allows_save = self.next_save_retry_at.is_none_or(|retry| now >= retry);
+                let persist_due = now.saturating_sub(self.last_disk_persist)
+                    >= self.config.disk_persist_interval
+                    || !cache_file_exists
+                    || (self.disk_cache_dirty && self.next_save_retry_at.is_some());
+                return CompactRefreshAction::Rebuild {
+                    persist_disk: persist_due && retry_allows_save,
+                };
+            }
+            return CompactRefreshAction::None;
+        }
+
+        if !scanning && pending_mutations == 0 && self.disk_cache_dirty {
+            let ready = if let Some(retry_at) = self.next_save_retry_at {
+                now >= retry_at
+            } else {
+                now.saturating_sub(self.last_disk_persist) >= self.config.disk_persist_interval
+                    || !cache_file_exists
+            };
+            if ready {
+                return CompactRefreshAction::SaveOnly;
+            }
+        }
+
+        CompactRefreshAction::None
+    }
+
+    pub fn record_rebuild_outcome(
+        &mut self,
+        now: Duration,
+        persist_requested: bool,
+        outcome: CompactRebuildOutcome,
+    ) {
+        if outcome.published {
+            self.last_compact_refresh = now;
+            self.rebuild_retry_failures = 0;
+            self.next_rebuild_retry_at = None;
+            self.dirty_since = None;
+            self.mutations_quiet_since = None;
+            self.last_seen_mutations = 0;
+
+            if persist_requested {
+                if outcome.save.saved {
+                    self.last_disk_persist = now;
+                    self.disk_cache_dirty = false;
+                    self.save_retry_failures = 0;
+                    self.next_save_retry_at = None;
+                } else if outcome.save.attempted {
+                    self.mark_disk_save_failed(now);
+                } else {
+                    self.disk_cache_dirty = true;
+                }
+            } else {
+                self.disk_cache_dirty = true;
+            }
+        } else if outcome.superseded {
+            if persist_requested {
+                self.disk_cache_dirty = true;
+            }
+        } else {
+            self.rebuild_retry_failures = self.rebuild_retry_failures.saturating_add(1);
+            let delay = Self::bounded_backoff(
+                self.config.rebuild_retry_initial_delay,
+                self.config.rebuild_retry_max_delay,
+                self.rebuild_retry_failures,
+            );
+            self.next_rebuild_retry_at = Some(now.saturating_add(delay));
+            if persist_requested {
+                self.disk_cache_dirty = true;
+            }
+        }
+    }
+
+    pub fn record_save_outcome(&mut self, now: Duration, outcome: CompactSaveOutcome) {
+        if outcome.saved {
+            self.last_disk_persist = now;
+            self.disk_cache_dirty = false;
+            self.save_retry_failures = 0;
+            self.next_save_retry_at = None;
+        } else if outcome.attempted {
+            self.mark_disk_save_failed(now);
+        }
+    }
+}
+
+#[doc(hidden)]
+pub type CompactDiskSaveFaultHook = Arc<dyn Fn(&Path) -> bool + Send + Sync>;
+
+#[doc(hidden)]
+#[derive(Clone, Default)]
+pub struct CompactTestHooks {
+    pub on_before_publish: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+    pub on_before_disk_save: Option<Arc<dyn Fn(u64) + Send + Sync>>,
+    pub fail_next_build: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    pub fail_disk_save: Option<CompactDiskSaveFaultHook>,
+}
+
+struct PublishedCompactIndex {
+    index: Arc<CompactSearchIndex>,
+    covered_generation: u64,
+    proven_fresh: bool,
+    pre_open_loaded: bool,
+}
+
+#[derive(Default)]
+struct CompactDiskSaveState {
+    last_saved_by_path: HashMap<PathBuf, (u64, u64)>,
+}
+
 struct PipelineState {
     store: Store,
     projection: Projection,
     search_test_hooks: SearchTestHooks,
+    compact_test_hooks: CompactTestHooks,
     read_session_fault_injector: Option<ReadSessionFaultCallback>,
     on_volume_reconciliation_needed: Option<VolumeReconciliationCallback>,
     secondary_pruning_fault_injector: Option<SecondaryPruningFaultInjector>,
@@ -621,9 +926,11 @@ impl Default for PipelineCounters {
 pub struct IndexPipeline {
     state: Mutex<PipelineState>,
     counters: Arc<PipelineCounters>,
-    compact_index: parking_lot::RwLock<Option<Arc<CompactSearchIndex>>>,
+    compact_index: parking_lot::RwLock<Option<PublishedCompactIndex>>,
+    compact_source_generation: AtomicU64,
     compact_mutations_since_build: AtomicU64,
     compact_bypass_active: AtomicBool,
+    compact_disk_save_state: Mutex<CompactDiskSaveState>,
 }
 
 impl Default for IndexPipeline {
@@ -640,6 +947,7 @@ impl IndexPipeline {
                 store: Store::new(),
                 projection: Projection::new(),
                 search_test_hooks: SearchTestHooks::default(),
+                compact_test_hooks: CompactTestHooks::default(),
                 read_session_fault_injector: None,
                 on_volume_reconciliation_needed: None,
                 secondary_pruning_fault_injector: None,
@@ -657,9 +965,52 @@ impl IndexPipeline {
             }),
             counters: Arc::new(PipelineCounters::default()),
             compact_index: parking_lot::RwLock::new(None),
+            compact_source_generation: AtomicU64::new(1),
             compact_mutations_since_build: AtomicU64::new(0),
             compact_bypass_active: AtomicBool::new(false),
+            compact_disk_save_state: Mutex::new(CompactDiskSaveState::default()),
         }
+    }
+
+    #[inline]
+    fn note_compact_source_mutation_locked(&self, count: u64) {
+        if count > 0 {
+            self.compact_source_generation
+                .fetch_add(1, Ordering::AcqRel);
+            self.compact_mutations_since_build
+                .fetch_add(count, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn recompute_compact_bypass_locked(&self, s: &PipelineState) {
+        let any_custom_rules = s
+            .volume_rules
+            .values()
+            .any(|r| !r.enabled || !r.rules.is_empty());
+        let has_search_hooks = s.search_test_hooks.on_phase.is_some()
+            || s.search_test_hooks.candidate_planner_probe.is_some()
+            || s.search_test_hooks.force_canonical_cold_scan;
+        self.compact_bypass_active
+            .store(any_custom_rules || has_search_hooks, Ordering::Release);
+    }
+
+    #[doc(hidden)]
+    pub fn set_compact_test_hooks(&self, hooks: CompactTestHooks) {
+        self.state.lock().compact_test_hooks = hooks;
+    }
+
+    #[must_use]
+    pub fn compact_source_generation(&self) -> u64 {
+        self.compact_source_generation.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn compact_published_generation(&self) -> Option<u64> {
+        self.compact_index
+            .read()
+            .as_ref()
+            .map(|p| p.covered_generation)
     }
 
     /// Loads a persisted binary `fastfiles.ffidx` compact search cache into RAM (~30–80 ms)
@@ -671,15 +1022,29 @@ impl IndexPipeline {
         if loaded.is_empty() {
             return false;
         }
-        *self.compact_index.write() = Some(Arc::new(loaded));
+        let s = self.state.lock();
+        if s.store.is_open() {
+            let live_digest = s.store.compute_compact_freshness_digest();
+            if live_digest == 0 || loaded.source_entries_digest != live_digest {
+                return false;
+            }
+        }
+        let cur_gen = self.compact_source_generation.load(Ordering::Acquire);
+        *self.compact_index.write() = Some(PublishedCompactIndex {
+            index: Arc::new(loaded),
+            covered_generation: cur_gen,
+            proven_fresh: true,
+            pre_open_loaded: !s.store.is_open(),
+        });
         self.compact_mutations_since_build
             .store(0, Ordering::Release);
         true
     }
 
-    /// Loads `cache_path` ONLY when its 64-byte header freshness stamp matches `db_path`
-    /// (`size`, `mtime`, SQLite `file_change_counter`, and clean WAL). Returns `false` if missing,
-    /// corrupt, old-format, or stale so stale search results are never served.
+    /// Loads `cache_path` ONLY when its 64-byte v4 header freshness stamp matches `db_path`
+    /// (`size`, `mtime`, SQLite `file_change_counter`, clean WAL, and non-zero digest).
+    /// Returns `false` if missing, corrupt, old-format, or stale so stale search results are
+    /// never served.
     pub fn load_compact_cache_if_fresh(&self, cache_path: &Path, db_path: &Path) -> bool {
         let Some(loaded) = load_compact_cache_if_fresh(cache_path, db_path) else {
             return false;
@@ -687,50 +1052,126 @@ impl IndexPipeline {
         if loaded.is_empty() {
             return false;
         }
-        *self.compact_index.write() = Some(Arc::new(loaded));
+        let s = self.state.lock();
+        if s.store.is_open() {
+            let live_digest = s.store.compute_compact_freshness_digest();
+            if live_digest == 0 || loaded.source_entries_digest != live_digest {
+                return false;
+            }
+        }
+        let cur_gen = self.compact_source_generation.load(Ordering::Acquire);
+        *self.compact_index.write() = Some(PublishedCompactIndex {
+            index: Arc::new(loaded),
+            covered_generation: cur_gen,
+            proven_fresh: true,
+            pre_open_loaded: !s.store.is_open(),
+        });
         self.compact_mutations_since_build
             .store(0, Ordering::Release);
         true
     }
 
     /// Verifies that the currently loaded [`CompactSearchIndex`] matches the open SQLite store's
-    /// live freshness digest. Invalidates and drops the in-memory compact cache on mismatch.
+    /// live freshness digest under canonical `state -> compact_index` lock order. Invalidates and
+    /// drops the in-memory compact cache on mismatch.
     pub fn verify_compact_cache_matches_open_store(&self) -> bool {
-        let expected_digest = {
-            let guard = self.compact_index.read();
-            match guard.as_ref() {
-                Some(idx) if !idx.is_empty() && idx.source_entries_digest != 0 => {
-                    idx.source_entries_digest
-                }
-                _ => return false,
-            }
-        };
-        let live_digest = {
-            let s = self.state.lock();
-            if !s.store.is_open() {
-                return false;
-            }
-            s.store.compute_compact_freshness_digest()
-        };
-        if live_digest != 0 && live_digest == expected_digest {
+        let s = self.state.lock();
+        let mut guard = self.compact_index.write();
+        if !s.store.is_open() || self.compact_bypass_active.load(Ordering::Acquire) {
+            return false;
+        }
+        let live_digest = s.store.compute_compact_freshness_digest();
+        if live_digest == 0 {
+            *guard = None;
+            return false;
+        }
+        if let Some(published) = guard.as_mut()
+            && !published.index.is_empty()
+            && published.index.source_entries_digest == live_digest
+        {
+            published.pre_open_loaded = false;
+            published.proven_fresh = true;
+            published.covered_generation =
+                self.compact_source_generation.load(Ordering::Acquire);
             return true;
         }
-        *self.compact_index.write() = None;
+        *guard = None;
         false
     }
 
     /// Rebuilds the lock-free [`CompactSearchIndex`] from live `Projection` (or directly from
     /// SQLite `Store` with low-RSS unmapping if any volume is cold / `Projection` is empty),
-    /// atomically swaps it in, and optionally persists `cache_path`.
+    /// publishes it generation-aware under `state -> compact_index` lock order, and optionally
+    /// persists `cache_path` outside the critical section.
     pub fn rebuild_compact_index(&self, cache_path: Option<&Path>) -> bool {
-        if self.counters.shutdown_requested.load(Ordering::Acquire) {
-            return false;
+        self.rebuild_compact_index_detailed(cache_path).published
+    }
+
+    /// Detailed variant of [`Self::rebuild_compact_index`] returning separate build,
+    /// publication, supersession, and disk-save outcomes.
+    pub fn rebuild_compact_index_detailed(
+        &self,
+        cache_path: Option<&Path>,
+    ) -> CompactRebuildOutcome {
+        self.rebuild_compact_index_inner(cache_path, false)
+    }
+
+    fn save_compact_index_generation(
+        &self,
+        arc: &Arc<CompactSearchIndex>,
+        path: &Path,
+        build_lifecycle: u64,
+        build_gen: u64,
+        fail_disk_save: Option<&(dyn Fn(&Path) -> bool + Send + Sync)>,
+    ) -> CompactSaveOutcome {
+        let mut disk_state = self.compact_disk_save_state.lock();
+        if self.counters.lifecycle_epoch.load(Ordering::Acquire) != build_lifecycle
+            || self.compact_source_generation.load(Ordering::Acquire) != build_gen
+        {
+            return CompactSaveOutcome {
+                attempted: false,
+                saved: false,
+                skipped_superseded: true,
+            };
+        }
+        if disk_state
+            .last_saved_by_path
+            .get(path)
+            .is_some_and(|&(ep, g)| ep == build_lifecycle && g >= build_gen)
+        {
+            return CompactSaveOutcome {
+                attempted: false,
+                saved: false,
+                skipped_superseded: true,
+            };
+        }
+        let injected_fail = fail_disk_save.is_some_and(|f| f(path));
+        let ok = !injected_fail && save_compact_cache(path, arc).is_ok();
+        if ok {
+            disk_state
+                .last_saved_by_path
+                .insert(path.to_path_buf(), (build_lifecycle, build_gen));
+        }
+        CompactSaveOutcome {
+            attempted: true,
+            saved: ok,
+            skipped_superseded: false,
+        }
+    }
+
+    fn rebuild_compact_index_inner(
+        &self,
+        cache_path: Option<&Path>,
+        allow_during_shutdown: bool,
+    ) -> CompactRebuildOutcome {
+        if !allow_during_shutdown && self.counters.shutdown_requested.load(Ordering::Acquire) {
+            return CompactRebuildOutcome::default();
         }
         // Resolve any missing volume drive prefixes outside the pipeline mutex first.
         let unresolved: Vec<(VolumeRowId, VolumeKey)> = {
             let s = self.state.lock();
             if !s.store.is_open() {
-                return false;
+                return CompactRebuildOutcome::default();
             }
             s.store
                 .get_all_volumes_without_entry_counts()
@@ -756,11 +1197,21 @@ impl IndexPipeline {
             }
         }
 
-        let built = {
+        let (built, build_gen, build_lifecycle, hooks) = {
             let s = self.state.lock();
             if !s.store.is_open() {
-                return false;
+                return CompactRebuildOutcome::default();
             }
+            if s.compact_test_hooks
+                .fail_next_build
+                .as_ref()
+                .is_some_and(|f| f())
+            {
+                return CompactRebuildOutcome::default();
+            }
+            let hooks = s.compact_test_hooks.clone();
+            let build_gen = self.compact_source_generation.load(Ordering::Acquire);
+            let build_lifecycle = self.counters.lifecycle_epoch.load(Ordering::Acquire);
             let db_path = s.store.database_path_utf8().to_owned();
             if cache_path.is_some() {
                 // Settle any pending WAL pages before reading the on-disk DB freshness stamp so
@@ -799,7 +1250,7 @@ impl IndexPipeline {
                 vol_tuples.push((m.row_id, m.key, prefix, m.available));
             }
             if vol_tuples.is_empty() {
-                return false;
+                return CompactRebuildOutcome::default();
             }
             let mut idx = if all_hot && s.projection.entry_count() > 0 {
                 CompactSearchIndex::build_from_projection(
@@ -816,7 +1267,7 @@ impl IndexPipeline {
                     let mut compact_guard = self.compact_index.write();
                     if compact_guard
                         .as_ref()
-                        .is_some_and(|existing| existing.record_count() >= 50_000)
+                        .is_some_and(|existing| existing.index.record_count() >= 50_000)
                     {
                         *compact_guard = None;
                     }
@@ -839,29 +1290,152 @@ impl IndexPipeline {
                 idx.source_db_change_counter = st.change_counter;
             }
             idx.source_entries_digest = entries_digest;
-            idx
+            (idx, build_gen, build_lifecycle, hooks)
         };
 
         if built.is_empty() {
-            return false;
+            return CompactRebuildOutcome::default();
         }
         let arc = Arc::new(built);
-        *self.compact_index.write() = Some(Arc::clone(&arc));
-        self.compact_mutations_since_build
-            .store(0, Ordering::Release);
 
-        if let Some(path) = cache_path
-            && !self.counters.shutdown_requested.load(Ordering::Acquire)
-        {
-            let _ = save_compact_cache(path, &arc);
+        if let Some(cb) = hooks.on_before_publish.as_ref() {
+            cb(build_gen);
         }
-        true
+
+        // Publish and acknowledge dirty state atomically under canonical `state -> compact_index`
+        // lock order. Never allow an older generation to replace a newer one or clear pending
+        // mutations committed after `build_gen` was captured.
+        let (published, superseded) = {
+            let _s = self.state.lock();
+            let mut slot = self.compact_index.write();
+            let cur_lifecycle = self.counters.lifecycle_epoch.load(Ordering::Acquire);
+            let cur_gen = self.compact_source_generation.load(Ordering::Acquire);
+            if cur_lifecycle != build_lifecycle
+                || slot
+                    .as_ref()
+                    .is_some_and(|existing| existing.covered_generation >= build_gen)
+            {
+                (false, true)
+            } else if cur_gen != build_gen {
+                if self.compact_mutations_since_build.load(Ordering::Acquire) == 0 {
+                    self.compact_mutations_since_build
+                        .store(1, Ordering::Release);
+                }
+                (false, true)
+            } else {
+                *slot = Some(PublishedCompactIndex {
+                    index: Arc::clone(&arc),
+                    covered_generation: build_gen,
+                    proven_fresh: true,
+                    pre_open_loaded: false,
+                });
+                self.compact_mutations_since_build
+                    .store(0, Ordering::Release);
+                (true, false)
+            }
+        };
+
+        let mut save = CompactSaveOutcome::default();
+        if published
+            && let Some(path) = cache_path
+            && (allow_during_shutdown || !self.counters.shutdown_requested.load(Ordering::Acquire))
+        {
+            if let Some(cb) = hooks.on_before_disk_save.as_ref() {
+                cb(build_gen);
+            }
+            save = self.save_compact_index_generation(
+                &arc,
+                path,
+                build_lifecycle,
+                build_gen,
+                hooks.fail_disk_save.as_deref(),
+            );
+        }
+
+        CompactRebuildOutcome {
+            built: true,
+            published,
+            superseded,
+            covered_generation: build_gen,
+            save,
+        }
+    }
+
+    /// Prepares a proven final compact snapshot AFTER all writers/producers have been stopped
+    /// during shutdown and BEFORE [`Self::close`]. Never returns a stale snapshot when a late
+    /// commit occurred or the final rebuild failed.
+    #[must_use]
+    pub fn prepare_settled_compact_snapshot_for_shutdown(&self) -> ShutdownCompactSnapshot {
+        let (store_open, live_digest, already_current) = {
+            let s = self.state.lock();
+            if !s.store.is_open() {
+                return ShutdownCompactSnapshot::StoreNotOpen;
+            }
+            if self.compact_bypass_active.load(Ordering::Acquire) {
+                return ShutdownCompactSnapshot::Uncertain;
+            }
+            let live_digest = s.store.compute_compact_freshness_digest();
+            let cur_gen = self.compact_source_generation.load(Ordering::Acquire);
+            let existing = self.compact_index.read();
+            let current_snap = existing.as_ref().and_then(|published| {
+                if published.proven_fresh
+                    && published.covered_generation == cur_gen
+                    && self.compact_mutations_since_build.load(Ordering::Acquire) == 0
+                    && live_digest != 0
+                    && published.index.source_entries_digest == live_digest
+                    && !published.index.is_empty()
+                {
+                    Some(Arc::clone(&published.index))
+                } else {
+                    None
+                }
+            });
+            (true, live_digest, current_snap)
+        };
+        if !store_open {
+            return ShutdownCompactSnapshot::StoreNotOpen;
+        }
+        if let Some(snap) = already_current {
+            return ShutdownCompactSnapshot::Settled(snap);
+        }
+        if live_digest == 0 {
+            return ShutdownCompactSnapshot::Uncertain;
+        }
+
+        let outcome = self.rebuild_compact_index_inner(None, true);
+        if !outcome.published {
+            return ShutdownCompactSnapshot::Uncertain;
+        }
+
+        let s = self.state.lock();
+        if !s.store.is_open() || self.compact_bypass_active.load(Ordering::Acquire) {
+            return ShutdownCompactSnapshot::Uncertain;
+        }
+        let final_digest = s.store.compute_compact_freshness_digest();
+        let cur_gen = self.compact_source_generation.load(Ordering::Acquire);
+        let guard = self.compact_index.read();
+        match guard.as_ref() {
+            Some(published)
+                if published.proven_fresh
+                    && published.covered_generation == cur_gen
+                    && self.compact_mutations_since_build.load(Ordering::Acquire) == 0
+                    && final_digest != 0
+                    && published.index.source_entries_digest == final_digest
+                    && !published.index.is_empty() =>
+            {
+                ShutdownCompactSnapshot::Settled(Arc::clone(&published.index))
+            }
+            _ => ShutdownCompactSnapshot::Uncertain,
+        }
     }
 
     /// Returns a cloned `Arc` handle to the current in-memory [`CompactSearchIndex`], if any.
     #[must_use]
     pub fn compact_index_snapshot(&self) -> Option<Arc<CompactSearchIndex>> {
-        self.compact_index.read().clone()
+        self.compact_index
+            .read()
+            .as_ref()
+            .map(|p| Arc::clone(&p.index))
     }
 
     /// Updates `cache_path`'s DB freshness stamp (or writes `cache_path` if missing/outdated)
@@ -871,7 +1445,7 @@ impl IndexPipeline {
         db_path: &Path,
         compact: &CompactSearchIndex,
     ) -> bool {
-        if compact.is_empty() {
+        if compact.is_empty() || compact.source_entries_digest == 0 {
             return false;
         }
         let Some(stamp) = read_db_file_stamp(db_path) else {
@@ -880,12 +1454,14 @@ impl IndexPipeline {
         if stamp.wal_non_empty {
             return false;
         }
-        if is_compact_cache_fresh_for_db(cache_path, db_path) {
+        if is_compact_cache_fresh_for_db(cache_path, db_path)
+            && read_compact_cache_header(cache_path)
+                .is_some_and(|hdr| hdr.source_entries_digest == compact.source_entries_digest)
+        {
             return true;
         }
-        if compact.source_entries_digest != 0
-            && refresh_compact_cache_db_stamp(cache_path, db_path, compact.source_entries_digest)
-                .unwrap_or(false)
+        if refresh_compact_cache_db_stamp(cache_path, db_path, compact.source_entries_digest)
+            .unwrap_or(false)
         {
             return true;
         }
@@ -918,7 +1494,7 @@ impl IndexPipeline {
         self.compact_index
             .read()
             .as_ref()
-            .map_or(0, |idx| idx.record_count())
+            .map_or(0, |p| p.index.record_count())
     }
 
     #[must_use]
@@ -926,18 +1502,49 @@ impl IndexPipeline {
         self.compact_index
             .read()
             .as_ref()
-            .map_or(0, |idx| idx.source_db_size)
+            .map_or(0, |p| p.index.source_db_size)
     }
 
-    /// Persists the current in-memory [`CompactSearchIndex`] to `cache_path` if present.
+    /// Persists the current in-memory [`CompactSearchIndex`] to `cache_path` if present and
+    /// current, returning `true` iff disk replacement succeeded.
     pub fn save_compact_cache_now(&self, cache_path: &Path) -> bool {
-        let Some(idx) = self.compact_index.read().clone() else {
-            return false;
+        self.save_compact_cache_now_detailed(cache_path).saved
+    }
+
+    /// Detailed variant of [`Self::save_compact_cache_now`] that serializes saves outside
+    /// `state`/`compact_index` and prevents older generations from replacing newer ones on disk.
+    pub fn save_compact_cache_now_detailed(&self, cache_path: &Path) -> CompactSaveOutcome {
+        let (idx, covered_gen, lifecycle, fail_disk_save) = {
+            let s = self.state.lock();
+            let guard = self.compact_index.read();
+            let Some(published) = guard.as_ref() else {
+                return CompactSaveOutcome::default();
+            };
+            if published.index.is_empty() || !published.proven_fresh {
+                return CompactSaveOutcome::default();
+            }
+            let cur_gen = self.compact_source_generation.load(Ordering::Acquire);
+            if published.covered_generation != cur_gen {
+                return CompactSaveOutcome {
+                    attempted: false,
+                    saved: false,
+                    skipped_superseded: true,
+                };
+            }
+            (
+                Arc::clone(&published.index),
+                published.covered_generation,
+                self.counters.lifecycle_epoch.load(Ordering::Acquire),
+                s.compact_test_hooks.fail_disk_save.clone(),
+            )
         };
-        if idx.is_empty() {
-            return false;
-        }
-        save_compact_cache(cache_path, &idx).is_ok()
+        self.save_compact_index_generation(
+            &idx,
+            cache_path,
+            lifecycle,
+            covered_gen,
+            fail_disk_save.as_deref(),
+        )
     }
 
     pub fn open(&self, db_path_utf8: &str, out_integrity_failed: Option<&mut bool>) -> bool {
@@ -951,7 +1558,14 @@ impl IndexPipeline {
         // snapshots, and shutdown never block behind a multi-second `PRAGMA quick_check`.
         {
             let mut s = self.state.lock();
-            s.store.close(true);
+            if s.store.is_open() {
+                s.store.close(true);
+                *self.compact_index.write() = None;
+                self.compact_source_generation
+                    .fetch_add(1, Ordering::AcqRel);
+                self.compact_mutations_since_build
+                    .store(0, Ordering::Release);
+            }
             s.records_since_analyze = 0;
             s.projection_memory_warning_issued = false;
         }
@@ -990,6 +1604,27 @@ impl IndexPipeline {
             compiled.clear_cache();
         }
         let existing_volumes = s.store.get_all_volumes_without_entry_counts();
+        {
+            let mut compact_guard = self.compact_index.write();
+            if let Some(published) = compact_guard.as_mut() {
+                if published.pre_open_loaded {
+                    let live_digest = s.store.compute_compact_freshness_digest();
+                    if live_digest != 0
+                        && published.index.source_entries_digest == live_digest
+                        && !self.compact_bypass_active.load(Ordering::Acquire)
+                    {
+                        published.pre_open_loaded = false;
+                        published.proven_fresh = true;
+                        published.covered_generation =
+                            self.compact_source_generation.load(Ordering::Acquire);
+                    } else {
+                        *compact_guard = None;
+                    }
+                } else {
+                    *compact_guard = None;
+                }
+            }
+        }
         advance_query_visible_epoch_locked(
             &mut s,
             &self.counters,
@@ -1051,11 +1686,14 @@ impl IndexPipeline {
         s.store.close(truncate_wal);
         s.projection = Projection::new();
         *self.compact_index.write() = None;
+        self.compact_source_generation
+            .fetch_add(1, Ordering::AcqRel);
         self.compact_mutations_since_build
             .store(0, Ordering::Release);
         s.reconciliation_seen.clear();
         s.volume_rules.clear();
         s.compiled_volume_rules.clear();
+        self.recompute_compact_bypass_locked(&s);
         s.cached_volume_prefixes.clear();
         s.cached_volume_root_frns.clear();
         s.volume_data_epochs.clear();
@@ -1073,13 +1711,9 @@ impl IndexPipeline {
 
     #[doc(hidden)]
     pub fn set_search_test_hooks(&self, hooks: SearchTestHooks) {
-        let has_hooks = hooks.on_phase.is_some()
-            || hooks.candidate_planner_probe.is_some()
-            || hooks.force_canonical_cold_scan;
-        if has_hooks {
-            self.compact_bypass_active.store(true, Ordering::Release);
-        }
-        self.state.lock().search_test_hooks = hooks;
+        let mut s = self.state.lock();
+        s.search_test_hooks = hooks;
+        self.recompute_compact_bypass_locked(&s);
     }
 
     #[doc(hidden)]
@@ -1438,15 +2072,44 @@ impl IndexPipeline {
         {
             return;
         }
+        let prev = s.volume_rules.get(&volume_id).cloned();
+        let prev_had_custom_rules = prev.as_ref().is_some_and(|p| !p.enabled || !p.rules.is_empty());
         let compiled = CompiledVolumeRules::from_setting(&setting);
+        let normalized_prefix = normalize_volume_prefix_u16(&setting.key);
+        let normalized_prefix_str = String::from_utf16_lossy(&normalized_prefix);
+        let setting_enabled = setting.enabled;
+        let setting_rules_empty = setting.rules.is_empty();
         s.volume_rules.insert(volume_id, setting);
         s.compiled_volume_rules.insert(volume_id, compiled);
-        let any_custom_rules = s
-            .volume_rules
-            .values()
-            .any(|r| !r.enabled || !r.rules.is_empty());
-        self.compact_bypass_active
-            .store(any_custom_rules, Ordering::Release);
+        self.recompute_compact_bypass_locked(&s);
+
+        let cur_gen = self.compact_source_generation.load(Ordering::Acquire);
+        let (has_compact, already_covered_by_compact) = {
+            let guard = self.compact_index.read();
+            let covered = !prev_had_custom_rules
+                && setting_enabled
+                && setting_rules_empty
+                && !self.compact_bypass_active.load(Ordering::Acquire)
+                && !normalized_prefix_str.is_empty()
+                && guard.as_ref().is_some_and(|pub_idx| {
+                    pub_idx.proven_fresh
+                        && pub_idx.covered_generation == cur_gen
+                        && pub_idx.index.volumes.iter().any(|v| {
+                            v.row_id == volume_id
+                                && v.prefix.eq_ignore_ascii_case(&normalized_prefix_str)
+                        })
+                });
+            (guard.is_some(), covered)
+        };
+        if !already_covered_by_compact {
+            self.compact_source_generation
+                .fetch_add(1, Ordering::AcqRel);
+            if prev.is_some() || has_compact {
+                self.compact_mutations_since_build
+                    .fetch_add(1, Ordering::Release);
+            }
+        }
+
         advance_query_visible_epoch_locked(
             &mut s,
             &self.counters,
@@ -1483,8 +2146,7 @@ impl IndexPipeline {
         if !s.store.apply_batch(volume_id, changes) {
             return false;
         }
-        self.compact_mutations_since_build
-            .fetch_add(changes.len() as u64, Ordering::Relaxed);
+        self.note_compact_source_mutation_locked(changes.len() as u64);
         note_bulk_insert_for_planner_stats_locked(&mut s, changes.len());
 
         let has_rules = s.volume_rules.contains_key(&volume_id);
@@ -1732,8 +2394,7 @@ impl IndexPipeline {
                 })
                 .count();
             if non_internal_mutations > 0 {
-                self.compact_mutations_since_build
-                    .fetch_add(non_internal_mutations as u64, Ordering::Relaxed);
+                self.note_compact_source_mutation_locked(non_internal_mutations as u64);
             }
             let upsert_count = changes
                 .iter()
@@ -1947,8 +2608,7 @@ impl IndexPipeline {
             return false;
         };
         if visibility_changed {
-            self.compact_mutations_since_build
-                .fetch_add(1, Ordering::Relaxed);
+            self.note_compact_source_mutation_locked(1);
             s.cached_volume_prefixes.remove(&id);
             advance_query_visible_epoch_locked(
                 &mut s,
@@ -2022,12 +2682,12 @@ impl IndexPipeline {
         if !s.store.forget_volume(id) {
             return false;
         }
-        self.compact_mutations_since_build
-            .fetch_add(1, Ordering::Relaxed);
+        self.note_compact_source_mutation_locked(1);
         s.reconciliation_seen.remove(&id);
         s.cached_volume_root_frns.remove(&id);
         s.volume_rules.remove(&id);
         s.compiled_volume_rules.remove(&id);
+        self.recompute_compact_bypass_locked(&s);
         s.projection.remove_volume(id, true);
         advance_query_visible_epoch_locked(
             &mut s,
@@ -2148,8 +2808,7 @@ impl IndexPipeline {
                 }
                 committed_removals = committed_ids.len();
                 if !committed_ids.is_empty() {
-                    self.compact_mutations_since_build
-                        .fetch_add(committed_ids.len() as u64, Ordering::Relaxed);
+                    self.note_compact_source_mutation_locked(committed_ids.len() as u64);
                     s.projection.remove_batch(id, &committed_ids, true);
                     searchable_mutation = true;
                 }
@@ -3059,6 +3718,7 @@ impl IndexPipeline {
         // entries are immediately searchable with zero staleness until compact refresh completes.
         let detailed = timings.as_ref().is_some_and(|t| t.detailed_diagnostics);
         let proj_only = timings.as_ref().is_some_and(|t| t.projection_only);
+        let current_compact_gen = self.compact_source_generation.load(Ordering::Acquire);
         if !detailed
             && !proj_only
             && !self.compact_bypass_active.load(Ordering::Acquire)
@@ -3070,8 +3730,22 @@ impl IndexPipeline {
             && request.query.len() <= K_MAX_INDEXED_SEARCH_QUERY_LENGTH_CHARS as usize
             && request.scope_path.len() <= K_MAX_PATH_LENGTH_CHARS as usize
             && request.max_results != 0
-            && let Some(compact) = self.compact_index.read().clone()
-            && !compact.is_empty()
+            && let Some(compact) = {
+                let guard = self.compact_index.read();
+                guard.as_ref().and_then(|published| {
+                    if published.proven_fresh
+                        && published.covered_generation == current_compact_gen
+                        && !published.index.is_empty()
+                    {
+                        Some(Arc::clone(&published.index))
+                    } else {
+                        None
+                    }
+                })
+            }
+            && self.compact_source_generation.load(Ordering::Acquire) == current_compact_gen
+            && self.compact_mutations_since_build.load(Ordering::Acquire) == 0
+            && !self.compact_bypass_active.load(Ordering::Acquire)
             && let Ok(query_str) = String::from_utf16(&request.query)
             && let Ok(scope_path_str) = String::from_utf16(&request.scope_path)
         {
