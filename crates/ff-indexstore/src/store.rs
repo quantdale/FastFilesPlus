@@ -268,6 +268,40 @@ pub struct EntryUtf8View<'a> {
     pub attributes: u32,
 }
 
+/// Effective committed mutation breakdown returned by [`Store::apply_batch_detailed`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BatchApplyStats {
+    /// Newly inserted rows.
+    pub inserted: usize,
+    /// Existing rows whose candidate-searchable name or exception membership changed.
+    pub renamed: usize,
+    /// Existing rows whose non-name metadata (parent, size, allocation, timestamps, attributes,
+    /// or case-only name) changed.
+    pub metadata_changed: usize,
+    /// Existing rows deleted by `EntryChangeKind::Remove`.
+    pub removed: usize,
+    /// Upserted rows logically identical to the stored row under their field mask (0 writes).
+    pub unchanged: usize,
+    /// Candidate-index (`entry_name_terms` / `entry_name_exceptions`) maintenance writes executed.
+    pub candidate_term_updates: usize,
+}
+
+impl BatchApplyStats {
+    #[inline]
+    #[must_use]
+    pub const fn effective_changes(&self) -> usize {
+        self.inserted + self.renamed + self.metadata_changed + self.removed
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CandidateUpsertOutcome {
+    Failed,
+    Unchanged,
+    Inserted,
+    Updated,
+}
+
 /// Durable SQLite WAL store for indexed NTFS volume entries and metadata.
 pub struct Store {
     conn: Option<Connection>,
@@ -1470,26 +1504,48 @@ impl Store {
     // --- Entries ---
 
     pub fn apply_batch(&self, volume_row_id: VolumeRowId, changes: &[EntryChange]) -> bool {
-        let Some(conn) = self.conn.as_ref() else {
-            return false;
-        };
+        self.apply_batch_detailed(volume_row_id, changes).is_some()
+    }
+
+    /// Applies `changes` atomically inside one `BEGIN IMMEDIATE` transaction and returns exact
+    /// committed effective-change counts (`inserted`, `renamed`, `metadata_changed`, `removed`,
+    /// `unchanged`, `candidate_term_updates`). Skips redundant SQLite writes, FTS5 term rewrites,
+    /// and `compact_mutation_seq` bumps for logically identical rows under their field masks.
+    pub fn apply_batch_detailed(
+        &self,
+        volume_row_id: VolumeRowId,
+        changes: &[EntryChange],
+    ) -> Option<BatchApplyStats> {
+        let conn = self.conn.as_ref()?;
         if changes.is_empty() {
-            return true;
+            return Some(BatchApplyStats::default());
         }
         if !exec_sql(conn, "BEGIN IMMEDIATE;") {
-            return false;
+            return None;
         }
 
-        let ok = apply_batch_inner(conn, volume_row_id, changes) && bump_compact_mutation_seq(conn);
-        if !ok {
+        let Some(stats) = apply_batch_inner(conn, volume_row_id, changes) else {
             let _ = exec_sql(conn, "ROLLBACK;");
-            return false;
+            return None;
+        };
+        if stats.effective_changes() > 0 && !bump_compact_mutation_seq(conn) {
+            let _ = exec_sql(conn, "ROLLBACK;");
+            return None;
         }
         if !exec_sql(conn, "COMMIT;") {
             let _ = exec_sql(conn, "ROLLBACK;");
-            return false;
+            return None;
         }
-        true
+        Some(stats)
+    }
+
+    /// Explicitly rebuilds and repairs the FTS5 candidate-name index (`entry_name_terms`,
+    /// `entry_name_index_map`, `entry_name_exceptions`) from authoritative `entries`.
+    pub fn repair_candidate_index(&self) -> bool {
+        let Some(conn) = self.conn.as_ref() else {
+            return false;
+        };
+        rebuild_candidate_index(conn, None)
     }
 
     pub fn for_each_entry(
@@ -2095,7 +2151,9 @@ struct CandidateStatements<'conn, 't> {
     map_upsert: rusqlite::Statement<'conn>,
     terms_insert: rusqlite::Statement<'conn>,
     lookup: Option<rusqlite::Statement<'conn>>,
+    terms_lookup: Option<rusqlite::Statement<'conn>>,
     terms_update: Option<rusqlite::Statement<'conn>>,
+    exception_exists: Option<rusqlite::Statement<'conn>>,
     mark_exception: Option<rusqlite::Statement<'conn>>,
     clear_exception: Option<rusqlite::Statement<'conn>>,
     clear_term: Option<rusqlite::Statement<'conn>>,
@@ -2116,7 +2174,9 @@ impl<'conn, 't> CandidateStatements<'conn, 't> {
             terms_insert: conn
                 .prepare("INSERT INTO entry_name_terms(rowid, name_folded) VALUES(?1,?2);")?,
             lookup: None,
+            terms_lookup: None,
             terms_update: None,
+            exception_exists: None,
             mark_exception: None,
             clear_exception: None,
             clear_term: None,
@@ -2138,6 +2198,17 @@ impl<'conn, 't> CandidateStatements<'conn, 't> {
         Ok(self.lookup.as_mut().expect("prepared"))
     }
 
+    fn terms_lookup_stmt(
+        &mut self,
+        conn: &'conn Connection,
+    ) -> rusqlite::Result<&mut rusqlite::Statement<'conn>> {
+        if self.terms_lookup.is_none() {
+            self.terms_lookup =
+                Some(conn.prepare("SELECT name_folded FROM entry_name_terms WHERE rowid=?1;")?);
+        }
+        Ok(self.terms_lookup.as_mut().expect("prepared"))
+    }
+
     fn terms_update_stmt(
         &mut self,
         conn: &'conn Connection,
@@ -2147,6 +2218,17 @@ impl<'conn, 't> CandidateStatements<'conn, 't> {
                 Some(conn.prepare("UPDATE entry_name_terms SET name_folded=?1 WHERE rowid=?2;")?);
         }
         Ok(self.terms_update.as_mut().expect("prepared"))
+    }
+
+    fn exception_exists_stmt(
+        &mut self,
+        conn: &'conn Connection,
+    ) -> rusqlite::Result<&mut rusqlite::Statement<'conn>> {
+        if self.exception_exists.is_none() {
+            self.exception_exists =
+                Some(conn.prepare("SELECT 1 FROM entry_name_exceptions WHERE term_rowid=?1;")?);
+        }
+        Ok(self.exception_exists.as_mut().expect("prepared"))
     }
 
     fn mark_exception_stmt(
@@ -2202,12 +2284,12 @@ fn candidate_index_upsert<'conn>(
     name_utf8: &str,
     name_utf16: &[u16],
     update_name: bool,
-) -> bool {
+) -> CandidateUpsertOutcome {
     if TESTING_CANDIDATE_MAINTENANCE_DISABLED.load(Ordering::Acquire) {
-        return true;
+        return CandidateUpsertOutcome::Unchanged;
     }
     if candidate_fault_fire() {
-        return false;
+        return CandidateUpsertOutcome::Failed;
     }
 
     let volume_row_id = key.volume_row_id.0;
@@ -2221,13 +2303,13 @@ fn candidate_index_upsert<'conn>(
             .execute(params![volume_row_id, frn_low as i64, frn_high as i64])
         {
             Ok(n) => n,
-            Err(_) => return false,
+            Err(_) => return CandidateUpsertOutcome::Failed,
         };
     let (term_rowid, is_fresh_map_row) = if inserted > 0 {
         (conn.last_insert_rowid(), true)
     } else {
         let Ok(lookup) = stmts.lookup_stmt(conn) else {
-            return false;
+            return CandidateUpsertOutcome::Failed;
         };
         let rowid: Option<i64> = match lookup
             .query_row(
@@ -2237,10 +2319,10 @@ fn candidate_index_upsert<'conn>(
             .optional()
         {
             Ok(v) => v,
-            Err(_) => return false,
+            Err(_) => return CandidateUpsertOutcome::Failed,
         };
         let Some(rowid) = rowid else {
-            return false;
+            return CandidateUpsertOutcome::Failed;
         };
         (rowid, false)
     };
@@ -2249,66 +2331,119 @@ fn candidate_index_upsert<'conn>(
         t.candidate_rows_processed += 1;
     }
     if !update_name {
-        return true;
+        return if is_fresh_map_row {
+            CandidateUpsertOutcome::Inserted
+        } else {
+            CandidateUpsertOutcome::Unchanged
+        };
     }
 
     let terms_start = stmts.timings.as_ref().map(|_| Instant::now());
     let folded = fold_ascii_utf8_cow(name_utf8);
-    let is_new_row = if is_fresh_map_row {
+    let exceptional = name_requires_candidate_side_set(name_utf16);
+
+    if is_fresh_map_row {
         if stmts
             .terms_insert
             .execute(params![term_rowid, folded.as_ref()])
             .is_err()
         {
-            return false;
+            return CandidateUpsertOutcome::Failed;
         }
-        true
-    } else {
-        let Ok(terms_update) = stmts.terms_update_stmt(conn) else {
-            return false;
+        if let (Some(t), Some(t0)) = (stmts.timings.as_deref_mut(), terms_start) {
+            t.candidate_terms_ms += elapsed_ms(t0);
+        }
+        let exception_start = stmts.timings.as_ref().map(|_| Instant::now());
+        if exceptional {
+            let Ok(mark_exception) = stmts.mark_exception_stmt(conn) else {
+                return CandidateUpsertOutcome::Failed;
+            };
+            if mark_exception.execute(params![term_rowid]).is_err() {
+                return CandidateUpsertOutcome::Failed;
+            }
+        }
+        if let (Some(t), Some(t0)) = (stmts.timings.as_deref_mut(), exception_start) {
+            t.candidate_exception_ms += elapsed_ms(t0);
+        }
+        return CandidateUpsertOutcome::Inserted;
+    }
+
+    // Existing row: check current folded term & exception membership so metadata-only
+    // updates (e.g. size/mtime/allocation) never rewrite identical FTS5 inverted postings.
+    let existing_folded: Option<String> = {
+        let Ok(terms_lookup) = stmts.terms_lookup_stmt(conn) else {
+            return CandidateUpsertOutcome::Failed;
         };
-        if terms_update
-            .execute(params![folded.as_ref(), term_rowid])
+        match terms_lookup
+            .query_row(params![term_rowid], |row| row.get(0))
+            .optional()
+        {
+            Ok(v) => v,
+            Err(_) => return CandidateUpsertOutcome::Failed,
+        }
+    };
+    let had_exception: bool = {
+        let Ok(ex_stmt) = stmts.exception_exists_stmt(conn) else {
+            return CandidateUpsertOutcome::Failed;
+        };
+        match ex_stmt
+            .query_row(params![term_rowid], |row| row.get::<_, i32>(0))
+            .optional()
+        {
+            Ok(v) => v.is_some(),
+            Err(_) => return CandidateUpsertOutcome::Failed,
+        }
+    };
+
+    if existing_folded.as_deref() == Some(folded.as_ref()) && had_exception == exceptional {
+        return CandidateUpsertOutcome::Unchanged;
+    }
+
+    if existing_folded.as_deref() != Some(folded.as_ref()) {
+        if existing_folded.is_some() {
+            let Ok(terms_update) = stmts.terms_update_stmt(conn) else {
+                return CandidateUpsertOutcome::Failed;
+            };
+            if terms_update
+                .execute(params![folded.as_ref(), term_rowid])
+                .is_err()
+            {
+                return CandidateUpsertOutcome::Failed;
+            }
+        } else if stmts
+            .terms_insert
+            .execute(params![term_rowid, folded.as_ref()])
             .is_err()
         {
-            return false;
+            return CandidateUpsertOutcome::Failed;
         }
-        let created = conn.changes() == 0;
-        if created
-            && stmts
-                .terms_insert
-                .execute(params![term_rowid, folded.as_ref()])
-                .is_err()
-        {
-            return false;
-        }
-        created
-    };
+    }
     if let (Some(t), Some(t0)) = (stmts.timings.as_deref_mut(), terms_start) {
         t.candidate_terms_ms += elapsed_ms(t0);
     }
 
     let exception_start = stmts.timings.as_ref().map(|_| Instant::now());
-    let exceptional = name_requires_candidate_side_set(name_utf16);
-    if exceptional {
-        let Ok(mark_exception) = stmts.mark_exception_stmt(conn) else {
-            return false;
-        };
-        if mark_exception.execute(params![term_rowid]).is_err() {
-            return false;
-        }
-    } else if !is_new_row {
-        let Ok(clear_exception) = stmts.clear_exception_stmt(conn) else {
-            return false;
-        };
-        if clear_exception.execute(params![term_rowid]).is_err() {
-            return false;
+    if had_exception != exceptional {
+        if exceptional {
+            let Ok(mark_exception) = stmts.mark_exception_stmt(conn) else {
+                return CandidateUpsertOutcome::Failed;
+            };
+            if mark_exception.execute(params![term_rowid]).is_err() {
+                return CandidateUpsertOutcome::Failed;
+            }
+        } else {
+            let Ok(clear_exception) = stmts.clear_exception_stmt(conn) else {
+                return CandidateUpsertOutcome::Failed;
+            };
+            if clear_exception.execute(params![term_rowid]).is_err() {
+                return CandidateUpsertOutcome::Failed;
+            }
         }
     }
     if let (Some(t), Some(t0)) = (stmts.timings.as_deref_mut(), exception_start) {
         t.candidate_exception_ms += elapsed_ms(t0);
     }
-    true
+    CandidateUpsertOutcome::Updated
 }
 
 fn candidate_index_remove<'conn>(
@@ -2491,7 +2626,7 @@ fn rebuild_candidate_index(conn: &Connection, mut timings: Option<&mut OpenPhase
                                 name_utf8,
                                 &[],
                                 true,
-                            )
+                            ) != CandidateUpsertOutcome::Failed
                         } else {
                             let name_utf8 = String::from_utf8_lossy(name_bytes);
                             u16_scratch.clear();
@@ -2506,7 +2641,7 @@ fn rebuild_candidate_index(conn: &Connection, mut timings: Option<&mut OpenPhase
                                 &name_utf8,
                                 &u16_scratch,
                                 true,
-                            )
+                            ) != CandidateUpsertOutcome::Failed
                         };
                         if !ok_row {
                             vol_ok = false;
@@ -2566,7 +2701,10 @@ fn apply_batch_inner(
     conn: &Connection,
     volume_row_id: VolumeRowId,
     changes: &[EntryChange],
-) -> bool {
+) -> Option<BatchApplyStats> {
+    // Null-safe `IS NOT` WHERE predicate skips redundant SQLite page writes and WAL frames
+    // when all masked fields match the existing row (while accurately treating `NULL IS NOT 0`
+    // as a real transition from unknown to known-zero allocation).
     let Ok(mut upsert) = conn.prepare(
         "INSERT INTO entries(volume_id, frn_low, frn_high, parent_frn_low, parent_frn_high, \
          name, size_bytes, allocated_size_bytes, creation_time, last_modified_time, \
@@ -2581,15 +2719,25 @@ fn apply_batch_inner(
          creation_time=CASE WHEN (?13 & 8) != 0 THEN excluded.creation_time ELSE entries.creation_time END, \
          last_modified_time=CASE WHEN (?13 & 16) != 0 THEN excluded.last_modified_time ELSE entries.last_modified_time END, \
          last_access_time=CASE WHEN (?13 & 32) != 0 THEN excluded.last_access_time ELSE entries.last_access_time END, \
-         attributes=CASE WHEN (?13 & 64) != 0 THEN excluded.attributes ELSE entries.attributes END;",
+         attributes=CASE WHEN (?13 & 64) != 0 THEN excluded.attributes ELSE entries.attributes END \
+         WHERE \
+         ((?13 & 1) != 0 AND (entries.parent_frn_low IS NOT excluded.parent_frn_low OR entries.parent_frn_high IS NOT excluded.parent_frn_high)) \
+         OR ((?13 & 2) != 0 AND entries.name IS NOT excluded.name) \
+         OR ((?13 & 4) != 0 AND entries.size_bytes IS NOT excluded.size_bytes) \
+         OR ((?13 & 8) != 0 AND entries.creation_time IS NOT excluded.creation_time) \
+         OR ((?13 & 16) != 0 AND entries.last_modified_time IS NOT excluded.last_modified_time) \
+         OR ((?13 & 32) != 0 AND entries.last_access_time IS NOT excluded.last_access_time) \
+         OR ((?13 & 64) != 0 AND entries.attributes IS NOT excluded.attributes) \
+         OR ((?13 & 128) != 0 AND entries.allocated_size_bytes IS NOT excluded.allocated_size_bytes);",
     ) else {
-        return false;
+        return None;
     };
     let mut remove: Option<rusqlite::Statement<'_>> = None;
     let Ok(mut candidate_stmts) = CandidateStatements::prepare(conn, None) else {
-        return false;
+        return None;
     };
 
+    let mut stats = BatchApplyStats::default();
     let mut name_utf8_buf = String::with_capacity(128);
     for change in changes {
         match change.kind {
@@ -2616,55 +2764,57 @@ fn apply_batch_inner(
                     None
                 };
 
-                let exec_ok = upsert
-                    .execute(params![
-                        volume_row_id.0,
-                        record.id.low as i64,
-                        record.id.high as i64,
-                        if has_parent {
-                            record.parent_id.low as i64
-                        } else {
-                            0
-                        },
-                        if has_parent {
-                            record.parent_id.high as i64
-                        } else {
-                            0
-                        },
-                        name_utf8_buf.as_str(),
-                        if has_size {
-                            record.size_bytes as i64
-                        } else {
-                            0
-                        },
-                        alloc_param,
-                        if has_creation {
-                            record.creation_time as i64
-                        } else {
-                            0
-                        },
-                        if has_modified {
-                            record.last_modified_time as i64
-                        } else {
-                            0
-                        },
-                        if has_access {
-                            record.last_access_time as i64
-                        } else {
-                            0
-                        },
-                        if has_attributes {
-                            i64::from(record.attributes)
-                        } else {
-                            0
-                        },
-                        i64::from(fields.bits()),
-                    ])
-                    .is_ok();
-                if !exec_ok {
-                    return false;
+                let rows_changed = match upsert.execute(params![
+                    volume_row_id.0,
+                    record.id.low as i64,
+                    record.id.high as i64,
+                    if has_parent {
+                        record.parent_id.low as i64
+                    } else {
+                        0
+                    },
+                    if has_parent {
+                        record.parent_id.high as i64
+                    } else {
+                        0
+                    },
+                    name_utf8_buf.as_str(),
+                    if has_size {
+                        record.size_bytes as i64
+                    } else {
+                        0
+                    },
+                    alloc_param,
+                    if has_creation {
+                        record.creation_time as i64
+                    } else {
+                        0
+                    },
+                    if has_modified {
+                        record.last_modified_time as i64
+                    } else {
+                        0
+                    },
+                    if has_access {
+                        record.last_access_time as i64
+                    } else {
+                        0
+                    },
+                    if has_attributes {
+                        i64::from(record.attributes)
+                    } else {
+                        0
+                    },
+                    i64::from(fields.bits()),
+                ]) {
+                    Ok(n) => n,
+                    Err(_) => return None,
+                };
+                if rows_changed == 0 {
+                    stats.unchanged += 1;
+                    continue;
                 }
-                if !candidate_index_upsert(
+                match candidate_index_upsert(
                     conn,
                     &mut candidate_stmts,
                     EntryKey::new(volume_row_id, record.id),
@@ -2672,7 +2822,20 @@ fn apply_batch_inner(
                     &record.name,
                     has_name,
                 ) {
-                    return false;
+                    CandidateUpsertOutcome::Failed => return None,
+                    CandidateUpsertOutcome::Inserted => {
+                        stats.inserted += 1;
+                        if has_name {
+                            stats.candidate_term_updates += 1;
+                        }
+                    }
+                    CandidateUpsertOutcome::Updated => {
+                        stats.renamed += 1;
+                        stats.candidate_term_updates += 1;
+                    }
+                    CandidateUpsertOutcome::Unchanged => {
+                        stats.metadata_changed += 1;
+                    }
                 }
             }
             EntryChangeKind::Remove => {
@@ -2682,21 +2845,23 @@ fn apply_batch_inner(
                         let Ok(s) = conn.prepare(
                             "DELETE FROM entries WHERE volume_id=?1 AND frn_low=?2 AND frn_high=?3;",
                         ) else {
-                            return false;
+                            return None;
                         };
                         remove.insert(s)
                     }
                 };
-                if remove_stmt
-                    .execute(params![
-                        volume_row_id.0,
-                        change.record.id.low as i64,
-                        change.record.id.high as i64,
-                    ])
-                    .is_err()
-                {
-                    return false;
+                let deleted = match remove_stmt.execute(params![
+                    volume_row_id.0,
+                    change.record.id.low as i64,
+                    change.record.id.high as i64,
+                ]) {
+                    Ok(n) => n,
+                    Err(_) => return None,
+                };
+                if deleted == 0 {
+                    continue;
                 }
+                stats.removed += deleted;
                 if !candidate_index_remove(
                     conn,
                     &mut candidate_stmts,
@@ -2704,12 +2869,13 @@ fn apply_batch_inner(
                     change.record.id.low,
                     change.record.id.high,
                 ) {
-                    return false;
+                    return None;
                 }
+                stats.candidate_term_updates += 1;
             }
         }
     }
-    true
+    Some(stats)
 }
 
 struct ProgressGuard<'conn> {
@@ -2875,5 +3041,136 @@ mod tests {
             },)
         );
         assert_eq!(cands, vec![FileId::from_ntfs(10)]);
+    }
+
+    #[test]
+    fn b2_mutation_sensitive_batch_masks_null_zero_unicode_rename_duplicates_rollback_and_repair() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let db_path = tmp.path().join("b2_store.db");
+        let mut store = Store::new();
+        assert!(store.open(&db_path.to_string_lossy()).opened);
+
+        let key = VolumeKey::new([0xB2; 16], 0xBEEF_00B2);
+        let (vol, _) = store.get_or_create_volume(&key).unwrap();
+        assert!(store.set_volume_available(vol, true, 1).is_some());
+
+        let make_rec =
+            |frn: u64, name: &str, size: u64, alloc_known: bool, alloc: u64| EntryRecord {
+                id: FileId::from_ntfs(frn),
+                parent_id: FileId::from_ntfs(5),
+                name: name.encode_utf16().collect(),
+                size_bytes: size,
+                allocated_size_bytes: alloc,
+                allocated_size_known: alloc_known,
+                creation_time: 100,
+                last_modified_time: 200,
+                last_access_time: 300,
+                attributes: 0x20,
+            };
+
+        // 1. Initial insert + duplicate identical record in the SAME batch.
+        let r1 = make_rec(10, "alpha.txt", 128, false, 0);
+        let r2 = make_rec(11, "beta.txt", 256, true, 4096);
+        let initial = vec![
+            EntryChange::upsert(r1.clone()),
+            EntryChange::upsert(r1.clone()), // exact duplicate in same batch
+            EntryChange::upsert(r2.clone()),
+        ];
+        let s1 = store
+            .apply_batch_detailed(vol, &initial)
+            .expect("initial batch");
+        assert_eq!(s1.inserted, 2);
+        assert_eq!(s1.unchanged, 1);
+        assert_eq!(s1.candidate_term_updates, 2);
+        let seq_after_init = store.compact_mutation_seq();
+        assert!(store.checkpoint_truncate());
+        let wal_path = std::path::PathBuf::from(format!("{}-wal", db_path.display()));
+        let wal_before_repeat = std::fs::metadata(&wal_path).map_or(0, |m| m.len());
+
+        // 2. Identical repeat batch: 0 effective changes, 0 term updates, 0 seq bump, 0 WAL growth!
+        let repeat = vec![
+            EntryChange::upsert(r1.clone()),
+            EntryChange::upsert(r2.clone()),
+        ];
+        let s2 = store
+            .apply_batch_detailed(vol, &repeat)
+            .expect("repeat batch");
+        assert_eq!(s2.effective_changes(), 0);
+        assert_eq!(s2.unchanged, 2);
+        assert_eq!(s2.candidate_term_updates, 0);
+        assert_eq!(store.compact_mutation_seq(), seq_after_init);
+        let wal_after_repeat = std::fs::metadata(&wal_path).map_or(0, |m| m.len());
+        assert_eq!(wal_after_repeat, wal_before_repeat);
+
+        // 3. Masked update changing ONLY allocation from unknown (NULL) to known zero (0), plus
+        //    a Unicode rename on record 2 in the SAME batch!
+        let mut r1_alloc_zero = make_rec(10, "IGNORED_UNMASKED.txt", 999_999, true, 0);
+        r1_alloc_zero.creation_time = 999_999;
+        let r2_unicode = make_rec(11, "café_résumé.txt", 256, true, 4096);
+        let masked_and_rename = vec![
+            EntryChange::upsert_partial(r1_alloc_zero, EntryFieldMask::ALLOCATED_SIZE_BYTES),
+            EntryChange::upsert(r2_unicode),
+        ];
+        let s3 = store
+            .apply_batch_detailed(vol, &masked_and_rename)
+            .expect("masked + rename");
+        assert_eq!(s3.metadata_changed, 1);
+        assert_eq!(s3.renamed, 1);
+        assert_eq!(s3.candidate_term_updates, 1); // ONLY renamed record updated FTS5!
+
+        // Verify untouched fields on r1 survived and allocation became known zero.
+        let stored_r1 = store.find_entry(vol, FileId::from_ntfs(10)).unwrap();
+        assert_eq!(String::from_utf16_lossy(&stored_r1.name), "alpha.txt");
+        assert_eq!(stored_r1.size_bytes, 128);
+        assert_eq!(stored_r1.creation_time, 100);
+        assert!(stored_r1.allocated_size_known);
+        assert_eq!(stored_r1.allocated_size_bytes, 0);
+
+        // Re-sending known-zero allocation is now unchanged (0 == 0).
+        let s3_repeat = store
+            .apply_batch_detailed(
+                vol,
+                &[EntryChange::upsert_partial(
+                    make_rec(10, "", 0, true, 0),
+                    EntryFieldMask::ALLOCATED_SIZE_BYTES,
+                )],
+            )
+            .unwrap();
+        assert_eq!(s3_repeat.effective_changes(), 0);
+        assert_eq!(s3_repeat.unchanged, 1);
+
+        // 4. Transaction rollback: inject candidate fault on 2nd entry so entire transaction rolls back.
+        let seq_before_rb = store.compact_mutation_seq();
+        set_testing_candidate_maintenance_fault(1, false);
+        let rb_batch = vec![
+            EntryChange::upsert(make_rec(12, "rollback_a.txt", 10, true, 4096)),
+            EntryChange::upsert(make_rec(13, "rollback_b.txt", 20, true, 4096)),
+        ];
+        let rb_res = store.apply_batch_detailed(vol, &rb_batch);
+        set_testing_candidate_maintenance_fault(-1, false);
+        assert!(rb_res.is_none(), "injected candidate fault must roll back");
+        assert!(store.find_entry(vol, FileId::from_ntfs(12)).is_none());
+        assert!(store.find_entry(vol, FileId::from_ntfs(13)).is_none());
+        assert_eq!(store.compact_mutation_seq(), seq_before_rb);
+
+        // Replay after rollback converges cleanly.
+        let replay = store.apply_batch_detailed(vol, &rb_batch).unwrap();
+        assert_eq!(replay.inserted, 2);
+        assert!(store.find_entry(vol, FileId::from_ntfs(12)).is_some());
+        assert!(store.find_entry(vol, FileId::from_ntfs(13)).is_some());
+
+        // 5. Explicit candidate repair works cleanly.
+        assert!(store.repair_candidate_index());
+        let mut session = store.open_read_session().unwrap();
+        let mut hits = Vec::new();
+        assert!(
+            session.for_each_entry_with_ascii_name_until(vol, "rollback_a", |rec| {
+                hits.push(rec.id);
+                true
+            })
+        );
+        assert_eq!(hits, vec![FileId::from_ntfs(12)]);
+        session.close();
+        store.close(true);
     }
 }

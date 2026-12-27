@@ -232,6 +232,8 @@ enum QueryMutationReason {
 
 #[derive(Default)]
 struct ReconciliationPassState {
+    pass_id: u64,
+    config_epoch: u64,
     seen: HashSet<FileId>,
     incomplete: bool,
 }
@@ -899,6 +901,7 @@ struct PipelineState {
     compiled_volume_rules: HashMap<VolumeRowId, CompiledVolumeRules>,
     records_since_analyze: u64,
     projection_memory_warning_issued: bool,
+    reconciliation_pass_seq: u64,
     reconciliation_seen: HashMap<VolumeRowId, ReconciliationPassState>,
 }
 
@@ -1000,6 +1003,7 @@ impl IndexPipeline {
                 compiled_volume_rules: HashMap::new(),
                 records_since_analyze: 0,
                 projection_memory_warning_issued: false,
+                reconciliation_pass_seq: 0,
                 reconciliation_seen: HashMap::new(),
             }),
             counters: Arc::new(PipelineCounters::default()),
@@ -2390,11 +2394,17 @@ impl IndexPipeline {
         {
             return false;
         }
-        if !s.store.apply_batch(volume_id, changes) {
+        let Some(stats) = s.store.apply_batch_detailed(volume_id, changes) else {
             return false;
+        };
+        let effective_changes = stats.effective_changes();
+        if effective_changes > 0 {
+            self.note_compact_source_mutation_locked(effective_changes as u64);
+            note_bulk_insert_for_planner_stats_locked(
+                &mut s,
+                stats.inserted + stats.renamed + stats.metadata_changed,
+            );
         }
-        self.note_compact_source_mutation_locked(changes.len() as u64);
-        note_bulk_insert_for_planner_stats_locked(&mut s, changes.len());
 
         let has_rules = s.volume_rules.contains_key(&volume_id);
         let has_custom_path_rules = s
@@ -2413,12 +2423,12 @@ impl IndexPipeline {
                 &mut s,
                 &self.counters,
                 volume_id,
-                !changes.is_empty(),
+                effective_changes > 0,
                 has_rules,
             );
         }
 
-        if !skip_projection_for_cold {
+        if !skip_projection_for_cold && effective_changes > 0 {
             for change in changes {
                 s.projection.upsert(volume_id, &change.record);
             }
@@ -2497,6 +2507,7 @@ impl IndexPipeline {
             }
         }
 
+        let mut prune_effective = 0usize;
         if !rule_excluded.is_empty() {
             let injected_prune = s
                 .secondary_pruning_fault_injector
@@ -2508,15 +2519,23 @@ impl IndexPipeline {
                         &rule_excluded,
                     )
                 });
-            let secondary_ok = !injected_prune && s.store.apply_batch(volume_id, &rule_excluded);
-            if secondary_ok {
-                if !skip_projection_for_cold {
+            let secondary_stats = if injected_prune {
+                None
+            } else {
+                s.store.apply_batch_detailed(volume_id, &rule_excluded)
+            };
+            if let Some(p_stats) = secondary_stats {
+                prune_effective = p_stats.effective_changes();
+                if prune_effective > 0 {
+                    self.note_compact_source_mutation_locked(prune_effective as u64);
+                }
+                if !skip_projection_for_cold && prune_effective > 0 {
                     let excluded_ids: Vec<FileId> =
                         rule_excluded.iter().map(|c| c.record.id).collect();
                     s.projection.remove_batch(volume_id, &excluded_ids, true);
                 }
             } else {
-                if !changes.empty_or_false() {
+                if effective_changes > 0 {
                     advance_query_visible_epoch_locked(
                         &mut s,
                         &self.counters,
@@ -2538,13 +2557,13 @@ impl IndexPipeline {
             }
         }
 
-        if !skip_projection_for_cold {
+        if !skip_projection_for_cold && (effective_changes > 0 || prune_effective > 0) {
             if s.projection.enforce_memory_limit_now() {
                 advance_residency_epochs_for_structural_change_locked(&mut s, &self.counters);
             }
             maybe_report_projection_memory_pressure_locked(&mut s);
         }
-        if !changes.is_empty() {
+        if effective_changes > 0 || prune_effective > 0 {
             advance_query_visible_epoch_locked(
                 &mut s,
                 &self.counters,
@@ -2552,6 +2571,8 @@ impl IndexPipeline {
                 QueryMutationReason::EntryMutation,
                 false,
             );
+        } else {
+            record_metadata_only_update(&self.counters);
         }
         true
     }
@@ -2654,21 +2675,23 @@ impl IndexPipeline {
                 }
             }
 
-            if !s.store.apply_batch(volume_id, changes) {
+            let Some(usn_stats) = s.store.apply_batch_detailed(volume_id, changes) else {
                 return false;
-            }
+            };
+            let usn_effective = usn_stats.effective_changes();
             // Ignore self-induced USN churn ONLY from proven managed engine locations so
             // persisting `fastfiles.ffidx`, checkpointing `fastfiles.db`, or rotating
             // `diagnostics.log` never triggers a rebuild loop while user files with identical
             // basenames elsewhere always invalidate compact search results.
-            if non_internal_mutations > 0 {
-                self.note_compact_source_mutation_locked(non_internal_mutations as u64);
+            if usn_effective > 0 && non_internal_mutations > 0 {
+                self.note_compact_source_mutation_locked(
+                    (non_internal_mutations.min(usn_effective)) as u64,
+                );
             }
-            let upsert_count = changes
-                .iter()
-                .filter(|c| c.kind == EntryChangeKind::Upsert)
-                .count();
-            note_bulk_insert_for_planner_stats_locked(&mut s, upsert_count);
+            let upsert_count = usn_stats.inserted + usn_stats.renamed + usn_stats.metadata_changed;
+            if upsert_count > 0 {
+                note_bulk_insert_for_planner_stats_locked(&mut s, upsert_count);
+            }
 
             let has_custom_path_rules = s
                 .compiled_volume_rules
@@ -2793,6 +2816,7 @@ impl IndexPipeline {
                 }
             }
 
+            let mut prune_effective = 0usize;
             if !rule_excluded.is_empty() {
                 let injected_prune = s
                     .secondary_pruning_fault_injector
@@ -2804,16 +2828,23 @@ impl IndexPipeline {
                             &rule_excluded,
                         )
                     });
-                let secondary_ok =
-                    !injected_prune && s.store.apply_batch(volume_id, &rule_excluded);
-                if secondary_ok {
-                    if !skip_projection_for_cold {
+                let secondary_stats = if injected_prune {
+                    None
+                } else {
+                    s.store.apply_batch_detailed(volume_id, &rule_excluded)
+                };
+                if let Some(p_stats) = secondary_stats {
+                    prune_effective = p_stats.effective_changes();
+                    if prune_effective > 0 {
+                        self.note_compact_source_mutation_locked(prune_effective as u64);
+                    }
+                    if !skip_projection_for_cold && prune_effective > 0 {
                         let excluded_ids: Vec<FileId> =
                             rule_excluded.iter().map(|c| c.record.id).collect();
                         s.projection.remove_batch(volume_id, &excluded_ids, true);
                     }
                 } else {
-                    if !changes.is_empty() {
+                    if usn_effective > 0 {
                         advance_query_visible_epoch_locked(
                             &mut s,
                             &self.counters,
@@ -2835,13 +2866,13 @@ impl IndexPipeline {
                 }
             }
 
-            if !skip_projection_for_cold {
+            if !skip_projection_for_cold && (usn_effective > 0 || prune_effective > 0) {
                 if s.projection.enforce_memory_limit_now() {
                     advance_residency_epochs_for_structural_change_locked(&mut s, &self.counters);
                 }
                 maybe_report_projection_memory_pressure_locked(&mut s);
             }
-            if !changes.is_empty() {
+            if usn_effective > 0 || prune_effective > 0 {
                 advance_query_visible_epoch_locked(
                     &mut s,
                     &self.counters,
@@ -2849,6 +2880,8 @@ impl IndexPipeline {
                     QueryMutationReason::EntryMutation,
                     false,
                 );
+            } else {
+                record_metadata_only_update(&self.counters);
             }
             let cb = if needs_recon {
                 s.on_volume_reconciliation_needed.clone()
@@ -3037,10 +3070,28 @@ impl IndexPipeline {
     }
 
     pub fn begin_reconciliation_pass(&self, id: VolumeRowId) {
+        let _ = self.begin_crawl_reconciliation_pass(id);
+    }
+
+    /// Starts a generation- and configuration-fenced reconciliation pass for `id`, returning
+    /// its unique `pass_id`. Concurrent inserts on `id` are automatically added to `seen`
+    /// while obsolete passes or mid-pass configuration changes are rejected before pruning.
+    pub fn begin_crawl_reconciliation_pass(&self, id: VolumeRowId) -> u64 {
         let mut s = self.state.lock();
-        s.reconciliation_seen
-            .insert(id, ReconciliationPassState::default());
+        s.reconciliation_pass_seq = s.reconciliation_pass_seq.wrapping_add(1).max(1);
+        let pass_id = s.reconciliation_pass_seq;
+        let config_epoch = s.volume_configuration_epochs.get(&id).copied().unwrap_or(0);
+        s.reconciliation_seen.insert(
+            id,
+            ReconciliationPassState {
+                pass_id,
+                config_epoch,
+                seen: HashSet::new(),
+                incomplete: false,
+            },
+        );
         record_metadata_only_update(&self.counters);
+        pass_id
     }
 
     #[must_use]
@@ -3055,12 +3106,51 @@ impl IndexPipeline {
         }
     }
 
+    pub fn abort_crawl_reconciliation_pass(&self, id: VolumeRowId, pass_id: u64) {
+        let mut s = self.state.lock();
+        if s.reconciliation_seen
+            .get(&id)
+            .is_some_and(|p| p.pass_id == pass_id)
+        {
+            s.reconciliation_seen.remove(&id);
+            record_metadata_only_update(&self.counters);
+        }
+    }
+
     #[must_use]
     pub fn finish_reconciliation_pass(&self, id: VolumeRowId) -> ReconciliationPassOutcome {
+        self.finish_reconciliation_pass_inner(id, None)
+    }
+
+    #[must_use]
+    pub fn finish_crawl_reconciliation_pass(
+        &self,
+        id: VolumeRowId,
+        pass_id: u64,
+    ) -> ReconciliationPassOutcome {
+        self.finish_reconciliation_pass_inner(id, Some(pass_id))
+    }
+
+    fn finish_reconciliation_pass_inner(
+        &self,
+        id: VolumeRowId,
+        expected_pass_id: Option<u64>,
+    ) -> ReconciliationPassOutcome {
         let mut s = self.state.lock();
         let Some(pass) = s.reconciliation_seen.get(&id) else {
             return ReconciliationPassOutcome::NotActive;
         };
+        if let Some(expected) = expected_pass_id {
+            if pass.pass_id != expected {
+                return ReconciliationPassOutcome::NotActive;
+            }
+            let current_config_epoch = s.volume_configuration_epochs.get(&id).copied().unwrap_or(0);
+            if pass.config_epoch != current_config_epoch {
+                s.reconciliation_seen.remove(&id);
+                record_metadata_only_update(&self.counters);
+                return ReconciliationPassOutcome::Incomplete;
+            }
+        }
         if pass.incomplete {
             s.reconciliation_seen.remove(&id);
             record_metadata_only_update(&self.counters);
@@ -5940,15 +6030,6 @@ impl IndexPipeline {
         }
         finish_total(timings);
         result
-    }
-}
-
-trait EmptyOrFalse {
-    fn empty_or_false(&self) -> bool;
-}
-impl EmptyOrFalse for [EntryChange] {
-    fn empty_or_false(&self) -> bool {
-        self.is_empty()
     }
 }
 

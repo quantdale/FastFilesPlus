@@ -680,3 +680,90 @@ fn bench_track_b_engine_and_snapshot() {
         IndexedSearchStatus::Completed
     );
 }
+
+#[test]
+#[ignore]
+fn bench_b2_replay_delta_matrix_0_1_100_percent() {
+    const N: usize = 10_000;
+    const TRIALS: usize = 5;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let db_path = tmp.path().join("b2_delta.db");
+    let cache_path = tmp.path().join("b2_delta.ffidx");
+    let wal_path = std::path::PathBuf::from(format!("{}-wal", db_path.display()));
+    let key = VolumeKey::new([0xB2; 16], 0x2026_00B2);
+
+    let make_corpus = |epoch_mod: u64, pct_changed: usize| -> Vec<MftRecordV2> {
+        let mut out = Vec::with_capacity(N);
+        out.push(make_mft_v2(5, 5, "C:", 0, true));
+        for d in 0..50u64 {
+            out.push(make_mft_v2(10 + d, 5, &format!("Dir_{d:02}"), 0, true));
+        }
+        let change_count = (N - 51) * pct_changed / 100;
+        for i in 0..(N - 51) {
+            let parent = 10 + (i as u64 % 50);
+            let changed = i < change_count;
+            let name = if changed && pct_changed > 0 {
+                format!("doc_{i:05}_e{epoch_mod}.rs")
+            } else {
+                format!("doc_{i:05}.rs")
+            };
+            let size = 1024 + (i as u64 % 8192) + if changed { epoch_mod * 16 } else { 0 };
+            out.push(make_mft_v2(1000 + i as u64, parent, &name, size, false));
+        }
+        out
+    };
+
+    let pipe = IndexPipeline::new();
+    assert!(pipe.open(&db_path.to_string_lossy(), None));
+    let vol_id = pipe.resolve_volume(&key);
+    assert!(pipe.set_volume_available(vol_id, true, 1));
+    pipe.set_volume_rules(
+        vol_id,
+        VolumeSetting {
+            key: r"C:\".to_owned(),
+            enabled: true,
+            rules: Vec::new(),
+        },
+    );
+    let base = make_corpus(0, 0);
+    assert!(pipe.apply_mft_batch_v2(vol_id, &base));
+    assert!(pipe.rebuild_compact_index(Some(&cache_path)));
+    assert!(!pipe.compact_refresh_due(1));
+
+    for pct in [0usize, 1, 100] {
+        let mut times_ms = Vec::with_capacity(TRIALS);
+        let mut last_wal_growth = 0u64;
+        let mut compact_invalidations = 0usize;
+        for trial in 1..=TRIALS as u64 {
+            let batch = make_corpus(trial, pct);
+            if pct == 0 {
+                // Ensure clean compact baseline before identical repeat.
+                assert!(!pipe.compact_refresh_due(1));
+            }
+            let wal_before = std::fs::metadata(&wal_path).map_or(0, |m| m.len());
+            let t0 = Instant::now();
+            assert!(pipe.apply_mft_batch_v2(vol_id, &batch));
+            times_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            let wal_after = std::fs::metadata(&wal_path).map_or(0, |m| m.len());
+            last_wal_growth = wal_after.saturating_sub(wal_before);
+            if pipe.compact_refresh_due(1) {
+                compact_invalidations += 1;
+                assert!(pipe.rebuild_compact_index(Some(&cache_path)));
+            }
+        }
+        let med = median(&mut times_ms);
+        let p95 = percentile(&times_ms, 0.95);
+        println!(
+            "BENCH_METRIC track=B2 name=replay_{pct}pct_changed_10k median_ms={med:.2} p95_ms={p95:.2} wal_growth_bytes={last_wal_growth} compact_invalidations={compact_invalidations}"
+        );
+        if pct == 0 {
+            assert_eq!(
+                compact_invalidations, 0,
+                "0% changed replay must cause 0 compact invalidations"
+            );
+        }
+    }
+
+    pipe.close();
+}

@@ -776,6 +776,9 @@ impl BackgroundVolumeCrawler {
         confirmed_shallow: &Arc<Mutex<HashMap<VolumeRowId, HashSet<u64>>>>,
         now: Instant,
     ) -> CrawlOutcome {
+        let pass_id = self
+            .pipeline
+            .begin_crawl_reconciliation_pass(work.volume_row_id);
         let root_record = make_dir_record_v2(
             work.root_frn,
             work.root_frn,
@@ -785,6 +788,8 @@ impl BackgroundVolumeCrawler {
             .pipeline
             .apply_mft_batch_v2(work.volume_row_id, &[root_record])
         {
+            self.pipeline
+                .abort_crawl_reconciliation_pass(work.volume_row_id, pass_id);
             let outcome = CrawlOutcome::Failed {
                 root_failed: false,
                 store_write_failed: true,
@@ -805,34 +810,59 @@ impl BackgroundVolumeCrawler {
             confirmed_shallow,
             true,
         );
-        self.finalize_drive_pass(work, outcome, now)
+        self.finalize_drive_pass(work, outcome, settings_gen, pass_id, now)
     }
 
     fn finalize_drive_pass(
         &self,
         work: &DriveWork,
         outcome: CrawlOutcome,
+        settings_gen: u64,
+        pass_id: u64,
         now: Instant,
     ) -> CrawlOutcome {
         let final_outcome = match outcome {
             CrawlOutcome::Complete => {
-                if self.pipeline.mark_scan_complete(work.volume_row_id) {
-                    self.trigger_publish(true);
-                    CrawlOutcome::Complete
+                if self.should_yield(work.drive_letter, settings_gen) {
+                    self.pipeline
+                        .abort_crawl_reconciliation_pass(work.volume_row_id, pass_id);
+                    CrawlOutcome::Interrupted
                 } else {
-                    CrawlOutcome::Failed {
-                        root_failed: false,
-                        store_write_failed: true,
+                    let recon = self
+                        .pipeline
+                        .finish_crawl_reconciliation_pass(work.volume_row_id, pass_id);
+                    if recon == crate::index_pipeline::ReconciliationPassOutcome::Completed
+                        && self.pipeline.mark_scan_complete(work.volume_row_id)
+                    {
+                        let now_secs = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map_or(0, |d| d.as_secs());
+                        let _ = self
+                            .pipeline
+                            .set_last_reconciliation_time(work.volume_row_id, now_secs);
+                        self.trigger_publish(true);
+                        CrawlOutcome::Complete
+                    } else {
+                        CrawlOutcome::Failed {
+                            root_failed: false,
+                            store_write_failed: true,
+                        }
                     }
                 }
             }
             CrawlOutcome::Partial { .. } => {
-                // Retain committed rows and publish partial progress, but do NOT claim
-                // `mark_scan_complete` when coverage was incomplete.
+                // Retain committed rows and publish partial progress, but NEVER prune absences
+                // or claim `mark_scan_complete` when coverage was incomplete.
+                self.pipeline
+                    .abort_crawl_reconciliation_pass(work.volume_row_id, pass_id);
                 self.trigger_publish(true);
                 outcome
             }
-            other => other,
+            other => {
+                self.pipeline
+                    .abort_crawl_reconciliation_pass(work.volume_row_id, pass_id);
+                other
+            }
         };
         self.record_drive_outcome(work.drive_letter, final_outcome, now);
         final_outcome
@@ -1098,11 +1128,12 @@ impl BackgroundVolumeCrawler {
             if !seen_in_pass.insert(dir_frn) {
                 continue;
             }
-            let skip_duplicate_files = is_deep_phase
-                && confirmed_shallow
-                    .lock()
-                    .get(&work.volume_row_id)
-                    .is_some_and(|set| set.contains(&dir_frn));
+            // During the reconciling deep pass we always emit observed entries through
+            // `apply_mft_batch_v2`: unchanged rows cost zero SQLite/FTS5 writes and zero
+            // compact invalidations (B2), while every live identity (including items renamed
+            // into a shallow-confirmed directory between Phase 1 and Phase 2) receives exact
+            // coverage credit and updated parent metadata (B1).
+            let skip_duplicate_files = false;
             visited_dirs += 1;
 
             let mut dir_read_ok = true;
@@ -2083,5 +2114,273 @@ mod tests {
         );
 
         pipeline.close();
+    }
+
+    #[test]
+    fn b1_b2_complete_crawl_reconciles_deletions_renames_concurrent_inserts_and_zero_churn_repeat()
+    {
+        use ff_protocol::records::{K_USN_FIELD_MASK_ALL, UsnDeltaFixedV2, UsnDeltaV2};
+        use ff_protocol::ui_protocol::IndexedSearchRequest;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("b1_b2_crawler.db");
+        let cache_path = tmp.path().join("b1_b2_crawler.ffidx");
+        let key = VolumeKey::new([0xB1; 16], 0xB100_0001);
+
+        let pipeline = Arc::new(IndexPipeline::new());
+        assert!(pipeline.open(&db_path.to_string_lossy(), None));
+        let vol_id = pipeline.resolve_volume(&key);
+        assert!(pipeline.set_volume_available(vol_id, true, 1));
+        let setting = VolumeSetting {
+            key: r"W:\".to_owned(),
+            enabled: true,
+            rules: Vec::new(),
+        };
+        pipeline.set_volume_rules(vol_id, setting.clone());
+
+        let work = DriveWork {
+            drive_letter: b'W' as u16,
+            volume_row_id: vol_id,
+            root_frn: 5,
+            setting,
+        };
+
+        let conn = Arc::new(PrivilegedConnection::new());
+        let vm = Arc::new(VolumeSessionManager::new(conn, Arc::clone(&pipeline)));
+
+        let search_names = |p: &IndexPipeline, q: &str| -> Vec<String> {
+            let resp = p.search_indexed(
+                &IndexedSearchRequest {
+                    request_id: 1,
+                    query: q.encode_utf16().collect(),
+                    scope_path: Vec::new(),
+                    scope: 3,
+                    sort_field: 0,
+                    descending: false,
+                    max_results: 64,
+                },
+                None,
+                None,
+            );
+            let mut names: Vec<String> = resp
+                .candidates
+                .into_iter()
+                .map(|c| String::from_utf16_lossy(&c.name))
+                .collect();
+            names.sort();
+            names
+        };
+
+        let synth_entry =
+            |name: &str, frn: u64, is_dir: bool| make_entry_with_id(name, native_id(frn), is_dir);
+
+        // --- Walk 1: Initial complete crawl with ShallowDir + DeepDir + 3 files ---
+        let src1 = Arc::new(SyntheticCrawlDirSource::new());
+        src1.insert_dir(
+            r"W:\",
+            Some(5),
+            vec![DirPageRead::Entries(vec![
+                synth_entry("ShallowDir", 10, true),
+                synth_entry("OtherDir", 20, true),
+            ])],
+        );
+        src1.insert_dir(
+            r"W:\ShallowDir",
+            Some(10),
+            vec![DirPageRead::Entries(vec![
+                synth_entry("stay_unchanged.txt", 100, false),
+                synth_entry("delete_me.txt", 101, false),
+                synth_entry("move_across_phases.txt", 102, false),
+            ])],
+        );
+        src1.insert_dir(r"W:\OtherDir", Some(20), vec![]);
+
+        let crawler1 =
+            BackgroundVolumeCrawler::with_dir_source(Arc::clone(&pipeline), Arc::clone(&vm), src1);
+        crawler1.running_atomic.store(true, Ordering::Release);
+        let confirmed1 = Arc::new(Mutex::new(HashMap::new()));
+        assert_eq!(
+            crawler1.run_deep_drive_pass(&work, 0, &confirmed1, Instant::now()),
+            CrawlOutcome::Complete
+        );
+        assert!(pipeline.rebuild_compact_index(Some(&cache_path)));
+        assert!(!pipeline.compact_refresh_due(1));
+        assert_eq!(
+            search_names(&pipeline, ".txt"),
+            vec![
+                "delete_me.txt",
+                "move_across_phases.txt",
+                "stay_unchanged.txt"
+            ]
+        );
+
+        // --- Walk 2: Identical repeat walk MUST trigger ZERO compact invalidation & ZERO pruning ---
+        let epoch_before_repeat = pipeline.query_visible_epoch();
+        let confirmed2 = Arc::new(Mutex::new(HashMap::new()));
+        assert_eq!(
+            crawler1.run_deep_drive_pass(&work, 0, &confirmed2, Instant::now()),
+            CrawlOutcome::Complete
+        );
+        assert!(
+            !pipeline.compact_refresh_due(1),
+            "identical repeat crawl must NOT invalidate compact index"
+        );
+        assert_eq!(
+            pipeline.query_visible_epoch(),
+            epoch_before_repeat,
+            "identical repeat crawl must NOT advance query_visible_epoch"
+        );
+        assert_eq!(
+            search_names(&pipeline, ".txt"),
+            vec![
+                "delete_me.txt",
+                "move_across_phases.txt",
+                "stay_unchanged.txt"
+            ]
+        );
+
+        // --- Walk 3: Delete `delete_me.txt`, move `move_across_phases.txt` into `OtherDir`,
+        //     and simulate a concurrent USN insert (`late_concurrent.txt`) during the pass! ---
+        let src3 = Arc::new(SyntheticCrawlDirSource::new());
+        src3.insert_dir(
+            r"W:\",
+            Some(5),
+            vec![DirPageRead::Entries(vec![
+                synth_entry("ShallowDir", 10, true),
+                synth_entry("OtherDir", 20, true),
+            ])],
+        );
+        src3.insert_dir(
+            r"W:\ShallowDir",
+            Some(10),
+            vec![DirPageRead::Entries(vec![synth_entry(
+                "stay_unchanged.txt",
+                100,
+                false,
+            )])],
+        );
+        src3.insert_dir(
+            r"W:\OtherDir",
+            Some(20),
+            vec![DirPageRead::Entries(vec![synth_entry(
+                "move_across_phases.txt",
+                102,
+                false,
+            )])],
+        );
+
+        let crawler3 =
+            BackgroundVolumeCrawler::with_dir_source(Arc::clone(&pipeline), Arc::clone(&vm), src3);
+        crawler3.running_atomic.store(true, Ordering::Release);
+        // Simulate Phase 1 shallow confirmation BEFORE Phase 2 deep pass.
+        let confirmed3 = Arc::new(Mutex::new(HashMap::new()));
+        {
+            let mut q_sh = VecDeque::new();
+            q_sh.push_back((r"W:\".encode_utf16().collect(), 0, 5));
+            let _ = crawler3.crawl_bfs(
+                &work,
+                q_sh,
+                K_SHALLOW_PASS_MAX_DEPTH,
+                K_SHALLOW_PASS_MAX_DIRS,
+                0,
+                &confirmed3,
+                false,
+            );
+        }
+        // Start pass, inject a concurrent live insert mid-pass, then finish deep pass.
+        let pass_id = pipeline.begin_crawl_reconciliation_pass(vol_id);
+        let late_name: Vec<u16> = "late_concurrent.txt".encode_utf16().collect();
+        assert!(pipeline.apply_usn_batch_v2(
+            vol_id,
+            &[UsnDeltaV2 {
+                fixed: UsnDeltaFixedV2 {
+                    usn: 99,
+                    file_reference_number: 200,
+                    parent_file_reference_number: 20,
+                    reason: 0x100,
+                    field_mask: K_USN_FIELD_MASK_ALL,
+                    size_bytes: 64,
+                    file_attributes: 0x20,
+                    file_name_length_chars: late_name.len() as u16,
+                    ..Default::default()
+                },
+                file_name: late_name,
+            }],
+        ));
+        // Complete the crawl manually through `crawl_bfs` + `finalize_drive_pass` under `pass_id`.
+        assert!(pipeline.apply_mft_batch_v2(
+            vol_id,
+            &[make_dir_record_v2(5, 5, &[b'W' as u16, b':' as u16])]
+        ));
+        let mut q_deep = VecDeque::new();
+        q_deep.push_back((r"W:\".encode_utf16().collect(), 0, 5));
+        let deep_res =
+            crawler3.crawl_bfs(&work, q_deep, usize::MAX, usize::MAX, 0, &confirmed3, true);
+        assert_eq!(
+            crawler3.finalize_drive_pass(&work, deep_res, 0, pass_id, Instant::now()),
+            CrawlOutcome::Complete
+        );
+        assert!(pipeline.compact_refresh_due(1));
+        assert!(pipeline.rebuild_compact_index(Some(&cache_path)));
+
+        // Deleted file is GONE; moved file is in OtherDir; concurrent insert SURVIVED!
+        assert_eq!(
+            search_names(&pipeline, ".txt"),
+            vec![
+                "late_concurrent.txt",
+                "move_across_phases.txt",
+                "stay_unchanged.txt"
+            ]
+        );
+
+        // --- Walk 4: Unreadable child (`AccessDenied`) MUST NOT prune missing entries! ---
+        let src4 = Arc::new(SyntheticCrawlDirSource::new());
+        src4.insert_dir(
+            r"W:\",
+            Some(5),
+            vec![DirPageRead::Entries(vec![
+                synth_entry("ShallowDir", 10, true),
+                synth_entry("OtherDir", 20, true),
+            ])],
+        );
+        src4.insert_dir(r"W:\ShallowDir", Some(10), vec![]);
+        src4.insert_error(r"W:\OtherDir", DirOpenError::AccessDenied);
+
+        let crawler4 =
+            BackgroundVolumeCrawler::with_dir_source(Arc::clone(&pipeline), Arc::clone(&vm), src4);
+        crawler4.running_atomic.store(true, Ordering::Release);
+        let confirmed4 = Arc::new(Mutex::new(HashMap::new()));
+        assert!(matches!(
+            crawler4.run_deep_drive_pass(&work, 0, &confirmed4, Instant::now()),
+            CrawlOutcome::Partial {
+                inaccessible_children: 1,
+                ..
+            }
+        ));
+        // Because coverage was incomplete, ALL previously indexed entries survive!
+        assert_eq!(
+            search_names(&pipeline, ".txt"),
+            vec![
+                "late_concurrent.txt",
+                "move_across_phases.txt",
+                "stay_unchanged.txt"
+            ]
+        );
+
+        // --- Restart equality check: deleted entry stays gone across DB close/reopen ---
+        pipeline.close();
+        let reopened = IndexPipeline::new();
+        assert!(reopened.open(&db_path.to_string_lossy(), None));
+        reopened.set_volume_rules(vol_id, work.setting.clone());
+        reopened.rebuild_all(|_| {});
+        assert_eq!(
+            search_names(&reopened, ".txt"),
+            vec![
+                "late_concurrent.txt",
+                "move_across_phases.txt",
+                "stay_unchanged.txt"
+            ]
+        );
+        reopened.close();
     }
 }
