@@ -1080,7 +1080,7 @@ fn build_session_and_workers(
 /// Multi-threaded work-stealing storage scanner feeding `StorageTree`.
 pub struct ParallelStorageScanner {
     lifecycle_lock: Mutex<()>,
-    active_session: Mutex<Option<Arc<Session>>>,
+    active_session: Arc<Mutex<Option<Arc<Session>>>>,
     coordinator: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -1095,9 +1095,15 @@ impl ParallelStorageScanner {
     pub fn new() -> Self {
         Self {
             lifecycle_lock: Mutex::new(()),
-            active_session: Mutex::new(None),
+            active_session: Arc::new(Mutex::new(None)),
             coordinator: Mutex::new(None),
         }
+    }
+
+    /// Returns `true` while an active scan session arena is retained.
+    #[must_use]
+    pub fn has_active_session(&self) -> bool {
+        self.active_session.lock().is_some()
     }
 
     pub fn start_scan(
@@ -1125,6 +1131,7 @@ impl ParallelStorageScanner {
 
         *self.active_session.lock() = Some(Arc::clone(&session));
 
+        let active_session_slot = Arc::clone(&self.active_session);
         let coord_session = Arc::clone(&session);
         let handle = thread::spawn(move || {
             let completion = JobCompletion::new(workers.len() as u32);
@@ -1205,13 +1212,21 @@ impl ParallelStorageScanner {
                 None
             };
             coord_session.scanning.store(false, Ordering::Release);
-            if let Some(cb) = coord_session.callback.as_ref() {
-                cb(
-                    coord_session.files_scanned.load(Ordering::Relaxed),
-                    coord_session.folders_scanned.load(Ordering::Relaxed),
-                    coord_session.bytes_scanned.load(Ordering::Relaxed),
-                    final_tree,
-                );
+            let files_scanned = coord_session.files_scanned.load(Ordering::Relaxed);
+            let folders_scanned = coord_session.folders_scanned.load(Ordering::Relaxed);
+            let bytes_scanned = coord_session.bytes_scanned.load(Ordering::Relaxed);
+            let callback = coord_session.callback.as_ref();
+            if let Some(cb) = callback {
+                cb(files_scanned, folders_scanned, bytes_scanned, final_tree);
+            }
+            // Drop the raw scanner `Session` arena immediately on scan completion so hundreds
+            // of MB of per-directory staging pools are freed right away instead of staying pinned.
+            let mut slot = active_session_slot.lock();
+            if slot
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, &coord_session))
+            {
+                *slot = None;
             }
         });
 
@@ -1417,6 +1432,10 @@ mod tests {
             },
         ));
         scanner.wait();
+        assert!(
+            !scanner.has_active_session(),
+            "completed scan must release its raw Session arena immediately"
+        );
         let tree = final_tree.lock().take().expect("final tree");
         assert!(tree.scan_complete);
         assert_eq!(tree.nodes[0].file_count, 8);

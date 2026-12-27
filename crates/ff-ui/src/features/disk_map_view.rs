@@ -423,6 +423,13 @@ impl DiskMapView {
     }
 
     pub fn set_tree(&mut self, tree: Option<Arc<StorageTree>>) {
+        if tree.is_none() {
+            self.release_backing_buffers();
+            self.rebuild_breadcrumb_layout();
+            self.rebuild_header_layout();
+            self.notify_repaint();
+            return;
+        }
         self.tree = tree;
         self.tree_generation = self.tree_generation.wrapping_add(1).max(1);
         self.zoom_root_idx = 0;
@@ -441,6 +448,42 @@ impl DiskMapView {
         self.rebuild_breadcrumb_layout();
         self.rebuild_header_layout();
         self.notify_repaint();
+    }
+
+    /// Drops the attached `StorageTree`, GPU treemap bitmap, BGRA pixel scratch buffer,
+    /// treemap layout geometry, and virtualized row caches so navigating away from Disk Map
+    /// reclaims memory cleanly.
+    pub fn release_backing_buffers(&mut self) {
+        self.tree = None;
+        self.tree_generation = self.tree_generation.wrapping_add(1).max(1);
+        self.scanning = false;
+        self.scan_files = 0;
+        self.scan_folders = 0;
+        self.scan_bytes = 0;
+        self.zoom_root_idx = 0;
+        self.zoom_stack.clear();
+        self.zoom_stack.shrink_to_fit();
+        self.selected_node_idx = u32::MAX;
+        self.expanded_nodes.clear();
+        self.expanded_nodes.shrink_to_fit();
+        self.visible_rows.clear();
+        self.visible_rows.shrink_to_fit();
+        self.sorted_extensions.clear();
+        self.sorted_extensions.shrink_to_fit();
+        self.tree_rows_dirty = true;
+        self.ext_rows_dirty = true;
+        self.hovered_tree_row = None;
+        self.hovered_ext_row = None;
+        self.treemap.clear_and_shrink();
+        self.treemap_bitmap = None;
+        self.pixel_scratch.clear();
+        self.pixel_scratch.shrink_to_fit();
+        self.baked_key = TreemapBakeKey::default();
+        self.selected_tile_rect = None;
+        self.pending_resize_dim = None;
+        self.last_resize_at = None;
+        self.clear_resize_debounce_wake();
+        self.hovered_hit = TreemapHitResult::default();
     }
 
     #[must_use]
@@ -2452,5 +2495,63 @@ mod tests {
             None
         );
         assert_eq!(find_dir_node_by_path(&tree, r"C:\Other\Alpha"), None);
+    }
+
+    #[test]
+    fn release_backing_buffers_drops_tree_and_shrinks_treemap_and_pixel_scratch() {
+        let mut tree = StorageTree::new();
+        tree.root_path = r"C:\Work".to_owned();
+        let (o0, l0) = tree.append_name("Work");
+        let (o1, l1) = tree.append_name("big.bin");
+        tree.nodes.push(StorageNode {
+            parent_idx: u32::MAX,
+            first_child_idx: 1,
+            child_count: 1,
+            name_offset: o0,
+            name_len: l0,
+            flags: K_STORAGE_FLAG_DIR | K_STORAGE_FLAG_ALLOCATED_KNOWN,
+            ..Default::default()
+        });
+        tree.nodes.push(StorageNode {
+            parent_idx: 0,
+            name_offset: o1,
+            name_len: l1,
+            logical_bytes: 65_536,
+            allocated_bytes: 65_536,
+            flags: K_STORAGE_FLAG_ALLOCATED_KNOWN,
+            ..Default::default()
+        });
+        tree.finalize_rollups_at(false, 1);
+
+        let arc_tree = Arc::new(tree);
+        let weak_tree = Arc::downgrade(&arc_tree);
+        let mut view = DiskMapView::new();
+        view.set_tree(Some(arc_tree));
+        view.treemap.build_layout(
+            view.tree.as_ref().expect("tree attached"),
+            &TreemapLayoutOptions {
+                width: 640.0,
+                height: 480.0,
+                ..Default::default()
+            },
+        );
+        view.pixel_scratch.resize(640 * 480 * 4, 0xAA);
+        view.rebuild_visible_tree_rows();
+        view.rebuild_extension_list();
+        assert!(!view.treemap.leaf_tiles().is_empty());
+        assert!(view.pixel_scratch.capacity() > 0);
+        assert!(!view.visible_rows.is_empty());
+
+        view.release_backing_buffers();
+        assert!(view.tree().is_none());
+        assert!(
+            weak_tree.upgrade().is_none(),
+            "DiskMapView must drop its Arc<StorageTree>"
+        );
+        assert_eq!(view.treemap.retained_buffer_bytes(), 0);
+        assert_eq!(view.pixel_scratch.capacity(), 0);
+        assert_eq!(view.visible_rows.capacity(), 0);
+        assert_eq!(view.sorted_extensions.capacity(), 0);
+        assert_eq!(view.expanded_nodes.capacity(), 0);
     }
 }

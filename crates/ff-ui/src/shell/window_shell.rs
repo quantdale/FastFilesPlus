@@ -40,7 +40,7 @@ use ff_ui_core::navigation::{
     parse_navigation_path,
 };
 use ff_ui_core::seams::uia_identity::uia_hash_str;
-use ff_ui_core::storage::StorageTree;
+use ff_ui_core::storage::{BoundedStorageTreeCache, StorageTree};
 use ff_ui_core::ui_theme::{RectF, UiDensityProfile, get_ui_theme};
 use ff_ui_core::uia::{UiaEventKind, UiaEventNotification, UiaOwnerState};
 use ff_ui_win32::d2d_renderer::D2DRenderer;
@@ -420,7 +420,7 @@ pub struct WindowShell {
     disk_map: DiskMapView,
     storage_analysis: StorageAnalysisView,
     scanner: ParallelStorageScanner,
-    storage_tree_cache: std::collections::HashMap<String, Arc<StorageTree>>,
+    storage_tree_cache: BoundedStorageTreeCache,
     active_storage_scan_scope: Option<String>,
     active_storage_scan_id: u64,
     displayed_storage_scope: String,
@@ -562,7 +562,7 @@ impl WindowShell {
             disk_map: DiskMapView::new(),
             storage_analysis: StorageAnalysisView::new(),
             scanner: ParallelStorageScanner::new(),
-            storage_tree_cache: std::collections::HashMap::new(),
+            storage_tree_cache: BoundedStorageTreeCache::single_scope(),
             active_storage_scan_scope: None,
             active_storage_scan_id: 0,
             displayed_storage_scope: String::new(),
@@ -1923,7 +1923,7 @@ impl WindowShell {
             .as_deref()
             .is_some_and(|s| s == scope_key);
 
-        if let Some(cached) = self.storage_tree_cache.get(&scope_key).cloned() {
+        if let Some(cached) = self.storage_tree_cache.get(&scope_key) {
             let needs_apply = scope_changed || self.disk_map.tree().is_none();
             if needs_apply {
                 self.disk_map.set_tree(Some(Arc::clone(&cached)));
@@ -1989,6 +1989,11 @@ impl WindowShell {
 
     fn start_storage_scan(&mut self, scope: &str) {
         self.scanner.cancel_and_wait();
+        // Release any previously cached drive tree & view buffers BEFORE starting a new scan
+        // so peak RAM never stacks two multi-hundred-MB StorageTrees simultaneously.
+        self.storage_tree_cache.clear();
+        self.disk_map.release_backing_buffers();
+        self.storage_analysis.release_backing_buffers();
         let target = if scope.is_empty() {
             default_system_drive_root()
         } else {
@@ -2055,6 +2060,42 @@ impl WindowShell {
         );
     }
 
+    fn any_visible_pane_is_storage_view(&self) -> bool {
+        let pane_count = if self.workspace.is_dual_pane() { 2 } else { 1 };
+        for pane_idx in 0..pane_count {
+            if let Some(ctx) = self.workspace.pane_context(pane_idx) {
+                let vk = location_to_view_kind(&location_of(ctx));
+                if vk == ExplorerViewKind::DiskMap || vk == ExplorerViewKind::StorageAnalysis {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Evicts cached `StorageTree` snapshots and releases heavy treemap/pixel/leaderboard
+    /// buffers once neither visible pane is showing Disk Map or Storage Analysis.
+    fn release_inactive_storage_resources(&mut self) {
+        if self.any_visible_pane_is_storage_view() {
+            return;
+        }
+        if self.active_storage_scan_scope.is_some() {
+            self.active_storage_scan_id = self.active_storage_scan_id.wrapping_add(1).max(1);
+            self.active_storage_scan_scope = None;
+            self.scanner.cancel();
+        }
+        if !self.storage_tree_cache.is_empty()
+            || self.disk_map.tree().is_some()
+            || self.storage_analysis.tree().is_some()
+            || !self.displayed_storage_scope.is_empty()
+        {
+            self.storage_tree_cache.clear();
+            self.displayed_storage_scope.clear();
+            self.disk_map.release_backing_buffers();
+            self.storage_analysis.release_backing_buffers();
+        }
+    }
+
     fn sync_ui_to_active_context(&mut self, load_directory: bool) {
         let pane_count = if self.workspace.is_dual_pane() { 2 } else { 1 };
         for pane_idx in 0..pane_count {
@@ -2093,6 +2134,7 @@ impl WindowShell {
                 ExplorerViewKind::Search => {}
             }
         }
+        self.release_inactive_storage_resources();
 
         let active_loc = location_of(self.workspace.active_context());
         let view_kind = location_to_view_kind(&active_loc);
@@ -5755,7 +5797,9 @@ impl WindowShell {
                 if lparam.0 != 0 {
                     // SAFETY: Reclaiming boxed `StorageScanUpdate`.
                     let update = unsafe { Box::from_raw(lparam.0 as *mut StorageScanUpdate) };
-                    if update.scan_id == self.active_storage_scan_id {
+                    if update.scan_id == self.active_storage_scan_id
+                        && self.any_visible_pane_is_storage_view()
+                    {
                         let scope_matches = self.displayed_storage_scope == update.scope_key;
                         if let Some(tree) = update.tree {
                             let is_final = !update.scanning;

@@ -350,12 +350,40 @@ impl StorageAnalysisView {
     }
 
     pub fn set_tree(&mut self, tree: Option<Arc<StorageTree>>) {
+        if tree.is_none() {
+            self.release_backing_buffers();
+            self.notify_repaint();
+            return;
+        }
         self.tree = tree;
         self.tree_generation = self.tree_generation.wrapping_add(1).max(1);
         self.selected_row = None;
         self.data_dirty = true;
         self.layout_dirty = true;
         self.notify_repaint();
+    }
+
+    /// Drops the attached `StorageTree` and shrinks cached leaderboard/category buffers
+    /// back to zero capacity when navigating away from Storage Analysis.
+    pub fn release_backing_buffers(&mut self) {
+        self.tree = None;
+        self.tree_generation = self.tree_generation.wrapping_add(1).max(1);
+        self.scanning = false;
+        self.scan_files = 0;
+        self.scan_folders = 0;
+        self.scan_bytes = 0;
+        self.selected_row = None;
+        self.leaderboard_rows.clear();
+        self.leaderboard_rows.shrink_to_fit();
+        self.tab_counts = [0; 4];
+        self.largest_folder_node_idx = u32::MAX;
+        self.cached_cat_folders_key = (0, -1, false);
+        self.cached_cat_folders.clear();
+        self.cached_cat_folders.shrink_to_fit();
+        self.category_layouts.clear();
+        self.category_layouts.shrink_to_fit();
+        self.data_dirty = true;
+        self.layout_dirty = true;
     }
 
     #[must_use]
@@ -2040,5 +2068,52 @@ mod tests {
         assert_eq!(code_top, vec![(1, 500), (2, 500)]);
         let video_top = compute_top_category_folders(&tree, K_STORAGE_CATEGORY_VIDEOS, false);
         assert_eq!(video_top, vec![(3, 2000), (1, 900), (2, 100)]);
+    }
+
+    #[test]
+    fn release_backing_buffers_drops_tree_and_shrinks_leaderboard_and_category_caches() {
+        let mut tree = StorageTree::new();
+        tree.root_path = r"C:\".to_owned();
+        let (o0, l0) = tree.append_name("C:");
+        let (o1, l1) = tree.append_name("movie.mp4");
+        tree.nodes.push(StorageNode {
+            parent_idx: u32::MAX,
+            first_child_idx: 1,
+            child_count: 1,
+            name_offset: o0,
+            name_len: l0,
+            flags: K_STORAGE_FLAG_DIR | K_STORAGE_FLAG_ALLOCATED_KNOWN,
+            ..Default::default()
+        });
+        tree.nodes.push(StorageNode {
+            parent_idx: 0,
+            name_offset: o1,
+            name_len: l1,
+            category_index: K_STORAGE_CATEGORY_VIDEOS,
+            logical_bytes: 1_048_576,
+            allocated_bytes: 1_048_576,
+            flags: K_STORAGE_FLAG_ALLOCATED_KNOWN,
+            file_count: 1,
+            ..Default::default()
+        });
+        tree.finalize_rollups_at(false, 1);
+
+        let arc_tree = Arc::new(tree);
+        let weak_tree = Arc::downgrade(&arc_tree);
+        let mut view = StorageAnalysisView::new();
+        view.set_tree(Some(arc_tree));
+        view.rebuild_leaderboard_data();
+        view.cached_cat_folders = vec![(0, 1_048_576)];
+        assert!(!view.leaderboard_rows.is_empty());
+
+        view.release_backing_buffers();
+        assert!(view.tree().is_none());
+        assert!(
+            weak_tree.upgrade().is_none(),
+            "StorageAnalysisView must drop its Arc<StorageTree>"
+        );
+        assert_eq!(view.leaderboard_rows.capacity(), 0);
+        assert_eq!(view.cached_cat_folders.capacity(), 0);
+        assert_eq!(view.category_layouts.capacity(), 0);
     }
 }

@@ -308,6 +308,45 @@ impl CushionTreemap {
         self.total_bytes
     }
 
+    /// Clears all treemap layout geometry and spatial grid indices and shrinks backing buffers
+    /// back to zero capacity so navigating away from Disk Map releases treemap memory cleanly.
+    pub fn clear_and_shrink(&mut self) {
+        self.width = 0.0;
+        self.height = 0.0;
+        self.root_node_idx = 0;
+        self.total_bytes = 0;
+        self.leaf_tiles.clear();
+        self.leaf_tiles.shrink_to_fit();
+        self.leaf_rects.clear();
+        self.leaf_rects.shrink_to_fit();
+        self.folder_regions.clear();
+        self.folder_regions.shrink_to_fit();
+        self.grid_offsets.clear();
+        self.grid_offsets.shrink_to_fit();
+        self.grid_tile_indices.clear();
+        self.grid_tile_indices.shrink_to_fit();
+        self.grid_tile_ranges.clear();
+        self.grid_tile_ranges.shrink_to_fit();
+        self.grid_write_cursor.clear();
+        self.grid_write_cursor.shrink_to_fit();
+        self.layout_scratch.clear();
+        self.layout_scratch.shrink_to_fit();
+    }
+
+    /// Approximate heap bytes retained by internal treemap layout/grid buffers.
+    #[must_use]
+    pub fn retained_buffer_bytes(&self) -> usize {
+        self.leaf_tiles.capacity() * std::mem::size_of::<TreemapLeafTile>()
+            + self.leaf_rects.capacity() * std::mem::size_of::<RectF>()
+            + self.folder_regions.capacity() * std::mem::size_of::<TreemapFolderRegion>()
+            + (self.grid_offsets.capacity()
+                + self.grid_tile_indices.capacity()
+                + self.grid_tile_ranges.capacity()
+                + self.grid_write_cursor.capacity())
+                * std::mem::size_of::<u32>()
+            + self.layout_scratch.capacity() * std::mem::size_of::<ChildWeight>()
+    }
+
     #[must_use]
     pub fn pack_bgra_premultiplied(r: f32, g: f32, b: f32, a: f32) -> u32 {
         let alpha = a.clamp(0.0, 1.0);
