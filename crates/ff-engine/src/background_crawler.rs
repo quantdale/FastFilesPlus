@@ -15,7 +15,10 @@ use ff_indexstore::identity::{VolumeKey, VolumeRowId};
 use ff_protocol::records::{MftRecordFixedV2, MftRecordV2};
 use ff_protocol::settings::{VolumeSetting, is_path_included, load_settings};
 use parking_lot::{Condvar, Mutex};
-use windows_sys::Win32::Foundation::{FILETIME, INVALID_HANDLE_VALUE, MAX_PATH};
+use windows_sys::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, ERROR_PATH_NOT_FOUND, FILETIME,
+    GetLastError, INVALID_HANDLE_VALUE, MAX_PATH,
+};
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL,
@@ -42,12 +45,367 @@ const K_DIR_INFO_BUFFER_BYTES: usize = 64 * 1024;
 const K_PUBLISH_CADENCE: Duration = Duration::from_millis(1500);
 const K_PAUSE_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const K_COMPLETED_DRIVE_REFRESH_INTERVAL: Duration = Duration::from_secs(30 * 60);
+const K_PARTIAL_DRIVE_REFRESH_INTERVAL: Duration = Duration::from_secs(15 * 60);
+const K_RETRY_BASE_BACKOFF: Duration = Duration::from_secs(10);
+const K_RETRY_MAX_BACKOFF: Duration = Duration::from_secs(5 * 60);
 const K_SYNTHETIC_PARENT_BASE: u64 = 0x4000_0000_0000_0000;
+const K_SYNTHETIC_HASH_MASK: u64 = 0x3FFF_FFFF_FFFF_FFFF;
+const K_MAX_FALLBACK_IDS_PER_VOLUME: usize = 1_000_000;
 const K_NTFS_DEFAULT_ROOT_FRN: u64 = 5;
 
 #[repr(C, align(8))]
 struct AlignedDirBuffer {
     bytes: [u8; K_DIR_INFO_BUFFER_BYTES],
+}
+
+/// Explicit outcome of a background volume crawl pass or drive scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CrawlOutcome {
+    /// Root and all included directories enumerated to normal end and every write succeeded.
+    Complete,
+    /// Root enumerated and all store writes succeeded, but some non-root children were
+    /// inaccessible, failed a read, or lacked representable identities.
+    Partial {
+        inaccessible_children: usize,
+        read_errors: usize,
+        unresolved_identities: usize,
+    },
+    /// Yielded due to pause, stop, settings change, or privileged service takeover.
+    Interrupted,
+    /// Root open/read failed or a seed, batch, or completion persistence write failed.
+    Failed {
+        root_failed: bool,
+        store_write_failed: bool,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DriveScheduleState {
+    Complete {
+        next_due: Instant,
+    },
+    Partial {
+        next_due: Instant,
+    },
+    RetryPending {
+        consecutive_failures: u32,
+        next_due: Instant,
+    },
+}
+
+impl DriveScheduleState {
+    fn is_due(&self, now: Instant) -> bool {
+        match *self {
+            Self::Complete { next_due }
+            | Self::Partial { next_due }
+            | Self::RetryPending { next_due, .. } => now >= next_due,
+        }
+    }
+}
+
+fn compute_retry_backoff(consecutive_failures: u32) -> Duration {
+    let shift = consecutive_failures.saturating_sub(1).min(6);
+    let secs = K_RETRY_BASE_BACKOFF
+        .as_secs()
+        .saturating_mul(1u64 << shift)
+        .min(K_RETRY_MAX_BACKOFF.as_secs());
+    Duration::from_secs(secs)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum FallbackIdKey {
+    WideId([u8; 16]),
+    NormalizedPath(Vec<u16>),
+}
+
+/// Collision-checked, deterministic per-volume fallback identity table shared across
+/// profile, shallow, deep, and refresh traversals so entries with zero or 128-bit IDs
+/// keep consistent IDs regardless of traversal order.
+#[derive(Default)]
+struct FallbackIdTable {
+    key_to_id: HashMap<FallbackIdKey, u64>,
+    id_to_key: HashMap<u64, FallbackIdKey>,
+    max_entries: usize,
+}
+
+impl FallbackIdTable {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            key_to_id: HashMap::new(),
+            id_to_key: HashMap::new(),
+            max_entries,
+        }
+    }
+
+    fn fnv1a_key(key: &FallbackIdKey) -> u64 {
+        let mut h: u64 = 0xCBF2_9CE4_8422_2325;
+        match key {
+            FallbackIdKey::WideId(bytes) => {
+                h ^= 0x57;
+                h = h.wrapping_mul(0x0000_0100_0000_01B3);
+                for &b in bytes {
+                    h ^= u64::from(b);
+                    h = h.wrapping_mul(0x0000_0100_0000_01B3);
+                }
+            }
+            FallbackIdKey::NormalizedPath(path) => {
+                h ^= 0x50;
+                h = h.wrapping_mul(0x0000_0100_0000_01B3);
+                for &u in path {
+                    let lo = (u & 0xFF) as u8;
+                    let hi = (u >> 8) as u8;
+                    h ^= u64::from(lo);
+                    h = h.wrapping_mul(0x0000_0100_0000_01B3);
+                    h ^= u64::from(hi);
+                    h = h.wrapping_mul(0x0000_0100_0000_01B3);
+                }
+            }
+        }
+        let masked = h & K_SYNTHETIC_HASH_MASK;
+        K_SYNTHETIC_PARENT_BASE | if masked == 0 { 1 } else { masked }
+    }
+
+    fn resolve_or_assign(&mut self, key: FallbackIdKey) -> Option<u64> {
+        if let Some(&existing) = self.key_to_id.get(&key) {
+            return Some(existing);
+        }
+        if self.key_to_id.len() >= self.max_entries {
+            return None;
+        }
+        let mut candidate = Self::fnv1a_key(&key);
+        for _ in 0..4096 {
+            match self.id_to_key.get(&candidate) {
+                None => {
+                    self.id_to_key.insert(candidate, key.clone());
+                    self.key_to_id.insert(key, candidate);
+                    return Some(candidate);
+                }
+                Some(existing_key) if existing_key == &key => return Some(candidate),
+                Some(_) => {
+                    let next_low =
+                        (candidate & K_SYNTHETIC_HASH_MASK).wrapping_add(1) & K_SYNTHETIC_HASH_MASK;
+                    candidate = K_SYNTHETIC_PARENT_BASE | if next_low == 0 { 1 } else { next_low };
+                }
+            }
+        }
+        None
+    }
+}
+
+fn normalize_path_key_u16(parent: &[u16], child_name: &[u16]) -> Vec<u16> {
+    let mut out = Vec::with_capacity(parent.len() + 1 + child_name.len());
+    for &ch in parent {
+        let mapped = if ch == b'/' as u16 {
+            b'\\' as u16
+        } else {
+            ascii_upper_u16(ch)
+        };
+        out.push(mapped);
+    }
+    while out.len() > 3 && out.last() == Some(&(b'\\' as u16)) {
+        out.pop();
+    }
+    if !out.ends_with(&[b'\\' as u16]) {
+        out.push(b'\\' as u16);
+    }
+    for &ch in child_name {
+        out.push(ascii_upper_u16(ch));
+    }
+    out
+}
+
+#[derive(Debug, Clone)]
+struct CrawledDirEntry {
+    file_id: [u8; 16],
+    creation_time: u64,
+    last_modified_time: u64,
+    last_access_time: u64,
+    size_bytes: u64,
+    allocated_size_bytes: u64,
+    attributes: u32,
+    name_u16: Vec<u16>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DirOpenError {
+    AccessDenied,
+    NotFound,
+    Other(u32),
+}
+
+enum DirPageRead {
+    Entries(Vec<CrawledDirEntry>),
+    EndOfDirectory,
+    ReadError,
+    Malformed,
+}
+
+trait DirPageStream {
+    fn next_page(&mut self) -> DirPageRead;
+}
+
+trait CrawlDirSource: Send + Sync {
+    fn open_dir(&self, path: &[u16])
+    -> Result<(Option<u64>, Box<dyn DirPageStream>), DirOpenError>;
+    fn query_dir_id(&self, path: &[u16]) -> Option<u64>;
+}
+
+struct Win32DirPageStream {
+    handle: RawHandleGuard,
+    dir_buffer: Box<AlignedDirBuffer>,
+}
+
+impl DirPageStream for Win32DirPageStream {
+    fn next_page(&mut self) -> DirPageRead {
+        // SAFETY: `dir_buffer.bytes` is 8-byte aligned writable memory of `K_DIR_INFO_BUFFER_BYTES`.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                self.handle.as_raw(),
+                FileIdExtdDirectoryInfo,
+                self.dir_buffer.bytes.as_mut_ptr().cast::<c_void>(),
+                K_DIR_INFO_BUFFER_BYTES as u32,
+            )
+        };
+        if ok == 0 {
+            // SAFETY: Immediate Win32 error read after failed `GetFileInformationByHandleEx`.
+            let err = unsafe { GetLastError() };
+            return if err == ERROR_NO_MORE_FILES || err == ERROR_FILE_NOT_FOUND {
+                DirPageRead::EndOfDirectory
+            } else {
+                DirPageRead::ReadError
+            };
+        }
+
+        let min_record_bytes = offset_of!(FILE_ID_EXTD_DIR_INFO, FileName);
+        let record_align = align_of::<FILE_ID_EXTD_DIR_INFO>();
+        let mut entries = Vec::new();
+        let mut offset = 0usize;
+        loop {
+            if offset > K_DIR_INFO_BUFFER_BYTES
+                || K_DIR_INFO_BUFFER_BYTES - offset < min_record_bytes
+            {
+                return DirPageRead::Malformed;
+            }
+            // SAFETY: `offset` is bounded within `dir_buffer.bytes` and aligned to `record_align`.
+            let info = unsafe {
+                &*(self
+                    .dir_buffer
+                    .bytes
+                    .as_ptr()
+                    .add(offset)
+                    .cast::<FILE_ID_EXTD_DIR_INFO>())
+            };
+            let remaining_bytes = K_DIR_INFO_BUFFER_BYTES - offset;
+            let next_offset = info.NextEntryOffset as usize;
+            let record_limit = if next_offset != 0 {
+                if next_offset < min_record_bytes
+                    || !next_offset.is_multiple_of(record_align)
+                    || next_offset > remaining_bytes
+                {
+                    return DirPageRead::Malformed;
+                }
+                next_offset
+            } else {
+                remaining_bytes
+            };
+
+            let name_bytes = info.FileNameLength as usize;
+            if name_bytes == 0
+                || !name_bytes.is_multiple_of(2)
+                || name_bytes > record_limit - min_record_bytes
+            {
+                return DirPageRead::Malformed;
+            }
+            let name_u16_len = name_bytes / 2;
+            // SAFETY: `info.FileName` has `name_u16_len` UTF-16 code units inside `record_limit`.
+            let name_slice =
+                unsafe { std::slice::from_raw_parts(info.FileName.as_ptr(), name_u16_len) };
+
+            if !is_dot_or_dotdot(name_slice) {
+                entries.push(CrawledDirEntry {
+                    file_id: info.FileId.Identifier,
+                    creation_time: filetime_to_u64(FILETIME {
+                        dwLowDateTime: info.CreationTime as u32,
+                        dwHighDateTime: (info.CreationTime >> 32) as u32,
+                    }),
+                    last_modified_time: filetime_to_u64(FILETIME {
+                        dwLowDateTime: info.LastWriteTime as u32,
+                        dwHighDateTime: (info.LastWriteTime >> 32) as u32,
+                    }),
+                    last_access_time: filetime_to_u64(FILETIME {
+                        dwLowDateTime: info.LastAccessTime as u32,
+                        dwHighDateTime: (info.LastAccessTime >> 32) as u32,
+                    }),
+                    size_bytes: if info.EndOfFile > 0 {
+                        info.EndOfFile as u64
+                    } else {
+                        0
+                    },
+                    allocated_size_bytes: if info.AllocationSize > 0 {
+                        info.AllocationSize as u64
+                    } else {
+                        0
+                    },
+                    attributes: info.FileAttributes,
+                    name_u16: name_slice.to_vec(),
+                });
+            }
+
+            if next_offset == 0 {
+                break;
+            }
+            offset += next_offset;
+        }
+        DirPageRead::Entries(entries)
+    }
+}
+
+struct Win32CrawlDirSource;
+
+impl CrawlDirSource for Win32CrawlDirSource {
+    fn open_dir(
+        &self,
+        path: &[u16],
+    ) -> Result<(Option<u64>, Box<dyn DirPageStream>), DirOpenError> {
+        let mut ext_path = extended_api_path_u16(path);
+        ext_path.push(0);
+        // SAFETY: `ext_path` is NUL-terminated; opens directory metadata-only with no recall.
+        let raw_handle = unsafe {
+            CreateFileW(
+                ext_path.as_ptr(),
+                FILE_LIST_DIRECTORY,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_NO_RECALL,
+                ptr::null_mut(),
+            )
+        };
+        if raw_handle == INVALID_HANDLE_VALUE {
+            // SAFETY: Immediate Win32 error read.
+            let err = unsafe { GetLastError() };
+            return Err(match err {
+                ERROR_ACCESS_DENIED => DirOpenError::AccessDenied,
+                ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => DirOpenError::NotFound,
+                other => DirOpenError::Other(other),
+            });
+        }
+        let Some(handle) = RawHandleGuard::from_raw(raw_handle) else {
+            return Err(DirOpenError::Other(0));
+        };
+        let handle_id = query_handle_file_id_u64(handle.as_raw());
+        let dir_buffer = Box::new(AlignedDirBuffer {
+            bytes: [0u8; K_DIR_INFO_BUFFER_BYTES],
+        });
+        Ok((
+            handle_id,
+            Box::new(Win32DirPageStream { handle, dir_buffer }),
+        ))
+    }
+
+    fn query_dir_id(&self, path: &[u16]) -> Option<u64> {
+        query_directory_file_id_u64(path)
+    }
 }
 
 fn drive_letter_bit(drive_letter: u16) -> u32 {
@@ -65,7 +423,8 @@ pub type SnapshotPublishCallback = Arc<dyn Fn() + Send + Sync>;
 struct CrawlerState {
     paused_drives: HashSet<u16>,
     settings_generation: u64,
-    completed_drives: HashMap<u16, Instant>,
+    drive_schedules: HashMap<u16, DriveScheduleState>,
+    fallback_ids: HashMap<VolumeRowId, FallbackIdTable>,
     last_publish: Option<Instant>,
 }
 
@@ -80,6 +439,7 @@ struct DriveWork {
 pub struct BackgroundVolumeCrawler {
     pipeline: Arc<IndexPipeline>,
     volume_manager: Arc<VolumeSessionManager>,
+    dir_source: Arc<dyn CrawlDirSource>,
     on_publish: Mutex<Option<SnapshotPublishCallback>>,
     state: Mutex<CrawlerState>,
     wake_cv: Condvar,
@@ -99,9 +459,18 @@ impl Drop for BackgroundVolumeCrawler {
 impl BackgroundVolumeCrawler {
     #[must_use]
     pub fn new(pipeline: Arc<IndexPipeline>, volume_manager: Arc<VolumeSessionManager>) -> Self {
+        Self::with_dir_source(pipeline, volume_manager, Arc::new(Win32CrawlDirSource))
+    }
+
+    fn with_dir_source(
+        pipeline: Arc<IndexPipeline>,
+        volume_manager: Arc<VolumeSessionManager>,
+        dir_source: Arc<dyn CrawlDirSource>,
+    ) -> Self {
         Self {
             pipeline,
             volume_manager,
+            dir_source,
             on_publish: Mutex::new(None),
             state: Mutex::new(CrawlerState::default()),
             wake_cv: Condvar::new(),
@@ -154,7 +523,7 @@ impl BackgroundVolumeCrawler {
         {
             let mut guard = self.state.lock();
             guard.settings_generation = guard.settings_generation.wrapping_add(1);
-            guard.completed_drives.clear();
+            guard.drive_schedules.clear();
             self.settings_generation_atomic
                 .store(guard.settings_generation, Ordering::Release);
         }
@@ -231,9 +600,12 @@ impl BackgroundVolumeCrawler {
             let idle_sig = (settings_gen, current_drive_mask, current_paused_mask);
             if last_idle_signature == Some(idle_sig) {
                 let now = Instant::now();
-                let any_refresh_due = self.state.lock().completed_drives.values().any(|done_at| {
-                    now.duration_since(*done_at) >= K_COMPLETED_DRIVE_REFRESH_INTERVAL
-                });
+                let any_refresh_due = self
+                    .state
+                    .lock()
+                    .drive_schedules
+                    .values()
+                    .any(|sched| sched.is_due(now));
                 if !any_refresh_due {
                     let mut guard = self.state.lock();
                     if !self.running_atomic.load(Ordering::Acquire) {
@@ -267,12 +639,10 @@ impl BackgroundVolumeCrawler {
             }
             last_idle_signature = None;
 
-            // Track Phase 1 shallow-visited FRNs (to skip redundant file upserts in Phase 2)
-            // separately from Phase 2 deep-visited FRNs (cycle/re-visit guard) so Phase 2
-            // never aborts before descending from depth 1..3 into depth 4+.
-            let shallow_visited: Arc<Mutex<HashMap<VolumeRowId, HashSet<u64>>>> =
-                Arc::new(Mutex::new(HashMap::new()));
-            let deep_visited: Arc<Mutex<HashMap<VolumeRowId, HashSet<u64>>>> =
+            // Track ONLY durably committed shallow-pass directory coverage separately from
+            // per-pass cycle detection so any directory whose shallow read or batch write failed
+            // is replayed in full during Phase 2.
+            let confirmed_shallow: Arc<Mutex<HashMap<VolumeRowId, HashSet<u64>>>> =
                 Arc::new(Mutex::new(HashMap::new()));
 
             // Phase 1a: Seed real volume root records + priority %USERPROFILE% ancestor chain.
@@ -285,29 +655,32 @@ impl BackgroundVolumeCrawler {
                 if let Some(work) = drives.iter().find(|d| d.drive_letter == user_drive)
                     && !self.should_yield(work.drive_letter, settings_gen)
                     && let Some((seed_records, target_frn)) = build_root_and_ancestor_chain(
+                        self.dir_source.as_ref(),
                         work.drive_letter,
                         work.root_frn,
                         &user_profile,
                     )
                 {
-                    if !seed_records.is_empty() {
-                        let _ = self
+                    let seed_ok = seed_records.is_empty()
+                        || self
                             .pipeline
                             .apply_mft_batch_v2(work.volume_row_id, &seed_records);
-                        self.trigger_publish(false);
+                    if seed_ok {
+                        if !seed_records.is_empty() {
+                            self.trigger_publish(false);
+                        }
+                        let mut seed_queue = VecDeque::new();
+                        seed_queue.push_back((user_profile, 0usize, target_frn));
+                        let _ = self.crawl_bfs(
+                            work,
+                            seed_queue,
+                            K_SHALLOW_PASS_MAX_DEPTH,
+                            K_SHALLOW_PASS_MAX_DIRS,
+                            settings_gen,
+                            &confirmed_shallow,
+                            false,
+                        );
                     }
-                    let mut seed_queue = VecDeque::new();
-                    seed_queue.push_back((user_profile, 0usize, target_frn));
-                    self.crawl_bfs(
-                        work,
-                        seed_queue,
-                        K_SHALLOW_PASS_MAX_DEPTH,
-                        K_SHALLOW_PASS_MAX_DIRS,
-                        settings_gen,
-                        &shallow_visited,
-                        &deep_visited,
-                        false,
-                    );
                 }
             }
 
@@ -321,21 +694,23 @@ impl BackgroundVolumeCrawler {
                     work.root_frn,
                     &[work.drive_letter, b':' as u16],
                 );
-                let _ = self
+                if !self
                     .pipeline
-                    .apply_mft_batch_v2(work.volume_row_id, &[root_record]);
+                    .apply_mft_batch_v2(work.volume_row_id, &[root_record])
+                {
+                    continue;
+                }
 
                 let root = vec![work.drive_letter, b':' as u16, b'\\' as u16];
                 let mut queue = VecDeque::new();
                 queue.push_back((root, 0usize, work.root_frn));
-                self.crawl_bfs(
+                let _ = self.crawl_bfs(
                     work,
                     queue,
                     K_SHALLOW_PASS_MAX_DEPTH,
                     K_SHALLOW_PASS_MAX_DIRS,
                     settings_gen,
-                    &shallow_visited,
-                    &deep_visited,
+                    &confirmed_shallow,
                     false,
                 );
             }
@@ -351,8 +726,7 @@ impl BackgroundVolumeCrawler {
                         continue;
                     }
                     let crawler = Arc::clone(self);
-                    let shallow_ref = Arc::clone(&shallow_visited);
-                    let deep_ref = Arc::clone(&deep_visited);
+                    let confirmed_ref = Arc::clone(&confirmed_shallow);
                     let w = DriveWork {
                         drive_letter: work.drive_letter,
                         volume_row_id: work.volume_row_id,
@@ -373,37 +747,12 @@ impl BackgroundVolumeCrawler {
                                         THREAD_PRIORITY_BELOW_NORMAL,
                                     );
                                 }
-                                let root_record = make_dir_record_v2(
-                                    w.root_frn,
-                                    w.root_frn,
-                                    &[w.drive_letter, b':' as u16],
-                                );
-                                let _ = crawler
-                                    .pipeline
-                                    .apply_mft_batch_v2(w.volume_row_id, &[root_record]);
-
-                                let root = vec![w.drive_letter, b':' as u16, b'\\' as u16];
-                                let mut queue = VecDeque::new();
-                                queue.push_back((root, 0usize, w.root_frn));
-                                let completed = crawler.crawl_bfs(
+                                let _ = crawler.run_deep_drive_pass(
                                     &w,
-                                    queue,
-                                    usize::MAX,
-                                    usize::MAX,
                                     settings_gen,
-                                    &shallow_ref,
-                                    &deep_ref,
-                                    true,
+                                    &confirmed_ref,
+                                    Instant::now(),
                                 );
-                                if completed {
-                                    let _ = crawler.pipeline.mark_scan_complete(w.volume_row_id);
-                                    crawler
-                                        .state
-                                        .lock()
-                                        .completed_drives
-                                        .insert(w.drive_letter, Instant::now());
-                                    crawler.trigger_publish(true);
-                                }
                             }),
                     );
                 }
@@ -420,11 +769,124 @@ impl BackgroundVolumeCrawler {
         }
     }
 
+    fn run_deep_drive_pass(
+        &self,
+        work: &DriveWork,
+        settings_gen: u64,
+        confirmed_shallow: &Arc<Mutex<HashMap<VolumeRowId, HashSet<u64>>>>,
+        now: Instant,
+    ) -> CrawlOutcome {
+        let root_record = make_dir_record_v2(
+            work.root_frn,
+            work.root_frn,
+            &[work.drive_letter, b':' as u16],
+        );
+        if !self
+            .pipeline
+            .apply_mft_batch_v2(work.volume_row_id, &[root_record])
+        {
+            let outcome = CrawlOutcome::Failed {
+                root_failed: false,
+                store_write_failed: true,
+            };
+            self.record_drive_outcome(work.drive_letter, outcome, now);
+            return outcome;
+        }
+
+        let root = vec![work.drive_letter, b':' as u16, b'\\' as u16];
+        let mut queue = VecDeque::new();
+        queue.push_back((root, 0usize, work.root_frn));
+        let outcome = self.crawl_bfs(
+            work,
+            queue,
+            usize::MAX,
+            usize::MAX,
+            settings_gen,
+            confirmed_shallow,
+            true,
+        );
+        self.finalize_drive_pass(work, outcome, now)
+    }
+
+    fn finalize_drive_pass(
+        &self,
+        work: &DriveWork,
+        outcome: CrawlOutcome,
+        now: Instant,
+    ) -> CrawlOutcome {
+        let final_outcome = match outcome {
+            CrawlOutcome::Complete => {
+                if self.pipeline.mark_scan_complete(work.volume_row_id) {
+                    self.trigger_publish(true);
+                    CrawlOutcome::Complete
+                } else {
+                    CrawlOutcome::Failed {
+                        root_failed: false,
+                        store_write_failed: true,
+                    }
+                }
+            }
+            CrawlOutcome::Partial { .. } => {
+                // Retain committed rows and publish partial progress, but do NOT claim
+                // `mark_scan_complete` when coverage was incomplete.
+                self.trigger_publish(true);
+                outcome
+            }
+            other => other,
+        };
+        self.record_drive_outcome(work.drive_letter, final_outcome, now);
+        final_outcome
+    }
+
+    fn record_drive_outcome(&self, drive_letter: u16, outcome: CrawlOutcome, now: Instant) {
+        let mut guard = self.state.lock();
+        match outcome {
+            CrawlOutcome::Complete => {
+                guard.drive_schedules.insert(
+                    drive_letter,
+                    DriveScheduleState::Complete {
+                        next_due: now + K_COMPLETED_DRIVE_REFRESH_INTERVAL,
+                    },
+                );
+            }
+            CrawlOutcome::Partial { .. } => {
+                guard.drive_schedules.insert(
+                    drive_letter,
+                    DriveScheduleState::Partial {
+                        next_due: now + K_PARTIAL_DRIVE_REFRESH_INTERVAL,
+                    },
+                );
+            }
+            CrawlOutcome::Failed { .. } => {
+                let prev_failures = match guard.drive_schedules.get(&drive_letter) {
+                    Some(DriveScheduleState::RetryPending {
+                        consecutive_failures,
+                        ..
+                    }) => *consecutive_failures,
+                    _ => 0,
+                };
+                let consecutive_failures = prev_failures.saturating_add(1);
+                let delay = compute_retry_backoff(consecutive_failures);
+                guard.drive_schedules.insert(
+                    drive_letter,
+                    DriveScheduleState::RetryPending {
+                        consecutive_failures,
+                        next_due: now + delay,
+                    },
+                );
+            }
+            CrawlOutcome::Interrupted => {
+                // Do not mark complete or defer; eligible immediately once unpaused/resumed.
+                guard.drive_schedules.remove(&drive_letter);
+            }
+        }
+    }
+
     fn discover_eligible_drives(&self, settings: &[VolumeSetting]) -> Vec<DriveWork> {
-        // Snapshot pause/completion tables and release `state` lock before any I/O or pipeline calls.
-        let (paused_drives, completed_drives) = {
+        // Snapshot pause/schedule tables and release `state` lock before any I/O or pipeline calls.
+        let (paused_drives, drive_schedules) = {
             let guard = self.state.lock();
-            (guard.paused_drives.clone(), guard.completed_drives.clone())
+            (guard.paused_drives.clone(), guard.drive_schedules.clone())
         };
 
         let mut out = Vec::new();
@@ -443,8 +905,8 @@ impl BackgroundVolumeCrawler {
             if paused_drives.contains(&drive) {
                 continue;
             }
-            if let Some(done_at) = completed_drives.get(&drive)
-                && now.duration_since(*done_at) < K_COMPLETED_DRIVE_REFRESH_INTERVAL
+            if let Some(sched) = drive_schedules.get(&drive)
+                && !sched.is_due(now)
             {
                 continue;
             }
@@ -465,7 +927,9 @@ impl BackgroundVolumeCrawler {
             if row_id.0 <= 0 {
                 continue;
             }
-            let root_frn = query_directory_file_id_u64(&[drive, b':' as u16, b'\\' as u16])
+            let root_frn = self
+                .dir_source
+                .query_dir_id(&[drive, b':' as u16, b'\\' as u16])
                 .unwrap_or(K_NTFS_DEFAULT_ROOT_FRN);
 
             let now_ts = SystemTime::now()
@@ -485,6 +949,43 @@ impl BackgroundVolumeCrawler {
         out
     }
 
+    fn resolve_entry_file_ref(
+        &self,
+        volume_row_id: VolumeRowId,
+        file_id: [u8; 16],
+        parent_path: &[u16],
+        name_u16: &[u16],
+    ) -> Option<u64> {
+        let id_low = u64::from_le_bytes([
+            file_id[0], file_id[1], file_id[2], file_id[3], file_id[4], file_id[5], file_id[6],
+            file_id[7],
+        ]);
+        let id_high = u64::from_le_bytes([
+            file_id[8],
+            file_id[9],
+            file_id[10],
+            file_id[11],
+            file_id[12],
+            file_id[13],
+            file_id[14],
+            file_id[15],
+        ]);
+        if id_low != 0 && id_high == 0 && (id_low & K_SYNTHETIC_PARENT_BASE) == 0 {
+            return Some(id_low);
+        }
+        let key = if id_high != 0 {
+            FallbackIdKey::WideId(file_id)
+        } else {
+            FallbackIdKey::NormalizedPath(normalize_path_key_u16(parent_path, name_u16))
+        };
+        let mut guard = self.state.lock();
+        let table = guard
+            .fallback_ids
+            .entry(volume_row_id)
+            .or_insert_with(|| FallbackIdTable::new(K_MAX_FALLBACK_IDS_PER_VOLUME));
+        table.resolve_or_assign(key)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn crawl_bfs(
         &self,
@@ -493,27 +994,64 @@ impl BackgroundVolumeCrawler {
         max_depth: usize,
         max_dirs: usize,
         settings_gen: u64,
-        shallow_visited: &Arc<Mutex<HashMap<VolumeRowId, HashSet<u64>>>>,
-        deep_visited: &Arc<Mutex<HashMap<VolumeRowId, HashSet<u64>>>>,
+        confirmed_shallow: &Arc<Mutex<HashMap<VolumeRowId, HashSet<u64>>>>,
         is_deep_phase: bool,
-    ) -> bool {
+    ) -> CrawlOutcome {
         let mut visited_dirs = 0usize;
+        let mut seen_in_pass: HashSet<u64> = HashSet::new();
         let mut batch = Vec::with_capacity(K_BATCH_RECORD_LIMIT);
-        let mut synthetic_id_counter = 1u64;
-        let mut dir_buffer = Box::new(AlignedDirBuffer {
-            bytes: [0u8; K_DIR_INFO_BUFFER_BYTES],
-        });
-        let min_record_bytes = offset_of!(FILE_ID_EXTD_DIR_INFO, FileName);
-        let record_align = align_of::<FILE_ID_EXTD_DIR_INFO>();
+        let mut pending_confirmed_dirs: Vec<u64> = Vec::new();
+        let mut root_failed = false;
+        let mut store_write_failed = false;
+        let mut inaccessible_children = 0usize;
+        let mut read_errors = 0usize;
+        let mut unresolved_identities = 0usize;
+
+        let flush_batch = |batch: &mut Vec<MftRecordV2>,
+                           pending_dirs: &mut Vec<u64>,
+                           store_write_failed: &mut bool,
+                           force_publish: bool|
+         -> bool {
+            if batch.is_empty() {
+                if !is_deep_phase && !pending_dirs.is_empty() {
+                    let mut cmap = confirmed_shallow.lock();
+                    cmap.entry(work.volume_row_id)
+                        .or_default()
+                        .extend(pending_dirs.drain(..));
+                } else {
+                    pending_dirs.clear();
+                }
+                return true;
+            }
+            let ok = self.pipeline.apply_mft_batch_v2(work.volume_row_id, batch);
+            batch.clear();
+            if ok {
+                if !is_deep_phase && !pending_dirs.is_empty() {
+                    let mut cmap = confirmed_shallow.lock();
+                    cmap.entry(work.volume_row_id)
+                        .or_default()
+                        .extend(pending_dirs.drain(..));
+                } else {
+                    pending_dirs.clear();
+                }
+                self.trigger_publish(force_publish);
+                true
+            } else {
+                pending_dirs.clear();
+                *store_write_failed = true;
+                false
+            }
+        };
 
         while let Some((dir_path, depth, parent_ref)) = queue.pop_front() {
             if self.should_yield(work.drive_letter, settings_gen) {
-                if !batch.is_empty() {
-                    let _ = self.pipeline.apply_mft_batch_v2(work.volume_row_id, &batch);
-                    batch.clear();
-                    self.trigger_publish(false);
-                }
-                return false;
+                let _ = flush_batch(
+                    &mut batch,
+                    &mut pending_confirmed_dirs,
+                    &mut store_write_failed,
+                    false,
+                );
+                return CrawlOutcome::Interrupted;
             }
             if visited_dirs >= max_dirs {
                 break;
@@ -525,226 +1063,165 @@ impl BackgroundVolumeCrawler {
                 }
             }
 
-            let mut ext_path = extended_api_path_u16(&dir_path);
-            ext_path.push(0);
-
-            // SAFETY: `ext_path` is NUL-terminated; opens directory metadata-only with no recall.
-            let raw_handle = unsafe {
-                CreateFileW(
-                    ext_path.as_ptr(),
-                    FILE_LIST_DIRECTORY,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                    ptr::null(),
-                    OPEN_EXISTING,
-                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_NO_RECALL,
-                    ptr::null_mut(),
-                )
-            };
-            if raw_handle == INVALID_HANDLE_VALUE {
-                continue;
-            }
-            let Some(dir_handle) = RawHandleGuard::from_raw(raw_handle) else {
-                continue;
+            let is_root = depth == 0;
+            let (opened_handle_id, mut page_stream) = match self.dir_source.open_dir(&dir_path) {
+                Ok(pair) => pair,
+                Err(DirOpenError::AccessDenied) => {
+                    if is_root {
+                        root_failed = true;
+                    } else {
+                        inaccessible_children += 1;
+                    }
+                    continue;
+                }
+                Err(DirOpenError::NotFound) => {
+                    if is_root {
+                        root_failed = true;
+                    }
+                    continue;
+                }
+                Err(DirOpenError::Other(_)) => {
+                    if is_root {
+                        root_failed = true;
+                    } else {
+                        read_errors += 1;
+                    }
+                    continue;
+                }
             };
 
             let dir_frn = if parent_ref != 0 && (parent_ref & K_SYNTHETIC_PARENT_BASE) == 0 {
                 parent_ref
             } else {
-                query_handle_file_id_u64(dir_handle.as_raw()).unwrap_or(parent_ref)
+                opened_handle_id.unwrap_or(parent_ref)
             };
-            let skip_duplicate_files = if is_deep_phase {
-                let mut dmap = deep_visited.lock();
-                if !dmap.entry(work.volume_row_id).or_default().insert(dir_frn) {
-                    continue;
-                }
-                drop(dmap);
-                let smap = shallow_visited.lock();
-                smap.get(&work.volume_row_id)
-                    .is_some_and(|set| set.contains(&dir_frn))
-            } else {
-                let mut smap = shallow_visited.lock();
-                if !smap.entry(work.volume_row_id).or_default().insert(dir_frn) {
-                    continue;
-                }
-                false
-            };
+            if !seen_in_pass.insert(dir_frn) {
+                continue;
+            }
+            let skip_duplicate_files = is_deep_phase
+                && confirmed_shallow
+                    .lock()
+                    .get(&work.volume_row_id)
+                    .is_some_and(|set| set.contains(&dir_frn));
             visited_dirs += 1;
+
+            let mut dir_read_ok = true;
+            let mut dir_write_ok = true;
+            let mut dir_unresolved = false;
 
             loop {
                 if self.should_yield(work.drive_letter, settings_gen) {
-                    if !batch.is_empty() {
-                        let _ = self.pipeline.apply_mft_batch_v2(work.volume_row_id, &batch);
-                        batch.clear();
-                    }
-                    return false;
+                    let _ = flush_batch(
+                        &mut batch,
+                        &mut pending_confirmed_dirs,
+                        &mut store_write_failed,
+                        false,
+                    );
+                    return CrawlOutcome::Interrupted;
                 }
 
-                // SAFETY: `dir_buffer.bytes` is 8-byte aligned writable memory of `K_DIR_INFO_BUFFER_BYTES`.
-                let ok = unsafe {
-                    GetFileInformationByHandleEx(
-                        dir_handle.as_raw(),
-                        FileIdExtdDirectoryInfo,
-                        dir_buffer.bytes.as_mut_ptr().cast::<c_void>(),
-                        K_DIR_INFO_BUFFER_BYTES as u32,
-                    )
-                };
-                if ok == 0 {
-                    break;
-                }
-
-                let mut offset = 0usize;
-                loop {
-                    if offset > K_DIR_INFO_BUFFER_BYTES
-                        || K_DIR_INFO_BUFFER_BYTES - offset < min_record_bytes
-                    {
+                match page_stream.next_page() {
+                    DirPageRead::EndOfDirectory => break,
+                    DirPageRead::ReadError | DirPageRead::Malformed => {
+                        dir_read_ok = false;
+                        if is_root {
+                            root_failed = true;
+                        } else {
+                            read_errors += 1;
+                        }
                         break;
                     }
-                    // SAFETY: `offset` is bounded within `dir_buffer.bytes` and aligned to `record_align`.
-                    let info = unsafe {
-                        &*(dir_buffer
-                            .bytes
-                            .as_ptr()
-                            .add(offset)
-                            .cast::<FILE_ID_EXTD_DIR_INFO>())
-                    };
-                    let remaining_bytes = K_DIR_INFO_BUFFER_BYTES - offset;
-                    let next_offset = info.NextEntryOffset as usize;
-                    let record_limit = if next_offset != 0 {
-                        if next_offset < min_record_bytes
-                            || !next_offset.is_multiple_of(record_align)
-                            || next_offset > remaining_bytes
-                        {
-                            break;
-                        }
-                        next_offset
-                    } else {
-                        remaining_bytes
-                    };
-
-                    let name_bytes = info.FileNameLength as usize;
-                    if name_bytes > 0
-                        && name_bytes.is_multiple_of(2)
-                        && name_bytes <= record_limit - min_record_bytes
-                    {
-                        let name_u16_len = name_bytes / 2;
-                        // SAFETY: `info.FileName` has `name_u16_len` UTF-16 code units inside `record_limit`.
-                        let name_slice = unsafe {
-                            std::slice::from_raw_parts(info.FileName.as_ptr(), name_u16_len)
-                        };
-
-                        if !is_dot_or_dotdot(name_slice) {
-                            let id_bytes = info.FileId.Identifier;
-                            let id_low = u64::from_le_bytes([
-                                id_bytes[0],
-                                id_bytes[1],
-                                id_bytes[2],
-                                id_bytes[3],
-                                id_bytes[4],
-                                id_bytes[5],
-                                id_bytes[6],
-                                id_bytes[7],
-                            ]);
-                            let id_high = u64::from_le_bytes([
-                                id_bytes[8],
-                                id_bytes[9],
-                                id_bytes[10],
-                                id_bytes[11],
-                                id_bytes[12],
-                                id_bytes[13],
-                                id_bytes[14],
-                                id_bytes[15],
-                            ]);
-                            let file_ref = if id_low != 0 && id_high == 0 {
-                                id_low
-                            } else {
-                                synthetic_id_counter += 1;
-                                K_SYNTHETIC_PARENT_BASE | synthetic_id_counter
+                    DirPageRead::Entries(entries) => {
+                        for entry in entries {
+                            let Some(file_ref) = self.resolve_entry_file_ref(
+                                work.volume_row_id,
+                                entry.file_id,
+                                &dir_path,
+                                &entry.name_u16,
+                            ) else {
+                                unresolved_identities += 1;
+                                dir_unresolved = true;
+                                continue;
                             };
-                            let attrs = info.FileAttributes;
-                            let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
-                            let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+
+                            let is_dir = (entry.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                            let is_reparse = (entry.attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
 
                             if !skip_duplicate_files {
-                                let name_len = u16::try_from(name_slice.len()).unwrap_or(u16::MAX);
+                                let name_len =
+                                    u16::try_from(entry.name_u16.len()).unwrap_or(u16::MAX);
                                 batch.push(MftRecordV2 {
                                     fixed: MftRecordFixedV2 {
                                         file_reference_number: file_ref,
-                                        parent_file_reference_number: parent_ref,
-                                        creation_time: filetime_to_u64(FILETIME {
-                                            dwLowDateTime: info.CreationTime as u32,
-                                            dwHighDateTime: (info.CreationTime >> 32) as u32,
-                                        }),
-                                        last_modified_time: filetime_to_u64(FILETIME {
-                                            dwLowDateTime: info.LastWriteTime as u32,
-                                            dwHighDateTime: (info.LastWriteTime >> 32) as u32,
-                                        }),
-                                        last_access_time: filetime_to_u64(FILETIME {
-                                            dwLowDateTime: info.LastAccessTime as u32,
-                                            dwHighDateTime: (info.LastAccessTime >> 32) as u32,
-                                        }),
-                                        size_bytes: if info.EndOfFile > 0 {
-                                            info.EndOfFile as u64
-                                        } else {
-                                            0
-                                        },
-                                        allocated_size_bytes: if info.AllocationSize > 0 {
-                                            info.AllocationSize as u64
-                                        } else {
-                                            0
-                                        },
-                                        file_attributes: attrs,
+                                        parent_file_reference_number: dir_frn,
+                                        creation_time: entry.creation_time,
+                                        last_modified_time: entry.last_modified_time,
+                                        last_access_time: entry.last_access_time,
+                                        size_bytes: entry.size_bytes,
+                                        allocated_size_bytes: entry.allocated_size_bytes,
+                                        file_attributes: entry.attributes,
                                         file_name_length_chars: name_len,
                                     },
-                                    file_name: name_slice.to_vec(),
+                                    file_name: entry.name_u16.clone(),
                                 });
                             }
 
-                            if is_dir && !is_reparse && depth < max_depth {
-                                let visited_target = if is_deep_phase {
-                                    deep_visited
-                                        .lock()
-                                        .get(&work.volume_row_id)
-                                        .is_some_and(|set| set.contains(&file_ref))
-                                } else {
-                                    shallow_visited
-                                        .lock()
-                                        .get(&work.volume_row_id)
-                                        .is_some_and(|set| set.contains(&file_ref))
-                                };
-                                if !visited_target {
-                                    let mut child_path =
-                                        Vec::with_capacity(dir_path.len() + 1 + name_slice.len());
-                                    child_path.extend_from_slice(&dir_path);
-                                    if !child_path.ends_with(&[b'\\' as u16]) {
-                                        child_path.push(b'\\' as u16);
-                                    }
-                                    child_path.extend_from_slice(name_slice);
-                                    queue.push_back((child_path, depth + 1, file_ref));
+                            if is_dir
+                                && !is_reparse
+                                && depth < max_depth
+                                && !seen_in_pass.contains(&file_ref)
+                            {
+                                let mut child_path =
+                                    Vec::with_capacity(dir_path.len() + 1 + entry.name_u16.len());
+                                child_path.extend_from_slice(&dir_path);
+                                if !child_path.ends_with(&[b'\\' as u16]) {
+                                    child_path.push(b'\\' as u16);
                                 }
+                                child_path.extend_from_slice(&entry.name_u16);
+                                queue.push_back((child_path, depth + 1, file_ref));
                             }
 
-                            if batch.len() >= K_BATCH_RECORD_LIMIT {
-                                let _ =
-                                    self.pipeline.apply_mft_batch_v2(work.volume_row_id, &batch);
-                                batch.clear();
-                                self.trigger_publish(false);
+                            if batch.len() >= K_BATCH_RECORD_LIMIT
+                                && !flush_batch(
+                                    &mut batch,
+                                    &mut pending_confirmed_dirs,
+                                    &mut store_write_failed,
+                                    false,
+                                )
+                            {
+                                dir_write_ok = false;
                             }
                         }
                     }
-
-                    if next_offset == 0 {
-                        break;
-                    }
-                    offset += next_offset;
                 }
+            }
+
+            if !is_deep_phase && dir_read_ok && dir_write_ok && !dir_unresolved {
+                pending_confirmed_dirs.push(dir_frn);
             }
         }
 
-        if !batch.is_empty() {
-            let _ = self.pipeline.apply_mft_batch_v2(work.volume_row_id, &batch);
-            self.trigger_publish(true);
+        let _ = flush_batch(
+            &mut batch,
+            &mut pending_confirmed_dirs,
+            &mut store_write_failed,
+            true,
+        );
+
+        if root_failed || store_write_failed {
+            CrawlOutcome::Failed {
+                root_failed,
+                store_write_failed,
+            }
+        } else if inaccessible_children > 0 || read_errors > 0 || unresolved_identities > 0 {
+            CrawlOutcome::Partial {
+                inaccessible_children,
+                read_errors,
+                unresolved_identities,
+            }
+        } else {
+            CrawlOutcome::Complete
         }
-        true
     }
 
     fn trigger_publish(&self, force: bool) {
@@ -786,6 +1263,7 @@ fn make_dir_record_v2(frn: u64, parent_frn: u64, name: &[u16]) -> MftRecordV2 {
 }
 
 fn build_root_and_ancestor_chain(
+    dir_source: &dyn CrawlDirSource,
     drive_letter: u16,
     root_frn: u64,
     target_dir: &[u16],
@@ -813,7 +1291,7 @@ fn build_root_and_ancestor_chain(
         }
         current_path.push(b'\\' as u16);
         current_path.extend_from_slice(seg);
-        let seg_frn = query_directory_file_id_u64(&current_path)?;
+        let seg_frn = dir_source.query_dir_id(&current_path)?;
         records.push(make_dir_record_v2(seg_frn, current_parent_frn, seg));
         current_parent_frn = seg_frn;
     }
@@ -899,10 +1377,145 @@ fn query_user_profile_u16() -> Option<Vec<u16>> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use ff_protocol::settings::DirectoryRule;
     use ff_protocol::ui_protocol::{IndexedSearchRequest, IndexedSearchStatus};
 
     use super::*;
+    use crate::index_pipeline::VolumeWriteFaultBoundary;
     use crate::privileged_connection::PrivilegedConnection;
+
+    struct SyntheticDirSpec {
+        handle_id: Option<u64>,
+        open_error: Option<DirOpenError>,
+        pages: Vec<DirPageRead>,
+    }
+
+    struct SyntheticPageStream {
+        pages: VecDeque<DirPageRead>,
+    }
+
+    impl DirPageStream for SyntheticPageStream {
+        fn next_page(&mut self) -> DirPageRead {
+            self.pages
+                .pop_front()
+                .unwrap_or(DirPageRead::EndOfDirectory)
+        }
+    }
+
+    type DirOpenHook = Arc<dyn Fn(&str) + Send + Sync>;
+
+    struct SyntheticCrawlDirSource {
+        dirs: Mutex<HashMap<String, SyntheticDirSpec>>,
+        on_open: Option<DirOpenHook>,
+    }
+
+    impl SyntheticCrawlDirSource {
+        fn new() -> Self {
+            Self {
+                dirs: Mutex::new(HashMap::new()),
+                on_open: None,
+            }
+        }
+
+        fn key(path: &[u16]) -> String {
+            let mut s = wide_to_string(path).replace('/', "\\").to_ascii_uppercase();
+            while s.len() > 3 && s.ends_with('\\') {
+                s.pop();
+            }
+            s
+        }
+
+        fn insert_dir(&self, path: &str, handle_id: Option<u64>, pages: Vec<DirPageRead>) {
+            let key = Self::key(&path.encode_utf16().collect::<Vec<u16>>());
+            self.dirs.lock().insert(
+                key,
+                SyntheticDirSpec {
+                    handle_id,
+                    open_error: None,
+                    pages,
+                },
+            );
+        }
+
+        fn insert_error(&self, path: &str, err: DirOpenError) {
+            let key = Self::key(&path.encode_utf16().collect::<Vec<u16>>());
+            self.dirs.lock().insert(
+                key,
+                SyntheticDirSpec {
+                    handle_id: None,
+                    open_error: Some(err),
+                    pages: Vec::new(),
+                },
+            );
+        }
+    }
+
+    impl CrawlDirSource for SyntheticCrawlDirSource {
+        fn open_dir(
+            &self,
+            path: &[u16],
+        ) -> Result<(Option<u64>, Box<dyn DirPageStream>), DirOpenError> {
+            let k = Self::key(path);
+            if let Some(ref hook) = self.on_open {
+                hook(&k);
+            }
+            let guard = self.dirs.lock();
+            let Some(spec) = guard.get(&k) else {
+                return Err(DirOpenError::NotFound);
+            };
+            if let Some(err) = spec.open_error {
+                return Err(err);
+            }
+            let pages: VecDeque<DirPageRead> = spec
+                .pages
+                .iter()
+                .map(|p| match p {
+                    DirPageRead::Entries(v) => DirPageRead::Entries(v.clone()),
+                    DirPageRead::EndOfDirectory => DirPageRead::EndOfDirectory,
+                    DirPageRead::ReadError => DirPageRead::ReadError,
+                    DirPageRead::Malformed => DirPageRead::Malformed,
+                })
+                .collect();
+            Ok((spec.handle_id, Box::new(SyntheticPageStream { pages })))
+        }
+
+        fn query_dir_id(&self, path: &[u16]) -> Option<u64> {
+            let k = Self::key(path);
+            self.dirs.lock().get(&k).and_then(|s| s.handle_id)
+        }
+    }
+
+    fn make_entry_with_id(name: &str, file_id: [u8; 16], is_dir: bool) -> CrawledDirEntry {
+        CrawledDirEntry {
+            file_id,
+            creation_time: 100,
+            last_modified_time: 200,
+            last_access_time: 300,
+            size_bytes: if is_dir { 0 } else { 128 },
+            allocated_size_bytes: if is_dir { 0 } else { 4096 },
+            attributes: if is_dir {
+                FILE_ATTRIBUTE_DIRECTORY
+            } else {
+                0x20
+            },
+            name_u16: name.encode_utf16().collect(),
+        }
+    }
+
+    fn native_id(frn: u64) -> [u8; 16] {
+        let mut b = [0u8; 16];
+        b[..8].copy_from_slice(&frn.to_le_bytes());
+        b
+    }
+
+    fn wide_id(low: u64, high: u64) -> [u8; 16] {
+        let mut b = [0u8; 16];
+        b[..8].copy_from_slice(&low.to_le_bytes());
+        b[8..].copy_from_slice(&high.to_le_bytes());
+        b
+    }
 
     #[test]
     fn deep_phase_traverses_depth_4_past_shallow_visited_ancestors() {
@@ -935,7 +1548,8 @@ mod tests {
             },
         );
         let (seed_records, seed_frn) =
-            build_root_and_ancestor_chain(drive, root_frn, &base_u16).unwrap();
+            build_root_and_ancestor_chain(&Win32CrawlDirSource, drive, root_frn, &base_u16)
+                .unwrap();
         assert!(pipeline.apply_mft_batch_v2(vol_id, &seed_records));
 
         let conn = Arc::new(PrivilegedConnection::new());
@@ -954,22 +1568,23 @@ mod tests {
             },
         };
 
-        let shallow_visited = Arc::new(Mutex::new(HashMap::new()));
-        let deep_visited = Arc::new(Mutex::new(HashMap::new()));
+        let confirmed_shallow = Arc::new(Mutex::new(HashMap::new()));
 
         // Phase 1 shallow crawl stops at depth 3 (d1/d2/d3), so d4/depth4_target.txt is not visited yet.
         let mut q1 = VecDeque::new();
         q1.push_back((base_u16.clone(), 0usize, seed_frn));
-        assert!(crawler.crawl_bfs(
-            &work,
-            q1,
-            K_SHALLOW_PASS_MAX_DEPTH,
-            K_SHALLOW_PASS_MAX_DIRS,
-            0,
-            &shallow_visited,
-            &deep_visited,
-            false,
-        ));
+        assert_eq!(
+            crawler.crawl_bfs(
+                &work,
+                q1,
+                K_SHALLOW_PASS_MAX_DEPTH,
+                K_SHALLOW_PASS_MAX_DIRS,
+                0,
+                &confirmed_shallow,
+                false,
+            ),
+            CrawlOutcome::Complete
+        );
 
         let req = IndexedSearchRequest {
             request_id: 1,
@@ -986,16 +1601,18 @@ mod tests {
         // Phase 2 deep crawl must descend past shallow-visited depth 0..3 ancestors to depth 4.
         let mut q2 = VecDeque::new();
         q2.push_back((base_u16, 0usize, seed_frn));
-        assert!(crawler.crawl_bfs(
-            &work,
-            q2,
-            usize::MAX,
-            usize::MAX,
-            0,
-            &shallow_visited,
-            &deep_visited,
-            true,
-        ));
+        assert_eq!(
+            crawler.crawl_bfs(
+                &work,
+                q2,
+                usize::MAX,
+                usize::MAX,
+                0,
+                &confirmed_shallow,
+                true,
+            ),
+            CrawlOutcome::Complete
+        );
 
         let after_phase2 = pipeline.search_indexed(&req, None, None);
         assert_eq!(after_phase2.status, IndexedSearchStatus::Completed);
@@ -1003,5 +1620,468 @@ mod tests {
 
         pipeline.close();
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn synthetic_crawler_shallow_fail_tail_fail_completion_fail_and_fake_clock_backoff() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("synth_backoff.db");
+        let pipeline = Arc::new(IndexPipeline::new());
+        assert!(pipeline.open(&db_path.to_string_lossy(), None));
+
+        let key = VolumeKey::new([0x21; 16], 0x3344_5566);
+        let vol_id = pipeline.resolve_volume(&key);
+        pipeline.set_volume_available(vol_id, true, 1);
+        pipeline.set_volume_rules(
+            vol_id,
+            VolumeSetting {
+                key: "Z:".to_owned(),
+                enabled: true,
+                rules: Vec::new(),
+            },
+        );
+
+        let source = Arc::new(SyntheticCrawlDirSource::new());
+        source.insert_dir(
+            r"Z:\",
+            Some(5),
+            vec![DirPageRead::Entries(vec![
+                make_entry_with_id("Alpha", native_id(10), true),
+                make_entry_with_id("root_file.txt", native_id(11), false),
+            ])],
+        );
+        source.insert_dir(
+            r"Z:\Alpha",
+            Some(10),
+            vec![DirPageRead::Entries(vec![make_entry_with_id(
+                "missed_in_shallow.txt",
+                native_id(12),
+                false,
+            )])],
+        );
+
+        let conn = Arc::new(PrivilegedConnection::new());
+        let vm = Arc::new(VolumeSessionManager::new(conn, Arc::clone(&pipeline)));
+        let crawler = BackgroundVolumeCrawler::with_dir_source(Arc::clone(&pipeline), vm, source);
+        crawler.running_atomic.store(true, Ordering::Release);
+
+        let work = DriveWork {
+            drive_letter: b'Z' as u16,
+            volume_row_id: vol_id,
+            root_frn: 5,
+            setting: VolumeSetting {
+                key: "Z:".to_owned(),
+                enabled: true,
+                rules: Vec::new(),
+            },
+        };
+
+        // 1. Shallow batch fails -> confirmed_shallow stays empty, so deep pass replays Alpha!
+        let confirmed_shallow = Arc::new(Mutex::new(HashMap::new()));
+        let apply_count = Arc::new(AtomicUsize::new(0));
+        let ac = Arc::clone(&apply_count);
+        pipeline.set_volume_write_fault_injector(Some(Arc::new(move |b, _| {
+            if b == VolumeWriteFaultBoundary::ApplyMftBatch {
+                ac.fetch_add(1, Ordering::AcqRel) == 0
+            } else {
+                false
+            }
+        })));
+        let mut q_shallow = VecDeque::new();
+        q_shallow.push_back((r"Z:\".encode_utf16().collect(), 0, 5));
+        let shallow_res = crawler.crawl_bfs(
+            &work,
+            q_shallow,
+            K_SHALLOW_PASS_MAX_DEPTH,
+            K_SHALLOW_PASS_MAX_DIRS,
+            0,
+            &confirmed_shallow,
+            false,
+        );
+        assert_eq!(
+            shallow_res,
+            CrawlOutcome::Failed {
+                root_failed: false,
+                store_write_failed: true
+            }
+        );
+        assert!(
+            confirmed_shallow
+                .lock()
+                .get(&vol_id)
+                .is_none_or(HashSet::is_empty),
+            "failed shallow write must NOT credit confirmed_shallow"
+        );
+
+        // 2. Deep pass with MarkScanComplete refused: replays missing entries, but refuses
+        //    completion and schedules capped retry backoff (10s, NOT 30 min) on fake clock!
+        let t0 = Instant::now();
+        pipeline.set_volume_write_fault_injector(Some(Arc::new(|b, _| {
+            b == VolumeWriteFaultBoundary::MarkScanComplete
+        })));
+        let deep_fail = crawler.run_deep_drive_pass(&work, 0, &confirmed_shallow, t0);
+        assert_eq!(
+            deep_fail,
+            CrawlOutcome::Failed {
+                root_failed: false,
+                store_write_failed: true
+            }
+        );
+        assert!(!pipeline.get_volume_metadata(vol_id).unwrap().scan_complete);
+        {
+            let guard = crawler.state.lock();
+            let sched = guard.drive_schedules.get(&(b'Z' as u16)).copied().unwrap();
+            assert_eq!(
+                sched,
+                DriveScheduleState::RetryPending {
+                    consecutive_failures: 1,
+                    next_due: t0 + K_RETRY_BASE_BACKOFF
+                }
+            );
+            assert!(!sched.is_due(t0 + Duration::from_secs(5)));
+            assert!(sched.is_due(t0 + K_RETRY_BASE_BACKOFF));
+        }
+
+        // Verify missing entry from failed shallow pass WAS replayed and committed by deep pass!
+        let req = IndexedSearchRequest {
+            request_id: 1,
+            query: "missed_in_shallow.txt".encode_utf16().collect(),
+            scope_path: Vec::new(),
+            scope: 3,
+            sort_field: 0,
+            descending: false,
+            max_results: 8,
+        };
+        assert_eq!(
+            pipeline.search_indexed(&req, None, None).candidates.len(),
+            1
+        );
+
+        // Second consecutive failure doubles backoff to 20s; cap stays <= 5 min.
+        assert_eq!(compute_retry_backoff(2), Duration::from_secs(20));
+        assert_eq!(compute_retry_backoff(10), K_RETRY_MAX_BACKOFF);
+
+        // 3. Clearing MarkScanComplete fault allows completion -> 30-minute Complete cooldown.
+        pipeline.set_volume_write_fault_injector(None);
+        let t1 = t0 + K_RETRY_BASE_BACKOFF;
+        let deep_ok = crawler.run_deep_drive_pass(&work, 0, &confirmed_shallow, t1);
+        assert_eq!(deep_ok, CrawlOutcome::Complete);
+        assert!(pipeline.get_volume_metadata(vol_id).unwrap().scan_complete);
+        {
+            let guard = crawler.state.lock();
+            let sched = guard.drive_schedules.get(&(b'Z' as u16)).copied().unwrap();
+            assert_eq!(
+                sched,
+                DriveScheduleState::Complete {
+                    next_due: t1 + K_COMPLETED_DRIVE_REFRESH_INTERVAL
+                }
+            );
+        }
+
+        pipeline.close();
+    }
+
+    #[test]
+    fn synthetic_crawler_root_denial_partial_read_inaccessible_child_and_pause() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("synth_errors.db");
+        let pipeline = Arc::new(IndexPipeline::new());
+        assert!(pipeline.open(&db_path.to_string_lossy(), None));
+
+        let key = VolumeKey::new([0x22; 16], 0x7788_99AA);
+        let vol_id = pipeline.resolve_volume(&key);
+        pipeline.set_volume_available(vol_id, true, 1);
+        let setting = VolumeSetting {
+            key: "Y:".to_owned(),
+            enabled: true,
+            rules: vec![DirectoryRule {
+                path: r"Y:\Excluded".to_owned(),
+                include: false,
+            }],
+        };
+        pipeline.set_volume_rules(vol_id, setting.clone());
+
+        let conn = Arc::new(PrivilegedConnection::new());
+        let vm = Arc::new(VolumeSessionManager::new(conn, Arc::clone(&pipeline)));
+        let work = DriveWork {
+            drive_letter: b'Y' as u16,
+            volume_row_id: vol_id,
+            root_frn: 5,
+            setting,
+        };
+        let confirmed = Arc::new(Mutex::new(HashMap::new()));
+
+        // 1. Root denial -> Failed { root_failed: true } -> NOT Complete!
+        let denied_src = Arc::new(SyntheticCrawlDirSource::new());
+        denied_src.insert_error(r"Y:\", DirOpenError::AccessDenied);
+        let c1 = BackgroundVolumeCrawler::with_dir_source(
+            Arc::clone(&pipeline),
+            Arc::clone(&vm),
+            denied_src,
+        );
+        c1.running_atomic.store(true, Ordering::Release);
+        let res_root = c1.run_deep_drive_pass(&work, 0, &confirmed, Instant::now());
+        assert_eq!(
+            res_root,
+            CrawlOutcome::Failed {
+                root_failed: true,
+                store_write_failed: false
+            }
+        );
+        assert!(!pipeline.get_volume_metadata(vol_id).unwrap().scan_complete);
+
+        // 2. Partial page read (page 1 succeeds, page 2 fails), inaccessible child, and excluded dir.
+        let partial_src = Arc::new(SyntheticCrawlDirSource::new());
+        partial_src.insert_dir(
+            r"Y:\",
+            Some(5),
+            vec![DirPageRead::Entries(vec![
+                make_entry_with_id("LockedChild", native_id(20), true),
+                make_entry_with_id("Excluded", native_id(21), true),
+                make_entry_with_id("PartialDir", native_id(22), true),
+            ])],
+        );
+        partial_src.insert_error(r"Y:\LockedChild", DirOpenError::AccessDenied);
+        partial_src.insert_error(r"Y:\Excluded", DirOpenError::AccessDenied);
+        partial_src.insert_dir(
+            r"Y:\PartialDir",
+            Some(22),
+            vec![
+                DirPageRead::Entries(vec![make_entry_with_id(
+                    "page1_committed.txt",
+                    native_id(23),
+                    false,
+                )]),
+                DirPageRead::ReadError,
+            ],
+        );
+        let c2 = BackgroundVolumeCrawler::with_dir_source(
+            Arc::clone(&pipeline),
+            Arc::clone(&vm),
+            partial_src,
+        );
+        c2.running_atomic.store(true, Ordering::Release);
+        let t0 = Instant::now();
+        let res_partial = c2.run_deep_drive_pass(&work, 0, &confirmed, t0);
+        // Excluded dir is ignored (NOT counted as inaccessible); LockedChild + PartialDir read error reported.
+        assert_eq!(
+            res_partial,
+            CrawlOutcome::Partial {
+                inaccessible_children: 1,
+                read_errors: 1,
+                unresolved_identities: 0
+            }
+        );
+        assert!(!pipeline.get_volume_metadata(vol_id).unwrap().scan_complete);
+        // Committed row from page 1 MUST be retained!
+        let p1_req = IndexedSearchRequest {
+            request_id: 1,
+            query: "page1_committed.txt".encode_utf16().collect(),
+            scope_path: Vec::new(),
+            scope: 3,
+            sort_field: 0,
+            descending: false,
+            max_results: 8,
+        };
+        assert_eq!(
+            pipeline
+                .search_indexed(&p1_req, None, None)
+                .candidates
+                .len(),
+            1
+        );
+        // Partial cooldown prevents tight retry loops for inaccessible system folders.
+        assert_eq!(
+            c2.state.lock().drive_schedules.get(&(b'Y' as u16)).copied(),
+            Some(DriveScheduleState::Partial {
+                next_due: t0 + K_PARTIAL_DRIVE_REFRESH_INTERVAL
+            })
+        );
+
+        // 3. Mid-crawl pause flushes buffered rows cleanly, interrupts without marking complete,
+        //    and settings change invalidates stale generation.
+        let pause_trigger = Arc::new(AtomicBool::new(false));
+        let pt_hook = Arc::clone(&pause_trigger);
+        let pause_src_inner = SyntheticCrawlDirSource {
+            dirs: Mutex::new(HashMap::new()),
+            on_open: Some(Arc::new(move |dir_key| {
+                if dir_key.ends_with(r"\SUBA") {
+                    pt_hook.store(true, Ordering::Release);
+                }
+            })),
+        };
+        let pause_src = Arc::new(pause_src_inner);
+        pause_src.insert_dir(
+            r"Y:\",
+            Some(5),
+            vec![DirPageRead::Entries(vec![
+                make_entry_with_id("SubA", native_id(30), true),
+                make_entry_with_id("before_pause.txt", native_id(31), false),
+            ])],
+        );
+        pause_src.insert_dir(
+            r"Y:\SubA",
+            Some(30),
+            vec![DirPageRead::Entries(vec![make_entry_with_id(
+                "after_pause.txt",
+                native_id(32),
+                false,
+            )])],
+        );
+        let c3 = Arc::new(BackgroundVolumeCrawler::with_dir_source(
+            Arc::clone(&pipeline),
+            vm,
+            Arc::clone(&pause_src) as Arc<dyn CrawlDirSource>,
+        ));
+        c3.running_atomic.store(true, Ordering::Release);
+        c3.set_volume_paused(b'Y' as u16, true);
+        let res_paused = c3.run_deep_drive_pass(&work, 0, &confirmed, t0);
+        assert_eq!(res_paused, CrawlOutcome::Interrupted);
+        assert!(!c3.state.lock().drive_schedules.contains_key(&(b'Y' as u16)));
+        assert!(!pause_trigger.load(Ordering::Acquire));
+
+        // Settings change bumps generation and clears schedules.
+        c3.set_volume_paused(b'Y' as u16, false);
+        c3.notify_settings_changed();
+        let res_stale_gen = c3.run_deep_drive_pass(&work, 0, &confirmed, t0);
+        assert_eq!(res_stale_gen, CrawlOutcome::Interrupted);
+
+        pipeline.close();
+    }
+
+    #[test]
+    fn synthetic_crawler_zero_and_wide_ids_stable_across_overlapping_and_reversed_walks() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("synth_ids.db");
+        let pipeline = Arc::new(IndexPipeline::new());
+        assert!(pipeline.open(&db_path.to_string_lossy(), None));
+
+        let key = VolumeKey::new([0x23; 16], 0xAABB_CCDD);
+        let vol_id = pipeline.resolve_volume(&key);
+        pipeline.set_volume_available(vol_id, true, 1);
+        pipeline.set_volume_rules(
+            vol_id,
+            VolumeSetting {
+                key: "X:".to_owned(),
+                enabled: true,
+                rules: Vec::new(),
+            },
+        );
+
+        let dir_wide = make_entry_with_id("WideDir", wide_id(0x101, 0x99), true);
+        let dir_zero = make_entry_with_id("ZeroDir", [0u8; 16], true);
+        let child_wide = make_entry_with_id("wide_leaf.txt", wide_id(0x202, 0x88), false);
+        let child_zero = make_entry_with_id("zero_leaf.txt", [0u8; 16], false);
+
+        let src_fwd = Arc::new(SyntheticCrawlDirSource::new());
+        src_fwd.insert_dir(
+            r"X:\",
+            Some(5),
+            vec![DirPageRead::Entries(vec![
+                dir_wide.clone(),
+                dir_zero.clone(),
+            ])],
+        );
+        src_fwd.insert_dir(
+            r"X:\WideDir",
+            None,
+            vec![DirPageRead::Entries(vec![child_wide.clone()])],
+        );
+        src_fwd.insert_dir(
+            r"X:\ZeroDir",
+            None,
+            vec![DirPageRead::Entries(vec![child_zero.clone()])],
+        );
+
+        let conn = Arc::new(PrivilegedConnection::new());
+        let vm = Arc::new(VolumeSessionManager::new(conn, Arc::clone(&pipeline)));
+        let crawler = BackgroundVolumeCrawler::with_dir_source(
+            Arc::clone(&pipeline),
+            Arc::clone(&vm),
+            src_fwd,
+        );
+        crawler.running_atomic.store(true, Ordering::Release);
+
+        let work = DriveWork {
+            drive_letter: b'X' as u16,
+            volume_row_id: vol_id,
+            root_frn: 5,
+            setting: VolumeSetting {
+                key: "X:".to_owned(),
+                enabled: true,
+                rules: Vec::new(),
+            },
+        };
+        let confirmed = Arc::new(Mutex::new(HashMap::new()));
+        assert_eq!(
+            crawler.run_deep_drive_pass(&work, 0, &confirmed, Instant::now()),
+            CrawlOutcome::Complete
+        );
+
+        let query_folder = |q: &str| -> String {
+            let resp = pipeline.search_indexed(
+                &IndexedSearchRequest {
+                    request_id: 1,
+                    query: q.encode_utf16().collect(),
+                    scope_path: Vec::new(),
+                    scope: 3,
+                    sort_field: 0,
+                    descending: false,
+                    max_results: 8,
+                },
+                None,
+                None,
+            );
+            assert_eq!(resp.candidates.len(), 1, "expected 1 hit for {q}");
+            String::from_utf16_lossy(&resp.candidates[0].folder)
+        };
+        assert_eq!(query_folder("wide_leaf.txt"), r"X:\WideDir");
+        assert_eq!(query_folder("zero_leaf.txt"), r"X:\ZeroDir");
+
+        // Now refresh with REVERSED enumeration order on a fresh crawler instance (simulating
+        // overlapping/restarted walk): deterministic fallback IDs must keep exact paths and
+        // never overwrite unrelated entries!
+        let src_rev = Arc::new(SyntheticCrawlDirSource::new());
+        src_rev.insert_dir(
+            r"X:\",
+            Some(5),
+            vec![DirPageRead::Entries(vec![dir_zero, dir_wide])],
+        );
+        src_rev.insert_dir(
+            r"X:\ZeroDir",
+            None,
+            vec![DirPageRead::Entries(vec![child_zero])],
+        );
+        src_rev.insert_dir(
+            r"X:\WideDir",
+            None,
+            vec![DirPageRead::Entries(vec![child_wide])],
+        );
+        let crawler_rev =
+            BackgroundVolumeCrawler::with_dir_source(Arc::clone(&pipeline), vm, src_rev);
+        crawler_rev.running_atomic.store(true, Ordering::Release);
+        let confirmed2 = Arc::new(Mutex::new(HashMap::new()));
+        assert_eq!(
+            crawler_rev.run_deep_drive_pass(&work, 0, &confirmed2, Instant::now()),
+            CrawlOutcome::Complete
+        );
+
+        assert_eq!(query_folder("wide_leaf.txt"), r"X:\WideDir");
+        assert_eq!(query_folder("zero_leaf.txt"), r"X:\ZeroDir");
+
+        // Verify fallback table cap reports unresolved identity instead of overwriting.
+        let mut tiny_table = FallbackIdTable::new(1);
+        assert!(
+            tiny_table
+                .resolve_or_assign(FallbackIdKey::WideId(wide_id(1, 1)))
+                .is_some()
+        );
+        assert!(
+            tiny_table
+                .resolve_or_assign(FallbackIdKey::WideId(wide_id(2, 2)))
+                .is_none()
+        );
+
+        pipeline.close();
     }
 }
