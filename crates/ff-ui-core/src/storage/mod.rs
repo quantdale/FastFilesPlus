@@ -20,8 +20,9 @@ pub use tree::{
     format_summary_allocated_label,
 };
 pub use treemap::{
-    CushionSurface, CushionTreemap, TreemapFolderRegion, TreemapHitResult, TreemapLayoutOptions,
-    TreemapLeafTile,
+    CushionSurface, CushionTreemap, K_TREEMAP_MAX_DIMENSION, K_TREEMAP_MAX_PIXELS,
+    TreemapFolderRegion, TreemapHitResult, TreemapLayoutOptions, TreemapLeafTile,
+    clamp_treemap_dimensions_to_budget,
 };
 
 /// Strictly bounded LRU cache of scanned [`StorageTree`] snapshots.

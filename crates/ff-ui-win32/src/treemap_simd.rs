@@ -3,13 +3,16 @@
 //! Mirrors C++ `CushionTreemap::RenderToBgraBuffer` (`CushionTreemap.cpp`, commit `844a7ce`)
 //! while keeping `ff-ui-core` strictly `#![forbid(unsafe_code)]`.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use ff_ui_core::storage::{
     CushionSurface, CushionTreemap, K_STORAGE_CATEGORY_COUNT, K_STORAGE_CATEGORY_OTHER,
-    StorageTree, TreemapFolderRegion, TreemapLayoutOptions, TreemapLeafTile,
+    K_TREEMAP_MAX_DIMENSION, K_TREEMAP_MAX_PIXELS, StorageTree, TreemapFolderRegion,
+    TreemapLayoutOptions, TreemapLeafTile,
 };
 use ff_ui_core::ui_theme::ColorF;
 
-const K_MAX_DIMENSION: i32 = 16_384;
+const K_MAX_DIMENSION: i32 = K_TREEMAP_MAX_DIMENSION as i32;
 const K_MIN_MT_PIXELS: usize = 128 * 128;
 const K_MIN_MT_TILES: usize = 64;
 const K_MAX_STRIPES: usize = 6;
@@ -688,7 +691,11 @@ fn render_stripe_tiles<P: SimdBgraPixel>(
     stripe_y0: i32,
     stripe_y1: i32,
     tile_indices: Option<&[u32]>,
-) {
+    cancel: Option<&AtomicBool>,
+) -> bool {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return false;
+    }
     ctx.render_stripe_bg_and_headers(stripe, stripe_y0, stripe_y1);
 
     #[cfg(target_arch = "x86_64")]
@@ -696,7 +703,10 @@ fn render_stripe_tiles<P: SimdBgraPixel>(
         let stripe_ptr = P::as_u32_mut_ptr(stripe);
         match tile_indices {
             Some(indices) => {
-                for &ti in indices {
+                for (i, &ti) in indices.iter().enumerate() {
+                    if (i & 63) == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        return false;
+                    }
                     let tile = &ctx.leaf_tiles[ti as usize];
                     // SAFETY: SSE2 is guaranteed on x86_64 and `stripe` has exact length
                     // `(stripe_y1 - stripe_y0) * ctx.stride` 4-byte BGRA pixels.
@@ -706,7 +716,10 @@ fn render_stripe_tiles<P: SimdBgraPixel>(
                 }
             }
             None => {
-                for tile in ctx.leaf_tiles {
+                for (i, tile) in ctx.leaf_tiles.iter().enumerate() {
+                    if (i & 63) == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        return false;
+                    }
                     // SAFETY: SSE2 is guaranteed on x86_64 and `stripe` has exact length
                     // `(stripe_y1 - stripe_y0) * ctx.stride` 4-byte BGRA pixels.
                     unsafe {
@@ -721,18 +734,25 @@ fn render_stripe_tiles<P: SimdBgraPixel>(
     {
         match tile_indices {
             Some(indices) => {
-                for &ti in indices {
+                for (i, &ti) in indices.iter().enumerate() {
+                    if (i & 63) == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        return false;
+                    }
                     let tile = &ctx.leaf_tiles[ti as usize];
                     render_tile_in_stripe_scalar(ctx, tile, stripe, stripe_y0, stripe_y1);
                 }
             }
             None => {
-                for tile in ctx.leaf_tiles {
+                for (i, tile) in ctx.leaf_tiles.iter().enumerate() {
+                    if (i & 63) == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        return false;
+                    }
                     render_tile_in_stripe_scalar(ctx, tile, stripe, stripe_y0, stripe_y1);
                 }
             }
         }
     }
+    !cancel.is_some_and(|c| c.load(Ordering::Relaxed))
 }
 
 fn render_into_pixels<P: SimdBgraPixel>(
@@ -742,7 +762,11 @@ fn render_into_pixels<P: SimdBgraPixel>(
     w_int: i32,
     h_int: i32,
     pixels: &mut [P],
-) {
+    cancel: Option<&AtomicBool>,
+) -> bool {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        return false;
+    }
     let ctx = RenderContext::new(treemap, tree, options, w_int, h_int);
     let pixel_count = (w_int as usize) * (h_int as usize);
     let hw_threads = std::thread::available_parallelism()
@@ -760,8 +784,7 @@ fn render_into_pixels<P: SimdBgraPixel>(
     };
 
     if num_stripes <= 1 {
-        render_stripe_tiles(&ctx, pixels, 0, h_int, None);
-        return;
+        return render_stripe_tiles(&ctx, pixels, 0, h_int, None, cancel);
     }
 
     // Bucket tile indices into disjoint horizontal stripes in a single pass so each
@@ -773,12 +796,12 @@ fn render_into_pixels<P: SimdBgraPixel>(
 
     let h_usize = h_int as usize;
     let stripe_for_row = |y: i32| -> usize {
-        // Exact inverse of `stripe_y0(s) = (s * h) / num_stripes`:
-        // row `y` lies in stripe `s` iff `(s * h) / n <= y < ((s + 1) * h) / n`,
-        // equivalently `s = ((y + 1) * n - 1) / h`.
         ((((y as usize) + 1) * num_stripes - 1) / h_usize).min(num_stripes - 1)
     };
     for (ti, tile) in ctx.leaf_tiles.iter().enumerate() {
+        if (ti & 1023) == 0 && cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return false;
+        }
         let y0 = (tile.rect.top.floor() as i32).clamp(0, h_int);
         let y1 = (tile.rect.bottom.ceil() as i32).clamp(0, h_int);
         if y1 <= y0 {
@@ -809,13 +832,59 @@ fn render_into_pixels<P: SimdBgraPixel>(
         let first = iter.next();
         for ((slice, y0, y1), bucket) in iter {
             scope.spawn(move || {
-                render_stripe_tiles(ctx_ref, slice, y0, y1, Some(bucket.as_slice()));
+                let _ =
+                    render_stripe_tiles(ctx_ref, slice, y0, y1, Some(bucket.as_slice()), cancel);
             });
         }
         if let Some(((slice, y0, y1), bucket)) = first {
-            render_stripe_tiles(ctx_ref, slice, y0, y1, Some(bucket.as_slice()));
+            let _ = render_stripe_tiles(ctx_ref, slice, y0, y1, Some(bucket.as_slice()), cancel);
         }
     });
+    !cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+}
+
+/// Rasterizes `treemap` directly into a reusable premultiplied BGRA8 byte buffer
+/// using 4-wide SSE2 intrinsics and horizontal-stripe multi-threading, respecting
+/// the combined `K_TREEMAP_MAX_PIXELS` area budget and `cancel` flag.
+pub fn render_treemap_into_bgra_bytes_cancellable(
+    treemap: &CushionTreemap,
+    tree: &StorageTree,
+    options: &TreemapLayoutOptions,
+    out: &mut Vec<u8>,
+    cancel: &AtomicBool,
+) -> Option<(u32, u32)> {
+    let w_int = treemap.width().round() as i32;
+    let h_int = treemap.height().round() as i32;
+    if w_int <= 0
+        || h_int <= 0
+        || w_int > K_MAX_DIMENSION
+        || h_int > K_MAX_DIMENSION
+        || (w_int as u64).saturating_mul(h_int as u64) > K_TREEMAP_MAX_PIXELS
+    {
+        out.clear();
+        return None;
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
+
+    let out_width = w_int as u32;
+    let out_height = h_int as u32;
+    let byte_len = (out_width as usize) * (out_height as usize) * 4;
+    if out.capacity() < byte_len {
+        out.clear();
+        out.reserve_exact(byte_len);
+    }
+    if out.len() != byte_len {
+        out.resize(byte_len, 0);
+    }
+
+    let (pixels, _) = out.as_chunks_mut::<4>();
+    if render_into_pixels(treemap, tree, options, w_int, h_int, pixels, Some(cancel)) {
+        Some((out_width, out_height))
+    } else {
+        None
+    }
 }
 
 /// Rasterizes `treemap` directly into a reusable premultiplied BGRA8 byte buffer
@@ -828,7 +897,12 @@ pub fn render_treemap_into_bgra_bytes(
 ) -> (u32, u32) {
     let w_int = treemap.width().round() as i32;
     let h_int = treemap.height().round() as i32;
-    if w_int <= 0 || h_int <= 0 || w_int > K_MAX_DIMENSION || h_int > K_MAX_DIMENSION {
+    if w_int <= 0
+        || h_int <= 0
+        || w_int > K_MAX_DIMENSION
+        || h_int > K_MAX_DIMENSION
+        || (w_int as u64).saturating_mul(h_int as u64) > K_TREEMAP_MAX_PIXELS
+    {
         out.clear();
         return (0, 0);
     }
@@ -836,12 +910,16 @@ pub fn render_treemap_into_bgra_bytes(
     let out_width = w_int as u32;
     let out_height = h_int as u32;
     let byte_len = (out_width as usize) * (out_height as usize) * 4;
+    if out.capacity() < byte_len {
+        out.clear();
+        out.reserve_exact(byte_len);
+    }
     if out.len() != byte_len {
         out.resize(byte_len, 0);
     }
 
     let (pixels, _) = out.as_chunks_mut::<4>();
-    render_into_pixels(treemap, tree, options, w_int, h_int, pixels);
+    let _ = render_into_pixels(treemap, tree, options, w_int, h_int, pixels, None);
     (out_width, out_height)
 }
 
@@ -855,7 +933,12 @@ pub fn render_treemap_to_bgra_u32(
 ) -> (Vec<u32>, u32, u32) {
     let w_int = treemap.width().round() as i32;
     let h_int = treemap.height().round() as i32;
-    if w_int <= 0 || h_int <= 0 || w_int > K_MAX_DIMENSION || h_int > K_MAX_DIMENSION {
+    if w_int <= 0
+        || h_int <= 0
+        || w_int > K_MAX_DIMENSION
+        || h_int > K_MAX_DIMENSION
+        || (w_int as u64).saturating_mul(h_int as u64) > K_TREEMAP_MAX_PIXELS
+    {
         return (Vec::new(), 0, 0);
     }
 
@@ -863,6 +946,60 @@ pub fn render_treemap_to_bgra_u32(
     let out_height = h_int as u32;
     let pixel_count = (out_width as usize) * (out_height as usize);
     let mut out_bgra = vec![0u32; pixel_count];
-    render_into_pixels(treemap, tree, options, w_int, h_int, &mut out_bgra);
+    let _ = render_into_pixels(treemap, tree, options, w_int, h_int, &mut out_bgra, None);
     (out_bgra, out_width, out_height)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ff_ui_core::storage::{K_STORAGE_FLAG_ALLOCATED_KNOWN, K_STORAGE_FLAG_DIR, StorageNode};
+
+    #[test]
+    fn u6_simd_render_honors_cancellation_and_pixel_budget() {
+        let mut tree = StorageTree::new();
+        tree.root_path = r"C:\".to_owned();
+        let (o0, l0) = tree.append_name("C:");
+        let (o1, l1) = tree.append_name("file.bin");
+        tree.nodes.push(StorageNode {
+            parent_idx: u32::MAX,
+            first_child_idx: 1,
+            child_count: 1,
+            name_offset: o0,
+            name_len: l0,
+            flags: K_STORAGE_FLAG_DIR | K_STORAGE_FLAG_ALLOCATED_KNOWN,
+            ..Default::default()
+        });
+        tree.nodes.push(StorageNode {
+            parent_idx: 0,
+            name_offset: o1,
+            name_len: l1,
+            logical_bytes: 4096,
+            allocated_bytes: 4096,
+            flags: K_STORAGE_FLAG_ALLOCATED_KNOWN,
+            ..Default::default()
+        });
+        tree.finalize_rollups_at(false, 1);
+
+        let opts = TreemapLayoutOptions {
+            width: 256.0,
+            height: 256.0,
+            ..Default::default()
+        };
+        let mut tm = CushionTreemap::new();
+        tm.build_layout(&tree, &opts);
+
+        let mut buf = Vec::new();
+        let cancel_yes = AtomicBool::new(true);
+        assert!(
+            render_treemap_into_bgra_bytes_cancellable(&tm, &tree, &opts, &mut buf, &cancel_yes)
+                .is_none()
+        );
+        let cancel_no = AtomicBool::new(false);
+        assert_eq!(
+            render_treemap_into_bgra_bytes_cancellable(&tm, &tree, &opts, &mut buf, &cancel_no),
+            Some((256, 256))
+        );
+        assert_eq!(buf.len(), 256 * 256 * 4);
+    }
 }

@@ -73,6 +73,10 @@ const K_GROUP_SIZE: usize = 1 << K_GROUP_SHIFT; // 256 chunks per group (65,536 
 const K_MAX_GROUPS: usize = 64; // 64 * 65,536 = 4,194,304 dirs
 const K_MAX_CHUNKS: usize = K_MAX_GROUPS * K_GROUP_SIZE;
 const K_MAX_POOL_THREADS: usize = 16;
+/// Maximum number of retired (cancelled/blocked) scans kept in flight concurrently
+/// before coalescing additional replacement requests into the single pending slot (U5).
+pub const K_MAX_RETIRED_SCANS: usize = 4;
+const K_MAX_TERMINAL_WAKE_RETRIES: usize = 3;
 
 /// Configuration for [`ParallelStorageScanner`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -141,6 +145,20 @@ pub struct PendingStorageScanUpdate {
     pub bytes: u64,
     pub tree: Option<Arc<StorageTree>>,
     pub terminal: Option<ScanTerminalState>,
+    /// `true` when the final wake failed and the terminal outcome was recovered via
+    /// the tree-free fallback without retaining the abandoned final `Arc<StorageTree>`.
+    pub final_tree_dropped: bool,
+}
+
+#[derive(Debug, Clone)]
+struct TerminalScanOutcome {
+    scan_id: u64,
+    scope_key: String,
+    state: ScanTerminalState,
+    files: u64,
+    folders: u64,
+    bytes: u64,
+    dropped_tree: bool,
 }
 
 struct DeliveryInner {
@@ -148,6 +166,9 @@ struct DeliveryInner {
     destroyed: bool,
     wake_posted: bool,
     pending: Option<PendingStorageScanUpdate>,
+    /// Tree-free terminal outcome retained across failed final UI wakes so the UI
+    /// polling fallback always settles scanning state without retaining abandoned trees.
+    terminal_fallback: Option<TerminalScanOutcome>,
 }
 
 /// Per-window bounded latest-value mailbox for storage scan updates.
@@ -157,7 +178,9 @@ struct DeliveryInner {
 /// - Newer progress counters merge monotonically without dropping an undelivered tree.
 /// - Terminal states (`Completed`, `Cancelled`, `Failed`) have priority over progress events.
 /// - Synchronized take-and-rearm prevents lost wakes under concurrent producer/UI interleaving.
-/// - Payloads are immediately released on stale scan ID, post failure, scan replacement, or destroy.
+/// - Heavy tree payloads are immediately released on stale scan ID, post failure, scan
+///   replacement, or destroy, while a tiny tree-free terminal outcome survives failed final
+///   wakes so a UI polling fallback always exits scanning and marks incomplete data truthfully.
 pub struct StorageScanDeliverySlot {
     inner: Mutex<DeliveryInner>,
 }
@@ -177,22 +200,27 @@ impl StorageScanDeliverySlot {
                 destroyed: false,
                 wake_posted: false,
                 pending: None,
+                terminal_fallback: None,
             }),
         }
     }
 
-    /// Arms the slot for `scan_id`, dropping any superseded pending tree from prior scans.
+    /// Arms the slot for `scan_id`, dropping any superseded pending tree or terminal outcome.
     pub fn begin_scan(&self, scan_id: u64) {
         let mut inner = self.inner.lock();
         inner.active_scan_id = scan_id;
+        inner.wake_posted = false;
         inner.pending = None;
+        inner.terminal_fallback = None;
     }
 
     /// Invalidates any in-flight scan updates and drops any pending tree immediately.
     pub fn invalidate(&self, new_scan_id: u64) {
         let mut inner = self.inner.lock();
         inner.active_scan_id = new_scan_id;
+        inner.wake_posted = false;
         inner.pending = None;
+        inner.terminal_fallback = None;
     }
 
     /// Permanently disables publication and releases any pending payload on window teardown.
@@ -200,17 +228,22 @@ impl StorageScanDeliverySlot {
         let mut inner = self.inner.lock();
         inner.destroyed = true;
         inner.pending = None;
+        inner.terminal_fallback = None;
         inner.wake_posted = false;
     }
 
     /// Publishes `event` for `scan_id`, coalescing into the single pending slot and invoking
     /// `post_wake` at most once while a wake is already outstanding.
+    ///
+    /// On terminal wake failure (after bounded retries), any heavy `Arc<StorageTree>` is
+    /// dropped immediately while a tiny tree-free terminal outcome is preserved for UI
+    /// polling fallback recovery (U4).
     pub fn publish(
         &self,
         scan_id: u64,
         scope_key: &str,
         event: ScanEvent,
-        post_wake: impl FnOnce() -> bool,
+        mut post_wake: impl FnMut() -> bool,
     ) -> bool {
         let (files, folders, bytes, new_tree, new_terminal) = match event {
             ScanEvent::Progress {
@@ -228,7 +261,7 @@ impl StorageScanDeliverySlot {
             } => (files, folders, bytes, tree, Some(state)),
         };
 
-        let should_post = {
+        let (should_post, is_terminal_event) = {
             let mut inner = self.inner.lock();
             if inner.destroyed || scan_id != inner.active_scan_id {
                 return false;
@@ -261,14 +294,15 @@ impl StorageScanDeliverySlot {
                     bytes,
                     tree: new_tree,
                     terminal: new_terminal,
+                    final_tree_dropped: false,
                 });
             }
-
+            let term = inner.pending.as_ref().is_some_and(|p| p.terminal.is_some());
             if inner.wake_posted {
-                false
+                (false, term)
             } else {
                 inner.wake_posted = true;
-                true
+                (true, term)
             }
         };
 
@@ -276,26 +310,96 @@ impl StorageScanDeliverySlot {
             return true;
         }
 
-        if post_wake() {
-            return true;
+        let attempts = if is_terminal_event {
+            K_MAX_TERMINAL_WAKE_RETRIES
+        } else {
+            1
+        };
+        for attempt in 0..attempts {
+            if post_wake() {
+                return true;
+            }
+            if attempt + 1 < attempts {
+                let inner = self.inner.lock();
+                if inner.destroyed || inner.active_scan_id != scan_id {
+                    break;
+                }
+                drop(inner);
+                thread::yield_now();
+            }
         }
 
-        // Release payload on failed UI wake post so trees are never stranded in memory.
-        let mut inner = self.inner.lock();
-        inner.wake_posted = false;
-        if inner.pending.as_ref().is_some_and(|p| p.scan_id == scan_id) {
-            inner.pending = None;
-        }
+        // Release heavy tree payload immediately on failed UI wake so trees are never
+        // stranded in memory, while preserving only the tiny tree-free terminal outcome
+        // so the UI polling fallback can settle scanning cleanly (U4).
+        let dropped_payload = {
+            let mut inner = self.inner.lock();
+            inner.wake_posted = false;
+            if inner.pending.as_ref().is_some_and(|p| p.scan_id == scan_id) {
+                let taken = inner.pending.take();
+                if let Some(ref p) = taken
+                    && let Some(state) = p.terminal
+                    && !inner.destroyed
+                    && inner.active_scan_id == scan_id
+                {
+                    inner.terminal_fallback = Some(TerminalScanOutcome {
+                        scan_id,
+                        scope_key: p.scope_key.clone(),
+                        state,
+                        files: p.files,
+                        folders: p.folders,
+                        bytes: p.bytes,
+                        dropped_tree: p.tree.is_some(),
+                    });
+                }
+                taken
+            } else {
+                None
+            }
+        };
+        drop(dropped_payload);
         false
     }
 
-    /// Synchronously takes the coalesced update and rearms wake posting under the same lock
-    /// so no concurrent producer update can be stranded without a wake.
+    /// Synchronously takes the coalesced update (or tree-free terminal fallback) and rearms
+    /// wake posting under the same lock so no concurrent producer update can be stranded.
     #[must_use]
     pub fn take_pending(&self) -> Option<PendingStorageScanUpdate> {
         let mut inner = self.inner.lock();
         inner.wake_posted = false;
-        inner.pending.take()
+        if let Some(pending) = inner.pending.take() {
+            inner.terminal_fallback = None;
+            return Some(pending);
+        }
+        if let Some(tf) = inner.terminal_fallback.take()
+            && !inner.destroyed
+            && tf.scan_id == inner.active_scan_id
+        {
+            return Some(PendingStorageScanUpdate {
+                scan_id: tf.scan_id,
+                scope_key: tf.scope_key,
+                files: tf.files,
+                folders: tf.folders,
+                bytes: tf.bytes,
+                tree: None,
+                terminal: Some(tf.state),
+                final_tree_dropped: tf.dropped_tree,
+            });
+        }
+        None
+    }
+
+    /// Returns `true` when either a pending update or a tree-free terminal fallback is ready.
+    #[must_use]
+    pub fn has_pending_update(&self) -> bool {
+        let inner = self.inner.lock();
+        inner.pending.is_some() || inner.terminal_fallback.is_some()
+    }
+
+    /// Returns `true` when a tree-free terminal fallback is waiting for UI polling recovery.
+    #[must_use]
+    pub fn has_terminal_fallback(&self) -> bool {
+        self.inner.lock().terminal_fallback.is_some()
     }
 
     /// Returns `1` if a pending `Arc<StorageTree>` is currently buffered, `0` otherwise.
@@ -717,6 +821,9 @@ struct CoordState {
 #[cfg(test)]
 type ScanDirFaultHook = Arc<dyn Fn(&str) + Send + Sync>;
 
+#[cfg(test)]
+type FinalRollupHook = Arc<dyn Fn() + Send + Sync>;
+
 struct Session {
     root_path: String,
     options: ScanOptions,
@@ -748,6 +855,8 @@ struct Session {
     start_time: Instant,
     #[cfg(test)]
     dir_fault_hook: Option<ScanDirFaultHook>,
+    #[cfg(test)]
+    final_rollup_hook: Option<FinalRollupHook>,
 }
 
 impl Session {
@@ -805,10 +914,10 @@ impl Session {
         while bfs_cursor < bfs.len() {
             let (node_idx, dir_id) = bfs[bfs_cursor];
             bfs_cursor += 1;
-            if !is_final
-                && (self.cancelled.load(Ordering::Relaxed)
-                    || self.outstanding_tasks.load(Ordering::Relaxed) == 0)
-            {
+            if self.cancelled.load(Ordering::Relaxed) || self.failed.load(Ordering::Relaxed) {
+                return None;
+            }
+            if !is_final && self.outstanding_tasks.load(Ordering::Relaxed) == 0 {
                 return None;
             }
             let Some(dir) = self.pool.get_dir(dir_id) else {
@@ -833,12 +942,14 @@ impl Session {
             let mut added = 0u32;
 
             for entry in &dir_data.entries {
-                if !is_final
-                    && (added & 255) == 0
-                    && (self.cancelled.load(Ordering::Relaxed)
-                        || self.outstanding_tasks.load(Ordering::Relaxed) == 0)
-                {
-                    return None;
+                if (added & 255) == 0 {
+                    if self.cancelled.load(Ordering::Relaxed) || self.failed.load(Ordering::Relaxed)
+                    {
+                        return None;
+                    }
+                    if !is_final && self.outstanding_tasks.load(Ordering::Relaxed) == 0 {
+                        return None;
+                    }
                 }
                 let start = entry.name_offset as usize;
                 let end = start
@@ -905,23 +1016,31 @@ impl Session {
         if self.pool.any_partial.load(Ordering::Relaxed) {
             tree.is_partial = true;
         }
+        #[cfg(test)]
+        if is_final && let Some(ref hook) = self.final_rollup_hook {
+            hook();
+        }
+        if self.cancelled.load(Ordering::Acquire) || self.failed.load(Ordering::Acquire) {
+            return None;
+        }
         tree.scan_elapsed_ms = self.start_time.elapsed().as_millis() as u64;
         if !is_final {
             tree.scan_complete = false;
             tree.is_partial = true;
             tree.coverage_status = ScanCoverageStatus::InProgress;
-        } else if self.failed.load(Ordering::Acquire) {
-            tree.scan_complete = false;
-            tree.is_partial = true;
-            tree.coverage_status = ScanCoverageStatus::Failed;
-        } else if self.cancelled.load(Ordering::Acquire) {
-            tree.scan_complete = false;
-            tree.is_partial = true;
-            tree.coverage_status = ScanCoverageStatus::Cancelled;
         } else {
             tree.scan_complete = true;
         }
-        tree.finalize_rollups_at(self.options.use_allocated_for_order, current_filetime());
+        if !tree.finalize_rollups_cancellable(
+            self.options.use_allocated_for_order,
+            current_filetime(),
+            || self.cancelled.load(Ordering::Relaxed) || self.failed.load(Ordering::Relaxed),
+        ) {
+            return None;
+        }
+        if self.cancelled.load(Ordering::Acquire) || self.failed.load(Ordering::Acquire) {
+            return None;
+        }
 
         Some(Arc::new(tree))
     }
@@ -1787,6 +1906,7 @@ fn build_session_and_workers(
     callback: Option<ScanEventCallback>,
     options: ScanOptions,
     #[cfg(test)] dir_fault_hook: Option<ScanDirFaultHook>,
+    #[cfg(test)] final_rollup_hook: Option<FinalRollupHook>,
 ) -> Option<SessionSetup> {
     let worker_count = resolve_worker_count(options);
     let session = Arc::new(Session {
@@ -1818,6 +1938,8 @@ fn build_session_and_workers(
         start_time: Instant::now(),
         #[cfg(test)]
         dir_fault_hook,
+        #[cfg(test)]
+        final_rollup_hook,
     });
 
     session.pool.allocate_range(1)?;
@@ -1844,165 +1966,104 @@ fn build_session_and_workers(
     })
 }
 
-struct ActiveSessionCleanupGuard {
-    active_session_slot: Arc<Mutex<Option<Arc<Session>>>>,
-    coord_session: Arc<Session>,
+struct PendingReplacement {
+    normalized_root: String,
+    callback: Option<ScanEventCallback>,
+    options: ScanOptions,
+    #[cfg(test)]
+    dir_fault_hook: Option<ScanDirFaultHook>,
+    #[cfg(test)]
+    final_rollup_hook: Option<FinalRollupHook>,
 }
 
-impl Drop for ActiveSessionCleanupGuard {
-    fn drop(&mut self) {
-        self.coord_session.scanning.store(false, Ordering::Release);
-        let mut slot = self.active_session_slot.lock();
-        if slot
-            .as_ref()
-            .is_some_and(|cur| Arc::ptr_eq(cur, &self.coord_session))
-        {
-            *slot = None;
-        }
-    }
+struct RetiredCoordinator {
+    session: Arc<Session>,
+    handle: JoinHandle<()>,
 }
 
-/// Multi-threaded work-stealing storage scanner feeding `StorageTree`.
-pub struct ParallelStorageScanner {
-    lifecycle_lock: Mutex<()>,
-    active_session: Arc<Mutex<Option<Arc<Session>>>>,
-    last_metrics: Arc<Mutex<LastScanMetrics>>,
-    coordinator: Mutex<Option<JoinHandle<()>>>,
+struct RuntimeState {
+    active_session: Option<Arc<Session>>,
+    active_coord: Option<JoinHandle<()>>,
+    retiring: Vec<RetiredCoordinator>,
+    /// Number of coordinators currently executing (active + retiring).
+    in_flight_coordinators: usize,
+    pending_replacement: Option<PendingReplacement>,
+    shutdown: bool,
+}
+
+struct ScannerRuntime {
+    state: Mutex<RuntimeState>,
+    cv: Condvar,
+    last_metrics: Mutex<LastScanMetrics>,
     worker_pool: Arc<ScannerWorkerPool>,
     coord_spawner: ThreadSpawnFn,
 }
 
-impl Default for ParallelStorageScanner {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ParallelStorageScanner {
-    #[must_use]
-    pub fn new() -> Self {
-        Self {
-            lifecycle_lock: Mutex::new(()),
-            active_session: Arc::new(Mutex::new(None)),
-            last_metrics: Arc::new(Mutex::new(LastScanMetrics::default())),
-            coordinator: Mutex::new(None),
-            worker_pool: Arc::clone(ScannerWorkerPool::global()),
-            coord_spawner: default_thread_spawner(),
-        }
-    }
-
-    #[cfg(test)]
-    fn with_pool_and_coord_spawner(
-        worker_pool: Arc<ScannerWorkerPool>,
-        coord_spawner: ThreadSpawnFn,
-    ) -> Self {
-        Self {
-            lifecycle_lock: Mutex::new(()),
-            active_session: Arc::new(Mutex::new(None)),
-            last_metrics: Arc::new(Mutex::new(LastScanMetrics::default())),
-            coordinator: Mutex::new(None),
+impl ScannerRuntime {
+    fn new(worker_pool: Arc<ScannerWorkerPool>, coord_spawner: ThreadSpawnFn) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(RuntimeState {
+                active_session: None,
+                active_coord: None,
+                retiring: Vec::new(),
+                in_flight_coordinators: 0,
+                pending_replacement: None,
+                shutdown: false,
+            }),
+            cv: Condvar::new(),
+            last_metrics: Mutex::new(LastScanMetrics::default()),
             worker_pool,
             coord_spawner,
+        })
+    }
+
+    fn take_finished_retired_locked(st: &mut RuntimeState) -> Vec<JoinHandle<()>> {
+        let mut finished = Vec::new();
+        let mut i = 0;
+        while i < st.retiring.len() {
+            if st.retiring[i].handle.is_finished() {
+                let entry = st.retiring.swap_remove(i);
+                finished.push(entry.handle);
+            } else {
+                i += 1;
+            }
         }
+        finished
     }
 
-    /// Returns diagnostic snapshot-build metrics from the most recent scan.
-    #[must_use]
-    pub fn last_scan_metrics(&self) -> LastScanMetrics {
-        *self.last_metrics.lock()
-    }
-
-    /// Returns `true` while an active scan session arena is retained.
-    #[must_use]
-    pub fn has_active_session(&self) -> bool {
-        self.active_session.lock().is_some()
-    }
-
-    pub fn start_scan(
-        &self,
-        root_path: &str,
-        callback: Option<ScanProgressCallback>,
-        options: ScanOptions,
+    fn spawn_session_locked(
+        self: &Arc<Self>,
+        st: &mut RuntimeState,
+        req: PendingReplacement,
     ) -> bool {
-        let wrapped: Option<ScanEventCallback> = callback.map(|cb| {
-            Box::new(move |ev: ScanEvent| match ev {
-                ScanEvent::Progress {
-                    files,
-                    folders,
-                    bytes,
-                    tree,
-                }
-                | ScanEvent::Finished {
-                    files,
-                    folders,
-                    bytes,
-                    tree,
-                    ..
-                } => cb(files, folders, bytes, tree),
-            }) as ScanEventCallback
-        });
-        self.start_scan_events(root_path, wrapped, options)
-    }
-
-    /// Starts an asynchronous storage scan delivering explicit [`ScanEvent::Progress`] and
-    /// [`ScanEvent::Finished`] notifications (including explicit `Completed`, `Cancelled`, and
-    /// `Failed` terminal states).
-    pub fn start_scan_events(
-        &self,
-        root_path: &str,
-        callback: Option<ScanEventCallback>,
-        options: ScanOptions,
-    ) -> bool {
-        self.start_scan_internal(
-            root_path,
-            callback,
-            options,
-            #[cfg(test)]
-            None,
-        )
-    }
-
-    fn start_scan_internal(
-        &self,
-        root_path: &str,
-        callback: Option<ScanEventCallback>,
-        options: ScanOptions,
-        #[cfg(test)] dir_fault_hook: Option<ScanDirFaultHook>,
-    ) -> bool {
-        let normalized_root = normalize_scan_root(root_path);
-        if normalized_root.is_empty() {
-            return false;
-        }
-
-        let _lc = self.lifecycle_lock.lock();
-        self.cancel_and_join_locked();
-
         let Some(SessionSetup {
             session,
             workers,
             stealers,
         }) = build_session_and_workers(
-            normalized_root,
-            callback,
-            options,
+            req.normalized_root,
+            req.callback,
+            req.options,
             #[cfg(test)]
-            dir_fault_hook,
+            req.dir_fault_hook,
+            #[cfg(test)]
+            req.final_rollup_hook,
         )
         else {
             return false;
         };
 
-        *self.active_session.lock() = Some(Arc::clone(&session));
+        st.active_session = Some(Arc::clone(&session));
+        st.in_flight_coordinators += 1;
         *self.last_metrics.lock() = LastScanMetrics::default();
 
-        let active_session_slot = Arc::clone(&self.active_session);
-        let metrics_slot = Arc::clone(&self.last_metrics);
+        let runtime_ref = Arc::clone(self);
         let coord_session = Arc::clone(&session);
         let worker_pool = Arc::clone(&self.worker_pool);
 
         let coord_body: Box<dyn FnOnce() + Send + 'static> = Box::new(move || {
             let _cleanup_guard = ActiveSessionCleanupGuard {
-                active_session_slot: Arc::clone(&active_session_slot),
+                runtime: Arc::clone(&runtime_ref),
                 coord_session: Arc::clone(&coord_session),
             };
             let completion = JobCompletion::new(workers.len() as u32);
@@ -2147,13 +2208,20 @@ impl ParallelStorageScanner {
 
             completion.wait();
 
-            let failed = coord_session.failed.load(Ordering::Acquire);
-            let cancelled = coord_session.cancelled.load(Ordering::Acquire);
-            let final_tree = if !failed && !cancelled {
+            let mut failed = coord_session.failed.load(Ordering::Acquire);
+            let mut cancelled = coord_session.cancelled.load(Ordering::Acquire);
+            let mut final_tree = if !failed && !cancelled {
                 coord_session.build_tree_snapshot(true)
             } else {
                 None
             };
+            // Re-check late cancellation/failure after final copy & rollup so a cancelled
+            // scan can never publish `Completed` (U5).
+            failed |= coord_session.failed.load(Ordering::Acquire);
+            cancelled |= coord_session.cancelled.load(Ordering::Acquire);
+            if failed || cancelled {
+                final_tree = None;
+            }
             let terminal_state = if failed {
                 ScanTerminalState::Failed
             } else if cancelled {
@@ -2164,7 +2232,7 @@ impl ParallelStorageScanner {
                 ScanTerminalState::Failed
             };
 
-            *metrics_slot.lock() = LastScanMetrics {
+            *runtime_ref.last_metrics.lock() = LastScanMetrics {
                 intermediate_builds: coord_session.intermediate_builds.load(Ordering::Relaxed),
                 intermediate_build_ms: coord_session.intermediate_build_us.load(Ordering::Relaxed)
                     as f64
@@ -2187,52 +2255,324 @@ impl ParallelStorageScanner {
                     tree: final_tree,
                 });
             }
-            // `_cleanup_guard` clears `active_session_slot` on exit (including unwind).
+            // `_cleanup_guard` updates runtime counts, launches any coalesced pending
+            // replacement if capacity freed up, and notifies waiters on exit (including unwind).
         });
 
         match (self.coord_spawner)("ff-storage-coord", coord_body) {
             Ok(handle) => {
-                *self.coordinator.lock() = Some(handle);
+                st.active_coord = Some(handle);
                 true
             }
             Err(_) => {
                 session.scanning.store(false, Ordering::Release);
-                *self.active_session.lock() = None;
+                st.active_session = None;
+                st.in_flight_coordinators = st.in_flight_coordinators.saturating_sub(1);
                 false
             }
         }
     }
+}
+
+struct ActiveSessionCleanupGuard {
+    runtime: Arc<ScannerRuntime>,
+    coord_session: Arc<Session>,
+}
+
+impl Drop for ActiveSessionCleanupGuard {
+    fn drop(&mut self) {
+        self.coord_session.scanning.store(false, Ordering::Release);
+        let mut st = self.runtime.state.lock();
+        if st
+            .active_session
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, &self.coord_session))
+        {
+            st.active_session = None;
+        }
+        st.in_flight_coordinators = st.in_flight_coordinators.saturating_sub(1);
+
+        // If a replacement scan was queued while retired jobs were at `K_MAX_RETIRED_SCANS`,
+        // launch the latest pending replacement now that capacity freed up (U5).
+        if !st.shutdown
+            && st.active_session.is_none()
+            && st.in_flight_coordinators < K_MAX_RETIRED_SCANS
+            && let Some(next_req) = st.pending_replacement.take()
+        {
+            let _ = self.runtime.spawn_session_locked(&mut st, next_req);
+        }
+        self.runtime.cv.notify_all();
+    }
+}
+
+/// Multi-threaded work-stealing storage scanner feeding `StorageTree`.
+pub struct ParallelStorageScanner {
+    runtime: Arc<ScannerRuntime>,
+}
+
+impl Default for ParallelStorageScanner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ParallelStorageScanner {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            runtime: ScannerRuntime::new(
+                Arc::clone(ScannerWorkerPool::global()),
+                default_thread_spawner(),
+            ),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_pool_and_coord_spawner(
+        worker_pool: Arc<ScannerWorkerPool>,
+        coord_spawner: ThreadSpawnFn,
+    ) -> Self {
+        Self {
+            runtime: ScannerRuntime::new(worker_pool, coord_spawner),
+        }
+    }
+
+    /// Returns diagnostic snapshot-build metrics from the most recent scan.
+    #[must_use]
+    pub fn last_scan_metrics(&self) -> LastScanMetrics {
+        *self.runtime.last_metrics.lock()
+    }
+
+    /// Returns `true` while an active scan session arena is retained.
+    #[must_use]
+    pub fn has_active_session(&self) -> bool {
+        self.runtime.state.lock().active_session.is_some()
+    }
+
+    /// Returns the number of retired (cancelled/winding-down) coordinators currently tracked.
+    #[must_use]
+    pub fn retired_scan_count(&self) -> usize {
+        let mut st = self.runtime.state.lock();
+        let finished = ScannerRuntime::take_finished_retired_locked(&mut st);
+        let live_retired = st
+            .retiring
+            .iter()
+            .filter(|r| r.session.scanning.load(Ordering::Acquire))
+            .count();
+        drop(st);
+        for h in finished {
+            let _ = h.join();
+        }
+        live_retired
+    }
+
+    /// Returns `true` when a replacement scan is coalesced waiting for a retired slot to free.
+    #[must_use]
+    pub fn has_pending_replacement(&self) -> bool {
+        self.runtime.state.lock().pending_replacement.is_some()
+    }
+
+    pub fn start_scan(
+        &self,
+        root_path: &str,
+        callback: Option<ScanProgressCallback>,
+        options: ScanOptions,
+    ) -> bool {
+        let wrapped: Option<ScanEventCallback> = callback.map(|cb| {
+            Box::new(move |ev: ScanEvent| match ev {
+                ScanEvent::Progress {
+                    files,
+                    folders,
+                    bytes,
+                    tree,
+                }
+                | ScanEvent::Finished {
+                    files,
+                    folders,
+                    bytes,
+                    tree,
+                    ..
+                } => cb(files, folders, bytes, tree),
+            }) as ScanEventCallback
+        });
+        self.start_scan_events(root_path, wrapped, options)
+    }
+
+    /// Starts an asynchronous storage scan delivering explicit [`ScanEvent::Progress`] and
+    /// [`ScanEvent::Finished`] notifications (including explicit `Completed`, `Cancelled`, and
+    /// `Failed` terminal states).
+    ///
+    /// Replaces any prior scan without blocking the foreground caller: the previous scan is
+    /// cancelled and moved into the bounded retiring set (at most [`K_MAX_RETIRED_SCANS`]
+    /// concurrent retired jobs; excess replacements coalesce to latest-only).
+    pub fn start_scan_events(
+        &self,
+        root_path: &str,
+        callback: Option<ScanEventCallback>,
+        options: ScanOptions,
+    ) -> bool {
+        self.start_scan_internal(
+            root_path,
+            callback,
+            options,
+            #[cfg(test)]
+            None,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    fn start_scan_internal(
+        &self,
+        root_path: &str,
+        callback: Option<ScanEventCallback>,
+        options: ScanOptions,
+        #[cfg(test)] dir_fault_hook: Option<ScanDirFaultHook>,
+        #[cfg(test)] final_rollup_hook: Option<FinalRollupHook>,
+    ) -> bool {
+        let normalized_root = normalize_scan_root(root_path);
+        if normalized_root.is_empty() {
+            return false;
+        }
+
+        let mut finished_to_join = Vec::new();
+        let started = {
+            let mut st = self.runtime.state.lock();
+            if st.shutdown {
+                return false;
+            }
+            finished_to_join.extend(ScannerRuntime::take_finished_retired_locked(&mut st));
+
+            // Detach and cancel any currently active scan without blocking the caller (U5).
+            if let Some(old_sess) = st.active_session.take() {
+                old_sess.cancelled.store(true, Ordering::Release);
+                old_sess.mark_done();
+                if let Some(old_h) = st.active_coord.take() {
+                    if old_h.is_finished() {
+                        finished_to_join.push(old_h);
+                    } else {
+                        st.retiring.push(RetiredCoordinator {
+                            session: old_sess,
+                            handle: old_h,
+                        });
+                    }
+                }
+            } else if let Some(old_h) = st.active_coord.take()
+                && old_h.is_finished()
+            {
+                finished_to_join.push(old_h);
+            }
+
+            let req = PendingReplacement {
+                normalized_root,
+                callback,
+                options,
+                #[cfg(test)]
+                dir_fault_hook,
+                #[cfg(test)]
+                final_rollup_hook,
+            };
+
+            if st.in_flight_coordinators >= K_MAX_RETIRED_SCANS {
+                // Bounded retirement: coalesce latest replacement without spawning unbounded jobs.
+                st.pending_replacement = Some(req);
+                true
+            } else {
+                st.pending_replacement = None;
+                self.runtime.spawn_session_locked(&mut st, req)
+            }
+        };
+
+        for h in finished_to_join {
+            let _ = h.join();
+        }
+        started
+    }
 
     pub fn cancel(&self) {
-        if let Some(session) = self.active_session.lock().as_ref() {
+        let mut st = self.runtime.state.lock();
+        st.pending_replacement = None;
+        if let Some(session) = st.active_session.as_ref() {
             session.cancelled.store(true, Ordering::Release);
             session.mark_done();
+        }
+    }
+
+    /// Cancels the active scan and clears any pending replacement without blocking the caller
+    /// on stuck directory reads or final rollups (U5).
+    pub fn cancel_and_detach(&self) {
+        let finished_to_join = {
+            let mut st = self.runtime.state.lock();
+            st.pending_replacement = None;
+            let mut finished = ScannerRuntime::take_finished_retired_locked(&mut st);
+            if let Some(old_sess) = st.active_session.take() {
+                old_sess.cancelled.store(true, Ordering::Release);
+                old_sess.mark_done();
+                if let Some(old_h) = st.active_coord.take() {
+                    if old_h.is_finished() {
+                        finished.push(old_h);
+                    } else {
+                        st.retiring.push(RetiredCoordinator {
+                            session: old_sess,
+                            handle: old_h,
+                        });
+                    }
+                }
+            } else if let Some(old_h) = st.active_coord.take()
+                && old_h.is_finished()
+            {
+                finished.push(old_h);
+            }
+            finished
+        };
+        for h in finished_to_join {
+            let _ = h.join();
         }
     }
 
     pub fn cancel_and_wait(&self) {
-        let _lc = self.lifecycle_lock.lock();
-        self.cancel_and_join_locked();
+        let handles_to_join = {
+            let mut st = self.runtime.state.lock();
+            st.pending_replacement = None;
+            if let Some(session) = st.active_session.as_ref() {
+                session.cancelled.store(true, Ordering::Release);
+                session.mark_done();
+            }
+            let mut handles = ScannerRuntime::take_finished_retired_locked(&mut st);
+            if let Some(h) = st.active_coord.take() {
+                handles.push(h);
+            }
+            st.active_session = None;
+            handles
+        };
+        for h in handles_to_join {
+            let _ = h.join();
+        }
     }
 
     pub fn wait(&self) {
-        let _lc = self.lifecycle_lock.lock();
-        let handle = self.coordinator.lock().take();
-        if let Some(h) = handle {
-            let _ = h.join();
+        loop {
+            let handle = {
+                let mut st = self.runtime.state.lock();
+                if let Some(h) = st.active_coord.take() {
+                    Some(h)
+                } else if st.pending_replacement.is_some() {
+                    // Wait until a retired slot frees up and launches the pending replacement.
+                    self.runtime.cv.wait(&mut st);
+                    continue;
+                } else {
+                    None
+                }
+            };
+            if let Some(h) = handle {
+                let _ = h.join();
+                // Check if a pending replacement was queued while waiting.
+                if self.runtime.state.lock().pending_replacement.is_some() {
+                    continue;
+                }
+            }
+            break;
         }
-    }
-
-    fn cancel_and_join_locked(&self) {
-        if let Some(session) = self.active_session.lock().as_ref() {
-            session.cancelled.store(true, Ordering::Release);
-            session.mark_done();
-        }
-        let handle = self.coordinator.lock().take();
-        if let Some(h) = handle {
-            let _ = h.join();
-        }
-        *self.active_session.lock() = None;
     }
 
     /// Synchronous convenience scan returning the finalized [`StorageTree`].
@@ -2274,6 +2614,8 @@ impl ParallelStorageScanner {
             sync_opts,
             #[cfg(test)]
             dir_fault_hook,
+            #[cfg(test)]
+            None,
         )?;
 
         let mut worker_iter = workers.into_iter().enumerate();
@@ -2358,32 +2700,40 @@ impl ParallelStorageScanner {
 
     #[must_use]
     pub fn is_scanning(&self) -> bool {
-        self.active_session
-            .lock()
-            .as_ref()
-            .is_some_and(|s| s.scanning.load(Ordering::Acquire))
+        let st = self.runtime.state.lock();
+        st.pending_replacement.is_some()
+            || st
+                .active_session
+                .as_ref()
+                .is_some_and(|s| s.scanning.load(Ordering::Acquire))
     }
 
     #[must_use]
     pub fn files_scanned(&self) -> u64 {
-        self.active_session
+        self.runtime
+            .state
             .lock()
+            .active_session
             .as_ref()
             .map_or(0, |s| s.files_scanned.load(Ordering::Relaxed))
     }
 
     #[must_use]
     pub fn folders_scanned(&self) -> u64 {
-        self.active_session
+        self.runtime
+            .state
             .lock()
+            .active_session
             .as_ref()
             .map_or(0, |s| s.folders_scanned.load(Ordering::Relaxed))
     }
 
     #[must_use]
     pub fn bytes_scanned(&self) -> u64 {
-        self.active_session
+        self.runtime
+            .state
             .lock()
+            .active_session
             .as_ref()
             .map_or(0, |s| s.bytes_scanned.load(Ordering::Relaxed))
     }
@@ -2391,7 +2741,35 @@ impl ParallelStorageScanner {
 
 impl Drop for ParallelStorageScanner {
     fn drop(&mut self) {
-        self.cancel_and_wait();
+        let handles_to_join = {
+            let mut st = self.runtime.state.lock();
+            st.shutdown = true;
+            st.pending_replacement = None;
+            if let Some(sess) = st.active_session.take() {
+                sess.cancelled.store(true, Ordering::Release);
+                sess.mark_done();
+                if let Some(h) = st.active_coord.take() {
+                    st.retiring.push(RetiredCoordinator {
+                        session: sess,
+                        handle: h,
+                    });
+                }
+            }
+            for r in &st.retiring {
+                r.session.cancelled.store(true, Ordering::Release);
+                r.session.mark_done();
+            }
+            // Bounded grace wait so cooperative scans join cleanly without ever hanging
+            // shutdown on a stalled driver syscall (U5: no thread termination, handle stays owned).
+            let deadline = Instant::now() + Duration::from_millis(100);
+            while st.in_flight_coordinators > 0 && Instant::now() < deadline {
+                let _ = self.runtime.cv.wait_until(&mut st, deadline);
+            }
+            ScannerRuntime::take_finished_retired_locked(&mut st)
+        };
+        for h in handles_to_join {
+            let _ = h.join();
+        }
     }
 }
 
@@ -2617,6 +2995,7 @@ mod tests {
                 ..Default::default()
             },
             Some(fault_hook),
+            None,
         ));
         let (tx, rx) = std::sync::mpsc::channel();
         let wait_thread = thread::spawn(move || {
@@ -2741,6 +3120,7 @@ mod tests {
                 emit_progressive_snapshots: true,
             },
             Some(pause_hook),
+            None,
         ));
 
         entered_b.wait();
@@ -3390,6 +3770,7 @@ mod tests {
                     ..Default::default()
                 },
                 None,
+                None,
             )
             .expect("setup");
             setup.session.dir_info_mode.store(mode, Ordering::Release);
@@ -3419,5 +3800,314 @@ mod tests {
         );
         assert_eq!(fallback_tree.nodes[0].allocated_bytes, 0);
         assert_eq!(fallback_tree.nodes[0].estimated_allocated_bytes, 65_536);
+    }
+
+    #[test]
+    fn u4_failed_final_wake_drops_abandoned_tree_and_settles_both_views_via_polling() {
+        use crate::features::{DiskMapView, StorageAnalysisView};
+        use crate::shell_bridge::{DiskMapHost, StorageAnalysisHost};
+        use std::sync::atomic::AtomicUsize;
+
+        let make_tree = |complete: bool, files: u32| -> Arc<StorageTree> {
+            let mut t = StorageTree::new();
+            t.root_path = r"C:\U4".to_owned();
+            let (off, len) = t.append_name("U4");
+            t.nodes.push(StorageNode {
+                parent_idx: u32::MAX,
+                name_offset: off,
+                name_len: len,
+                flags: K_STORAGE_FLAG_DIR | K_STORAGE_FLAG_ALLOCATED_KNOWN,
+                file_count: files,
+                ..Default::default()
+            });
+            t.scan_complete = complete;
+            t.coverage_status = if complete {
+                ScanCoverageStatus::Complete
+            } else {
+                ScanCoverageStatus::InProgress
+            };
+            t.is_partial = !complete;
+            Arc::new(t)
+        };
+
+        let slot = StorageScanDeliverySlot::new();
+        slot.begin_scan(1);
+        let mut disk_map = DiskMapView::new();
+        let mut analysis = StorageAnalysisView::new();
+        disk_map.set_scan_progress(true, 10, 1, 1000);
+        analysis.set_scan_progress(true, 10, 1, 1000);
+
+        // 1. Progressive snapshot delivered normally.
+        let prog = make_tree(false, 10);
+        assert!(slot.publish(
+            1,
+            r"c:\u4",
+            ScanEvent::Progress {
+                files: 10,
+                folders: 1,
+                bytes: 1000,
+                tree: Some(prog),
+            },
+            || true,
+        ));
+        let u1 = slot.take_pending().expect("progressive update");
+        disk_map.set_tree(u1.tree.clone());
+        analysis.set_tree(u1.tree);
+        assert!(disk_map.is_scanning());
+        assert!(analysis.is_scanning());
+
+        // 2. Final wake fails (after bounded retries): heavy final tree MUST be dropped
+        //    immediately, while tree-free terminal fallback remains for UI polling recovery.
+        let attempts = AtomicUsize::new(0);
+        let final_tree = make_tree(true, 42);
+        let weak_final = Arc::downgrade(&final_tree);
+        assert!(!slot.publish(
+            1,
+            r"c:\u4",
+            ScanEvent::Finished {
+                state: ScanTerminalState::Completed,
+                files: 42,
+                folders: 3,
+                bytes: 4200,
+                tree: Some(final_tree),
+            },
+            || {
+                attempts.fetch_add(1, Ordering::Relaxed);
+                false
+            },
+        ));
+        assert_eq!(
+            attempts.load(Ordering::Relaxed),
+            K_MAX_TERMINAL_WAKE_RETRIES
+        );
+        assert!(
+            weak_final.upgrade().is_none(),
+            "abandoned final tree must be dropped immediately on failed wake"
+        );
+        assert_eq!(slot.pending_tree_count(), 0);
+        assert!(slot.has_terminal_fallback());
+        assert!(slot.has_pending_update());
+
+        // 3. UI polling fallback recovers terminal outcome, exits scanning, and marks incomplete!
+        let recovered = slot.take_pending().expect("recovered terminal outcome");
+        assert_eq!(recovered.terminal, Some(ScanTerminalState::Completed));
+        assert!(recovered.tree.is_none());
+        assert!(recovered.final_tree_dropped);
+        assert!(!slot.has_pending_update());
+
+        disk_map.set_scan_progress(false, recovered.files, recovered.folders, recovered.bytes);
+        analysis.set_scan_progress(false, recovered.files, recovered.folders, recovered.bytes);
+        disk_map.mark_incomplete(ScanCoverageStatus::Partial);
+        analysis.mark_incomplete(ScanCoverageStatus::Partial);
+        assert!(!disk_map.is_scanning());
+        assert!(!analysis.is_scanning());
+        assert!(disk_map.coverage_summary().contains("Partial"));
+        assert!(analysis.coverage_summary().contains("Partial"));
+
+        // 4. Starting a new scan closes old fallback cleanly.
+        assert!(!slot.publish(
+            1,
+            r"c:\u4",
+            ScanEvent::Finished {
+                state: ScanTerminalState::Failed,
+                files: 1,
+                folders: 0,
+                bytes: 10,
+                tree: None,
+            },
+            || false,
+        ));
+        assert!(slot.has_terminal_fallback());
+        slot.begin_scan(2);
+        assert!(!slot.has_terminal_fallback());
+        assert!(slot.take_pending().is_none());
+    }
+
+    #[test]
+    fn u5_late_cancel_during_final_rollup_and_stuck_driver_bounded_replacement() {
+        use std::sync::Barrier;
+
+        let dir_a = tempfile::tempdir().expect("dir_a");
+        let dir_b = tempfile::tempdir().expect("dir_b");
+        for i in 0..16 {
+            std::fs::write(dir_a.path().join(format!("a_{i:02}.txt")), b"alpha").expect("write a");
+            std::fs::write(dir_b.path().join(format!("b_{i:02}.txt")), b"beta").expect("write b");
+        }
+        let root_a = dir_a.path().to_string_lossy().into_owned();
+        let root_b = dir_b.path().to_string_lossy().into_owned();
+
+        // 1. Pause scan A inside final rollup, replace with scan B -> replacement returns
+        //    immediately, scan A settles Cancelled (NEVER Completed!), scan B completes!
+        let pool = ScannerWorkerPool::with_spawner(8, default_thread_spawner());
+        let scanner = ParallelStorageScanner::with_pool_and_coord_spawner(
+            Arc::clone(&pool),
+            default_thread_spawner(),
+        );
+        let entered_rollup = Arc::new(Barrier::new(2));
+        let release_rollup = Arc::new(Barrier::new(2));
+        let er_c = Arc::clone(&entered_rollup);
+        let rr_c = Arc::clone(&release_rollup);
+
+        let a_terminal = Arc::new(Mutex::new(None));
+        let a_term_c = Arc::clone(&a_terminal);
+        assert!(scanner.start_scan_internal(
+            &root_a,
+            Some(Box::new(move |ev| {
+                if let ScanEvent::Finished { state, tree, .. } = ev {
+                    assert!(
+                        tree.is_none(),
+                        "late-cancelled scan must never emit a final tree"
+                    );
+                    *a_term_c.lock() = Some(state);
+                }
+            })),
+            ScanOptions {
+                worker_threads: 2,
+                emit_progressive_snapshots: false,
+                ..Default::default()
+            },
+            None,
+            Some(Arc::new(move || {
+                er_c.wait();
+                rr_c.wait();
+            })),
+        ));
+        entered_rollup.wait();
+
+        let b_done = Arc::new(Mutex::new(None));
+        let b_done_c = Arc::clone(&b_done);
+        let replace_t0 = Instant::now();
+        assert!(scanner.start_scan_events(
+            &root_b,
+            Some(Box::new(move |ev| {
+                if let ScanEvent::Finished { state, tree, .. } = ev {
+                    *b_done_c.lock() = Some((state, tree.map(|t| t.root_path.clone())));
+                }
+            })),
+            ScanOptions {
+                worker_threads: 2,
+                emit_progressive_snapshots: false,
+                ..Default::default()
+            },
+        ));
+        let replace_elapsed = replace_t0.elapsed();
+        assert!(
+            replace_elapsed < Duration::from_millis(200),
+            "foreground replacement must not join blocked rollup (took {replace_elapsed:?})"
+        );
+        release_rollup.wait();
+        scanner.wait();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while a_terminal.lock().is_none() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            *a_terminal.lock(),
+            Some(ScanTerminalState::Cancelled),
+            "late cancellation during final rollup must settle Cancelled, never Completed"
+        );
+        assert_eq!(
+            *b_done.lock(),
+            Some((
+                ScanTerminalState::Completed,
+                Some(normalize_scan_root(&root_b))
+            ))
+        );
+
+        // 2. Stuck-provider fixture ignoring cancellation: launching > K_MAX_RETIRED_SCANS
+        //    replacements stays non-blocking, caps retired jobs <= K_MAX_RETIRED_SCANS,
+        //    coalesces excess replacements, and runs the final scope once a slot frees!
+        let unblock = Arc::new((Mutex::new(false), Condvar::new()));
+        let entered_stuck = Arc::new(AtomicU32::new(0));
+        let make_stuck_hook = || -> ScanDirFaultHook {
+            let u = Arc::clone(&unblock);
+            let c = Arc::clone(&entered_stuck);
+            Arc::new(move |_path| {
+                c.fetch_add(1, Ordering::AcqRel);
+                let mut g = u.0.lock();
+                while !*g {
+                    u.1.wait(&mut g);
+                }
+            })
+        };
+
+        for i in 0..K_MAX_RETIRED_SCANS {
+            let t0 = Instant::now();
+            assert!(scanner.start_scan_internal(
+                &root_a,
+                None,
+                ScanOptions {
+                    worker_threads: 1,
+                    emit_progressive_snapshots: false,
+                    ..Default::default()
+                },
+                Some(make_stuck_hook()),
+                None,
+            ));
+            assert!(t0.elapsed() < Duration::from_millis(200));
+            // Wait for scan `i` to actually enter its blocked read before replacing it.
+            let wait_i = Instant::now() + Duration::from_secs(3);
+            while (entered_stuck.load(Ordering::Acquire) as usize) <= i && Instant::now() < wait_i {
+                thread::sleep(Duration::from_millis(2));
+            }
+        }
+        assert_eq!(
+            entered_stuck.load(Ordering::Acquire) as usize,
+            K_MAX_RETIRED_SCANS
+        );
+
+        // Now trigger two more rapid replacements (exceeding cap): both return immediately,
+        // retired count stays bounded, and only the LAST replacement runs after unblock!
+        let skipped_ran = Arc::new(AtomicBool::new(false));
+        let skipped_c = Arc::clone(&skipped_ran);
+        assert!(scanner.start_scan_events(
+            &root_a,
+            Some(Box::new(move |_| {
+                skipped_c.store(true, Ordering::Release);
+            })),
+            ScanOptions {
+                worker_threads: 1,
+                emit_progressive_snapshots: false,
+                ..Default::default()
+            },
+        ));
+        let final_winner = Arc::new(Mutex::new(None));
+        let fw_c = Arc::clone(&final_winner);
+        let t_pending = Instant::now();
+        assert!(scanner.start_scan_events(
+            &root_b,
+            Some(Box::new(move |ev| {
+                if let ScanEvent::Finished { state, tree, .. } = ev {
+                    *fw_c.lock() = Some((state, tree.map(|t| t.nodes[0].file_count)));
+                }
+            })),
+            ScanOptions {
+                worker_threads: 1,
+                emit_progressive_snapshots: false,
+                ..Default::default()
+            },
+        ));
+        assert!(t_pending.elapsed() < Duration::from_millis(200));
+        assert!(scanner.retired_scan_count() <= K_MAX_RETIRED_SCANS);
+        assert!(scanner.has_pending_replacement());
+
+        // Release stuck workers -> pending final replacement launches and completes cleanly!
+        {
+            let mut g = unblock.0.lock();
+            *g = true;
+            unblock.1.notify_all();
+        }
+        scanner.wait();
+        assert!(
+            !skipped_ran.load(Ordering::Acquire),
+            "superseded pending replacement must never execute"
+        );
+        assert_eq!(
+            *final_winner.lock(),
+            Some((ScanTerminalState::Completed, Some(16)))
+        );
+        drop(scanner);
+        pool.shutdown_and_join();
     }
 }

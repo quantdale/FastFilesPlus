@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -12,8 +12,10 @@ use ff_protocol::windows_path::windows_path_equal;
 use ff_ui_core::seams::storage_percentage::compute_storage_percentage;
 use ff_ui_core::seams::treemap_semantics::treemap_format_size;
 use ff_ui_core::storage::{
-    CushionTreemap, ExtensionSummary, ScanCoverageStatus, StorageTree, TreemapHitResult,
-    TreemapLayoutOptions, format_node_allocated_label, format_summary_allocated_label,
+    CushionTreemap, ExtensionSummary, K_TREEMAP_MAX_DIMENSION, K_TREEMAP_MAX_PIXELS,
+    ScanCoverageStatus, StorageTree, TreemapHitResult, TreemapLayoutOptions,
+    clamp_treemap_dimensions_to_budget, format_node_allocated_label,
+    format_summary_allocated_label,
 };
 use ff_ui_core::ui_theme::{ColorF, RectF, UiTheme};
 use ff_ui_win32::d2d_renderer::{D2DRenderer, TextStyle};
@@ -101,7 +103,9 @@ struct VisibleTreeRow {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 struct TreemapBakeKey {
+    scope_generation: u64,
     tree_generation: u64,
+    device_generation: u64,
     zoom_root_idx: u32,
     pixel_width: u32,
     pixel_height: u32,
@@ -110,6 +114,58 @@ struct TreemapBakeKey {
     colorblind_safe: bool,
     highlight_ext_id: u16,
     dark_theme: bool,
+}
+
+impl TreemapBakeKey {
+    const fn matches_revision_ignoring_size(&self, other: &Self) -> bool {
+        self.scope_generation == other.scope_generation
+            && self.tree_generation == other.tree_generation
+            && self.device_generation == other.device_generation
+            && self.zoom_root_idx == other.zoom_root_idx
+            && self.use_allocated == other.use_allocated
+            && self.color_by_extension == other.color_by_extension
+            && self.colorblind_safe == other.colorblind_safe
+            && self.highlight_ext_id == other.highlight_ext_id
+            && self.dark_theme == other.dark_theme
+    }
+}
+
+struct TreemapBakeRequest {
+    key: TreemapBakeKey,
+    tree: Arc<StorageTree>,
+    options: TreemapLayoutOptions,
+    cancel: Arc<AtomicBool>,
+}
+
+struct BakedTreemapFrame {
+    key: TreemapBakeKey,
+    treemap: CushionTreemap,
+    bgra: Vec<u8>,
+    width: u32,
+    height: u32,
+}
+
+#[derive(Default)]
+struct TreemapBakeShared {
+    pending_request: Option<TreemapBakeRequest>,
+    active_cancel: Option<Arc<AtomicBool>>,
+    ready_frame: Option<BakedTreemapFrame>,
+    callbacks: Option<Arc<DiskMapCallbacks>>,
+    stop: bool,
+    completed_bakes: u64,
+    cancelled_bakes: u64,
+    peak_scratch_bytes: usize,
+}
+
+/// Diagnostic snapshot of off-thread treemap baking and memory budget state.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DiskMapBakeStats {
+    pub completed_bakes: u64,
+    pub cancelled_bakes: u64,
+    pub peak_scratch_bytes: usize,
+    pub retained_treemap_bytes: usize,
+    pub baked_texture_bytes: usize,
+    pub failed_upload_attempts: u8,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -267,6 +323,8 @@ pub struct DiskMapView {
     last_dark_theme: bool,
 
     scope_path: String,
+    scope_generation: u64,
+    device_generation: u64,
     cached_drives: Vec<DriveMetadata>,
     tree: Option<Arc<StorageTree>>,
     tree_generation: u64,
@@ -323,8 +381,14 @@ pub struct DiskMapView {
 
     treemap: CushionTreemap,
     treemap_bitmap: Option<ID2D1Bitmap1>,
-    pixel_scratch: Vec<u8>,
     baked_key: TreemapBakeKey,
+    baked_texture_bytes: usize,
+    in_flight_bake_key: Option<TreemapBakeKey>,
+    upload_backoff_scale: f32,
+    failed_upload_attempts: u8,
+    failed_upload_key: Option<TreemapBakeKey>,
+    bake_sync: Arc<(Mutex<TreemapBakeShared>, Condvar)>,
+    bake_worker: Option<JoinHandle<()>>,
     selected_tile_rect: Option<RectF>,
     pending_resize_dim: Option<(u32, u32)>,
     last_resize_at: Option<Instant>,
@@ -362,6 +426,8 @@ impl DiskMapView {
             last_dpi_scale: 1.0,
             last_dark_theme: true,
             scope_path: String::new(),
+            scope_generation: 1,
+            device_generation: 1,
             cached_drives: Vec::new(),
             tree: None,
             tree_generation: 0,
@@ -410,8 +476,14 @@ impl DiskMapView {
             hovered_breadcrumb: None,
             treemap: CushionTreemap::new(),
             treemap_bitmap: None,
-            pixel_scratch: Vec::new(),
             baked_key: TreemapBakeKey::default(),
+            baked_texture_bytes: 0,
+            in_flight_bake_key: None,
+            upload_backoff_scale: 1.0,
+            failed_upload_attempts: 0,
+            failed_upload_key: None,
+            bake_sync: Arc::new((Mutex::new(TreemapBakeShared::default()), Condvar::new())),
+            bake_worker: None,
             selected_tile_rect: None,
             pending_resize_dim: None,
             last_resize_at: None,
@@ -423,25 +495,161 @@ impl DiskMapView {
         }
     }
 
+    /// Attaches a new [`StorageTree`] revision.
+    ///
+    /// - On **same-scope** updates (progressive snapshots or refreshes of the same root path),
+    ///   restores zoom root, zoom stack, selection, expanded folders, and highlighted extension
+    ///   by normalized path/extension identity, falling back to the deepest surviving ancestor
+    ///   if a zoomed folder disappears and invalidating removed selections (U7).
+    /// - On **explicit scope changes** (different root path or `None`), bumps `scope_generation`,
+    ///   cancels obsolete background bakes, and resets interaction context cleanly.
     pub fn set_tree(&mut self, tree: Option<Arc<StorageTree>>) {
-        if tree.is_none() {
+        let Some(new_tree) = tree else {
             self.release_backing_buffers();
             self.rebuild_breadcrumb_layout();
             self.rebuild_header_layout();
             self.notify_repaint();
             return;
-        }
-        self.tree = tree;
-        self.tree_generation = self.tree_generation.wrapping_add(1).max(1);
-        self.zoom_root_idx = 0;
-        self.zoom_stack.clear();
-        self.selected_node_idx = if self.tree.as_ref().is_some_and(|t| !t.nodes.is_empty()) {
-            0
-        } else {
-            u32::MAX
         };
-        self.expanded_nodes.clear();
-        self.expanded_nodes.insert(0);
+
+        let same_scope = self.tree.as_ref().is_some_and(|old| {
+            !old.root_path.is_empty() && windows_path_equal(&old.root_path, &new_tree.root_path)
+        });
+
+        let prev_zoom_root = self.zoom_root_idx;
+        if same_scope {
+            let old_tree = Arc::clone(self.tree.as_ref().expect("checked above"));
+            let old_zoom_path = if (self.zoom_root_idx as usize) < old_tree.nodes.len() {
+                Some(old_tree.full_path_of(self.zoom_root_idx))
+            } else {
+                None
+            };
+            let old_zoom_stack_paths: Vec<String> = self
+                .zoom_stack
+                .iter()
+                .copied()
+                .filter(|&idx| (idx as usize) < old_tree.nodes.len())
+                .map(|idx| old_tree.full_path_of(idx))
+                .collect();
+            let old_selected = if (self.selected_node_idx as usize) < old_tree.nodes.len() {
+                Some((
+                    old_tree.full_path_of(self.selected_node_idx),
+                    old_tree.nodes[self.selected_node_idx as usize].is_dir(),
+                ))
+            } else {
+                None
+            };
+            let old_expanded_paths: Vec<String> = self
+                .expanded_nodes
+                .iter()
+                .copied()
+                .filter(|&idx| (idx as usize) < old_tree.nodes.len())
+                .map(|idx| old_tree.full_path_of(idx))
+                .collect();
+            let old_highlight_ext = if self.highlight_ext_id != 0 {
+                let s = old_tree.extension_of(self.highlight_ext_id);
+                (!s.is_empty()).then(|| s.to_owned())
+            } else {
+                None
+            };
+
+            self.tree = Some(Arc::clone(&new_tree));
+            self.tree_generation = self.tree_generation.wrapping_add(1).max(1);
+
+            // 1. Restore zoom root by path, falling back to deepest surviving ancestor or root 0.
+            let resolved_zoom = old_zoom_path
+                .as_deref()
+                .and_then(|p| resolve_dir_or_ancestor_by_path(&new_tree, p))
+                .unwrap_or(0);
+            self.zoom_root_idx = resolved_zoom;
+
+            // 2. Restore surviving strict ancestors in zoom stack.
+            self.zoom_stack.clear();
+            for p in &old_zoom_stack_paths {
+                if let Some(idx) = find_dir_node_by_path(&new_tree, p)
+                    && idx != resolved_zoom
+                    && is_descendant_or_self(&new_tree, resolved_zoom, idx)
+                    && !self.zoom_stack.contains(&idx)
+                {
+                    self.zoom_stack.push(idx);
+                }
+            }
+
+            // 3. Restore selection only if the exact identity (path + kind) survived within
+            //    the resolved zoom root; otherwise invalidate instead of retargeting another node.
+            self.selected_node_idx = old_selected
+                .and_then(|(path, was_dir)| {
+                    let idx = find_node_by_path(&new_tree, &path, Some(was_dir))?;
+                    is_descendant_or_self(&new_tree, idx, resolved_zoom).then_some(idx)
+                })
+                .unwrap_or(u32::MAX);
+
+            // 4. Restore surviving expanded directories and keep zoom root expanded.
+            self.expanded_nodes.clear();
+            for p in &old_expanded_paths {
+                if let Some(idx) = find_dir_node_by_path(&new_tree, p) {
+                    self.expanded_nodes.insert(idx);
+                }
+            }
+            if !new_tree.nodes.is_empty() {
+                self.expanded_nodes.insert(resolved_zoom);
+            }
+
+            // 5. Remap highlight extension ID by extension string.
+            self.highlight_ext_id = old_highlight_ext
+                .as_deref()
+                .and_then(|ext| {
+                    new_tree
+                        .extensions
+                        .iter()
+                        .enumerate()
+                        .skip(1)
+                        .find(|(_, e)| e.eq_ignore_ascii_case(ext))
+                        .map(|(i, _)| i as u16)
+                })
+                .unwrap_or(0);
+
+            // If the zoomed target disappeared or moved, cancel obsolete bakes and drop stale
+            // geometry/bitmap immediately so late images cannot retarget clicks (U7).
+            let zoom_target_removed = old_zoom_path
+                .as_deref()
+                .is_some_and(|p| find_dir_node_by_path(&new_tree, p).is_none());
+            if zoom_target_removed || resolved_zoom != prev_zoom_root {
+                self.cancel_pending_bakes();
+                self.treemap.clear_and_shrink();
+                self.treemap_bitmap = None;
+                self.baked_texture_bytes = 0;
+                self.baked_key = TreemapBakeKey::default();
+            } else {
+                // Cancel any obsolete bake for the previous tree revision; keep current displayed
+                // bitmap + matching hit geometry until the new revision finishes baking atomically.
+                self.cancel_pending_bakes();
+            }
+        } else {
+            self.scope_generation = self.scope_generation.wrapping_add(1).max(1);
+            self.cancel_pending_bakes();
+            self.treemap.clear_and_shrink();
+            self.treemap_bitmap = None;
+            self.baked_texture_bytes = 0;
+            self.baked_key = TreemapBakeKey::default();
+            self.upload_backoff_scale = 1.0;
+            self.failed_upload_attempts = 0;
+            self.failed_upload_key = None;
+
+            self.tree = Some(new_tree);
+            self.tree_generation = self.tree_generation.wrapping_add(1).max(1);
+            self.zoom_root_idx = 0;
+            self.zoom_stack.clear();
+            self.selected_node_idx = if self.tree.as_ref().is_some_and(|t| !t.nodes.is_empty()) {
+                0
+            } else {
+                u32::MAX
+            };
+            self.expanded_nodes.clear();
+            self.expanded_nodes.insert(0);
+        }
+
+        self.failed_upload_key = None;
         self.tree_rows_dirty = true;
         self.ext_rows_dirty = true;
         self.hovered_hit = TreemapHitResult::default();
@@ -451,10 +659,12 @@ impl DiskMapView {
         self.notify_repaint();
     }
 
-    /// Drops the attached `StorageTree`, GPU treemap bitmap, BGRA pixel scratch buffer,
+    /// Drops the attached `StorageTree`, GPU treemap bitmap, off-thread bake requests/frames,
     /// treemap layout geometry, and virtualized row caches so navigating away from Disk Map
     /// reclaims memory cleanly.
     pub fn release_backing_buffers(&mut self) {
+        self.scope_generation = self.scope_generation.wrapping_add(1).max(1);
+        self.cancel_pending_bakes();
         self.tree = None;
         self.tree_generation = self.tree_generation.wrapping_add(1).max(1);
         self.scanning = false;
@@ -477,9 +687,12 @@ impl DiskMapView {
         self.hovered_ext_row = None;
         self.treemap.clear_and_shrink();
         self.treemap_bitmap = None;
-        self.pixel_scratch.clear();
-        self.pixel_scratch.shrink_to_fit();
+        self.baked_texture_bytes = 0;
         self.baked_key = TreemapBakeKey::default();
+        self.in_flight_bake_key = None;
+        self.upload_backoff_scale = 1.0;
+        self.failed_upload_attempts = 0;
+        self.failed_upload_key = None;
         self.selected_tile_rect = None;
         self.pending_resize_dim = None;
         self.last_resize_at = None;
@@ -527,33 +740,172 @@ impl DiskMapView {
         Some(format_node_allocated_label(node))
     }
 
-    /// Re-bakes the BGRA8 `CushionTreemap` GPU bitmap when needed, honoring the
-    /// 100 ms resize debounce while scaling the existing bitmap smoothly in the interim.
-    pub fn rebake_if_needed(
-        &mut self,
-        renderer: &D2DRenderer,
-        dpi_scale: f32,
-        dark_theme: bool,
-    ) -> bool {
-        self.last_dpi_scale = dpi_scale.max(0.5);
-        self.last_dark_theme = dark_theme;
-
-        let Some(tree) = self.tree.as_ref() else {
-            return false;
-        };
-        if tree.nodes.is_empty() {
-            return false;
+    /// Diagnostic metrics for off-thread treemap baking and memory budget verification.
+    #[must_use]
+    pub fn bake_stats(&self) -> DiskMapBakeStats {
+        let (lock, _) = &*self.bake_sync;
+        let st = lock.lock();
+        DiskMapBakeStats {
+            completed_bakes: st.completed_bakes,
+            cancelled_bakes: st.cancelled_bakes,
+            peak_scratch_bytes: st.peak_scratch_bytes,
+            retained_treemap_bytes: self.treemap.retained_buffer_bytes(),
+            baked_texture_bytes: self.baked_texture_bytes,
+            failed_upload_attempts: self.failed_upload_attempts,
         }
+    }
+
+    /// Current zoomed folder path (or empty string if no tree is attached).
+    #[must_use]
+    pub fn zoom_root_path(&self) -> String {
+        let Some(tree) = self.tree.as_ref() else {
+            return String::new();
+        };
+        if (self.zoom_root_idx as usize) < tree.nodes.len() {
+            tree.full_path_of(self.zoom_root_idx)
+        } else {
+            String::new()
+        }
+    }
+
+    /// Computes budgeted treemap raster dimensions honoring both `K_TREEMAP_MAX_DIMENSION`
+    /// and the combined `K_TREEMAP_MAX_PIXELS` area budget as well as upload backoff scale.
+    fn compute_budgeted_dimensions(&self, dpi_scale: f32) -> Option<(u32, u32)> {
         let tm_w = (self.treemap_rect.right - self.treemap_rect.left).max(0.0);
         let tm_h = (self.treemap_rect.bottom - self.treemap_rect.top).max(0.0);
         if tm_w < 2.0 || tm_h < 2.0 {
-            return false;
+            return None;
         }
-        let px_w = ((tm_w * self.last_dpi_scale + 0.5) as u32).clamp(2, 16384);
-        let px_h = ((tm_h * self.last_dpi_scale + 0.5) as u32).clamp(2, 16384);
+        let eff_scale = dpi_scale.max(0.5) * self.upload_backoff_scale.clamp(0.125, 1.0);
+        let raw_w = ((tm_w * eff_scale + 0.5) as u32).max(2);
+        let raw_h = ((tm_h * eff_scale + 0.5) as u32).max(2);
+        let (bw, bh) = clamp_treemap_dimensions_to_budget(
+            raw_w,
+            raw_h,
+            K_TREEMAP_MAX_PIXELS,
+            K_TREEMAP_MAX_DIMENSION,
+        );
+        if bw < 2 || bh < 2 {
+            None
+        } else {
+            Some((bw, bh))
+        }
+    }
 
-        let desired = TreemapBakeKey {
+    fn cancel_pending_bakes(&mut self) {
+        self.in_flight_bake_key = None;
+        let (lock, _) = &*self.bake_sync;
+        let dropped_req;
+        let dropped_frame;
+        {
+            let mut st = lock.lock();
+            if let Some(cancel) = st.active_cancel.as_ref() {
+                cancel.store(true, Ordering::Release);
+            }
+            dropped_req = st.pending_request.take();
+            dropped_frame = st.ready_frame.take();
+        }
+        drop(dropped_req);
+        drop(dropped_frame);
+    }
+
+    fn ensure_bake_worker(&mut self) {
+        if self.bake_worker.is_some() {
+            return;
+        }
+        let sync = Arc::clone(&self.bake_sync);
+        let hwnd_raw = Arc::clone(&self.owner_hwnd_raw);
+        self.bake_worker = Some(thread::spawn(move || {
+            let (lock, cv) = &*sync;
+            loop {
+                let req = {
+                    let mut st = lock.lock();
+                    while st.pending_request.is_none() && !st.stop {
+                        cv.wait(&mut st);
+                    }
+                    if st.stop {
+                        return;
+                    }
+                    let Some(r) = st.pending_request.take() else {
+                        continue;
+                    };
+                    st.active_cancel = Some(Arc::clone(&r.cancel));
+                    r
+                };
+
+                let cancel = Arc::clone(&req.cancel);
+                let mut treemap = CushionTreemap::new();
+                let mut bgra = Vec::new();
+                let layout_ok = !cancel.load(Ordering::Relaxed)
+                    && treemap.build_layout_cancellable(&req.tree, &req.options, || {
+                        cancel.load(Ordering::Relaxed)
+                    });
+                let rendered = if layout_ok {
+                    ff_ui_win32::treemap_simd::render_treemap_into_bgra_bytes_cancellable(
+                        &treemap,
+                        &req.tree,
+                        &req.options,
+                        &mut bgra,
+                        &cancel,
+                    )
+                } else {
+                    None
+                };
+
+                // Drop `Arc<StorageTree>` IMMEDIATELY after CPU rasterization finishes so
+                // completed frames never retain abandoned tree generations (U6).
+                let req_key = req.key;
+                drop(req);
+
+                let (notify_cb, should_notify) = {
+                    let mut st = lock.lock();
+                    st.active_cancel = None;
+                    if let Some((bw, bh)) = rendered
+                        && !cancel.load(Ordering::Acquire)
+                        && !st.stop
+                        && st.pending_request.is_none()
+                    {
+                        st.completed_bakes = st.completed_bakes.saturating_add(1);
+                        st.peak_scratch_bytes = st.peak_scratch_bytes.max(bgra.capacity());
+                        st.ready_frame = Some(BakedTreemapFrame {
+                            key: req_key,
+                            treemap,
+                            bgra,
+                            width: bw,
+                            height: bh,
+                        });
+                        (st.callbacks.clone(), true)
+                    } else {
+                        st.cancelled_bakes = st.cancelled_bakes.saturating_add(1);
+                        drop(treemap);
+                        drop(bgra);
+                        (None, false)
+                    }
+                };
+
+                if should_notify {
+                    if let Some(cb) = notify_cb {
+                        (cb.on_request_repaint)();
+                    }
+                    let raw = hwnd_raw.load(Ordering::Acquire);
+                    if raw != 0 {
+                        let hwnd = HWND(raw as *mut c_void);
+                        // SAFETY: `InvalidateRect` posts a real `WM_PAINT` wake to `owner_hwnd`
+                        // even when `on_request_repaint` only queues a shell action.
+                        unsafe {
+                            let _ = InvalidateRect(Some(hwnd), None, false);
+                        }
+                    }
+                }
+            }
+        }));
+    }
+
+    fn desired_bake_key(&self, px_w: u32, px_h: u32, dark_theme: bool) -> TreemapBakeKey {
+        TreemapBakeKey {
+            scope_generation: self.scope_generation,
             tree_generation: self.tree_generation,
+            device_generation: self.device_generation,
             zoom_root_idx: self.zoom_root_idx,
             pixel_width: px_w,
             pixel_height: px_h,
@@ -562,43 +914,119 @@ impl DiskMapView {
             colorblind_safe: self.colorblind_safe,
             highlight_ext_id: self.highlight_ext_id,
             dark_theme,
-        };
+        }
+    }
 
-        if self.treemap_bitmap.is_some() && desired == self.baked_key {
+    /// Commits any ready off-thread CPU bake whose key matches the current revision and
+    /// schedules a latest-only background bake when needed without blocking paint (U6).
+    ///
+    /// Returns `true` if a new bitmap + hit geometry pair was installed on this call.
+    pub fn rebake_if_needed(
+        &mut self,
+        renderer: &D2DRenderer,
+        dpi_scale: f32,
+        dark_theme: bool,
+    ) -> bool {
+        self.rebake_with_uploader(dpi_scale, dark_theme, |w, h, bgra| {
+            renderer.create_bitmap_from_bgra(w, h, bgra)
+        })
+    }
+
+    fn rebake_with_uploader<F>(&mut self, dpi_scale: f32, dark_theme: bool, mut upload: F) -> bool
+    where
+        F: FnMut(u32, u32, &[u8]) -> Option<ID2D1Bitmap1>,
+    {
+        self.last_dpi_scale = dpi_scale.max(0.5);
+        self.last_dark_theme = dark_theme;
+
+        let Some(tree) = self.tree.as_ref().cloned() else {
+            return false;
+        };
+        if tree.nodes.is_empty() {
             return false;
         }
+        let Some((px_w, px_h)) = self.compute_budgeted_dimensions(self.last_dpi_scale) else {
+            return false;
+        };
 
-        // 100 ms resize debounce when ONLY dimensions changed while an existing bitmap is available.
+        let mut desired = self.desired_bake_key(px_w, px_h, dark_theme);
+        let mut installed_new = false;
+
+        // 1. Poll any completed off-thread CPU bake and commit geometry + GPU pixels atomically.
+        let ready = {
+            let (lock, _) = &*self.bake_sync;
+            lock.lock().ready_frame.take()
+        };
+        if let Some(frame) = ready {
+            if self.in_flight_bake_key == Some(frame.key) {
+                self.in_flight_bake_key = None;
+            }
+            if frame.key.matches_revision_ignoring_size(&desired) {
+                if let Some(bmp) = upload(frame.width, frame.height, &frame.bgra) {
+                    self.treemap = frame.treemap;
+                    self.treemap_bitmap = Some(bmp);
+                    self.baked_texture_bytes = (frame.width as usize) * (frame.height as usize) * 4;
+                    self.baked_key = frame.key;
+                    self.failed_upload_key = None;
+                    self.failed_upload_attempts = 0;
+                    self.refresh_selected_tile_rect();
+                    installed_new = true;
+                } else {
+                    // Device upload/allocation failed: keep any existing valid image + hit
+                    // geometry intact, back off resolution, and bound retries so repainting
+                    // never triggers an infinite loop of failed full bakes (U6).
+                    self.failed_upload_attempts = self.failed_upload_attempts.saturating_add(1);
+                    self.failed_upload_key = Some(frame.key);
+                    if self.failed_upload_attempts < 3 && self.upload_backoff_scale > 0.125 {
+                        self.upload_backoff_scale = (self.upload_backoff_scale * 0.5).max(0.125);
+                        if let Some((dw, dh)) =
+                            self.compute_budgeted_dimensions(self.last_dpi_scale)
+                        {
+                            desired = self.desired_bake_key(dw, dh, dark_theme);
+                        }
+                    }
+                }
+            }
+            // `frame.bgra` (and any stale `frame.treemap`) drops immediately here.
+        }
+
+        if self.treemap_bitmap.is_some() && desired == self.baked_key {
+            return installed_new;
+        }
+        if self.in_flight_bake_key == Some(desired) {
+            return installed_new;
+        }
+        if self.failed_upload_key == Some(desired) || self.failed_upload_attempts >= 3 {
+            return installed_new;
+        }
+
+        // 2. 100 ms resize debounce when ONLY dimensions changed while an existing bitmap is valid.
         if self.treemap_bitmap.is_some()
-            && desired.tree_generation == self.baked_key.tree_generation
-            && desired.zoom_root_idx == self.baked_key.zoom_root_idx
-            && desired.use_allocated == self.baked_key.use_allocated
-            && desired.color_by_extension == self.baked_key.color_by_extension
-            && desired.colorblind_safe == self.baked_key.colorblind_safe
-            && desired.highlight_ext_id == self.baked_key.highlight_ext_id
-            && desired.dark_theme == self.baked_key.dark_theme
+            && desired.matches_revision_ignoring_size(&self.baked_key)
             && (desired.pixel_width != self.baked_key.pixel_width
                 || desired.pixel_height != self.baked_key.pixel_height)
         {
-            if self.pending_resize_dim != Some((px_w, px_h)) {
-                self.pending_resize_dim = Some((px_w, px_h));
+            if self.pending_resize_dim != Some((desired.pixel_width, desired.pixel_height)) {
+                self.pending_resize_dim = Some((desired.pixel_width, desired.pixel_height));
                 self.last_resize_at = Some(Instant::now());
                 self.arm_resize_debounce_wake();
-                return false;
+                return installed_new;
             }
             if let Some(t) = self.last_resize_at
                 && t.elapsed().as_millis() < K_RESIZE_DEBOUNCE_MS
             {
                 self.arm_resize_debounce_wake();
-                return false;
+                return installed_new;
             }
         }
 
+        // 3. Submit latest-only cancellable off-thread CPU bake (cancelling any obsolete work).
         self.pending_resize_dim = None;
         self.clear_resize_debounce_wake();
+        self.ensure_bake_worker();
         let opts = TreemapLayoutOptions {
-            width: px_w as f32,
-            height: px_h as f32,
+            width: desired.pixel_width as f32,
+            height: desired.pixel_height as f32,
             root_node_idx: self.zoom_root_idx,
             use_allocated_bytes: self.use_allocated,
             dark_theme,
@@ -608,17 +1036,26 @@ impl DiskMapView {
             selected_node_idx: self.selected_node_idx,
             ..Default::default()
         };
-        self.treemap.build_layout(tree, &opts);
-        let (bw, bh) = ff_ui_win32::treemap_simd::render_treemap_into_bgra_bytes(
-            &self.treemap,
+        let req = TreemapBakeRequest {
+            key: desired,
             tree,
-            &opts,
-            &mut self.pixel_scratch,
-        );
-        self.treemap_bitmap = renderer.create_bitmap_from_bgra(bw, bh, &self.pixel_scratch);
-        self.baked_key = desired;
-        self.refresh_selected_tile_rect();
-        true
+            options: opts,
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        self.in_flight_bake_key = Some(desired);
+        let (lock, cv) = &*self.bake_sync;
+        let dropped_prev;
+        {
+            let mut st = lock.lock();
+            if let Some(cancel) = st.active_cancel.as_ref() {
+                cancel.store(true, Ordering::Release);
+            }
+            dropped_prev = st.pending_request.replace(req);
+            st.callbacks = self.callbacks.clone();
+            cv.notify_one();
+        }
+        drop(dropped_prev);
+        installed_new
     }
 
     /// Renders the synchronized Disk Map view into `renderer`'s active D2D frame.
@@ -692,14 +1129,14 @@ impl DiskMapView {
                     drop(st);
                     if let Some(cb) = cb {
                         (cb.on_request_repaint)();
-                    } else {
-                        let raw = hwnd_raw.load(Ordering::Acquire);
-                        if raw != 0 {
-                            let hwnd = HWND(raw as *mut c_void);
-                            // SAFETY: `InvalidateRect` safely posts repaint request to `owner_hwnd`.
-                            unsafe {
-                                let _ = InvalidateRect(Some(hwnd), None, false);
-                            }
+                    }
+                    let raw = hwnd_raw.load(Ordering::Acquire);
+                    if raw != 0 {
+                        let hwnd = HWND(raw as *mut c_void);
+                        // SAFETY: `InvalidateRect` posts a real `WM_PAINT` wake to `owner_hwnd`
+                        // even when `on_request_repaint` only queues a shell action.
+                        unsafe {
+                            let _ = InvalidateRect(Some(hwnd), None, false);
                         }
                     }
                 }
@@ -1102,8 +1539,28 @@ impl DiskMapView {
         }
     }
 
+    /// Returns `true` only when `self.treemap` geometry corresponds to the current
+    /// scope, tree revision, and zoom root so hit testing and overlays can never index
+    /// into a newer/reordered `StorageTree` using stale `node_idx` values (U7).
+    #[inline]
+    fn treemap_geometry_matches_current_tree(&self) -> bool {
+        self.baked_key.tree_generation != 0
+            && self.baked_key.scope_generation == self.scope_generation
+            && self.baked_key.tree_generation == self.tree_generation
+            && self.baked_key.zoom_root_idx == self.zoom_root_idx
+    }
+
+    #[inline]
+    fn hit_test_treemap_dip(&self, x_dip: f32, y_dip: f32) -> Option<TreemapHitResult> {
+        if !self.treemap_geometry_matches_current_tree() {
+            return None;
+        }
+        let (tx, ty) = self.map_dip_to_treemap_coords(x_dip, y_dip)?;
+        Some(self.treemap.hit_test(tx, ty))
+    }
+
     fn refresh_selected_tile_rect(&mut self) {
-        if self.selected_node_idx == u32::MAX {
+        if self.selected_node_idx == u32::MAX || !self.treemap_geometry_matches_current_tree() {
             self.selected_tile_rect = None;
             return;
         }
@@ -1219,9 +1676,11 @@ impl DiskMapView {
         }
         self.zoom_stack.push(self.zoom_root_idx);
         self.zoom_root_idx = node_idx;
+        self.cancel_pending_bakes();
         self.expanded_nodes.insert(node_idx);
         self.tree_rows_dirty = true;
         self.hovered_hit = TreemapHitResult::default();
+        self.selected_tile_rect = None;
         self.rebuild_breadcrumb_layout();
         self.rebuild_header_layout();
         self.notify_repaint();
@@ -1229,6 +1688,20 @@ impl DiskMapView {
     }
 
     fn map_treemap_rect_to_dip(&self, raw: RectF) -> RectF {
+        let tm_w = self.treemap.width();
+        let tm_h = self.treemap.height();
+        let dst_w = self.treemap_rect.width();
+        let dst_h = self.treemap_rect.height();
+        if tm_w > 0.0 && tm_h > 0.0 && dst_w > 0.0 && dst_h > 0.0 {
+            let sx = dst_w / tm_w;
+            let sy = dst_h / tm_h;
+            return RectF::new(
+                self.treemap_rect.left + raw.left * sx,
+                self.treemap_rect.top + raw.top * sy,
+                self.treemap_rect.left + raw.right * sx,
+                self.treemap_rect.top + raw.bottom * sy,
+            );
+        }
         let scale = if self.last_dpi_scale > 0.0 {
             self.last_dpi_scale
         } else {
@@ -1245,6 +1718,16 @@ impl DiskMapView {
     fn map_dip_to_treemap_coords(&self, x_dip: f32, y_dip: f32) -> Option<(f32, f32)> {
         if !self.treemap_rect.contains(x_dip, y_dip) {
             return None;
+        }
+        let tm_w = self.treemap.width();
+        let tm_h = self.treemap.height();
+        let dst_w = self.treemap_rect.width();
+        let dst_h = self.treemap_rect.height();
+        if tm_w > 0.0 && tm_h > 0.0 && dst_w > 0.0 && dst_h > 0.0 {
+            return Some((
+                ((x_dip - self.treemap_rect.left) / dst_w) * tm_w,
+                ((y_dip - self.treemap_rect.top) / dst_h) * tm_h,
+            ));
         }
         let scale = if self.last_dpi_scale > 0.0 {
             self.last_dpi_scale
@@ -1958,6 +2441,21 @@ impl DiskMapView {
 
 impl Drop for DiskMapView {
     fn drop(&mut self) {
+        let (bake_lock, bake_cv) = &*self.bake_sync;
+        {
+            let mut st = bake_lock.lock();
+            st.stop = true;
+            if let Some(cancel) = st.active_cancel.as_ref() {
+                cancel.store(true, Ordering::Release);
+            }
+            st.pending_request = None;
+            st.ready_frame = None;
+            st.callbacks = None;
+            bake_cv.notify_all();
+        }
+        if let Some(handle) = self.bake_worker.take() {
+            let _ = handle.join();
+        }
         let (lock, cv) = &*self.debounce_sync;
         {
             let mut st = lock.lock();
@@ -1977,6 +2475,8 @@ impl DiskMapHost for DiskMapView {
         let arc_cb = Arc::new(callbacks);
         let (lock, _) = &*self.debounce_sync;
         lock.lock().callbacks = Some(Arc::clone(&arc_cb));
+        let (bake_lock, _) = &*self.bake_sync;
+        bake_lock.lock().callbacks = Some(Arc::clone(&arc_cb));
         self.callbacks = Some(arc_cb);
     }
 
@@ -1988,6 +2488,11 @@ impl DiskMapHost for DiskMapView {
     fn set_scope_path(&mut self, scope_path: &str) {
         if !windows_path_equal(&self.scope_path, scope_path) {
             self.scope_path = scope_path.to_owned();
+            self.scope_generation = self.scope_generation.wrapping_add(1).max(1);
+            self.cancel_pending_bakes();
+            self.upload_backoff_scale = 1.0;
+            self.failed_upload_attempts = 0;
+            self.failed_upload_key = None;
             self.rebuild_header_layout();
             self.notify_repaint();
         }
@@ -2093,8 +2598,10 @@ impl DiskMapHost for DiskMapView {
             return false;
         };
         self.zoom_root_idx = prev;
+        self.cancel_pending_bakes();
         self.tree_rows_dirty = true;
         self.hovered_hit = TreemapHitResult::default();
+        self.selected_tile_rect = None;
         self.rebuild_breadcrumb_layout();
         self.rebuild_header_layout();
         self.notify_repaint();
@@ -2107,8 +2614,10 @@ impl DiskMapHost for DiskMapView {
         }
         self.zoom_root_idx = 0;
         self.zoom_stack.clear();
+        self.cancel_pending_bakes();
         self.tree_rows_dirty = true;
         self.hovered_hit = TreemapHitResult::default();
+        self.selected_tile_rect = None;
         self.rebuild_breadcrumb_layout();
         self.rebuild_header_layout();
         self.notify_repaint();
@@ -2131,9 +2640,15 @@ impl DiskMapHost for DiskMapView {
 
     fn clear_device_resources(&mut self) {
         self.clear_resize_debounce_wake();
+        self.device_generation = self.device_generation.wrapping_add(1).max(1);
+        self.cancel_pending_bakes();
         self.pending_resize_dim = None;
         self.treemap_bitmap = None;
+        self.baked_texture_bytes = 0;
         self.baked_key = TreemapBakeKey::default();
+        self.upload_backoff_scale = 1.0;
+        self.failed_upload_attempts = 0;
+        self.failed_upload_key = None;
         self.dashed_stroke = None;
     }
 
@@ -2141,6 +2656,9 @@ impl DiskMapHost for DiskMapView {
         let next = RectF::new(bounds.left, bounds.top, bounds.right, bounds.bottom);
         if next != self.bounds {
             self.bounds = next;
+            self.upload_backoff_scale = 1.0;
+            self.failed_upload_attempts = 0;
+            self.failed_upload_key = None;
             self.update_sub_rects();
         }
     }
@@ -2201,11 +2719,11 @@ impl DiskMapHost for DiskMapView {
             None
         };
 
-        if let Some((tx, ty)) = self.map_dip_to_treemap_coords(x_dip, y_dip) {
+        if self.treemap_rect.contains(x_dip, y_dip) {
             self.pointer_in_treemap = true;
             self.hover_mouse_x = x_dip;
             self.hover_mouse_y = y_dip;
-            self.hovered_hit = self.treemap.hit_test(tx, ty);
+            self.hovered_hit = self.hit_test_treemap_dip(x_dip, y_dip).unwrap_or_default();
             return true;
         } else if self.pointer_in_treemap {
             self.pointer_in_treemap = false;
@@ -2318,12 +2836,11 @@ impl DiskMapHost for DiskMapView {
             self.set_highlight_extension(next);
             return true;
         }
-        if let Some((tx, ty)) = self.map_dip_to_treemap_coords(x_dip, y_dip) {
-            let hit = self.treemap.hit_test(tx, ty);
-            if hit.hit {
-                self.select_node(hit.node_idx, true, true);
-                return true;
-            }
+        if let Some(hit) = self.hit_test_treemap_dip(x_dip, y_dip)
+            && hit.hit
+        {
+            self.select_node(hit.node_idx, true, true);
+            return true;
         }
         false
     }
@@ -2338,24 +2855,24 @@ impl DiskMapHost for DiskMapView {
     }
 
     fn on_lbutton_dblclk(&mut self, x_dip: f32, y_dip: f32) -> bool {
-        if let Some((tx, ty)) = self.map_dip_to_treemap_coords(x_dip, y_dip) {
-            let hit = self.treemap.hit_test(tx, ty);
-            if hit.hit && !hit.is_aggregated {
-                let is_dir = self
-                    .tree
-                    .as_ref()
-                    .and_then(|t| t.nodes.get(hit.node_idx as usize))
-                    .is_some_and(|n| n.is_dir());
-                if is_dir {
-                    return self.zoom_to_node(hit.node_idx);
+        if let Some(hit) = self.hit_test_treemap_dip(x_dip, y_dip)
+            && hit.hit
+            && !hit.is_aggregated
+        {
+            let is_dir = self
+                .tree
+                .as_ref()
+                .and_then(|t| t.nodes.get(hit.node_idx as usize))
+                .is_some_and(|n| n.is_dir());
+            if is_dir {
+                return self.zoom_to_node(hit.node_idx);
+            }
+            if let Some(tree) = self.tree.as_ref() {
+                let path = tree.full_path_of(hit.node_idx);
+                if let Some(cb) = self.callbacks.as_ref() {
+                    (cb.on_open_path)(&path, false);
                 }
-                if let Some(tree) = self.tree.as_ref() {
-                    let path = tree.full_path_of(hit.node_idx);
-                    if let Some(cb) = self.callbacks.as_ref() {
-                        (cb.on_open_path)(&path, false);
-                    }
-                    return true;
-                }
+                return true;
             }
         }
         if let Some(row_idx) = self.hovered_tree_row
@@ -2376,28 +2893,25 @@ impl DiskMapHost for DiskMapView {
     }
 
     fn on_rbutton_down(&mut self, x_dip: f32, y_dip: f32) -> bool {
-        if let Some((tx, ty)) = self.map_dip_to_treemap_coords(x_dip, y_dip) {
-            let hit = self.treemap.hit_test(tx, ty);
-            if hit.hit {
-                self.select_node(hit.node_idx, true, true);
-                return true;
-            }
+        if let Some(hit) = self.hit_test_treemap_dip(x_dip, y_dip)
+            && hit.hit
+        {
+            self.select_node(hit.node_idx, true, true);
+            return true;
         }
         false
     }
 
     fn on_rbutton_up(&mut self, x_dip: f32, y_dip: f32, screen_pt: BridgePoint) -> bool {
-        if let Some((tx, ty)) = self.map_dip_to_treemap_coords(x_dip, y_dip) {
-            let hit = self.treemap.hit_test(tx, ty);
-            if hit.hit
-                && !hit.is_aggregated
-                && let Some(tree) = self.tree.as_ref()
-                && let Some(node) = tree.nodes.get(hit.node_idx as usize)
-                && let Some(cb) = self.callbacks.as_ref()
-            {
-                (cb.on_context_menu)(&tree.full_path_of(hit.node_idx), node.is_dir(), screen_pt);
-                return true;
-            }
+        if let Some(hit) = self.hit_test_treemap_dip(x_dip, y_dip)
+            && hit.hit
+            && !hit.is_aggregated
+            && let Some(tree) = self.tree.as_ref()
+            && let Some(node) = tree.nodes.get(hit.node_idx as usize)
+            && let Some(cb) = self.callbacks.as_ref()
+        {
+            (cb.on_context_menu)(&tree.full_path_of(hit.node_idx), node.is_dir(), screen_pt);
+            return true;
         }
         false
     }
@@ -2461,19 +2975,75 @@ fn u16_name_equals_str_ci(units: &[u16], target: &str) -> bool {
     ff_protocol::windows_path::windows_path_equal_u16(units, &target_u16)
 }
 
+fn is_descendant_or_self(tree: &StorageTree, node_idx: u32, ancestor_idx: u32) -> bool {
+    let mut cur = node_idx;
+    let max_depth = tree.nodes.len();
+    let mut steps = 0usize;
+    while (cur as usize) < tree.nodes.len() && steps <= max_depth {
+        if cur == ancestor_idx {
+            return true;
+        }
+        let parent = tree.nodes[cur as usize].parent_idx;
+        if parent == u32::MAX || parent == cur {
+            break;
+        }
+        cur = parent;
+        steps += 1;
+    }
+    false
+}
+
+fn resolve_dir_or_ancestor_by_path(tree: &StorageTree, full_path: &str) -> Option<u32> {
+    if tree.nodes.is_empty() || !tree.nodes[0].is_dir() {
+        return None;
+    }
+    if let Some(exact) = find_dir_node_by_path(tree, full_path) {
+        return Some(exact);
+    }
+    let mut cur_path = full_path.trim_end_matches(['\\', '/']);
+    while let Some(pos) = cur_path.rfind(['\\', '/']) {
+        let parent = &cur_path[..pos];
+        if parent.is_empty() {
+            break;
+        }
+        // Keep trailing slash on drive root like "C:\".
+        let probe = if parent.len() == 2 && parent.ends_with(':') {
+            format!("{parent}\\")
+        } else {
+            parent.to_owned()
+        };
+        if let Some(found) = find_dir_node_by_path(tree, &probe) {
+            return Some(found);
+        }
+        cur_path = parent;
+    }
+    Some(0)
+}
+
 fn find_dir_node_by_path(tree: &StorageTree, full_path: &str) -> Option<u32> {
+    find_node_by_path(tree, full_path, Some(true))
+}
+
+fn find_node_by_path(
+    tree: &StorageTree,
+    full_path: &str,
+    require_dir: Option<bool>,
+) -> Option<u32> {
     if tree.nodes.is_empty() || !tree.nodes[0].is_dir() {
         return None;
     }
     let root = tree.root_path.as_str();
+    let matches_kind = |idx: u32| -> bool {
+        require_dir.is_none_or(|want_dir| tree.nodes[idx as usize].is_dir() == want_dir)
+    };
     if windows_path_equal(root, full_path) {
-        return Some(0);
+        return matches_kind(0).then_some(0);
     }
     // Strip matching root prefix (case-insensitive) and descend O(depth).
     let root_trimmed = root.trim_end_matches(['\\', '/']);
     let full_trimmed = full_path.trim_end_matches(['\\', '/']);
     if windows_path_equal(root_trimmed, full_trimmed) {
-        return Some(0);
+        return matches_kind(0).then_some(0);
     }
     let rest = if full_trimmed.len() > root_trimmed.len()
         && full_trimmed.is_char_boundary(root_trimmed.len())
@@ -2487,9 +3057,7 @@ fn find_dir_node_by_path(tree: &StorageTree, full_path: &str) -> Option<u32> {
     } else if !root.is_ascii() || !full_path.is_ascii() {
         // Fallback for rare Unicode case-folding length changes across prefix boundary.
         for idx in 0..tree.nodes.len() as u32 {
-            if tree.nodes[idx as usize].is_dir()
-                && windows_path_equal(&tree.full_path_of(idx), full_path)
-            {
+            if matches_kind(idx) && windows_path_equal(&tree.full_path_of(idx), full_path) {
                 return Some(idx);
             }
         }
@@ -2498,11 +3066,10 @@ fn find_dir_node_by_path(tree: &StorageTree, full_path: &str) -> Option<u32> {
         return None;
     };
 
+    let segments: Vec<&str> = rest.split(['\\', '/']).filter(|s| !s.is_empty()).collect();
     let mut cur = 0u32;
-    for seg in rest.split(['\\', '/']) {
-        if seg.is_empty() {
-            continue;
-        }
+    for (seg_i, seg) in segments.iter().enumerate() {
+        let is_last = seg_i + 1 == segments.len();
         let node = &tree.nodes[cur as usize];
         let start = node.first_child_idx as usize;
         let end = start
@@ -2510,7 +3077,13 @@ fn find_dir_node_by_path(tree: &StorageTree, full_path: &str) -> Option<u32> {
             .min(tree.nodes.len());
         let mut next = None;
         for c in start..end {
-            if tree.nodes[c].is_dir() && u16_name_equals_str_ci(tree.name_u16_of(c as u32), seg) {
+            let child = &tree.nodes[c];
+            let kind_ok = if is_last {
+                matches_kind(c as u32)
+            } else {
+                child.is_dir()
+            };
+            if kind_ok && u16_name_equals_str_ci(tree.name_u16_of(c as u32), seg) {
                 next = Some(c as u32);
                 break;
             }
@@ -2614,11 +3187,9 @@ mod tests {
                 ..Default::default()
             },
         );
-        view.pixel_scratch.resize(640 * 480 * 4, 0xAA);
         view.rebuild_visible_tree_rows();
         view.rebuild_extension_list();
         assert!(!view.treemap.leaf_tiles().is_empty());
-        assert!(view.pixel_scratch.capacity() > 0);
         assert!(!view.visible_rows.is_empty());
 
         view.release_backing_buffers();
@@ -2628,9 +3199,433 @@ mod tests {
             "DiskMapView must drop its Arc<StorageTree>"
         );
         assert_eq!(view.treemap.retained_buffer_bytes(), 0);
-        assert_eq!(view.pixel_scratch.capacity(), 0);
+        assert_eq!(view.bake_stats().baked_texture_bytes, 0);
         assert_eq!(view.visible_rows.capacity(), 0);
         assert_eq!(view.sorted_extensions.capacity(), 0);
         assert_eq!(view.expanded_nodes.capacity(), 0);
+    }
+
+    #[test]
+    fn u6_oversized_budget_upload_failure_backoff_and_device_scope_fencing() {
+        let mut tree = StorageTree::new();
+        tree.root_path = r"C:\Huge".to_owned();
+        let (o0, l0) = tree.append_name("Huge");
+        let (o1, l1) = tree.append_name("big.bin");
+        tree.nodes.push(StorageNode {
+            parent_idx: u32::MAX,
+            first_child_idx: 1,
+            child_count: 1,
+            name_offset: o0,
+            name_len: l0,
+            flags: K_STORAGE_FLAG_DIR | K_STORAGE_FLAG_ALLOCATED_KNOWN,
+            ..Default::default()
+        });
+        tree.nodes.push(StorageNode {
+            parent_idx: 0,
+            name_offset: o1,
+            name_len: l1,
+            logical_bytes: 1_048_576,
+            allocated_bytes: 1_048_576,
+            flags: K_STORAGE_FLAG_ALLOCATED_KNOWN,
+            ..Default::default()
+        });
+        tree.finalize_rollups_at(false, 1);
+
+        let mut view = DiskMapView::new();
+        // Oversized high-DPI bounds: 5000 x 5000 @ 3.0 DPI -> 15000 x 15000 raw!
+        view.set_bounds(BridgeRectF {
+            left: 0.0,
+            top: 0.0,
+            right: 5000.0,
+            bottom: 5000.0,
+        });
+        view.set_tree(Some(Arc::new(tree)));
+        let (bw, bh) = view
+            .compute_budgeted_dimensions(3.0)
+            .expect("budgeted dims");
+        assert!(
+            u64::from(bw) * u64::from(bh) <= K_TREEMAP_MAX_PIXELS,
+            "budget exceeded: {bw}x{bh}"
+        );
+        assert!(bw <= K_TREEMAP_MAX_DIMENSION && bh <= K_TREEMAP_MAX_DIMENSION);
+
+        // Simulate upload failure on smaller viewport: backs off and STOPS after 3 attempts
+        // instead of rebaking on every paint!
+        view.set_bounds(BridgeRectF {
+            left: 0.0,
+            top: 0.0,
+            right: 400.0,
+            bottom: 300.0,
+        });
+        let mut upload_calls = 0usize;
+        let mut observed_widths = Vec::new();
+        for _ in 0..8 {
+            let _ = view.rebake_with_uploader(1.0, true, |w, _h, _bgra| {
+                upload_calls += 1;
+                observed_widths.push(w);
+                None // simulated GPU OOM / device loss
+            });
+            // Wait briefly for any scheduled off-thread bake to complete.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while view.in_flight_bake_key.is_some()
+                && view.bake_sync.0.lock().ready_frame.is_none()
+                && Instant::now() < deadline
+            {
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+        assert_eq!(upload_calls, 3, "failed uploads must back off and cap at 3");
+        assert!(
+            observed_widths.windows(2).all(|w| w[1] < w[0]),
+            "upload backoff must degrade resolution on retries: {observed_widths:?}"
+        );
+        assert_eq!(view.bake_stats().failed_upload_attempts, 3);
+        // Subsequent repaints must NOT schedule additional bakes while backoff is exhausted.
+        let bakes_before = view.bake_stats().completed_bakes;
+        for _ in 0..5 {
+            let _ = view.rebake_with_uploader(1.0, true, |_, _, _| {
+                upload_calls += 1;
+                None
+            });
+        }
+        assert_eq!(upload_calls, 3);
+        assert_eq!(view.bake_stats().completed_bakes, bakes_before);
+
+        // Device loss clears backoff, bumps device_generation, and rejects any stale frame.
+        view.clear_device_resources();
+        assert_eq!(view.bake_stats().failed_upload_attempts, 0);
+        // Inject a stale frame from previous device generation -> must be discarded!
+        let stale_key = TreemapBakeKey {
+            scope_generation: view.scope_generation,
+            tree_generation: view.tree_generation,
+            device_generation: view.device_generation - 1,
+            zoom_root_idx: 0,
+            pixel_width: 320,
+            pixel_height: 200,
+            use_allocated: false,
+            color_by_extension: false,
+            colorblind_safe: false,
+            highlight_ext_id: 0,
+            dark_theme: true,
+        };
+        view.bake_sync.0.lock().ready_frame = Some(BakedTreemapFrame {
+            key: stale_key,
+            treemap: CushionTreemap::new(),
+            bgra: vec![0u8; 320 * 200 * 4],
+            width: 320,
+            height: 200,
+        });
+        let mut stale_uploaded = false;
+        let _ = view.rebake_with_uploader(1.0, true, |_, _, _| {
+            stale_uploaded = true;
+            None
+        });
+        assert!(
+            !stale_uploaded,
+            "stale frame from old device generation must never upload"
+        );
+    }
+
+    #[test]
+    fn u7_progressive_reorder_preserves_zoom_selection_and_handles_removed_target() {
+        let build_rev =
+            |root: &str, alpha_sz: u64, beta_sz: u64, include_sub: bool| -> Arc<StorageTree> {
+                let mut tree = StorageTree::new();
+                tree.root_path = root.to_owned();
+                let (r0, rl0) = tree.append_name("Work");
+                let (da, dal) = tree.append_name("alpha");
+                let (db, dbl) = tree.append_name("beta");
+                tree.nodes.push(StorageNode {
+                    parent_idx: u32::MAX,
+                    first_child_idx: 1,
+                    child_count: 2,
+                    name_offset: r0,
+                    name_len: rl0,
+                    flags: K_STORAGE_FLAG_DIR | K_STORAGE_FLAG_ALLOCATED_KNOWN,
+                    ..Default::default()
+                });
+                if include_sub {
+                    let (ds, dsl) = tree.append_name("sub");
+                    let (fa, fal) = tree.append_name("keep.txt");
+                    let (fb, fbl) = tree.append_name("other.bin");
+                    // 1: alpha -> child 3 (sub)
+                    tree.nodes.push(StorageNode {
+                        parent_idx: 0,
+                        first_child_idx: 3,
+                        child_count: 1,
+                        name_offset: da,
+                        name_len: dal,
+                        flags: K_STORAGE_FLAG_DIR | K_STORAGE_FLAG_ALLOCATED_KNOWN,
+                        ..Default::default()
+                    });
+                    // 2: beta -> child 5 (other.bin)
+                    tree.nodes.push(StorageNode {
+                        parent_idx: 0,
+                        first_child_idx: 5,
+                        child_count: 1,
+                        name_offset: db,
+                        name_len: dbl,
+                        flags: K_STORAGE_FLAG_DIR | K_STORAGE_FLAG_ALLOCATED_KNOWN,
+                        ..Default::default()
+                    });
+                    // 3: sub -> child 4 (keep.txt)
+                    tree.nodes.push(StorageNode {
+                        parent_idx: 1,
+                        first_child_idx: 4,
+                        child_count: 1,
+                        name_offset: ds,
+                        name_len: dsl,
+                        flags: K_STORAGE_FLAG_DIR | K_STORAGE_FLAG_ALLOCATED_KNOWN,
+                        ..Default::default()
+                    });
+                    // 4: keep.txt
+                    tree.nodes.push(StorageNode {
+                        parent_idx: 3,
+                        name_offset: fa,
+                        name_len: fal,
+                        logical_bytes: alpha_sz,
+                        allocated_bytes: alpha_sz,
+                        flags: K_STORAGE_FLAG_ALLOCATED_KNOWN,
+                        ..Default::default()
+                    });
+                    // 5: other.bin
+                    tree.nodes.push(StorageNode {
+                        parent_idx: 2,
+                        name_offset: fb,
+                        name_len: fbl,
+                        logical_bytes: beta_sz,
+                        allocated_bytes: beta_sz,
+                        flags: K_STORAGE_FLAG_ALLOCATED_KNOWN,
+                        ..Default::default()
+                    });
+                } else {
+                    let (fa2, fa2l) = tree.append_name("survivor.txt");
+                    let (fb, fbl) = tree.append_name("other.bin");
+                    // 1: alpha -> child 3 (survivor.txt); `sub` was removed!
+                    tree.nodes.push(StorageNode {
+                        parent_idx: 0,
+                        first_child_idx: 3,
+                        child_count: 1,
+                        name_offset: da,
+                        name_len: dal,
+                        flags: K_STORAGE_FLAG_DIR | K_STORAGE_FLAG_ALLOCATED_KNOWN,
+                        ..Default::default()
+                    });
+                    // 2: beta -> child 4 (other.bin)
+                    tree.nodes.push(StorageNode {
+                        parent_idx: 0,
+                        first_child_idx: 4,
+                        child_count: 1,
+                        name_offset: db,
+                        name_len: dbl,
+                        flags: K_STORAGE_FLAG_DIR | K_STORAGE_FLAG_ALLOCATED_KNOWN,
+                        ..Default::default()
+                    });
+                    // 3: survivor.txt
+                    tree.nodes.push(StorageNode {
+                        parent_idx: 1,
+                        name_offset: fa2,
+                        name_len: fa2l,
+                        logical_bytes: alpha_sz,
+                        allocated_bytes: alpha_sz,
+                        flags: K_STORAGE_FLAG_ALLOCATED_KNOWN,
+                        ..Default::default()
+                    });
+                    // 4: other.bin
+                    tree.nodes.push(StorageNode {
+                        parent_idx: 2,
+                        name_offset: fb,
+                        name_len: fbl,
+                        logical_bytes: beta_sz,
+                        allocated_bytes: beta_sz,
+                        flags: K_STORAGE_FLAG_ALLOCATED_KNOWN,
+                        ..Default::default()
+                    });
+                }
+                tree.finalize_rollups_at(false, 1);
+                Arc::new(tree)
+            };
+
+        let mut view = DiskMapView::new();
+        view.set_bounds(BridgeRectF {
+            left: 0.0,
+            top: 0.0,
+            right: 800.0,
+            bottom: 600.0,
+        });
+
+        // Rev 1: beta (10_000) > alpha (1_000), so beta is slot 1 and alpha is slot 2!
+        let rev1 = build_rev(r"C:\Work", 1_000, 10_000, true);
+        let alpha_idx_r1 = find_dir_node_by_path(&rev1, r"C:\Work\alpha").unwrap();
+        let beta_idx_r1 = find_dir_node_by_path(&rev1, r"C:\Work\beta").unwrap();
+        assert_ne!(alpha_idx_r1, beta_idx_r1);
+
+        view.set_tree(Some(Arc::clone(&rev1)));
+        assert!(view.zoom_to_path(r"C:\Work\alpha\sub"));
+        let keep_idx_r1 =
+            find_node_by_path(&rev1, r"C:\Work\alpha\sub\keep.txt", Some(false)).expect("keep.txt");
+        view.select_node(keep_idx_r1, true, false);
+        assert_eq!(view.zoom_root_path(), r"C:\Work\alpha\sub");
+        assert_eq!(view.selected_path(), r"C:\Work\alpha\sub\keep.txt");
+
+        // Rev 2 (same scope): alpha grows to 50_000 > beta 10_000, swapping sibling indices!
+        let rev2 = build_rev(r"C:\Work", 50_000, 10_000, true);
+        let alpha_idx_r2 = find_dir_node_by_path(&rev2, r"C:\Work\alpha").unwrap();
+        assert_ne!(alpha_idx_r1, alpha_idx_r2, "sibling indices must reorder");
+        view.set_tree(Some(rev2));
+        assert_eq!(
+            view.zoom_root_path(),
+            r"C:\Work\alpha\sub",
+            "zoom must stay on surviving identity after sibling reorder"
+        );
+        assert_eq!(
+            view.selected_path(),
+            r"C:\Work\alpha\sub\keep.txt",
+            "selection must stay on surviving identity after sibling reorder"
+        );
+
+        // Rev 3 (same scope): `sub` and `keep.txt` disappear while `alpha` survives!
+        let rev3 = build_rev(r"C:\Work", 50_000, 10_000, false);
+        view.set_tree(Some(rev3));
+        assert_eq!(
+            view.zoom_root_path(),
+            r"C:\Work\alpha",
+            "removed zoomed folder must fall back to deepest surviving ancestor"
+        );
+        assert_eq!(
+            view.selected_path(),
+            "",
+            "removed selected file must invalidate rather than retarget a sibling"
+        );
+        assert!(
+            view.treemap.leaf_tiles().is_empty(),
+            "stale treemap geometry for removed zoom target must be cleared immediately"
+        );
+
+        // Rev 4 (explicit scope change to D:\Other): resets cleanly to new root!
+        let rev4 = build_rev(r"D:\Other", 5_000, 1_000, true);
+        view.set_tree(Some(rev4));
+        assert_eq!(view.zoom_root_path(), r"D:\Other");
+        assert_eq!(view.selected_path(), r"D:\Other");
+    }
+
+    #[test]
+    fn u7_stale_treemap_geometry_cannot_retarget_clicks_or_hover_before_bake_commits() {
+        let make_two_file_tree = |a_bytes: u64, b_bytes: u64| -> Arc<StorageTree> {
+            let mut tree = StorageTree::new();
+            tree.root_path = r"C:\Order".to_owned();
+            let (r0, rl0) = tree.append_name("Order");
+            let (fa, fal) = tree.append_name("alpha.bin");
+            let (fb, fbl) = tree.append_name("beta.bin");
+            tree.nodes.push(StorageNode {
+                parent_idx: u32::MAX,
+                first_child_idx: 1,
+                child_count: 2,
+                name_offset: r0,
+                name_len: rl0,
+                flags: K_STORAGE_FLAG_DIR | K_STORAGE_FLAG_ALLOCATED_KNOWN,
+                ..Default::default()
+            });
+            tree.nodes.push(StorageNode {
+                parent_idx: 0,
+                name_offset: fa,
+                name_len: fal,
+                logical_bytes: a_bytes,
+                allocated_bytes: a_bytes,
+                flags: K_STORAGE_FLAG_ALLOCATED_KNOWN,
+                ..Default::default()
+            });
+            tree.nodes.push(StorageNode {
+                parent_idx: 0,
+                name_offset: fb,
+                name_len: fbl,
+                logical_bytes: b_bytes,
+                allocated_bytes: b_bytes,
+                flags: K_STORAGE_FLAG_ALLOCATED_KNOWN,
+                ..Default::default()
+            });
+            tree.finalize_rollups_at(false, 1);
+            Arc::new(tree)
+        };
+
+        let mut view = DiskMapView::new();
+        view.set_bounds(BridgeRectF {
+            left: 0.0,
+            top: 0.0,
+            right: 800.0,
+            bottom: 600.0,
+        });
+
+        // Rev 1: beta (90_000) is slot 1, alpha (10_000) is slot 2.
+        let rev1 = make_two_file_tree(10_000, 90_000);
+        assert_eq!(rev1.name_of(1), "beta.bin");
+        assert_eq!(rev1.name_of(2), "alpha.bin");
+        view.set_tree(Some(Arc::clone(&rev1)));
+        let tm_opts = TreemapLayoutOptions {
+            width: view.treemap_rect.width(),
+            height: view.treemap_rect.height(),
+            root_node_idx: 0,
+            ..Default::default()
+        };
+        view.treemap.build_layout(&rev1, &tm_opts);
+        view.baked_key = view.desired_bake_key(
+            view.treemap_rect.width() as u32,
+            view.treemap_rect.height() as u32,
+            true,
+        );
+        // Select alpha.bin (slot 2 in rev1) and verify clicking tile 0 hits beta.bin while rev1 matches.
+        let tile0_center_dip = view.map_treemap_rect_to_dip(view.treemap.leaf_tiles()[0].rect);
+        let cx = 0.5 * (tile0_center_dip.left + tile0_center_dip.right);
+        let cy = 0.5 * (tile0_center_dip.top + tile0_center_dip.bottom);
+        assert!(view.on_lbutton_down(cx, cy));
+        assert_eq!(view.selected_path(), r"C:\Order\beta.bin");
+
+        // Rev 2: alpha grows to 200_000 so slot 1 becomes alpha.bin and slot 2 becomes beta.bin!
+        // `view.treemap` still holds rev1's layout until rev2's off-thread bake commits.
+        let rev2 = make_two_file_tree(200_000, 90_000);
+        assert_eq!(rev2.name_of(1), "alpha.bin");
+        assert_eq!(rev2.name_of(2), "beta.bin");
+        view.set_tree(Some(Arc::clone(&rev2)));
+        assert_eq!(
+            view.selected_path(),
+            r"C:\Order\beta.bin",
+            "selection must remain on beta.bin after reorder"
+        );
+        assert!(
+            view.selected_tile_rect.is_none(),
+            "stale tile rect must not highlight reordered index before bake commits"
+        );
+
+        // Hovering, clicking, double-clicking, or right-clicking the stale treemap MUST NOT
+        // retarget `alpha.bin` (which now occupies rev1's slot 1)!
+        let _ = view.on_mouse_move(cx, cy);
+        assert!(
+            !view.hovered_hit.hit,
+            "hover must ignore stale treemap geometry before rev2 bake commits"
+        );
+        assert!(!view.on_lbutton_down(cx, cy));
+        assert!(!view.on_lbutton_dblclk(cx, cy));
+        assert!(!view.on_rbutton_down(cx, cy));
+        assert!(!view.on_rbutton_up(cx, cy, BridgePoint { x: 0, y: 0 }));
+        assert_eq!(
+            view.selected_path(),
+            r"C:\Order\beta.bin",
+            "click on stale treemap must never retarget reordered sibling"
+        );
+
+        // Once the matching rev2 geometry commits atomically, hit testing resolves rev2 cleanly.
+        view.treemap.build_layout(&rev2, &tm_opts);
+        view.baked_key = view.desired_bake_key(
+            view.treemap_rect.width() as u32,
+            view.treemap_rect.height() as u32,
+            true,
+        );
+        view.refresh_selected_tile_rect();
+        assert!(view.selected_tile_rect.is_some());
+        let rev2_tile0 = view.map_treemap_rect_to_dip(view.treemap.leaf_tiles()[0].rect);
+        let r2x = 0.5 * (rev2_tile0.left + rev2_tile0.right);
+        let r2y = 0.5 * (rev2_tile0.top + rev2_tile0.bottom);
+        assert!(view.on_lbutton_down(r2x, r2y));
+        assert_eq!(view.selected_path(), r"C:\Order\alpha.bin");
     }
 }

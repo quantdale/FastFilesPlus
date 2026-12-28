@@ -817,3 +817,244 @@ fn bench_a4_a6_accounting_and_hard_links() {
         alias_peak_id_bytes as f64 / 1024.0
     );
 }
+
+/// U4-U7 benchmark: failed last wake, resize/DPI burst CPU/memory/input-delay,
+/// progressive reorder zoom/selection preservation, and async slow-UI-consumer
+/// progressive snapshot case.
+#[test]
+#[ignore]
+fn bench_u4_u7_storage_rendering_and_lifetime() {
+    use ff_ui::features::parallel_storage_scanner::{
+        ScanEvent, ScanTerminalState, StorageScanDeliverySlot,
+    };
+    use ff_ui::shell_bridge::{BridgeRectF, DiskMapHost};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    // 1. U4 probe: failed last wake after intermediate tree
+    let slot = StorageScanDeliverySlot::new();
+    slot.begin_scan(1);
+    let t_prog = build_synthetic_tree(20, 10);
+    let _ = slot.publish(
+        1,
+        r"c:\u4",
+        ScanEvent::Progress {
+            files: 200,
+            folders: 20,
+            bytes: 1_000_000,
+            tree: Some(Arc::clone(&t_prog)),
+        },
+        || true,
+    );
+    let _ = slot.take_pending();
+    let t_final = build_synthetic_tree(25, 10);
+    let w_final = Arc::downgrade(&t_final);
+    let posted_ok = slot.publish(
+        1,
+        r"c:\u4",
+        ScanEvent::Finished {
+            state: ScanTerminalState::Completed,
+            files: 250,
+            folders: 25,
+            bytes: 2_000_000,
+            tree: Some(t_final),
+        },
+        || false, // simulated PostMessageW failure
+    );
+    let recovered = slot.take_pending();
+    println!(
+        "U4_PROBE posted_ok={} abandoned_tree_dropped={} terminal_recovered={}",
+        posted_ok,
+        w_final.upgrade().is_none(),
+        recovered.as_ref().and_then(|u| u.terminal).is_some()
+    );
+
+    // 2. U6 probe: budgeted resize burst at multiple DPI scales (100%, 150%, 200%, 400%, 16K!)
+    use ff_ui_core::storage::{
+        K_TREEMAP_MAX_DIMENSION, K_TREEMAP_MAX_PIXELS, clamp_treemap_dimensions_to_budget,
+    };
+    let tree_100k = build_synthetic_tree(500, 200);
+    let dims: &[(u32, u32)] = &[
+        (1280, 720),
+        (1920, 1080),
+        (2560, 1440),
+        (3840, 2160),
+        (5120, 2880),
+        (7680, 4320),
+        (16384, 16384),
+        (1920, 1080),
+    ];
+    let mut bake_ms = Vec::with_capacity(dims.len());
+    let mut peak_scratch_bytes = 0usize;
+    let mut peak_texture_bytes = 0usize;
+    let mut tm = CushionTreemap::new();
+    let mut scratch = Vec::new();
+    for &(raw_w, raw_h) in dims {
+        let (w, h) = clamp_treemap_dimensions_to_budget(
+            raw_w,
+            raw_h,
+            K_TREEMAP_MAX_PIXELS,
+            K_TREEMAP_MAX_DIMENSION,
+        );
+        let t = Instant::now();
+        let opts = TreemapLayoutOptions {
+            width: w as f32,
+            height: h as f32,
+            dark_theme: true,
+            ..Default::default()
+        };
+        tm.build_layout(&tree_100k, &opts);
+        let (bw, bh) = render_treemap_into_bgra_bytes(&tm, &tree_100k, &opts, &mut scratch);
+        bake_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+        peak_scratch_bytes = peak_scratch_bytes.max(scratch.capacity());
+        peak_texture_bytes = peak_texture_bytes.max((bw as usize) * (bh as usize) * 4);
+    }
+    let bake_p95 = percentile(&mut bake_ms.clone(), 0.95);
+    println!(
+        "BENCH_METRIC track=U name=treemap_resize_burst_budgeted p95_ms={bake_p95:.2} bakes={} peak_scratch_mib={:.1} peak_texture_mib={:.1}",
+        dims.len(),
+        peak_scratch_bytes as f64 / (1024.0 * 1024.0),
+        peak_texture_bytes as f64 / (1024.0 * 1024.0),
+    );
+
+    // 2b. U6 off-thread foreground input delay during rapid resize burst on DiskMapView
+    let mut fg_view = DiskMapView::new();
+    fg_view.set_tree(Some(Arc::clone(&tree_100k)));
+    let renderer = ff_ui_win32::d2d_renderer::D2DRenderer::new();
+    let mut fg_resize_us = Vec::with_capacity(dims.len());
+    for &(raw_w, raw_h) in dims {
+        let t = Instant::now();
+        fg_view.set_bounds(BridgeRectF {
+            left: 0.0,
+            top: 0.0,
+            right: (raw_w as f32).min(5000.0),
+            bottom: (raw_h as f32).min(5000.0),
+        });
+        let _ = fg_view.rebake_if_needed(&renderer, 2.0, true);
+        fg_resize_us.push(t.elapsed().as_secs_f64() * 1_000_000.0);
+    }
+    let fg_p95_us = percentile(&mut fg_resize_us, 0.95);
+    let stats = fg_view.bake_stats();
+    println!(
+        "BENCH_METRIC track=U name=disk_map_off_thread_resize_burst fg_input_p95_us={fg_p95_us:.1} completed_bakes={} cancelled_bakes={} peak_worker_scratch_mib={:.1}",
+        stats.completed_bakes,
+        stats.cancelled_bakes,
+        stats.peak_scratch_bytes as f64 / (1024.0 * 1024.0),
+    );
+    fg_view.release_backing_buffers();
+    assert_eq!(fg_view.bake_stats().retained_treemap_bytes, 0);
+
+    // 3. U7 probe: zoom + selection across same-scope progressive revision
+    let mut view = DiskMapView::new();
+    view.set_bounds(BridgeRectF {
+        left: 0.0,
+        top: 0.0,
+        right: 1200.0,
+        bottom: 800.0,
+    });
+    let t_rev1 = build_synthetic_tree(10, 5);
+    let t_rev2 = build_synthetic_tree(12, 5);
+    view.set_tree(Some(t_rev1));
+    let zoomed = view.zoom_to_path(r"C:\dir_0003");
+    view.set_tree(Some(t_rev2));
+    let zoom_after_rev2 = view.zoom_root_path();
+    println!(
+        "U7_PROBE zoomed_before={} zoom_after_rev2={}",
+        zoomed, zoom_after_rev2
+    );
+
+    // 4. Async slow-UI-consumer progressive snapshot case (real scanner + slow UI drain + simulated input)
+    let tmp = TempDir::new().expect("tempdir");
+    for d in 0..250usize {
+        let dir = tmp
+            .path()
+            .join(format!("g_{:02}", d % 10))
+            .join(format!("d_{d:04}"));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        for f in 0..20usize {
+            std::fs::write(dir.join(format!("f_{f:02}.dat")), b"payload-u4-u7").expect("write");
+        }
+    }
+    let root_str = tmp.path().to_string_lossy().into_owned();
+    let delivery = Arc::new(StorageScanDeliverySlot::new());
+    delivery.begin_scan(1);
+    let scan_done = Arc::new(AtomicBool::new(false));
+    let peak_pending_trees = Arc::new(AtomicUsize::new(0));
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let scanner = ParallelStorageScanner::new();
+    let del_cb = Arc::clone(&delivery);
+    let done_cb = Arc::clone(&scan_done);
+    let pp_cb = Arc::clone(&peak_pending_trees);
+    let w_cb = Arc::clone(&wakes);
+    let t_start = Instant::now();
+    assert!(scanner.start_scan_events(
+        &root_str,
+        Some(Box::new(move |ev| {
+            let is_fin = matches!(ev, ScanEvent::Finished { .. });
+            let _ = del_cb.publish(1, "scope", ev, || {
+                w_cb.fetch_add(1, Ordering::Relaxed);
+                true
+            });
+            pp_cb.fetch_max(del_cb.pending_tree_count(), Ordering::Relaxed);
+            if is_fin {
+                done_cb.store(true, Ordering::Release);
+            }
+        })),
+        ScanOptions {
+            worker_threads: 4,
+            progress_interval_ms: 15,
+            snapshot_interval_ms: 25,
+            use_allocated_for_order: false,
+            emit_progressive_snapshots: true,
+        },
+    ));
+    let mut ui_view = DiskMapView::new();
+    ui_view.set_bounds(BridgeRectF {
+        left: 0.0,
+        top: 0.0,
+        right: 1280.0,
+        bottom: 800.0,
+    });
+    let mut ui_input_delays_ms = Vec::new();
+    let mut consumed_snapshots = 0usize;
+    let mut peak_retained_bytes = 0usize;
+    loop {
+        let tick_t0 = Instant::now();
+        if let Some(upd) = delivery.take_pending() {
+            if let Some(t) = upd.tree {
+                consumed_snapshots += 1;
+                peak_retained_bytes = peak_retained_bytes.max(estimate_storage_tree_bytes(&t));
+                ui_view.set_tree(Some(t));
+            }
+            if upd.terminal.is_some() {
+                ui_input_delays_ms.push(tick_t0.elapsed().as_secs_f64() * 1000.0);
+                break;
+            }
+        }
+        ui_input_delays_ms.push(tick_t0.elapsed().as_secs_f64() * 1000.0);
+        if scan_done.load(Ordering::Acquire)
+            && delivery.pending_tree_count() == 0
+            && let Some(upd) = delivery.take_pending()
+        {
+            if let Some(t) = upd.tree {
+                consumed_snapshots += 1;
+                peak_retained_bytes = peak_retained_bytes.max(estimate_storage_tree_bytes(&t));
+                ui_view.set_tree(Some(t));
+            }
+            if upd.terminal.is_some() {
+                break;
+            }
+        }
+        // Slow UI consumer (25 ms per frame)
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    scanner.wait();
+    let total_ms = t_start.elapsed().as_secs_f64() * 1000.0;
+    let input_p95_ms = percentile(&mut ui_input_delays_ms, 0.95);
+    println!(
+        "BENCH_METRIC track=U name=async_slow_ui_progressive_snapshot total_ms={total_ms:.2} consumed_snapshots={consumed_snapshots} peak_pending_trees={} wakes={} peak_retained_kib={:.1} ui_apply_p95_ms={input_p95_ms:.3}",
+        peak_pending_trees.load(Ordering::Relaxed),
+        wakes.load(Ordering::Relaxed),
+        peak_retained_bytes as f64 / 1024.0,
+    );
+}

@@ -1219,6 +1219,19 @@ impl StorageTree {
     }
 
     pub fn finalize_rollups_at(&mut self, use_allocated_for_order: bool, now_ft: u64) {
+        let _ = self.finalize_rollups_cancellable(use_allocated_for_order, now_ft, || false);
+    }
+
+    /// Runs full storage tree deduplication, bottom-up rollups, sibling sorting, and top-K
+    /// aggregation while periodically polling `is_cancelled`.
+    ///
+    /// Returns `true` when rollups completed normally, or `false` if cancelled early.
+    pub fn finalize_rollups_cancellable(
+        &mut self,
+        use_allocated_for_order: bool,
+        now_ft: u64,
+        is_cancelled: impl Fn() -> bool,
+    ) -> bool {
         self.extension_breakdown.clear();
         self.category_breakdown.clear();
         self.top_largest_files.clear();
@@ -1228,13 +1241,23 @@ impl StorageTree {
         if self.nodes.is_empty() {
             self.pending_file_identities.clear();
             self.pending_file_identities.shrink_to_fit();
-            return;
+            return !is_cancelled();
+        }
+        if is_cancelled() {
+            self.pending_file_identities.clear();
+            self.pending_file_identities.shrink_to_fit();
+            return false;
         }
         let node_count = self.nodes.len();
 
         // Pass 0a: Normalize leaf file allocation fields so measured vs estimated bytes
         // are strictly separated before deduplication and bottom-up rollups.
-        for node in &mut self.nodes {
+        for (i, node) in self.nodes.iter_mut().enumerate() {
+            if (i & 1023) == 0 && is_cancelled() {
+                self.pending_file_identities.clear();
+                self.pending_file_identities.shrink_to_fit();
+                return false;
+            }
             if node.is_dir() {
                 continue;
             }
@@ -1272,7 +1295,10 @@ impl StorageTree {
             let mut shared_owners: HashSet<u32, BuildHasherDefault<FastExtHasher>> =
                 HashSet::default();
 
-            for (node_idx, id) in pending {
+            for (iter_idx, (node_idx, id)) in pending.into_iter().enumerate() {
+                if (iter_idx & 1023) == 0 && is_cancelled() {
+                    return false;
+                }
                 if (node_idx as usize) >= node_count
                     || self.nodes[node_idx as usize].is_dir()
                     || !id.is_valid()
@@ -1365,6 +1391,9 @@ impl StorageTree {
         }
         let mut cursor = 0usize;
         while cursor < bfs_dirs.len() {
+            if (cursor & 511) == 0 && is_cancelled() {
+                return false;
+            }
             let u = bfs_dirs[cursor] as usize;
             cursor += 1;
             let dir = self.nodes[u];
@@ -1393,7 +1422,10 @@ impl StorageTree {
             self.is_partial = true;
         }
 
-        for &u_idx in bfs_dirs.iter().rev() {
+        for (rev_idx, &u_idx) in bfs_dirs.iter().rev().enumerate() {
+            if (rev_idx & 511) == 0 && is_cancelled() {
+                return false;
+            }
             let u = u_idx as usize;
             let dir = self.nodes[u];
             let mut sum_logical = 0u64;
@@ -1490,6 +1522,9 @@ impl StorageTree {
         }
         let mut sort_cursor = 0usize;
         while sort_cursor < bfs_dirs.len() {
+            if (sort_cursor & 255) == 0 && is_cancelled() {
+                return false;
+            }
             let u = bfs_dirs[sort_cursor] as usize;
             sort_cursor += 1;
             let dir = self.nodes[u];
@@ -1583,6 +1618,9 @@ impl StorageTree {
         let mut min_recent_primary = 0u64;
 
         for (idx, n) in self.nodes.iter().enumerate() {
+            if (idx & 1023) == 0 && is_cancelled() {
+                return false;
+            }
             let metric = node_metric_bytes(n, use_allocated_for_order);
             let measured_alloc = n.allocated_bytes;
             let est_alloc = n.effective_allocated_bytes();
@@ -1767,6 +1805,7 @@ impl StorageTree {
                 ScanCoverageStatus::Complete
             };
         }
+        !is_cancelled()
     }
 }
 

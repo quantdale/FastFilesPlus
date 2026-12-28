@@ -5,6 +5,54 @@ use crate::ui_theme::{ColorF, RectF};
 
 use super::tree::{K_STORAGE_CATEGORY_COUNT, K_STORAGE_CATEGORY_OTHER, StorageTree};
 
+/// Maximum single-axis treemap raster dimension in pixels.
+pub const K_TREEMAP_MAX_DIMENSION: u32 = 8_192;
+
+/// Combined pixel budget (`width * height`) for treemap CPU scratch and GPU texture
+/// (16 MP = 64 MiB BGRA8 scratch + 64 MiB GPU texture, capping combined budget at 128 MiB).
+pub const K_TREEMAP_MAX_PIXELS: u64 = 16_777_216;
+
+/// Clamps requested `(raw_w, raw_h)` pixel dimensions into both `max_dim` per axis and
+/// the combined `max_pixels` (`w * h`) area budget while preserving aspect ratio.
+#[must_use]
+pub fn clamp_treemap_dimensions_to_budget(
+    raw_w: u32,
+    raw_h: u32,
+    max_pixels: u64,
+    max_dim: u32,
+) -> (u32, u32) {
+    if raw_w == 0 || raw_h == 0 || max_pixels == 0 || max_dim == 0 {
+        return (0, 0);
+    }
+    let mut w = f64::from(raw_w);
+    let mut h = f64::from(raw_h);
+    let max_d = f64::from(max_dim);
+    if w > max_d || h > max_d {
+        let scale = (max_d / w).min(max_d / h);
+        w *= scale;
+        h *= scale;
+    }
+    let area = w * h;
+    let max_a = max_pixels as f64;
+    if area > max_a {
+        let scale = (max_a / area).sqrt();
+        w *= scale;
+        h *= scale;
+    }
+    let mut out_w = (w.floor() as u32).clamp(1, max_dim);
+    let mut out_h = (h.floor() as u32).clamp(1, max_dim);
+    while u64::from(out_w).saturating_mul(u64::from(out_h)) > max_pixels {
+        if out_w >= out_h && out_w > 1 {
+            out_w -= 1;
+        } else if out_h > 1 {
+            out_h -= 1;
+        } else {
+            break;
+        }
+    }
+    (out_w, out_h)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct CushionSurface {
     pub ax: f64,
@@ -436,6 +484,20 @@ impl CushionTreemap {
     }
 
     pub fn build_layout(&mut self, tree: &StorageTree, options: &TreemapLayoutOptions) {
+        let _ = self.build_layout_cancellable(tree, options, || false);
+    }
+
+    /// Builds the squarified cushion treemap layout and spatial hit-test grid while
+    /// periodically checking `is_cancelled`.
+    ///
+    /// Returns `true` when layout and grid completed normally, or `false` if cancelled early
+    /// (clearing partial geometry so incomplete layouts are never exposed).
+    pub fn build_layout_cancellable(
+        &mut self,
+        tree: &StorageTree,
+        options: &TreemapLayoutOptions,
+        is_cancelled: impl Fn() -> bool,
+    ) -> bool {
         self.leaf_tiles.clear();
         self.leaf_rects.clear();
         self.folder_regions.clear();
@@ -456,18 +518,22 @@ impl CushionTreemap {
         self.root_node_idx = options.root_node_idx;
         self.total_bytes = 0;
 
+        if is_cancelled() {
+            return false;
+        }
+
         if self.width < 1.0
             || self.height < 1.0
             || tree.is_empty()
             || (self.root_node_idx as usize) >= tree.nodes.len()
         {
-            return;
+            return true;
         }
 
         let root = tree.nodes[self.root_node_idx as usize];
         self.total_bytes = tree.metric_bytes(self.root_node_idx, options.use_allocated_bytes);
         if self.total_bytes == 0 {
-            return;
+            return true;
         }
 
         let full_rect = RectF::new(0.0, 0.0, self.width, self.height);
@@ -499,7 +565,8 @@ impl CushionTreemap {
         } else {
             self.leaf_tiles.reserve(4096);
             self.folder_regions.reserve(512);
-            self.layout_directory(
+            let mut cancel_counter = 0u32;
+            if !self.layout_directory(
                 tree,
                 self.root_node_idx,
                 0.0,
@@ -511,14 +578,30 @@ impl CushionTreemap {
                 0,
                 options,
                 full_rect,
-            );
+                &is_cancelled,
+                &mut cancel_counter,
+            ) {
+                self.leaf_tiles.clear();
+                self.leaf_rects.clear();
+                self.folder_regions.clear();
+                self.layout_scratch.clear();
+                return false;
+            }
         }
 
-        self.build_spatial_grid();
+        if !self.build_spatial_grid(&is_cancelled) {
+            self.leaf_tiles.clear();
+            self.leaf_rects.clear();
+            self.folder_regions.clear();
+            self.grid_offsets.clear();
+            self.grid_tile_indices.clear();
+            return false;
+        }
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn layout_directory(
+    fn layout_directory<F: Fn() -> bool>(
         &mut self,
         tree: &StorageTree,
         dir_node_idx: u32,
@@ -531,9 +614,15 @@ impl CushionTreemap {
         depth: u32,
         options: &TreemapLayoutOptions,
         enclosing_parent_rect: RectF,
-    ) {
+        is_cancelled: &F,
+        cancel_counter: &mut u32,
+    ) -> bool {
+        *cancel_counter = cancel_counter.wrapping_add(1);
+        if (*cancel_counter & 63) == 0 && is_cancelled() {
+            return false;
+        }
         if w <= 0.0 || h <= 0.0 || (dir_node_idx as usize) >= tree.nodes.len() {
-            return;
+            return true;
         }
         let dir = tree.nodes[dir_node_idx as usize];
         let dir_rect = make_rect_f(x, y, x + w, y + h);
@@ -591,7 +680,7 @@ impl CushionTreemap {
                 is_aggregated: false,
                 is_cloud_placeholder: false,
             });
-            return;
+            return true;
         }
 
         let scratch_base = self.layout_scratch.len();
@@ -639,7 +728,7 @@ impl CushionTreemap {
                     is_cloud_placeholder: false,
                 });
             }
-            return;
+            return true;
         }
 
         if !already_sorted {
@@ -756,7 +845,7 @@ impl CushionTreemap {
                     if iw <= 0.0 || ih <= 0.0 {
                         continue;
                     }
-                    self.emit_or_recurse(
+                    if !self.emit_or_recurse(
                         tree,
                         dir_node_idx,
                         item,
@@ -771,7 +860,12 @@ impl CushionTreemap {
                         dir_rect,
                         min_dim,
                         min_area,
-                    );
+                        is_cancelled,
+                        cancel_counter,
+                    ) {
+                        self.layout_scratch.truncate(scratch_base);
+                        return false;
+                    }
                 }
                 cx += strip_w;
                 cw = (cw - strip_w).max(0.0);
@@ -808,7 +902,7 @@ impl CushionTreemap {
                     if iw <= 0.0 || ih <= 0.0 {
                         continue;
                     }
-                    self.emit_or_recurse(
+                    if !self.emit_or_recurse(
                         tree,
                         dir_node_idx,
                         item,
@@ -823,7 +917,12 @@ impl CushionTreemap {
                         dir_rect,
                         min_dim,
                         min_area,
-                    );
+                        is_cancelled,
+                        cancel_counter,
+                    ) {
+                        self.layout_scratch.truncate(scratch_base);
+                        return false;
+                    }
                 }
                 cy += strip_h;
                 ch = (ch - strip_h).max(0.0);
@@ -833,10 +932,11 @@ impl CushionTreemap {
             idx = row_end;
         }
         self.layout_scratch.truncate(scratch_base);
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn emit_or_recurse(
+    fn emit_or_recurse<F: Fn() -> bool>(
         &mut self,
         tree: &StorageTree,
         dir_node_idx: u32,
@@ -852,7 +952,9 @@ impl CushionTreemap {
         dir_rect: RectF,
         min_dim: f64,
         min_area: f64,
-    ) {
+        is_cancelled: &F,
+        cancel_counter: &mut u32,
+    ) -> bool {
         let iw = ix2 - ix1;
         let ih = iy2 - iy1;
         let child_idx = item.node_idx;
@@ -876,7 +978,9 @@ impl CushionTreemap {
                 depth + 1,
                 options,
                 dir_rect,
-            );
+                is_cancelled,
+                cancel_counter,
+            )
         } else {
             let mut tile_cushion = dir_cushion;
             tile_cushion.add_ridge(ix1, iy1, ix2, iy2, next_cushion_height);
@@ -895,10 +999,11 @@ impl CushionTreemap {
                 is_aggregated: false,
                 is_cloud_placeholder: child_node.is_cloud_placeholder(),
             });
+            true
         }
     }
 
-    fn build_spatial_grid(&mut self) {
+    fn build_spatial_grid<F: Fn() -> bool>(&mut self, is_cancelled: &F) -> bool {
         let cell_count = (Self::GRID_COLS * Self::GRID_ROWS) as usize;
         self.grid_offsets.clear();
         self.grid_offsets.resize(cell_count + 1, 0);
@@ -906,7 +1011,7 @@ impl CushionTreemap {
         self.leaf_rects.clear();
 
         if self.leaf_tiles.is_empty() || self.width <= 0.0 || self.height <= 0.0 {
-            return;
+            return true;
         }
 
         let scale_x = Self::GRID_COLS as f32 / self.width;
@@ -918,7 +1023,10 @@ impl CushionTreemap {
         self.grid_tile_ranges.clear();
         self.grid_tile_ranges.reserve(self.leaf_tiles.len());
 
-        for tile in &self.leaf_tiles {
+        for (i, tile) in self.leaf_tiles.iter().enumerate() {
+            if (i & 1023) == 0 && is_cancelled() {
+                return false;
+            }
             let r = tile.rect;
             self.leaf_rects.push(r);
             let gx0 = (r.left * scale_x).floor() as i32;
@@ -950,6 +1058,9 @@ impl CushionTreemap {
             .extend_from_slice(&self.grid_offsets[..cell_count]);
 
         for (ti, &packed) in self.grid_tile_ranges.iter().enumerate() {
+            if (ti & 1023) == 0 && is_cancelled() {
+                return false;
+            }
             let x0 = packed & 0xFF;
             let y0 = (packed >> 8) & 0xFF;
             let x1 = (packed >> 16) & 0xFF;
@@ -964,6 +1075,7 @@ impl CushionTreemap {
                 }
             }
         }
+        true
     }
 
     pub fn render_to_bgra_buffer(
@@ -973,7 +1085,12 @@ impl CushionTreemap {
     ) -> (Vec<u32>, u32, u32) {
         let w_int = self.width.round() as i32;
         let h_int = self.height.round() as i32;
-        if w_int <= 0 || h_int <= 0 || w_int > 16384 || h_int > 16384 {
+        if w_int <= 0
+            || h_int <= 0
+            || w_int > K_TREEMAP_MAX_DIMENSION as i32
+            || h_int > K_TREEMAP_MAX_DIMENSION as i32
+            || (w_int as u64).saturating_mul(h_int as u64) > K_TREEMAP_MAX_PIXELS
+        {
             return (Vec::new(), 0, 0);
         }
 
@@ -996,7 +1113,12 @@ impl CushionTreemap {
     ) -> (u32, u32) {
         let w_int = self.width.round() as i32;
         let h_int = self.height.round() as i32;
-        if w_int <= 0 || h_int <= 0 || w_int > 16384 || h_int > 16384 {
+        if w_int <= 0
+            || h_int <= 0
+            || w_int > K_TREEMAP_MAX_DIMENSION as i32
+            || h_int > K_TREEMAP_MAX_DIMENSION as i32
+            || (w_int as u64).saturating_mul(h_int as u64) > K_TREEMAP_MAX_PIXELS
+        {
             out.clear();
             return (0, 0);
         }
@@ -1005,6 +1127,10 @@ impl CushionTreemap {
         let out_height = h_int as u32;
         let pixel_count = (out_width as usize) * (out_height as usize);
         let byte_len = pixel_count * 4;
+        if out.capacity() < byte_len {
+            out.clear();
+            out.reserve_exact(byte_len);
+        }
         if out.len() != byte_len {
             out.resize(byte_len, 0);
         }
@@ -1481,5 +1607,72 @@ mod tests {
             let rel_err = (approx - exact).abs() / exact;
             assert!(rel_err < 0.002, "x={x} rel_err={rel_err}");
         }
+    }
+
+    #[test]
+    fn u6_pixel_budget_clamps_oversized_dimensions_preserving_aspect_and_layout_cancels() {
+        let (w1, h1) = clamp_treemap_dimensions_to_budget(
+            16_384,
+            16_384,
+            K_TREEMAP_MAX_PIXELS,
+            K_TREEMAP_MAX_DIMENSION,
+        );
+        assert_eq!((w1, h1), (4096, 4096));
+        assert!(u64::from(w1) * u64::from(h1) <= K_TREEMAP_MAX_PIXELS);
+
+        let (w2, h2) = clamp_treemap_dimensions_to_budget(
+            16_384,
+            4_096,
+            K_TREEMAP_MAX_PIXELS,
+            K_TREEMAP_MAX_DIMENSION,
+        );
+        assert_eq!((w2, h2), (8192, 2048));
+        assert!(u64::from(w2) * u64::from(h2) <= K_TREEMAP_MAX_PIXELS);
+
+        // Normal 4K fits natively within budget.
+        let (w3, h3) = clamp_treemap_dimensions_to_budget(
+            3840,
+            2160,
+            K_TREEMAP_MAX_PIXELS,
+            K_TREEMAP_MAX_DIMENSION,
+        );
+        assert_eq!((w3, h3), (3840, 2160));
+
+        // Cancellable layout exits immediately when cancelled.
+        let mut tree = StorageTree::new();
+        tree.root_path = r"C:\".to_owned();
+        let (o0, l0) = tree.append_name("C:");
+        let (o1, l1) = tree.append_name("a.bin");
+        tree.nodes.push(StorageNode {
+            parent_idx: u32::MAX,
+            first_child_idx: 1,
+            child_count: 1,
+            name_offset: o0,
+            name_len: l0,
+            flags: K_STORAGE_FLAG_DIR | K_STORAGE_FLAG_ALLOCATED_KNOWN,
+            ..Default::default()
+        });
+        tree.nodes.push(StorageNode {
+            parent_idx: 0,
+            name_offset: o1,
+            name_len: l1,
+            logical_bytes: 1024,
+            allocated_bytes: 1024,
+            flags: K_STORAGE_FLAG_ALLOCATED_KNOWN,
+            ..Default::default()
+        });
+        tree.finalize_rollups_at(false, 1);
+        let mut tm = CushionTreemap::new();
+        let ok = tm.build_layout_cancellable(
+            &tree,
+            &TreemapLayoutOptions {
+                width: 400.0,
+                height: 300.0,
+                ..Default::default()
+            },
+            || true,
+        );
+        assert!(!ok);
+        assert!(tm.leaf_tiles().is_empty());
     }
 }
