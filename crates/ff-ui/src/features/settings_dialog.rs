@@ -10,8 +10,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ff_protocol::index_health::{VolumeIndexConditions, derive_index_health, index_health_name};
 use ff_protocol::settings::{
-    BrowseViewMode, DensityPreference, DirectoryRule, Settings, ThemePreference, VolumeSetting,
-    default_settings, load_settings, save_settings, shortcut_settings_path,
+    BrowseViewMode, DensityPreference, DirectoryRule, Settings, SettingsPatch, SettingsSaveError,
+    ThemePreference, VolumeSetting, commit_settings_patch_to_path, default_settings, load_settings,
+    load_settings_from_path, settings_path, shortcut_settings_path,
 };
 use ff_protocol::windows_path::windows_path_equal;
 use ff_ui_core::commands::{
@@ -81,6 +82,256 @@ const K_WM_GETDLGCODE: u32 = 0x0087;
 const K_DLGC_WANTALLKEYS: isize = 0x0004;
 const K_WM_FINISH_CATEGORY_EDIT: u32 = WM_APP + 101;
 const K_WM_FINISH_SHORTCUT_EDIT: u32 = WM_APP + 102;
+
+/// Per-destination persistence outcome returned when committing staged settings and shortcuts (E1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DestinationSaveStatus {
+    Unchanged,
+    Saved,
+    SerializationFailed,
+    WriteFailed,
+    MissingPath,
+}
+
+impl DestinationSaveStatus {
+    #[must_use]
+    pub const fn is_failure(self) -> bool {
+        matches!(
+            self,
+            Self::SerializationFailed | Self::WriteFailed | Self::MissingPath
+        )
+    }
+}
+
+/// Complete report of a confirmed Settings dialog commit attempt (E1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SettingsCommitReport {
+    pub settings_status: DestinationSaveStatus,
+    pub shortcuts_status: DestinationSaveStatus,
+    pub indexing_reloaded: bool,
+    pub notified_consumers: bool,
+    pub should_close: bool,
+    pub status_message: String,
+}
+
+/// Staged settings & shortcut draft controller shared by [`SettingsDialog`] and headless tests (E1).
+pub struct SettingsDraftSession {
+    pub settings_base: Settings,
+    pub settings_draft: Settings,
+    pub shortcut_base_json: Option<String>,
+    pub shortcut_draft: ShortcutMap,
+    registry: CommandRegistry,
+}
+
+impl SettingsDraftSession {
+    #[must_use]
+    pub fn load_from_paths(settings_file: Option<&str>, shortcuts_file: Option<&str>) -> Self {
+        let mut registry = CommandRegistry::new();
+        let _ = register_baseline_commands(&mut registry, &|_| noop_handler());
+        let settings_base = settings_file
+            .map(|p| load_settings_from_path(p, false, None))
+            .unwrap_or_else(default_settings);
+        let settings_draft = settings_base.clone();
+        let mut shortcut_draft = ShortcutMap::new();
+        shortcut_draft.reset_defaults(&registry);
+        if let Some(path) = shortcuts_file
+            && let Ok(json) = std::fs::read_to_string(path)
+        {
+            let _ = shortcut_draft.load_json_str(&json, &registry, |_| {});
+        }
+        let shortcut_base_json = shortcut_draft.save_json_str();
+        Self {
+            settings_base,
+            settings_draft,
+            shortcut_base_json,
+            shortcut_draft,
+            registry,
+        }
+    }
+
+    #[must_use]
+    pub fn registry(&self) -> &CommandRegistry {
+        &self.registry
+    }
+
+    /// Stages adding `volume_path` to indexing without writing to disk or reloading indexing.
+    pub fn stage_add_volume(&mut self, volume_path: &str) -> bool {
+        if self
+            .settings_draft
+            .indexing
+            .iter()
+            .any(|v| windows_path_equal(&v.key, volume_path))
+        {
+            return false;
+        }
+        self.settings_draft.indexing.push(VolumeSetting {
+            key: volume_path.to_owned(),
+            enabled: true,
+            rules: Vec::new(),
+        });
+        true
+    }
+
+    /// Discards all unconfirmed draft edits back to the last committed base.
+    pub fn cancel(&mut self) {
+        self.settings_draft = self.settings_base.clone();
+        self.shortcut_draft.reset_defaults(&self.registry);
+        if let Some(ref json) = self.shortcut_base_json {
+            let _ = self
+                .shortcut_draft
+                .load_json_str(json, &self.registry, |_| {});
+        }
+    }
+
+    /// Commits only changed settings fields (merged atomically against current disk state)
+    /// and changed shortcuts, preserving any failed destination draft for retry.
+    pub fn commit_to_paths(
+        &mut self,
+        settings_file: Option<&str>,
+        shortcuts_file: Option<&str>,
+        force_shortcut_serialize_failure: bool,
+        on_reload_indexing: &mut dyn FnMut(),
+        on_changed: &mut dyn FnMut(),
+    ) -> SettingsCommitReport {
+        commit_staged_drafts(
+            &mut self.settings_base,
+            &mut self.settings_draft,
+            &mut self.shortcut_base_json,
+            &self.shortcut_draft,
+            settings_file,
+            shortcuts_file,
+            force_shortcut_serialize_failure,
+            on_reload_indexing,
+            on_changed,
+        )
+    }
+}
+
+fn describe_save_status(label: &str, status: DestinationSaveStatus) -> Option<String> {
+    match status {
+        DestinationSaveStatus::Unchanged => None,
+        DestinationSaveStatus::Saved => Some(format!("{label}: saved")),
+        DestinationSaveStatus::SerializationFailed => {
+            Some(format!("{label}: failed to serialize (unsaved)"))
+        }
+        DestinationSaveStatus::WriteFailed => Some(format!("{label}: failed to write (unsaved)")),
+        DestinationSaveStatus::MissingPath => {
+            Some(format!("{label}: destination path unavailable (unsaved)"))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_staged_drafts(
+    settings_base: &mut Settings,
+    settings_draft: &mut Settings,
+    shortcut_base_json: &mut Option<String>,
+    shortcut_draft: &ShortcutMap,
+    settings_file: Option<&str>,
+    shortcuts_file: Option<&str>,
+    force_shortcut_serialize_failure: bool,
+    on_reload_indexing: &mut dyn FnMut(),
+    on_changed: &mut dyn FnMut(),
+) -> SettingsCommitReport {
+    let settings_patch = SettingsPatch::diff(settings_base, settings_draft);
+    let indexing_changed = settings_patch.indexing_changed();
+
+    let settings_status = if settings_patch.is_empty() {
+        DestinationSaveStatus::Unchanged
+    } else if let Some(path) = settings_file {
+        match commit_settings_patch_to_path(&settings_patch, path) {
+            Ok(committed) => {
+                *settings_base = committed.clone();
+                *settings_draft = committed;
+                DestinationSaveStatus::Saved
+            }
+            Err(SettingsSaveError::SerializationFailed) => {
+                DestinationSaveStatus::SerializationFailed
+            }
+            Err(SettingsSaveError::WriteFailed) => DestinationSaveStatus::WriteFailed,
+            Err(SettingsSaveError::MissingPath) => DestinationSaveStatus::MissingPath,
+        }
+    } else {
+        DestinationSaveStatus::MissingPath
+    };
+
+    let serialized_shortcuts = if force_shortcut_serialize_failure {
+        None
+    } else {
+        shortcut_draft.save_json_str()
+    };
+
+    let shortcuts_status = match serialized_shortcuts {
+        None => DestinationSaveStatus::SerializationFailed,
+        Some(json) => {
+            if shortcut_base_json.as_deref() == Some(json.as_str()) {
+                DestinationSaveStatus::Unchanged
+            } else if let Some(path) = shortcuts_file {
+                if write_bytes_atomically(std::path::Path::new(path), json.as_bytes()) {
+                    *shortcut_base_json = Some(json);
+                    DestinationSaveStatus::Saved
+                } else {
+                    DestinationSaveStatus::WriteFailed
+                }
+            } else {
+                DestinationSaveStatus::MissingPath
+            }
+        }
+    };
+
+    let indexing_reloaded = settings_status == DestinationSaveStatus::Saved && indexing_changed;
+    if indexing_reloaded {
+        on_reload_indexing();
+    }
+
+    let notified_consumers = settings_status == DestinationSaveStatus::Saved
+        || shortcuts_status == DestinationSaveStatus::Saved;
+    if notified_consumers {
+        on_changed();
+    }
+
+    let any_failed = settings_status.is_failure() || shortcuts_status.is_failure();
+    let status_message = if any_failed {
+        let mut parts = Vec::new();
+        if let Some(s) = describe_save_status("Settings", settings_status) {
+            parts.push(s);
+        }
+        if let Some(s) = describe_save_status("Shortcuts", shortcuts_status) {
+            parts.push(s);
+        }
+        format!(
+            "Could not save all changes ({}). Unsaved edits remain open so you can retry.",
+            parts.join("; ")
+        )
+    } else {
+        String::new()
+    };
+
+    SettingsCommitReport {
+        settings_status,
+        shortcuts_status,
+        indexing_reloaded,
+        notified_consumers,
+        should_close: !any_failed,
+        status_message,
+    }
+}
+
+static GLOBAL_SETTINGS_COMMIT_NOTIFIER: Mutex<Option<Arc<dyn Fn() + Send + Sync>>> =
+    Mutex::new(None);
+
+/// Registers a process-wide observer invoked whenever [`SettingsDialog`] commits
+/// actual settings or shortcut changes so other open shell windows refresh immediately.
+pub fn set_settings_committed_notifier(cb: Arc<dyn Fn() + Send + Sync>) {
+    *GLOBAL_SETTINGS_COMMIT_NOTIFIER.lock() = Some(cb);
+}
+
+fn notify_global_settings_committed() {
+    let cb = GLOBAL_SETTINGS_COMMIT_NOTIFIER.lock().clone();
+    if let Some(f) = cb {
+        f();
+    }
+}
 
 fn write_bytes_atomically(path: &std::path::Path, bytes: &[u8]) -> bool {
     use std::io::Write;
@@ -476,8 +727,10 @@ struct SettingsInner {
     ok_btn: HWND,
     cancel_btn: HWND,
 
+    settings_base: Settings,
     settings_draft: Settings,
     registry: CommandRegistry,
+    shortcut_base_json: Option<String>,
     shortcut_draft: ShortcutMap,
     engine_bridge: Option<Arc<dyn EngineControlBridge>>,
     on_changed: Option<Box<dyn Fn() + Send + Sync>>,
@@ -584,6 +837,9 @@ impl SettingsDialog {
         let mut shortcut_draft = ShortcutMap::new();
         shortcut_draft.reset_defaults(&registry);
 
+        let loaded_settings = load_settings(false);
+        let shortcut_base_json = shortcut_draft.save_json_str();
+
         Self {
             inner: Box::new(SettingsInner {
                 owner: HWND(owner_hwnd.0 as *mut c_void),
@@ -592,8 +848,10 @@ impl SettingsDialog {
                 reset_all_btn: HWND::default(),
                 ok_btn: HWND::default(),
                 cancel_btn: HWND::default(),
-                settings_draft: load_settings(false),
+                settings_base: loaded_settings.clone(),
+                settings_draft: loaded_settings,
                 registry,
+                shortcut_base_json,
                 shortcut_draft,
                 engine_bridge: None,
                 on_changed: None,
@@ -1789,7 +2047,6 @@ impl SettingsInner {
     }
 
     fn populate_storage_page(&mut self) {
-        self.ensure_storage_categories();
         if self.category_list.0.is_null() {
             return;
         }
@@ -1802,7 +2059,14 @@ impl SettingsInner {
                 Some(LPARAM(0)),
             );
         }
-        for (i, (name, exts)) in self.settings_draft.storage_categories.iter().enumerate() {
+        let defaults_fallback;
+        let entries: &[(String, String)] = if self.settings_draft.storage_categories.is_empty() {
+            defaults_fallback = CategoryEngine::new().save_to_settings();
+            &defaults_fallback
+        } else {
+            &self.settings_draft.storage_categories
+        };
+        for (i, (name, exts)) in entries.iter().enumerate() {
             lv_insert_row(self.category_list, i, &[name, exts]);
         }
     }
@@ -1999,17 +2263,59 @@ impl SettingsInner {
         self.finish_category_edit();
         self.finish_shortcut_edit();
         self.save_current_page();
-        let _ = save_settings(&self.settings_draft);
-        if let Some(path) = shortcut_settings_path()
-            && let Some(json) = self.shortcut_draft.save_json_str()
-        {
-            let _ = write_bytes_atomically(std::path::Path::new(&path), json.as_bytes());
+
+        let s_path = settings_path();
+        let sc_path = shortcut_settings_path();
+        let bridge = self.engine_bridge.clone();
+        let on_changed = self.on_changed.as_ref();
+        let mut reload_cb = || {
+            if let Some(b) = bridge.as_ref() {
+                b.reload_indexing_config();
+            }
+        };
+        let mut changed_cb = || {
+            if let Some(cb) = on_changed {
+                cb();
+            }
+            notify_global_settings_committed();
+        };
+
+        let report = commit_staged_drafts(
+            &mut self.settings_base,
+            &mut self.settings_draft,
+            &mut self.shortcut_base_json,
+            &self.shortcut_draft,
+            s_path.as_deref(),
+            sc_path.as_deref(),
+            false,
+            &mut reload_cb,
+            &mut changed_cb,
+        );
+
+        if report.should_close {
+            self.hide_internal();
+        } else if !self.dialog.0.is_null() {
+            let text_w = to_wide_null(&report.status_message);
+            let title_w = to_wide_null("Settings Save Failed");
+            // SAFETY: Displaying accurate partial/full persistence error while keeping dialog open for retry.
+            unsafe {
+                let _ = MessageBoxW(
+                    Some(self.dialog),
+                    PCWSTR(text_w.as_ptr()),
+                    PCWSTR(title_w.as_ptr()),
+                    MB_OK | MB_ICONWARNING,
+                );
+            }
         }
-        if let Some(bridge) = self.engine_bridge.as_ref() {
-            bridge.reload_indexing_config();
-        }
-        if let Some(cb) = self.on_changed.as_ref() {
-            cb();
+    }
+
+    fn discard_drafts_and_hide(&mut self) {
+        self.settings_draft = self.settings_base.clone();
+        self.shortcut_draft.reset_defaults(&self.registry);
+        if let Some(ref json) = self.shortcut_base_json {
+            let _ = self
+                .shortcut_draft
+                .load_json_str(json, &self.registry, |_| {});
         }
         self.hide_internal();
     }
@@ -2881,7 +3187,7 @@ unsafe extern "system" fn settings_wnd_proc(
                     return LRESULT(0);
                 }
                 if id == IDCANCEL.0 as usize {
-                    inner.hide_internal();
+                    inner.discard_drafts_and_hide();
                     return LRESULT(0);
                 }
                 match id {
@@ -2939,11 +3245,6 @@ unsafe extern "system" fn settings_wnd_proc(
                                 rules: Vec::new(),
                             });
                             inner.update_volume_list();
-                            inner.save_current_page();
-                            let _ = save_settings(&inner.settings_draft);
-                            if let Some(b) = inner.engine_bridge.as_ref() {
-                                b.reload_indexing_config();
-                            }
                         }
                     }
                     K_ADD_RULE_ID => {
@@ -3110,7 +3411,7 @@ unsafe extern "system" fn settings_wnd_proc(
                     .map_or(LRESULT(0), |b| LRESULT(b.as_raw().0 as isize))
             }
             WM_CLOSE => {
-                inner.hide_internal();
+                inner.discard_drafts_and_hide();
                 LRESULT(0)
             }
             WM_DESTROY => {
@@ -3129,7 +3430,9 @@ unsafe extern "system" fn settings_wnd_proc(
 
 impl SettingsDialogHost for SettingsDialog {
     fn show(&mut self) {
-        self.inner.settings_draft = load_settings(false);
+        let loaded = load_settings(false);
+        self.inner.settings_base = loaded.clone();
+        self.inner.settings_draft = loaded;
         self.inner
             .shortcut_draft
             .reset_defaults(&self.inner.registry);
@@ -3141,6 +3444,7 @@ impl SettingsDialogHost for SettingsDialog {
                 .shortcut_draft
                 .load_json_str(&json, &self.inner.registry, |_| {});
         }
+        self.inner.shortcut_base_json = self.inner.shortcut_draft.save_json_str();
         self.inner.ensure_dialog();
         self.inner.populate_all_pages();
         self.inner.switch_page(0);
@@ -3197,5 +3501,149 @@ impl SettingsDialogHost for SettingsDialog {
 
     fn on_dpi_changed(&mut self) {
         self.inner.layout_controls();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ff_protocol::settings::{K_MAX_SETTINGS_BYTES, save_settings_to_path};
+    use tempfile::TempDir;
+
+    #[test]
+    fn e1_cancelled_draft_after_page_edit_and_add_volume_writes_nothing_and_skips_reload() {
+        let dir = TempDir::new().unwrap();
+        let s_path = dir.path().join("settings.json");
+        let sc_path = dir.path().join("shortcuts.json");
+        let s_str = s_path.to_string_lossy().into_owned();
+        let sc_str = sc_path.to_string_lossy().into_owned();
+
+        let initial = default_settings();
+        assert!(save_settings_to_path(&initial, &s_str));
+        let before_bytes = std::fs::read(&s_path).unwrap();
+
+        let mut session = SettingsDraftSession::load_from_paths(Some(&s_str), Some(&sc_str));
+        // Edit General/Navigation pages and stage adding a new volume:
+        session.settings_draft.theme = ThemePreference::Dark;
+        session.settings_draft.folders_first = false;
+        assert!(session.stage_add_volume(r"Z:\"));
+
+        // Cancel -> nothing written to disk, draft reset, zero reload/notify calls!
+        session.cancel();
+        assert_eq!(std::fs::read(&s_path).unwrap(), before_bytes);
+        assert_eq!(session.settings_draft, initial);
+        assert!(
+            !session
+                .settings_draft
+                .indexing
+                .iter()
+                .any(|v| v.key == r"Z:\")
+        );
+    }
+
+    #[test]
+    fn e1_partial_failure_reports_outcomes_preserves_retryable_draft_and_avoids_false_notifications()
+     {
+        let dir = TempDir::new().unwrap();
+        let s_path = dir.path().join("settings.json");
+        let blocked_sc = dir.path().join("shortcuts_dir_as_file");
+        std::fs::create_dir(&blocked_sc).unwrap();
+        let good_sc = dir.path().join("shortcuts.json");
+        let s_str = s_path.to_string_lossy().into_owned();
+        let blocked_sc_str = blocked_sc.to_string_lossy().into_owned();
+        let good_sc_str = good_sc.to_string_lossy().into_owned();
+
+        let initial = default_settings();
+        assert!(save_settings_to_path(&initial, &s_str));
+
+        let mut session = SettingsDraftSession::load_from_paths(Some(&s_str), Some(&good_sc_str));
+        // Edit both settings (non-indexing) and shortcuts:
+        session.settings_draft.preferred_terminal = "Command Prompt".to_owned();
+        let chord = KeyChord {
+            virtual_key: u16::from(b'K'),
+            modifiers: KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        };
+        let _ = session
+            .shortcut_draft
+            .rebind("file.new-folder", chord, true);
+
+        // Attempt 1: Settings succeeds, Shortcuts fails to write (partial failure).
+        let mut reloads = 0usize;
+        let mut notifies = 0usize;
+        let report1 = session.commit_to_paths(
+            Some(&s_str),
+            Some(&blocked_sc_str),
+            false,
+            &mut || reloads += 1,
+            &mut || notifies += 1,
+        );
+        assert_eq!(report1.settings_status, DestinationSaveStatus::Saved);
+        assert_eq!(report1.shortcuts_status, DestinationSaveStatus::WriteFailed);
+        assert!(!report1.should_close, "dialog must stay open for retry");
+        assert_eq!(reloads, 0, "indexing did not change -> 0 indexing reloads");
+        assert_eq!(notifies, 1, "settings actually persisted -> notify once");
+        assert!(report1.status_message.contains("Settings: saved"));
+        assert!(
+            report1
+                .status_message
+                .contains("Shortcuts: failed to write")
+        );
+
+        // Retry with fixed shortcuts path: settings is now Unchanged, shortcuts saves & dialog closes!
+        let report2 = session.commit_to_paths(
+            Some(&s_str),
+            Some(&good_sc_str),
+            false,
+            &mut || reloads += 1,
+            &mut || notifies += 1,
+        );
+        assert_eq!(report2.settings_status, DestinationSaveStatus::Unchanged);
+        assert_eq!(report2.shortcuts_status, DestinationSaveStatus::Saved);
+        assert!(report2.should_close);
+        assert_eq!(reloads, 0);
+        assert_eq!(notifies, 2);
+        assert!(good_sc.exists());
+
+        // Attempt 3: Settings serialization fails (> 1 MiB) AND shortcuts serialization fails -> 0 notifies, stays open!
+        session.settings_draft.startup_location = "A".repeat(K_MAX_SETTINGS_BYTES + 16);
+        let report3 = session.commit_to_paths(
+            Some(&s_str),
+            Some(&good_sc_str),
+            true,
+            &mut || reloads += 1,
+            &mut || notifies += 1,
+        );
+        assert_eq!(
+            report3.settings_status,
+            DestinationSaveStatus::SerializationFailed
+        );
+        assert_eq!(
+            report3.shortcuts_status,
+            DestinationSaveStatus::SerializationFailed
+        );
+        assert!(!report3.should_close);
+        assert!(!report3.notified_consumers);
+        assert_eq!(notifies, 2, "must NOT fire false success notification");
+
+        // Attempt 4: Fix startup_location and add a volume -> indexing reloads exactly ONCE!
+        session.settings_draft.startup_location = r"C:\".to_owned();
+        assert!(session.stage_add_volume(r"Y:\"));
+        let report4 = session.commit_to_paths(
+            Some(&s_str),
+            Some(&good_sc_str),
+            false,
+            &mut || reloads += 1,
+            &mut || notifies += 1,
+        );
+        assert_eq!(report4.settings_status, DestinationSaveStatus::Saved);
+        assert_eq!(report4.shortcuts_status, DestinationSaveStatus::Unchanged);
+        assert!(report4.should_close);
+        assert!(report4.indexing_reloaded);
+        assert_eq!(reloads, 1);
+
+        // Verify persisted disk data survives reload!
+        let persisted = load_settings_from_path(&s_str, false, None);
+        assert_eq!(persisted.preferred_terminal, "Command Prompt");
+        assert!(persisted.indexing.iter().any(|v| v.key == r"Y:\"));
     }
 }

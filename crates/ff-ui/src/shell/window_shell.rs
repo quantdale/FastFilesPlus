@@ -18,8 +18,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use ff_protocol::settings::{
-    BrowseViewMode, DensityPreference, Settings, ThemePreference, load_legacy_shortcut_settings,
-    load_settings, save_settings, shortcut_settings_path,
+    BrowseViewMode, DensityPreference, Settings, SettingsPatch, ThemePreference,
+    commit_settings_patch, load_legacy_shortcut_settings, load_settings, shortcut_settings_path,
 };
 use ff_protocol::snapshot_format::{DirectoryEnumerationStatus, SnapshotDirectory};
 use ff_protocol::ui_protocol::{
@@ -122,6 +122,7 @@ use crate::features::quick_actions::{QuickActions, set_quick_actions_dark_theme}
 use crate::features::quick_look_window::{
     QuickLookSiblingView, QuickLookTargetResolution, QuickLookWindow, resolve_quick_look_target,
 };
+use crate::features::settings_dialog::set_settings_committed_notifier;
 use crate::features::shell_context_menu::ShellContextMenu;
 use crate::features::storage_analysis_view::StorageAnalysisView;
 use crate::features::{
@@ -183,6 +184,7 @@ const K_WM_APP_STORAGE_SCAN_EVENT: u32 = WM_APP + 77;
 const K_WM_APP_ARCHIVE_DONE: u32 = WM_APP + 78;
 const K_WM_APP_QUERY_DROP_TARGET: u32 = WM_APP + 81;
 const K_WM_APP_UPDATE_DROP_FEEDBACK: u32 = WM_APP + 82;
+const K_WM_APP_SETTINGS_CHANGED: u32 = WM_APP + 83;
 
 const K_TIMER_NOTICE_CLEAR: usize = 2;
 const K_TIMER_MARQUEE_SCROLL: usize = 3;
@@ -193,6 +195,153 @@ const K_SPECIAL_DISK_MAP_PREFIX: &str = "Disk Map|";
 const K_SPECIAL_STORAGE_ANALYSIS_PREFIX: &str = "Storage Analysis|";
 
 static ACTIVE_WINDOW_COUNT: AtomicUsize = AtomicUsize::new(0);
+static ALL_SHELL_HWNDS: parking_lot::Mutex<Vec<isize>> = parking_lot::Mutex::new(Vec::new());
+
+fn register_global_shell_hwnd(hwnd: HWND) {
+    let raw = hwnd.0 as isize;
+    if raw == 0 {
+        return;
+    }
+    let mut list = ALL_SHELL_HWNDS.lock();
+    if !list.contains(&raw) {
+        list.push(raw);
+    }
+}
+
+fn unregister_global_shell_hwnd(hwnd: HWND) {
+    let raw = hwnd.0 as isize;
+    let mut list = ALL_SHELL_HWNDS.lock();
+    list.retain(|&h| h != raw);
+}
+
+fn broadcast_settings_changed_to_all_windows() {
+    let targets: Vec<isize> = ALL_SHELL_HWNDS.lock().clone();
+    for raw in targets {
+        let hwnd = HWND(raw as *mut c_void);
+        // SAFETY: Posting refresh notification to live `WindowShell` HWNDs.
+        unsafe {
+            if IsWindow(Some(hwnd)).as_bool() {
+                let _ = PostMessageW(Some(hwnd), K_WM_APP_SETTINGS_CHANGED, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedSearchScope {
+    scope_code: u8,
+    scope_path: String,
+    everywhere: bool,
+    instant_current_folder_filter: bool,
+}
+
+fn drive_root_for_path(path: &str) -> Option<String> {
+    let norm = normalize_folder_path(path);
+    let bytes = norm.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let letter = (bytes[0] as char).to_ascii_uppercase();
+        return Some(format!("{letter}:\\"));
+    }
+    None
+}
+
+/// Resolves effective search scope from saved `default_search_scope` without
+/// overriding an explicit per-pane choice (E2).
+fn resolve_search_scope(
+    default_search_scope: &str,
+    explicit_scope_everywhere: Option<bool>,
+    in_folder: bool,
+    folder_path: &str,
+) -> ResolvedSearchScope {
+    if !in_folder {
+        return ResolvedSearchScope {
+            scope_code: 3,
+            scope_path: String::new(),
+            everywhere: true,
+            instant_current_folder_filter: false,
+        };
+    }
+    if let Some(explicit_everywhere) = explicit_scope_everywhere {
+        if explicit_everywhere {
+            return ResolvedSearchScope {
+                scope_code: 3,
+                scope_path: String::new(),
+                everywhere: true,
+                instant_current_folder_filter: false,
+            };
+        }
+        let code = if default_search_scope.eq_ignore_ascii_case("Current Folder") {
+            0
+        } else {
+            1
+        };
+        return ResolvedSearchScope {
+            scope_code: code,
+            scope_path: folder_path.to_owned(),
+            everywhere: false,
+            instant_current_folder_filter: true,
+        };
+    }
+
+    match default_search_scope.trim() {
+        s if s.eq_ignore_ascii_case("Current Folder") => ResolvedSearchScope {
+            scope_code: 0,
+            scope_path: folder_path.to_owned(),
+            everywhere: false,
+            instant_current_folder_filter: true,
+        },
+        s if s.eq_ignore_ascii_case("Current Folder + Subfolders") => ResolvedSearchScope {
+            scope_code: 1,
+            scope_path: folder_path.to_owned(),
+            everywhere: false,
+            instant_current_folder_filter: true,
+        },
+        s if s.eq_ignore_ascii_case("Current Drive") => ResolvedSearchScope {
+            scope_code: 2,
+            scope_path: drive_root_for_path(folder_path).unwrap_or_else(|| folder_path.to_owned()),
+            everywhere: false,
+            instant_current_folder_filter: false,
+        },
+        _ => ResolvedSearchScope {
+            scope_code: 3,
+            scope_path: String::new(),
+            everywhere: true,
+            instant_current_folder_filter: false,
+        },
+    }
+}
+
+/// Returns the ordered terminal executable preference list matching
+/// `QuickActions::launch_terminal_here` for deterministic testing without spawning processes (E2).
+#[cfg(test)]
+fn terminal_launch_candidates(preferred_terminal: &str) -> Vec<&'static str> {
+    let pref = preferred_terminal.trim();
+    let pref_auto = pref.is_empty() || pref.eq_ignore_ascii_case("Auto");
+    let pref_ps = pref.eq_ignore_ascii_case("PowerShell");
+    let mut out = Vec::new();
+    if pref_auto
+        || pref.eq_ignore_ascii_case("Windows Terminal")
+        || pref.eq_ignore_ascii_case("wt.exe")
+    {
+        out.push("wt.exe");
+    }
+    if pref_auto
+        || pref_ps
+        || pref.eq_ignore_ascii_case("PowerShell 7")
+        || pref.eq_ignore_ascii_case("pwsh.exe")
+    {
+        out.push("pwsh.exe");
+    }
+    if pref_auto
+        || pref_ps
+        || pref.eq_ignore_ascii_case("Windows PowerShell")
+        || pref.eq_ignore_ascii_case("powershell.exe")
+    {
+        out.push("powershell.exe");
+    }
+    out.push("cmd.exe");
+    out
+}
 
 thread_local! {
     static LIVE_SHELL_HWNDS: RefCell<HashSet<isize>> = RefCell::new(HashSet::new());
@@ -536,6 +685,7 @@ fn compute_directory_render_signature(
 struct PaneViewState {
     file_list: FileListView,
     search_state: ExplorerSearchState,
+    explicit_search_scope: Option<bool>,
     last_search_request_id: u64,
     active_search: Option<ActiveSearchContext>,
     search_started_at: Instant,
@@ -622,6 +772,7 @@ impl PaneViewState {
         Self {
             file_list,
             search_state: ExplorerSearchState::default(),
+            explicit_search_scope: None,
             last_search_request_id: 0,
             active_search: None,
             search_started_at: Instant::now(),
@@ -1010,6 +1161,12 @@ impl WindowShell {
     fn on_create(&mut self, hwnd: HWND) {
         self.hwnd = hwnd;
         ACTIVE_WINDOW_COUNT.fetch_add(1, Ordering::Relaxed);
+        register_global_shell_hwnd(hwnd);
+        set_settings_committed_notifier(Arc::new(broadcast_settings_changed_to_all_windows));
+        for p in &mut self.panes {
+            p.file_list
+                .set_sort_options(self.settings.folders_first, self.settings.natural_sort);
+        }
 
         let dpi_scale = dpi_scale_for_window(hwnd);
         apply_immersive_dark_title_bar(hwnd, self.dark_theme);
@@ -1940,6 +2097,7 @@ impl WindowShell {
             }
             ShellAction::ToggleSearchScope(everywhere) => {
                 let pane_idx = self.workspace.active_pane_index().min(1);
+                self.panes[pane_idx].explicit_search_scope = Some(everywhere);
                 self.panes[pane_idx].search_state.scope_everywhere = everywhere;
                 let q = self.chrome.search_text();
                 self.on_search_query_changed(&q);
@@ -2249,6 +2407,7 @@ impl WindowShell {
             return;
         }
         self.cancel_pane_search_work(pane_idx);
+        self.panes[pane_idx].explicit_search_scope = None;
         self.panes[pane_idx].search_state.active = false;
         self.panes[pane_idx].search_state.searching = false;
         self.panes[pane_idx].search_state.scope_everywhere = false;
@@ -2669,6 +2828,7 @@ impl WindowShell {
         let same_folder_refresh = preserve_interaction && same_path;
         if !same_folder_refresh {
             self.invalidate_pane_async_work(pane_idx);
+            self.panes[pane_idx].explicit_search_scope = None;
             self.panes[pane_idx].last_dir_signature = None;
             self.panes[pane_idx].cached_listing = None;
         }
@@ -2828,6 +2988,7 @@ impl WindowShell {
         let trimmed = query.trim().to_owned();
         if trimmed.is_empty() {
             self.cancel_pane_search_work(pane_idx);
+            self.panes[pane_idx].explicit_search_scope = None;
             self.panes[pane_idx].search_state.active = false;
             self.panes[pane_idx].search_state.searching = false;
             self.panes[pane_idx].search_state.result_count = 0;
@@ -2857,19 +3018,19 @@ impl WindowShell {
             .unwrap_or_else(|| location_of(self.workspace.active_context()));
         let in_folder =
             location_to_view_kind(&loc) == ExplorerViewKind::Folder && !loc.path().is_empty();
-        if !in_folder {
-            self.panes[pane_idx].search_state.scope_everywhere = true;
-        }
-        let everywhere = self.panes[pane_idx].search_state.scope_everywhere;
+        let resolved_scope = resolve_search_scope(
+            &self.settings.default_search_scope,
+            self.panes[pane_idx].explicit_search_scope,
+            in_folder,
+            loc.path(),
+        );
+        let everywhere = resolved_scope.everywhere;
+        self.panes[pane_idx].search_state.scope_everywhere = everywhere;
         self.panes[pane_idx].search_state.active = true;
         self.panes[pane_idx].search_state.searching = true;
         self.panes[pane_idx].search_state.query = trimmed.clone();
 
-        let scope_path = if everywhere || !in_folder {
-            String::new()
-        } else {
-            loc.path().to_owned()
-        };
+        let scope_path = resolved_scope.scope_path;
         self.panes[pane_idx]
             .file_list
             .set_search_mode(true, &trimmed, everywhere);
@@ -2918,7 +3079,7 @@ impl WindowShell {
         // Instant borrowed in-memory filter of the current folder without cloning the
         // directory or constructing rejected display rows; large folders offload to the
         // bounded latest-request filter worker so typing never stalls (R2).
-        if in_folder && !everywhere {
+        if resolved_scope.instant_current_folder_filter {
             let norm = normalize_folder_path(loc.path());
             let source_opt = self
                 .engine
@@ -2944,7 +3105,7 @@ impl WindowShell {
                             worker.latest_filter_request_id(pane_idx);
                     }
                     if let Some(dir) = source.directory()
-                        && let Some((instant, _stats)) = filter_directory_borrowed(
+                        && let Some((mut instant, _stats)) = filter_directory_borrowed(
                             dir,
                             &norm,
                             &effective_query,
@@ -2956,6 +3117,15 @@ impl WindowShell {
                             &|| false,
                         )
                     {
+                        if !self.settings.folders_first || !self.settings.natural_sort {
+                            FileListView::sort_items_with_options(
+                                &mut instant,
+                                sort_field,
+                                sort_asc,
+                                self.settings.folders_first,
+                                self.settings.natural_sort,
+                            );
+                        }
                         self.panes[pane_idx].search_state.result_count = instant.len();
                         self.panes[pane_idx].file_list.set_items(instant, false);
                     }
@@ -2995,7 +3165,7 @@ impl WindowShell {
         }
 
         // Wire scope enum: 0=CurrentDirectory, 1=CurrentSubtree, 2=CurrentVolume, 3=AllIndexedLocations.
-        let scope_code = if everywhere || !in_folder { 3u8 } else { 1u8 };
+        let scope_code = resolved_scope.scope_code;
         let scope_coverage = self.engine.scope_coverage(scope_code, &scope_path);
         let pane_epoch = self.panes[pane_idx].pane_epoch;
         let hwnd_val = self.hwnd.0 as usize;
@@ -3181,9 +3351,22 @@ impl WindowShell {
                 ));
             }
             "view.toggle-hidden" => {
-                self.settings.show_hidden_files = !self.settings.show_hidden_files;
-                let _ = save_settings(&self.settings);
-                self.execute_action(ShellAction::Refresh);
+                let next_hidden = !self.settings.show_hidden_files;
+                let patch = SettingsPatch {
+                    show_hidden_files: Some(next_hidden),
+                    ..Default::default()
+                };
+                match commit_settings_patch(&patch) {
+                    Ok(committed) => {
+                        self.settings = committed;
+                        broadcast_settings_changed_to_all_windows();
+                        self.apply_settings_to_views();
+                        self.execute_action(ShellAction::Refresh);
+                    }
+                    Err(_) => {
+                        self.set_transient_status("Could not save hidden files setting.");
+                    }
+                }
             }
             "edit.copy" | "file.copy" => self.copy_selection_to_clipboard(false),
             "edit.cut" | "file.cut" => self.copy_selection_to_clipboard(true),
@@ -3263,8 +3446,10 @@ impl WindowShell {
             "item.copy-path" => self.copy_selected_paths_text(),
             "file.quick_look" | "view.quick-look" => self.open_quick_look_for_path(None),
             "file.open_terminal" | "item.open-terminal" => {
-                let dir = self.active_directory_or_fallback();
-                let _ = QuickActions::launch_terminal_here(self.hwnd, &dir, "");
+                let hwnd = self.hwnd;
+                let _ = self.dispatch_open_terminal_with(|dir, pref| {
+                    QuickActions::launch_terminal_here(hwnd, dir, pref)
+                });
             }
             "tools.disk_map" => {
                 let dir = self.active_directory_or_fallback();
@@ -3275,14 +3460,26 @@ impl WindowShell {
                 self.open_storage_analysis(&dir);
             }
             "app.toggle-theme" => {
-                self.settings.theme = if self.dark_theme {
+                let next_theme = if self.dark_theme {
                     ThemePreference::Light
                 } else {
                     ThemePreference::Dark
                 };
-                let _ = save_settings(&self.settings);
-                self.apply_settings_to_views();
-                self.request_repaint();
+                let patch = SettingsPatch {
+                    theme: Some(next_theme),
+                    ..Default::default()
+                };
+                match commit_settings_patch(&patch) {
+                    Ok(committed) => {
+                        self.settings = committed;
+                        broadcast_settings_changed_to_all_windows();
+                        self.apply_settings_to_views();
+                        self.request_repaint();
+                    }
+                    Err(_) => {
+                        self.set_transient_status("Could not save theme preference.");
+                    }
+                }
             }
             "app.command-palette" => {
                 let ctx = self.build_command_context();
@@ -3825,12 +4022,16 @@ impl WindowShell {
             AggregateTargetDecision::NoChange | AggregateTargetDecision::Cleared => {}
         }
 
-        if self.inspector_mode != InspectorPaneMode::Preview || preview_candidate.is_none() {
+        if !self.settings.preview_enabled
+            || self.inspector_mode != InspectorPaneMode::Preview
+            || preview_candidate.is_none()
+        {
             if !self.active_preview_path.is_empty() || self.active_preview_req_id != 0 {
                 self.active_preview_path.clear();
                 self.active_preview_req_id = 0;
                 self.preview_delivery.invalidate_request();
                 self.preview_host.clear();
+                self.inspector.clear_preview_bitmap();
             }
         } else if let Some(item) = preview_candidate
             && !windows_path_equal(&item.full_path, &self.active_preview_path)
@@ -3930,6 +4131,11 @@ impl WindowShell {
         }
     }
 
+    fn dispatch_open_terminal_with<F: FnMut(&str, &str) -> bool>(&self, mut launch: F) -> bool {
+        let dir = self.active_directory_or_fallback();
+        launch(&dir, &self.settings.preferred_terminal)
+    }
+
     fn apply_settings_to_views(&mut self) {
         self.dark_theme = resolve_dark_theme(&self.settings);
         let profile = match self.settings.density {
@@ -3958,15 +4164,37 @@ impl WindowShell {
             ic.set_density_profile(profile);
         }
 
+        if !self.settings.preview_enabled {
+            self.active_preview_path.clear();
+            self.active_preview_req_id = 0;
+            self.preview_delivery.invalidate_request();
+            self.preview_host.clear();
+            self.inspector.clear_preview_bitmap();
+        }
+
         let display_mode = match self.settings.default_view_mode {
             BrowseViewMode::Columns | BrowseViewMode::Details => FileDisplayMode::Details,
             BrowseViewMode::Grid => FileDisplayMode::LargeIcons,
         };
         let compact = profile == UiDensityProfile::Compact;
+        let folders_first = self.settings.folders_first;
+        let natural_sort = self.settings.natural_sort;
+        let mut sort_changed = false;
         for p in &mut self.panes {
             p.file_list.set_compact_mode(compact);
             p.file_list.set_show_folder_size_bars(true);
             p.file_list.set_display_mode(display_mode);
+            if p.file_list.set_sort_options(folders_first, natural_sort) {
+                let sf = p.file_list.sort_field();
+                let sa = p.file_list.sort_ascending();
+                if sf != ExplorerSortField::Relevance {
+                    p.file_list.sort_in_place(sf, sa);
+                    sort_changed = true;
+                }
+            }
+        }
+        if sort_changed {
+            self.mark_or_refresh_uia_structure(false);
         }
     }
 
@@ -5165,7 +5393,9 @@ impl WindowShell {
             }
         });
 
-        let _ = save_settings(&self.settings);
+        // Never perform an unconditional close-time full save of `self.settings`:
+        // settings mutations commit deliberately via serialized field-level patches (E1).
+        unregister_global_shell_hwnd(self.hwnd);
 
         let remaining = ACTIVE_WINDOW_COUNT
             .fetch_sub(1, Ordering::AcqRel)
@@ -6366,9 +6596,22 @@ impl WindowShell {
                                         } else {
                                             ListReplaceMode::Navigation
                                         };
-                                        let _ = self.panes[idx]
-                                            .file_list
-                                            .replace_items(res.items, mode);
+                                        let mut items = res.items;
+                                        if !self.settings.folders_first
+                                            || !self.settings.natural_sort
+                                        {
+                                            let sf = self.panes[idx].file_list.sort_field();
+                                            let sa = self.panes[idx].file_list.sort_ascending();
+                                            FileListView::sort_items_with_options(
+                                                &mut items,
+                                                sf,
+                                                sa,
+                                                self.settings.folders_first,
+                                                self.settings.natural_sort,
+                                            );
+                                        }
+                                        let _ =
+                                            self.panes[idx].file_list.replace_items(items, mode);
                                     }
                                 } else {
                                     self.panes[idx]
@@ -6390,10 +6633,22 @@ impl WindowShell {
                                 && self.panes[idx].search_state.query == res.trimmed_query
                                 && self.panes[idx].search_state.searching
                             {
-                                self.panes[idx].search_state.result_count = res.items.len();
+                                let mut items = res.items;
+                                if !self.settings.folders_first || !self.settings.natural_sort {
+                                    let sf = self.panes[idx].file_list.sort_field();
+                                    let sa = self.panes[idx].file_list.sort_ascending();
+                                    FileListView::sort_items_with_options(
+                                        &mut items,
+                                        sf,
+                                        sa,
+                                        self.settings.folders_first,
+                                        self.settings.natural_sort,
+                                    );
+                                }
+                                self.panes[idx].search_state.result_count = items.len();
                                 self.panes[idx]
                                     .file_list
-                                    .replace_items(res.items, ListReplaceMode::Navigation);
+                                    .replace_items(items, ListReplaceMode::Navigation);
                                 self.update_inspector_selection();
                                 self.mark_or_refresh_uia_structure(false);
                                 self.notify_uia_event(UiaEventKind::StructureChanged);
@@ -6557,10 +6812,12 @@ impl WindowShell {
                         // Preserve engine order for Relevance and all engine-supported sorts;
                         // sort locally ONLY for unsupported wire sorts (e.g. Type).
                         if !ctx.sort_supported_by_engine {
-                            FileListView::sort_items(
+                            FileListView::sort_items_with_options(
                                 &mut items,
                                 ctx.sort_field,
                                 ctx.sort_ascending,
+                                self.settings.folders_first,
+                                self.settings.natural_sort,
                             );
                         }
                         self.panes[idx].search_state.searching = false;
@@ -6660,11 +6917,14 @@ impl WindowShell {
                 LRESULT(0)
             }
             K_WM_APP_PREVIEW_READY => {
-                if let Some(delivery) = self.preview_delivery.take_ready(
+                let taken = self.preview_delivery.take_ready(
                     self.preview_window_gen,
                     self.active_preview_req_id,
                     &self.active_preview_path,
-                ) {
+                );
+                if self.settings.preview_enabled
+                    && let Some(delivery) = taken
+                {
                     self.inspector.set_preview_result(delivery.result);
                     self.request_repaint();
                 }
@@ -6874,6 +7134,10 @@ impl WindowShell {
                 }
                 LRESULT(0)
             }
+            K_WM_APP_SETTINGS_CHANGED => {
+                self.reload_settings_from_disk();
+                LRESULT(0)
+            }
             K_WM_APP_UPDATE_DROP_FEEDBACK => {
                 if lparam.0 != 0 {
                     // SAFETY: Synchronous UI-thread pointer to `DropFeedbackPayload` on caller's stack.
@@ -7018,7 +7282,13 @@ fn apply_directory_snapshot_to_file_list_with_mode(
     }
     let sort_field = file_list.sort_field();
     let sort_asc = file_list.sort_ascending();
-    FileListView::sort_items(&mut items, sort_field, sort_asc);
+    FileListView::sort_items_with_options(
+        &mut items,
+        sort_field,
+        sort_asc,
+        file_list.folders_first(),
+        file_list.natural_sort(),
+    );
     let _ = file_list.replace_items(items, mode);
     DirectoryEnumerationStatus::Success
 }
@@ -7064,7 +7334,13 @@ fn refresh_file_list_from_snapshot_if_changed(
     }
     let sort_field = file_list.sort_field();
     let sort_asc = file_list.sort_ascending();
-    FileListView::sort_items(&mut items, sort_field, sort_asc);
+    FileListView::sort_items_with_options(
+        &mut items,
+        sort_field,
+        sort_asc,
+        file_list.folders_first(),
+        file_list.natural_sort(),
+    );
     let outcome = file_list.replace_items(items, ListReplaceMode::SameFolderRefresh);
     *directory_status = DirectoryEnumerationStatus::Success;
     *is_partial_fallback = false;
@@ -7797,7 +8073,8 @@ mod tests {
         let uia_router = ff_ui_core::uia::UiaEventRouter::default();
         let workspace = NavigationWorkspace::new(r"C:\Work");
         let file_ops = Arc::new(FileOperations::new());
-        let preview_host = create_preview_host(BridgeHwnd(0), K_WM_APP_PREVIEW_READY);
+        let preview_delivery = Arc::new(PreviewDeliverySlot::new_closed());
+        let preview_host = create_preview_host_with_slot(Arc::clone(&preview_delivery));
 
         WindowShell {
             hwnd: HWND::default(),
@@ -7847,10 +8124,16 @@ mod tests {
             displayed_storage_scope: String::new(),
             archive_worker: ArchiveWorker::new(),
             file_ops,
+            preview_delivery,
+            preview_window_gen: 0,
             preview_host,
             command_palette: None,
             settings_dialog: None,
             quick_look: QuickLookWindow::new(),
+            quick_look_sibling_cache: [
+                (0, ExplorerSortField::Name, true, std::sync::Weak::new()),
+                (0, ExplorerSortField::Name, true, std::sync::Weak::new()),
+            ],
             transient_status: String::new(),
             active_preview_req_id: 0,
             active_preview_path: String::new(),
@@ -7996,6 +8279,153 @@ mod tests {
             shell.mark_or_refresh_uia_structure(false);
             assert!(shell.uia_snapshot.focus_key().is_none());
             assert!(root_com.GetFocus().is_err());
+        }
+    }
+
+    #[test]
+    fn e2_default_search_scope_override_preview_gating_and_terminal_dispatch() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. All 5 saved default_search_scope values + explicit per-pane override without clobbering.
+        assert_eq!(
+            resolve_search_scope("Current Folder", None, true, r"C:\Work\Sub"),
+            ResolvedSearchScope {
+                scope_code: 0,
+                scope_path: r"C:\Work\Sub".to_owned(),
+                everywhere: false,
+                instant_current_folder_filter: true,
+            }
+        );
+        assert_eq!(
+            resolve_search_scope("Current Folder + Subfolders", None, true, r"C:\Work\Sub"),
+            ResolvedSearchScope {
+                scope_code: 1,
+                scope_path: r"C:\Work\Sub".to_owned(),
+                everywhere: false,
+                instant_current_folder_filter: true,
+            }
+        );
+        assert_eq!(
+            resolve_search_scope("Current Drive", None, true, r"D:\Projects\App"),
+            ResolvedSearchScope {
+                scope_code: 2,
+                scope_path: r"D:\".to_owned(),
+                everywhere: false,
+                instant_current_folder_filter: false,
+            }
+        );
+        assert_eq!(
+            resolve_search_scope("All Indexed Locations", None, true, r"C:\Work\Sub"),
+            ResolvedSearchScope {
+                scope_code: 3,
+                scope_path: String::new(),
+                everywhere: true,
+                instant_current_folder_filter: false,
+            }
+        );
+        assert_eq!(
+            resolve_search_scope("Everywhere", None, true, r"C:\Work\Sub"),
+            ResolvedSearchScope {
+                scope_code: 3,
+                scope_path: String::new(),
+                everywhere: true,
+                instant_current_folder_filter: false,
+            }
+        );
+        // Explicit pane override (`Some(false)`) is NEVER clobbered by saved "Everywhere"!
+        assert_eq!(
+            resolve_search_scope("Everywhere", Some(false), true, r"C:\Work\Sub"),
+            ResolvedSearchScope {
+                scope_code: 1,
+                scope_path: r"C:\Work\Sub".to_owned(),
+                everywhere: false,
+                instant_current_folder_filter: true,
+            }
+        );
+        // Explicit pane override (`Some(true)`) is NEVER clobbered by saved "Current Folder"!
+        assert_eq!(
+            resolve_search_scope("Current Folder", Some(true), true, r"C:\Work\Sub"),
+            ResolvedSearchScope {
+                scope_code: 3,
+                scope_path: String::new(),
+                everywhere: true,
+                instant_current_folder_filter: false,
+            }
+        );
+
+        // 2. Fake PreviewHost verifies automatic preview starts ZERO requests when preview_enabled=false,
+        // and dispatches normally when preview_enabled=true.
+        struct FakePreviewHost {
+            requests: Arc<AtomicUsize>,
+            clears: Arc<AtomicUsize>,
+        }
+        impl PreviewHost for FakePreviewHost {
+            fn request(&self, _desc: BridgePreviewDescriptor) -> u64 {
+                self.requests.fetch_add(1, Ordering::SeqCst) as u64 + 1
+            }
+            fn clear(&self) {
+                self.clears.fetch_add(1, Ordering::SeqCst);
+            }
+            fn cancel_and_wait_for_paths(&self, _paths: &[String], _timeout_ms: u32) {}
+        }
+
+        let mut shell = new_headless_shell_for_uia_test();
+        let req_count = Arc::new(AtomicUsize::new(0));
+        let clear_count = Arc::new(AtomicUsize::new(0));
+        shell.preview_host = Arc::new(FakePreviewHost {
+            requests: Arc::clone(&req_count),
+            clears: Arc::clone(&clear_count),
+        });
+        shell.inspector_mode = InspectorPaneMode::Preview;
+        shell.settings.preview_enabled = false;
+        shell.panes[0].file_list.set_items(
+            vec![ExplorerFileItem {
+                name: "readme.txt".to_owned(),
+                full_path: r"C:\Work\readme.txt".to_owned(),
+                size_bytes: 128,
+                ..Default::default()
+            }],
+            false,
+        );
+        shell.panes[0].file_list.select_index(0, false);
+        shell.update_inspector_selection();
+        assert_eq!(
+            req_count.load(Ordering::SeqCst),
+            0,
+            "disabled preview must start ZERO automatic preview requests"
+        );
+
+        // Enabling preview starts automatic preview for the selected file; disabling clears it.
+        shell.settings.preview_enabled = true;
+        shell.update_inspector_selection();
+        assert_eq!(req_count.load(Ordering::SeqCst), 1);
+
+        shell.settings.preview_enabled = false;
+        shell.update_inspector_selection();
+        assert_eq!(req_count.load(Ordering::SeqCst), 1);
+        assert_eq!(clear_count.load(Ordering::SeqCst), 1);
+        assert_eq!(shell.active_preview_req_id, 0);
+
+        // 3. Preferred terminal preference flows into terminal dispatch with fake launcher (no external spawn).
+        for (choice, expected_candidates) in [
+            (
+                "Auto",
+                vec!["wt.exe", "pwsh.exe", "powershell.exe", "cmd.exe"],
+            ),
+            ("Windows Terminal", vec!["wt.exe", "cmd.exe"]),
+            ("PowerShell", vec!["pwsh.exe", "powershell.exe", "cmd.exe"]),
+            ("Command Prompt", vec!["cmd.exe"]),
+        ] {
+            shell.settings.preferred_terminal = choice.to_owned();
+            let mut captured = None;
+            assert!(shell.dispatch_open_terminal_with(|dir, pref| {
+                captured = Some((dir.to_owned(), pref.to_owned()));
+                true
+            }));
+            let (dir, pref) = captured.expect("launcher invoked");
+            assert_eq!(dir, r"C:\Work");
+            assert_eq!(pref, choice);
+            assert_eq!(terminal_launch_candidates(&pref), expected_candidates);
         }
     }
 }

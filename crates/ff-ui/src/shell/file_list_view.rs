@@ -224,6 +224,8 @@ pub struct FileListView {
     show_folder_size_bars: bool,
     sort_field: ExplorerSortField,
     sort_ascending: bool,
+    folders_first: bool,
+    natural_sort: bool,
     search_mode: bool,
     search_query: String,
     search_scope_everywhere: bool,
@@ -327,6 +329,8 @@ impl FileListView {
             show_folder_size_bars: true,
             sort_field: ExplorerSortField::Name,
             sort_ascending: true,
+            folders_first: true,
+            natural_sort: true,
             search_mode: false,
             search_query: String::new(),
             search_scope_everywhere: false,
@@ -695,7 +699,13 @@ impl FileListView {
         }
         self.uia_structure_revision = self.uia_structure_revision.wrapping_add(1);
 
-        let mut order: Vec<u32> = compute_sort_permutation(&self.items, field, ascending);
+        let mut order: Vec<u32> = compute_sort_permutation(
+            &self.items,
+            field,
+            ascending,
+            self.folders_first,
+            self.natural_sort,
+        );
         let mut inv = vec![0u32; len];
         for (dst, &src) in order.iter().enumerate() {
             inv[src as usize] = dst as u32;
@@ -932,6 +942,25 @@ impl FileListView {
         self.sort_ascending = ascending;
     }
 
+    /// Configures folder-grouping and natural-sort preferences committed from Settings (E2).
+    /// Returns `true` if either preference changed.
+    pub fn set_sort_options(&mut self, folders_first: bool, natural_sort: bool) -> bool {
+        let changed = self.folders_first != folders_first || self.natural_sort != natural_sort;
+        self.folders_first = folders_first;
+        self.natural_sort = natural_sort;
+        changed
+    }
+
+    #[must_use]
+    pub const fn folders_first(&self) -> bool {
+        self.folders_first
+    }
+
+    #[must_use]
+    pub const fn natural_sort(&self) -> bool {
+        self.natural_sort
+    }
+
     #[must_use]
     pub const fn sort_field(&self) -> ExplorerSortField {
         self.sort_field
@@ -948,6 +977,16 @@ impl FileListView {
     }
 
     pub fn sort_items(items: &mut [ExplorerFileItem], field: ExplorerSortField, ascending: bool) {
+        Self::sort_items_with_options(items, field, ascending, true, true);
+    }
+
+    pub fn sort_items_with_options(
+        items: &mut [ExplorerFileItem],
+        field: ExplorerSortField,
+        ascending: bool,
+        folders_first: bool,
+        natural_sort: bool,
+    ) {
         if items.len() <= 1 {
             return;
         }
@@ -969,11 +1008,13 @@ impl FileListView {
                     })
                     .collect();
                 keys.sort_unstable_by(|a, b| {
-                    let dir_cmp = b.0.cmp(&a.0);
-                    if dir_cmp != std::cmp::Ordering::Equal {
-                        return dir_cmp;
+                    if folders_first {
+                        let dir_cmp = b.0.cmp(&a.0);
+                        if dir_cmp != std::cmp::Ordering::Equal {
+                            return dir_cmp;
+                        }
                     }
-                    let ord = super::helpers::compare_natural_wide(a.1, b.1);
+                    let ord = compare_sort_text(a.1, b.1, natural_sort);
                     let directed = if ascending { ord } else { ord.reverse() };
                     directed.then_with(|| a.2.cmp(&b.2))
                 });
@@ -988,21 +1029,23 @@ impl FileListView {
                 if tier_cmp != std::cmp::Ordering::Equal {
                     return tier_cmp;
                 }
-                return super::helpers::compare_natural_wide(&a.name, &b.name);
+                return compare_sort_text(&a.name, &b.name, natural_sort);
             }
-            let dir_cmp = b.is_directory.cmp(&a.is_directory);
-            if dir_cmp != std::cmp::Ordering::Equal {
-                return dir_cmp;
+            if folders_first {
+                let dir_cmp = b.is_directory.cmp(&a.is_directory);
+                if dir_cmp != std::cmp::Ordering::Equal {
+                    return dir_cmp;
+                }
             }
             let ord = match field {
                 ExplorerSortField::Name | ExplorerSortField::Relevance => {
-                    super::helpers::compare_natural_wide(&a.name, &b.name)
+                    compare_sort_text(&a.name, &b.name, natural_sort)
                 }
                 ExplorerSortField::DateModified => a.modified_time.cmp(&b.modified_time),
                 ExplorerSortField::Type => {
-                    let t = super::helpers::compare_natural_wide(&a.type_label, &b.type_label);
+                    let t = compare_sort_text(&a.type_label, &b.type_label, natural_sort);
                     if t == std::cmp::Ordering::Equal {
-                        super::helpers::compare_natural_wide(&a.name, &b.name)
+                        compare_sort_text(&a.name, &b.name, natural_sort)
                     } else {
                         t
                     }
@@ -1021,7 +1064,7 @@ impl FileListView {
                     sa.cmp(&sb)
                 }
                 ExplorerSortField::Path => {
-                    super::helpers::compare_natural_wide(&a.full_path, &b.full_path)
+                    compare_sort_text(&a.full_path, &b.full_path, natural_sort)
                 }
             };
             if ascending { ord } else { ord.reverse() }
@@ -3875,10 +3918,31 @@ fn sub_item_from_selection_summary(summary: &mut FileListSummary, item: &Explore
     }
 }
 
+fn compare_sort_text(left: &str, right: &str, natural_sort: bool) -> std::cmp::Ordering {
+    if natural_sort {
+        super::helpers::compare_natural_wide(left, right)
+    } else {
+        // Case-insensitive lexicographical comparison (`file10` < `file2`) with exact-case tie-break.
+        let mut li = left.chars().flat_map(char::to_lowercase);
+        let mut ri = right.chars().flat_map(char::to_lowercase);
+        loop {
+            match (li.next(), ri.next()) {
+                (Some(a), Some(b)) if a != b => return a.cmp(&b),
+                (Some(_), Some(_)) => {}
+                (None, None) => return left.cmp(right),
+                (None, Some(_)) => return std::cmp::Ordering::Less,
+                (Some(_), None) => return std::cmp::Ordering::Greater,
+            }
+        }
+    }
+}
+
 fn compute_sort_permutation(
     items: &[ExplorerFileItem],
     field: ExplorerSortField,
     ascending: bool,
+    folders_first: bool,
+    natural_sort: bool,
 ) -> Vec<u32> {
     if matches!(field, ExplorerSortField::Name | ExplorerSortField::Path) {
         let mut keys: Vec<(bool, &str, u32)> = items
@@ -3894,11 +3958,13 @@ fn compute_sort_permutation(
             })
             .collect();
         keys.sort_unstable_by(|a, b| {
-            let dir_cmp = b.0.cmp(&a.0);
-            if dir_cmp != std::cmp::Ordering::Equal {
-                return dir_cmp;
+            if folders_first {
+                let dir_cmp = b.0.cmp(&a.0);
+                if dir_cmp != std::cmp::Ordering::Equal {
+                    return dir_cmp;
+                }
             }
-            let ord = super::helpers::compare_natural_wide(a.1, b.1);
+            let ord = compare_sort_text(a.1, b.1, natural_sort);
             let directed = if ascending { ord } else { ord.reverse() };
             directed.then_with(|| a.2.cmp(&b.2))
         });
@@ -3912,19 +3978,21 @@ fn compute_sort_permutation(
         if field == ExplorerSortField::Relevance {
             return (a.match_tier as u8)
                 .cmp(&(b.match_tier as u8))
-                .then_with(|| super::helpers::compare_natural_wide(&a.name, &b.name))
+                .then_with(|| compare_sort_text(&a.name, &b.name, natural_sort))
                 .then_with(|| ai.cmp(&bi));
         }
-        let dir_cmp = b.is_directory.cmp(&a.is_directory);
-        if dir_cmp != std::cmp::Ordering::Equal {
-            return dir_cmp;
+        if folders_first {
+            let dir_cmp = b.is_directory.cmp(&a.is_directory);
+            if dir_cmp != std::cmp::Ordering::Equal {
+                return dir_cmp;
+            }
         }
         let ord = match field {
             ExplorerSortField::DateModified => a.modified_time.cmp(&b.modified_time),
             ExplorerSortField::Type => {
-                let t = super::helpers::compare_natural_wide(&a.type_label, &b.type_label);
+                let t = compare_sort_text(&a.type_label, &b.type_label, natural_sort);
                 if t == std::cmp::Ordering::Equal {
-                    super::helpers::compare_natural_wide(&a.name, &b.name)
+                    compare_sort_text(&a.name, &b.name, natural_sort)
                 } else {
                     t
                 }
@@ -4316,5 +4384,117 @@ mod tests {
         view.clear_selection();
         assert_eq!(view.summary(), view.recompute_summary_oracle());
         assert_eq!(view.summary().selected_count, 0);
+    }
+
+    #[test]
+    fn e2_folders_first_and_natural_sort_options_govern_mixed_and_file2_file10_order() {
+        let make = |name: &str, is_dir: bool| ExplorerFileItem {
+            name: name.to_owned(),
+            full_path: format!(r"C:\Mix\{name}"),
+            is_directory: is_dir,
+            ..Default::default()
+        };
+        let base = vec![
+            make("file10.txt", false),
+            make("zeta_dir", true),
+            make("file2.txt", false),
+            make("alpha.txt", false),
+            make("file1.txt", false),
+            make("beta_dir", true),
+        ];
+
+        // 1. Default: folders_first=true, natural_sort=true
+        let mut v1 = FileListView::new();
+        v1.set_sort_options(true, true);
+        v1.set_items(base.clone(), false);
+        v1.sort_in_place(ExplorerSortField::Name, true);
+        let names1: Vec<&str> = v1.items().iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(
+            names1,
+            vec![
+                "beta_dir",
+                "zeta_dir",
+                "alpha.txt",
+                "file1.txt",
+                "file2.txt",
+                "file10.txt"
+            ]
+        );
+
+        // 2. folders_first=false, natural_sort=true -> mixed files & folders, natural numbers
+        let mut v2 = FileListView::new();
+        v2.set_sort_options(false, true);
+        v2.set_items(base.clone(), false);
+        v2.sort_in_place(ExplorerSortField::Name, true);
+        let names2: Vec<&str> = v2.items().iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(
+            names2,
+            vec![
+                "alpha.txt",
+                "beta_dir",
+                "file1.txt",
+                "file2.txt",
+                "file10.txt",
+                "zeta_dir"
+            ]
+        );
+
+        // 3. folders_first=false, natural_sort=false -> mixed files & folders, lexicographical (`file10` < `file2`)
+        let mut v3 = FileListView::new();
+        v3.set_sort_options(false, false);
+        v3.set_items(base.clone(), false);
+        v3.sort_in_place(ExplorerSortField::Name, true);
+        let names3: Vec<&str> = v3.items().iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(
+            names3,
+            vec![
+                "alpha.txt",
+                "beta_dir",
+                "file1.txt",
+                "file10.txt",
+                "file2.txt",
+                "zeta_dir"
+            ]
+        );
+
+        // 4. folders_first=true, natural_sort=false -> grouped folders, lexicographical (`file10` < `file2`)
+        let mut items4 = base;
+        FileListView::sort_items_with_options(
+            &mut items4,
+            ExplorerSortField::Name,
+            true,
+            true,
+            false,
+        );
+        let names4: Vec<&str> = items4.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(
+            names4,
+            vec![
+                "beta_dir",
+                "zeta_dir",
+                "alpha.txt",
+                "file1.txt",
+                "file10.txt",
+                "file2.txt"
+            ]
+        );
+
+        // 5. Large list (>= 128 items) uses the indirect permutation path and must also honor options.
+        let mut large: Vec<ExplorerFileItem> = (0..140)
+            .map(|i| make(&format!("item{i}.txt"), i % 10 == 0))
+            .collect();
+        FileListView::sort_items_with_options(
+            &mut large,
+            ExplorerSortField::Name,
+            true,
+            false,
+            false,
+        );
+        let pos10 = large.iter().position(|i| i.name == "item10.txt").unwrap();
+        let pos2 = large.iter().position(|i| i.name == "item2.txt").unwrap();
+        assert!(
+            pos10 < pos2,
+            "lexicographical large sort must place item10 before item2"
+        );
     }
 }

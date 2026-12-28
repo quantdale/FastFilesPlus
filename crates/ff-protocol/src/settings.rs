@@ -4,6 +4,8 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::win32_io::{
     file_api_path, get_drive_type, get_environment_variable, get_logical_drives, path_is_missing,
@@ -106,6 +108,175 @@ impl Default for Settings {
             storage_categories: Vec::new(),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsSaveError {
+    MissingPath,
+    SerializationFailed,
+    WriteFailed,
+}
+
+/// Field-level delta applied atomically against the latest committed settings on disk
+/// under a serialized process-wide write lock (E1).
+///
+/// Conflict policy: disjoint fields from overlapping windows always merge cleanly;
+/// when two writers modify the exact same field, the later serialized commit wins
+/// for that field while preserving every unrelated field from earlier commits.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SettingsPatch {
+    pub indexing: Option<Vec<VolumeSetting>>,
+    pub default_search_scope: Option<String>,
+    pub retain_search_history: Option<bool>,
+    pub theme: Option<ThemePreference>,
+    pub density: Option<DensityPreference>,
+    pub default_view_mode: Option<BrowseViewMode>,
+    pub startup_location: Option<String>,
+    pub restore_previous_session: Option<bool>,
+    pub show_hidden_files: Option<bool>,
+    pub folders_first: Option<bool>,
+    pub natural_sort: Option<bool>,
+    pub preferred_terminal: Option<String>,
+    pub preview_enabled: Option<bool>,
+    pub max_auto_preview_bytes: Option<u64>,
+    pub vacuum_interval_hours: Option<u64>,
+    pub vacuum_size_growth_percent: Option<u64>,
+    pub storage_categories: Option<Vec<(String, String)>>,
+}
+
+impl SettingsPatch {
+    /// Computes the minimal field-level patch transforming `base` into `draft`.
+    #[must_use]
+    pub fn diff(base: &Settings, draft: &Settings) -> Self {
+        Self {
+            indexing: (base.indexing != draft.indexing).then(|| draft.indexing.clone()),
+            default_search_scope: (base.default_search_scope != draft.default_search_scope)
+                .then(|| draft.default_search_scope.clone()),
+            retain_search_history: (base.retain_search_history != draft.retain_search_history)
+                .then_some(draft.retain_search_history),
+            theme: (base.theme != draft.theme).then_some(draft.theme),
+            density: (base.density != draft.density).then_some(draft.density),
+            default_view_mode: (base.default_view_mode != draft.default_view_mode)
+                .then_some(draft.default_view_mode),
+            startup_location: (base.startup_location != draft.startup_location)
+                .then(|| draft.startup_location.clone()),
+            restore_previous_session: (base.restore_previous_session
+                != draft.restore_previous_session)
+                .then_some(draft.restore_previous_session),
+            show_hidden_files: (base.show_hidden_files != draft.show_hidden_files)
+                .then_some(draft.show_hidden_files),
+            folders_first: (base.folders_first != draft.folders_first)
+                .then_some(draft.folders_first),
+            natural_sort: (base.natural_sort != draft.natural_sort).then_some(draft.natural_sort),
+            preferred_terminal: (base.preferred_terminal != draft.preferred_terminal)
+                .then(|| draft.preferred_terminal.clone()),
+            preview_enabled: (base.preview_enabled != draft.preview_enabled)
+                .then_some(draft.preview_enabled),
+            max_auto_preview_bytes: (base.max_auto_preview_bytes != draft.max_auto_preview_bytes)
+                .then_some(draft.max_auto_preview_bytes),
+            vacuum_interval_hours: (base.vacuum_interval_hours != draft.vacuum_interval_hours)
+                .then_some(draft.vacuum_interval_hours),
+            vacuum_size_growth_percent: (base.vacuum_size_growth_percent
+                != draft.vacuum_size_growth_percent)
+                .then_some(draft.vacuum_size_growth_percent),
+            storage_categories: (base.storage_categories != draft.storage_categories)
+                .then(|| draft.storage_categories.clone()),
+        }
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.indexing.is_none()
+            && self.default_search_scope.is_none()
+            && self.retain_search_history.is_none()
+            && self.theme.is_none()
+            && self.density.is_none()
+            && self.default_view_mode.is_none()
+            && self.startup_location.is_none()
+            && self.restore_previous_session.is_none()
+            && self.show_hidden_files.is_none()
+            && self.folders_first.is_none()
+            && self.natural_sort.is_none()
+            && self.preferred_terminal.is_none()
+            && self.preview_enabled.is_none()
+            && self.max_auto_preview_bytes.is_none()
+            && self.vacuum_interval_hours.is_none()
+            && self.vacuum_size_growth_percent.is_none()
+            && self.storage_categories.is_none()
+    }
+
+    #[must_use]
+    pub const fn indexing_changed(&self) -> bool {
+        self.indexing.is_some()
+    }
+
+    #[must_use]
+    pub const fn storage_categories_changed(&self) -> bool {
+        self.storage_categories.is_some()
+    }
+
+    pub fn apply_to(&self, target: &mut Settings) {
+        if let Some(ref v) = self.indexing {
+            target.indexing = v.clone();
+        }
+        if let Some(ref v) = self.default_search_scope {
+            target.default_search_scope = v.clone();
+        }
+        if let Some(v) = self.retain_search_history {
+            target.retain_search_history = v;
+        }
+        if let Some(v) = self.theme {
+            target.theme = v;
+        }
+        if let Some(v) = self.density {
+            target.density = v;
+        }
+        if let Some(v) = self.default_view_mode {
+            target.default_view_mode = v;
+        }
+        if let Some(ref v) = self.startup_location {
+            target.startup_location = v.clone();
+        }
+        if let Some(v) = self.restore_previous_session {
+            target.restore_previous_session = v;
+        }
+        if let Some(v) = self.show_hidden_files {
+            target.show_hidden_files = v;
+        }
+        if let Some(v) = self.folders_first {
+            target.folders_first = v;
+        }
+        if let Some(v) = self.natural_sort {
+            target.natural_sort = v;
+        }
+        if let Some(ref v) = self.preferred_terminal {
+            target.preferred_terminal = v.clone();
+        }
+        if let Some(v) = self.preview_enabled {
+            target.preview_enabled = v;
+        }
+        if let Some(v) = self.max_auto_preview_bytes {
+            target.max_auto_preview_bytes = v;
+        }
+        if let Some(v) = self.vacuum_interval_hours {
+            target.vacuum_interval_hours = v;
+        }
+        if let Some(v) = self.vacuum_size_growth_percent {
+            target.vacuum_size_growth_percent = v;
+        }
+        if let Some(ref v) = self.storage_categories {
+            target.storage_categories = v.clone();
+        }
+    }
+}
+
+static SETTINGS_WRITE_LOCK: Mutex<()> = Mutex::new(());
+static SETTINGS_COMMIT_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Monotonic counter incremented on every successful settings persistence commit.
+#[must_use]
+pub fn settings_commit_generation() -> u64 {
+    SETTINGS_COMMIT_GENERATION.load(Ordering::Acquire)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -989,15 +1160,78 @@ pub fn load_legacy_shortcut_settings() -> LegacyShortcutSettings {
     load_legacy_shortcut_settings_from_path(&path)
 }
 
-#[must_use]
-pub fn save_settings_to_path(settings: &Settings, path: &str) -> bool {
+fn write_serialized_settings_unlocked(
+    settings: &Settings,
+    path: &str,
+) -> Result<(), SettingsSaveError> {
     let Some(text) = serialize_settings(settings) else {
-        return false;
+        return Err(SettingsSaveError::SerializationFailed);
     };
     if let Some(parent) = Path::new(path).parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    write_bytes_atomically(path, text.as_bytes())
+    if write_bytes_atomically(path, text.as_bytes()) {
+        SETTINGS_COMMIT_GENERATION.fetch_add(1, Ordering::AcqRel);
+        Ok(())
+    } else {
+        Err(SettingsSaveError::WriteFailed)
+    }
+}
+
+/// Serializes and atomically commits ONLY the fields specified in `patch` onto the
+/// latest committed settings stored at `path`, preserving unrelated newer values
+/// written by other windows (E1).
+pub fn commit_settings_patch_to_path(
+    patch: &SettingsPatch,
+    path: &str,
+) -> Result<Settings, SettingsSaveError> {
+    let _guard = SETTINGS_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut current = load_settings_from_path(path, false, None);
+    if patch.is_empty() {
+        return Ok(current);
+    }
+    patch.apply_to(&mut current);
+    write_serialized_settings_unlocked(&current, path)?;
+    Ok(current)
+}
+
+/// Commits `patch` to the default user settings path.
+pub fn commit_settings_patch(patch: &SettingsPatch) -> Result<Settings, SettingsSaveError> {
+    let Some(path) = settings_path() else {
+        return Err(SettingsSaveError::MissingPath);
+    };
+    commit_settings_patch_to_path(patch, &path)
+}
+
+/// Computes `SettingsPatch::diff(base, draft)` and commits only the changed fields to `path`.
+pub fn commit_settings_diff_to_path(
+    base: &Settings,
+    draft: &Settings,
+    path: &str,
+) -> Result<Settings, SettingsSaveError> {
+    let patch = SettingsPatch::diff(base, draft);
+    commit_settings_patch_to_path(&patch, path)
+}
+
+/// Computes `SettingsPatch::diff(base, draft)` and commits only the changed fields to the default path.
+pub fn commit_settings_diff(
+    base: &Settings,
+    draft: &Settings,
+) -> Result<Settings, SettingsSaveError> {
+    let Some(path) = settings_path() else {
+        return Err(SettingsSaveError::MissingPath);
+    };
+    commit_settings_diff_to_path(base, draft, &path)
+}
+
+#[must_use]
+pub fn save_settings_to_path(settings: &Settings, path: &str) -> bool {
+    let _guard = SETTINGS_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    write_serialized_settings_unlocked(settings, path).is_ok()
 }
 
 #[must_use]
@@ -1168,5 +1402,85 @@ mod tests {
         let reloaded = load_settings_from_path(&settings_str, false, Some(&log_str));
         assert_eq!(reloaded.theme, ThemePreference::Dark);
         assert_eq!(reloaded.default_view_mode, BrowseViewMode::Grid);
+    }
+
+    #[test]
+    fn e1_patch_merge_preserves_disjoint_window_commits_and_reports_errors() {
+        let dir = TempDir::new().unwrap();
+        let settings_file = dir.path().join("settings.json");
+        let settings_str = settings_file.to_string_lossy().into_owned();
+
+        let base = default_settings();
+        assert!(save_settings_to_path(&base, &settings_str));
+        let gen0 = settings_commit_generation();
+
+        // Window A and Window B both start from `base`.
+        // Window A changes theme -> Dark, folders_first -> false, storage_categories -> custom.
+        let mut win_a = base.clone();
+        win_a.theme = ThemePreference::Dark;
+        win_a.folders_first = false;
+        win_a.storage_categories = vec![("Code".to_owned(), ".rs;.toml".to_owned())];
+        let committed_a = commit_settings_diff_to_path(&base, &win_a, &settings_str)
+            .expect("Window A commit succeeds");
+        assert_eq!(committed_a.theme, ThemePreference::Dark);
+        assert!(!committed_a.folders_first);
+        assert!(settings_commit_generation() > gen0);
+
+        // Stale Window B (still holding `base`!) changes ONLY `show_hidden_files` and `preferred_terminal`.
+        let mut win_b = base.clone();
+        win_b.show_hidden_files = true;
+        win_b.preferred_terminal = "PowerShell".to_owned();
+        let committed_b = commit_settings_diff_to_path(&base, &win_b, &settings_str)
+            .expect("Window B commit succeeds");
+
+        // Disjoint fields from Window A MUST survive Window B's stale commit!
+        assert_eq!(committed_b.theme, ThemePreference::Dark);
+        assert!(!committed_b.folders_first);
+        assert_eq!(
+            committed_b.storage_categories,
+            vec![("Code".to_owned(), ".rs;.toml".to_owned())]
+        );
+        // Window B's own changes MUST also be committed!
+        assert!(committed_b.show_hidden_files);
+        assert_eq!(committed_b.preferred_terminal, "PowerShell");
+
+        // Conflicting edit on the same field (`theme`) follows deterministic last-commit-wins
+        // while still keeping every other field intact.
+        let conflict_patch = SettingsPatch {
+            theme: Some(ThemePreference::Light),
+            ..Default::default()
+        };
+        let committed_c =
+            commit_settings_patch_to_path(&conflict_patch, &settings_str).expect("conflict commit");
+        assert_eq!(committed_c.theme, ThemePreference::Light);
+        assert!(committed_c.show_hidden_files);
+        assert!(!committed_c.folders_first);
+        assert_eq!(committed_c.preferred_terminal, "PowerShell");
+
+        // Serialization failure (> 1 MiB) returns SerializationFailed and preserves existing file!
+        let oversized_patch = SettingsPatch {
+            startup_location: Some("X".repeat(K_MAX_SETTINGS_BYTES + 32)),
+            ..Default::default()
+        };
+        assert_eq!(
+            commit_settings_patch_to_path(&oversized_patch, &settings_str),
+            Err(SettingsSaveError::SerializationFailed)
+        );
+        let after_ser_fail = load_settings_from_path(&settings_str, false, None);
+        assert_eq!(after_ser_fail.theme, ThemePreference::Light);
+        assert!(after_ser_fail.show_hidden_files);
+
+        // Write failure (target path is a directory) returns WriteFailed!
+        let blocked_dir = dir.path().join("blocked_dir");
+        std::fs::create_dir(&blocked_dir).unwrap();
+        let blocked_str = blocked_dir.to_string_lossy().into_owned();
+        let small_patch = SettingsPatch {
+            natural_sort: Some(false),
+            ..Default::default()
+        };
+        assert_eq!(
+            commit_settings_patch_to_path(&small_patch, &blocked_str),
+            Err(SettingsSaveError::WriteFailed)
+        );
     }
 }

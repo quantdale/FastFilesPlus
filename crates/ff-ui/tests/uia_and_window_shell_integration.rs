@@ -1459,3 +1459,155 @@ fn uia_t1_t3_linear_bidirectional_traversal_search_focus_and_stale_removal() {
     owner_state.retire();
     drop(hwnd_guard);
 }
+
+#[test]
+fn settings_e1_e2_round_trip_partial_failure_retry_stale_window_and_sorting() {
+    use ff_protocol::settings::{
+        SettingsPatch, ThemePreference, commit_settings_patch_to_path, default_settings,
+        load_settings_from_path, save_settings_to_path,
+    };
+    use ff_ui::features::settings_dialog::{DestinationSaveStatus, SettingsDraftSession};
+    use ff_ui::shell::file_list_view::FileListView;
+    use ff_ui_core::commands::{
+        CommandRegistry, KeyChord, KeyModifiers, ShortcutMap, noop_handler,
+        register_baseline_commands,
+    };
+    use ff_ui_core::explorer_types::{ExplorerFileItem, ExplorerSortField};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let s_path = dir.path().join("settings.json");
+    let sc_path = dir.path().join("shortcuts.json");
+    let blocked_sc_path = dir.path().join("blocked_shortcuts_dir");
+    std::fs::create_dir(&blocked_sc_path).expect("create blocked dir");
+    let s_str = s_path.to_string_lossy().into_owned();
+    let sc_str = sc_path.to_string_lossy().into_owned();
+    let blocked_sc_str = blocked_sc_path.to_string_lossy().into_owned();
+
+    let base = default_settings();
+    assert!(save_settings_to_path(&base, &s_str));
+    let baseline_bytes = std::fs::read(&s_path).expect("read baseline");
+
+    // 1. Page edit + add volume + Cancel -> zero writes, zero indexing reloads.
+    let mut cancelled = SettingsDraftSession::load_from_paths(Some(&s_str), Some(&sc_str));
+    cancelled.settings_draft.folders_first = false;
+    cancelled.settings_draft.natural_sort = false;
+    assert!(cancelled.stage_add_volume(r"W:\"));
+    cancelled.cancel();
+    assert_eq!(std::fs::read(&s_path).expect("unchanged"), baseline_bytes);
+
+    // 2. Window A opens settings, edits preferences + shortcuts; first commit hits partial failure (shortcuts blocked).
+    let mut win_a = SettingsDraftSession::load_from_paths(Some(&s_str), Some(&sc_str));
+    win_a.settings_draft.folders_first = false;
+    win_a.settings_draft.natural_sort = false;
+    win_a.settings_draft.default_search_scope = "Current Drive".to_owned();
+    win_a.settings_draft.preferred_terminal = "PowerShell".to_owned();
+    win_a.settings_draft.preview_enabled = false;
+    win_a.settings_draft.storage_categories = vec![("Rust".to_owned(), ".rs;.toml".to_owned())];
+    let chord = KeyChord {
+        virtual_key: u16::from(b'J'),
+        modifiers: KeyModifiers::CONTROL | KeyModifiers::ALT,
+    };
+    let _ = win_a.shortcut_draft.rebind("file.new-folder", chord, true);
+
+    let mut reload_count = 0usize;
+    let mut notify_count = 0usize;
+    let rep_partial = win_a.commit_to_paths(
+        Some(&s_str),
+        Some(&blocked_sc_str),
+        false,
+        &mut || reload_count += 1,
+        &mut || notify_count += 1,
+    );
+    assert_eq!(rep_partial.settings_status, DestinationSaveStatus::Saved);
+    assert_eq!(
+        rep_partial.shortcuts_status,
+        DestinationSaveStatus::WriteFailed
+    );
+    assert!(!rep_partial.should_close);
+    assert_eq!(reload_count, 0);
+    assert_eq!(notify_count, 1);
+
+    // Retry with valid shortcuts path -> succeeds cleanly without rewriting settings.
+    let rep_retry = win_a.commit_to_paths(
+        Some(&s_str),
+        Some(&sc_str),
+        false,
+        &mut || reload_count += 1,
+        &mut || notify_count += 1,
+    );
+    assert_eq!(rep_retry.settings_status, DestinationSaveStatus::Unchanged);
+    assert_eq!(rep_retry.shortcuts_status, DestinationSaveStatus::Saved);
+    assert!(rep_retry.should_close);
+    assert_eq!(notify_count, 2);
+
+    // 3. Stale Window B (which never saw Window A's commit) commits an unrelated toggle (`theme = Dark`)
+    // and then closes (no close-time full save).
+    let stale_b_patch = SettingsPatch {
+        theme: Some(ThemePreference::Dark),
+        ..Default::default()
+    };
+    let committed_b = commit_settings_patch_to_path(&stale_b_patch, &s_str).expect("B commit");
+    assert_eq!(committed_b.theme, ThemePreference::Dark);
+
+    // 4. Simulated restart: reload both settings.json and shortcuts.json from disk!
+    let restarted = load_settings_from_path(&s_str, false, None);
+    assert_eq!(restarted.theme, ThemePreference::Dark);
+    assert!(!restarted.folders_first);
+    assert!(!restarted.natural_sort);
+    assert_eq!(restarted.default_search_scope, "Current Drive");
+    assert_eq!(restarted.preferred_terminal, "PowerShell");
+    assert!(!restarted.preview_enabled);
+    assert_eq!(
+        restarted.storage_categories,
+        vec![("Rust".to_owned(), ".rs;.toml".to_owned())]
+    );
+
+    let mut reg = CommandRegistry::new();
+    let _ = register_baseline_commands(&mut reg, &|_| noop_handler());
+    let mut loaded_sc = ShortcutMap::new();
+    loaded_sc.reset_defaults(&reg);
+    let sc_json = std::fs::read_to_string(&sc_path).expect("read shortcuts.json");
+    assert!(loaded_sc.load_json_str(&sc_json, &reg, |_| {}));
+    assert_eq!(
+        loaded_sc
+            .find_by_command("file.new-folder")
+            .map(|b| b.chord),
+        Some(chord)
+    );
+
+    // 5. Apply restarted sort preferences to FileListView and verify mixed + file2/file10 ordering.
+    let mut flv = FileListView::new();
+    flv.set_sort_options(restarted.folders_first, restarted.natural_sort);
+    flv.set_items(
+        vec![
+            ExplorerFileItem {
+                name: "file2.txt".to_owned(),
+                full_path: r"C:\T\file2.txt".to_owned(),
+                ..Default::default()
+            },
+            ExplorerFileItem {
+                name: "z_dir".to_owned(),
+                full_path: r"C:\T\z_dir".to_owned(),
+                is_directory: true,
+                ..Default::default()
+            },
+            ExplorerFileItem {
+                name: "file10.txt".to_owned(),
+                full_path: r"C:\T\file10.txt".to_owned(),
+                ..Default::default()
+            },
+            ExplorerFileItem {
+                name: "a_file.txt".to_owned(),
+                full_path: r"C:\T\a_file.txt".to_owned(),
+                ..Default::default()
+            },
+        ],
+        false,
+    );
+    flv.sort_in_place(ExplorerSortField::Name, true);
+    let names: Vec<&str> = flv.items().iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec!["a_file.txt", "file10.txt", "file2.txt", "z_dir"]
+    );
+}
