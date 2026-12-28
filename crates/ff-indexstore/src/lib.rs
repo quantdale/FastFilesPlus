@@ -10,6 +10,7 @@ pub mod identity;
 pub mod name_pool;
 pub mod projection;
 pub mod read_session;
+pub mod reconciliation_seen;
 pub mod store;
 
 #[cfg(test)]
@@ -693,5 +694,60 @@ mod tests {
         session.close();
         fault_session.close();
         assert!(store.checkpoint_if_needed(0));
+    }
+
+    #[test]
+    fn list_entry_ids_page_into_matches_full_scan_and_uses_pk_order() {
+        let mut store = Store::new();
+        assert!(store.open(":memory:").opened);
+        let (vol, _) = store
+            .get_or_create_volume(&VolumeKey::new([0x55; 16], 0x1234))
+            .expect("create volume");
+
+        let mut raw_ids = vec![
+            FileId::new(5, 0),
+            FileId::new(u64::MAX, 0),      // signed -1
+            FileId::new(u64::MAX - 10, 5), // signed -11, high 5
+            FileId::new(u64::MAX - 10, 1), // signed -11, high 1
+            FileId::new(0, 0),
+            FileId::new(0, 1),
+            FileId::new(0, u64::MAX), // signed 0, high -1
+        ];
+        for i in 10..260u64 {
+            raw_ids.push(FileId::new(i * 3, i % 4));
+        }
+        let changes: Vec<EntryChange> = raw_ids
+            .iter()
+            .enumerate()
+            .map(|(idx, &id)| {
+                let mut rec = make_entry(id.low, 5, &format!("f_{idx}.txt"), 10, 4096, true, 0x20);
+                rec.id = id;
+                EntryChange::upsert(rec)
+            })
+            .collect();
+        assert!(store.apply_batch(vol, &changes));
+
+        let mut paged = Vec::new();
+        let mut page_buf = Vec::new();
+        let mut cursor = None;
+        let mut pages = 0usize;
+        loop {
+            let (has_more, ok) = store.list_entry_ids_page_into(vol, cursor, 37, &mut page_buf);
+            assert!(ok);
+            assert!(page_buf.len() <= 37);
+            pages += 1;
+            paged.extend_from_slice(&page_buf);
+            cursor = page_buf.last().copied();
+            if !has_more {
+                break;
+            }
+        }
+        assert!(pages >= 7);
+        assert_eq!(paged.len(), raw_ids.len());
+
+        // Verify strictly ascending SQLite signed (frn_low, frn_high) order matching full scan.
+        let mut expected = raw_ids;
+        expected.sort_by_key(|&id| crate::reconciliation_seen::file_id_to_sqlite_key(id));
+        assert_eq!(paged, expected);
     }
 }

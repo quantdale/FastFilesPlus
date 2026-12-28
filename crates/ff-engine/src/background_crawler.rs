@@ -2383,4 +2383,154 @@ mod tests {
         );
         reopened.close();
     }
+
+    #[test]
+    fn b3_b4_crawler_spilled_reconciliation_and_partial_abort_cleanup() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let db_path = tmp.path().join("crawler_b3_b4.db");
+        let pipeline = Arc::new(IndexPipeline::new());
+        assert!(pipeline.open(&db_path.to_string_lossy(), None));
+        pipeline.set_reconciliation_seen_budget_bytes(2048); // 128 resident entries -> forces spilling
+        let vol_id = pipeline.resolve_volume(&VolumeKey::new([0xC8; 16], 0xB304));
+        assert!(pipeline.set_volume_available(vol_id, true, 1));
+        let setting = VolumeSetting {
+            key: r"V:\".to_owned(),
+            enabled: true,
+            rules: Vec::new(),
+        };
+        pipeline.set_volume_rules(vol_id, setting.clone());
+        let conn = Arc::new(crate::privileged_connection::PrivilegedConnection::new());
+        let vm = Arc::new(VolumeSessionManager::new(
+            Arc::clone(&conn),
+            Arc::clone(&pipeline),
+        ));
+        let work = DriveWork {
+            drive_letter: b'V' as u16,
+            volume_row_id: vol_id,
+            root_frn: 5,
+            setting,
+        };
+
+        let count_recon_tmps = || -> usize {
+            std::fs::read_dir(tmp.path())
+                .unwrap()
+                .filter_map(|e| e.ok())
+                .filter(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .starts_with("fastfiles.recon.")
+                })
+                .count()
+        };
+
+        let synth_entry =
+            |name: &str, frn: u64, is_dir: bool| make_entry_with_id(name, native_id(frn), is_dir);
+
+        // Walk 1: 400 files + 2 stale files to be pruned on walk 2.
+        let src1 = Arc::new(SyntheticCrawlDirSource::new());
+        src1.insert_dir(
+            r"V:\",
+            Some(5),
+            vec![DirPageRead::Entries(vec![
+                synth_entry("LiveDir", 10, true),
+                synth_entry("SubDir", 20, true),
+            ])],
+        );
+        let mut live_entries = Vec::new();
+        for i in 0..400u64 {
+            live_entries.push(synth_entry(&format!("doc_{i:04}.txt"), 1000 + i, false));
+        }
+        src1.insert_dir(
+            r"V:\LiveDir",
+            Some(10),
+            vec![DirPageRead::Entries(live_entries.clone())],
+        );
+        src1.insert_dir(
+            r"V:\SubDir",
+            Some(20),
+            vec![DirPageRead::Entries(vec![
+                synth_entry("stale_a.txt", 9001, false),
+                synth_entry("stale_b.txt", 9002, false),
+            ])],
+        );
+        let crawler1 =
+            BackgroundVolumeCrawler::with_dir_source(Arc::clone(&pipeline), Arc::clone(&vm), src1);
+        crawler1.running_atomic.store(true, Ordering::Release);
+        let confirmed = Arc::new(Mutex::new(HashMap::new()));
+        assert_eq!(
+            crawler1.run_deep_drive_pass(&work, 0, &confirmed, Instant::now()),
+            CrawlOutcome::Complete
+        );
+        let d1 = pipeline.last_reconciliation_diagnostics(vol_id).unwrap();
+        assert!(d1.seen_peak_resident_bytes <= 2048);
+        assert!(d1.seen_spill_count > 0);
+        assert_eq!(count_recon_tmps(), 0);
+        assert_eq!(
+            pipeline.get_volume_metadata(vol_id).unwrap().entry_count,
+            405
+        );
+
+        // Walk 2: SubDir fails with AccessDenied after LiveDir spills -> MUST NOT prune stale_a/b,
+        // and MUST clean up spill temp file immediately on abort!
+        let src2 = Arc::new(SyntheticCrawlDirSource::new());
+        src2.insert_dir(
+            r"V:\",
+            Some(5),
+            vec![DirPageRead::Entries(vec![
+                synth_entry("LiveDir", 10, true),
+                synth_entry("SubDir", 20, true),
+            ])],
+        );
+        src2.insert_dir(
+            r"V:\LiveDir",
+            Some(10),
+            vec![DirPageRead::Entries(live_entries.clone())],
+        );
+        src2.insert_error(r"V:\SubDir", DirOpenError::AccessDenied);
+        let crawler2 =
+            BackgroundVolumeCrawler::with_dir_source(Arc::clone(&pipeline), Arc::clone(&vm), src2);
+        crawler2.running_atomic.store(true, Ordering::Release);
+        assert!(matches!(
+            crawler2.run_deep_drive_pass(&work, 0, &confirmed, Instant::now()),
+            CrawlOutcome::Partial {
+                inaccessible_children: 1,
+                ..
+            }
+        ));
+        assert_eq!(count_recon_tmps(), 0);
+        assert_eq!(
+            pipeline.get_volume_metadata(vol_id).unwrap().entry_count,
+            405
+        );
+
+        // Walk 3: Complete walk omitting stale_a/b prunes exactly those 2 while keeping all 400 live files.
+        let src3 = Arc::new(SyntheticCrawlDirSource::new());
+        src3.insert_dir(
+            r"V:\",
+            Some(5),
+            vec![DirPageRead::Entries(vec![
+                synth_entry("LiveDir", 10, true),
+                synth_entry("SubDir", 20, true),
+            ])],
+        );
+        src3.insert_dir(
+            r"V:\LiveDir",
+            Some(10),
+            vec![DirPageRead::Entries(live_entries)],
+        );
+        src3.insert_dir(r"V:\SubDir", Some(20), vec![]);
+        let crawler3 =
+            BackgroundVolumeCrawler::with_dir_source(Arc::clone(&pipeline), Arc::clone(&vm), src3);
+        crawler3.running_atomic.store(true, Ordering::Release);
+        assert_eq!(
+            crawler3.run_deep_drive_pass(&work, 0, &confirmed, Instant::now()),
+            CrawlOutcome::Complete
+        );
+        assert_eq!(count_recon_tmps(), 0);
+        assert_eq!(
+            pipeline.get_volume_metadata(vol_id).unwrap().entry_count,
+            403
+        );
+        pipeline.close();
+    }
 }

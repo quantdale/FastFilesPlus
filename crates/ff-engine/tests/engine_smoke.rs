@@ -2135,3 +2135,190 @@ fn smoke_uiserver_degraded_e2e_storage_snapshot_export_and_bounded_cleanup() {
     drop(client);
     harness.shutdown();
 }
+
+#[test]
+fn b3_b4_large_unchanged_spilled_pass_and_paused_chunk_visibility() {
+    use ff_engine::index_pipeline::ReconciliationPassOutcome;
+    use ff_protocol::records::{K_USN_FIELD_MASK_ALL, UsnDeltaFixedV2, UsnDeltaV2};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let db_path = tmp.path().join("b3_b4_smoke.db");
+    let cache_path = tmp.path().join("b3_b4_smoke.ffidx");
+    let wal_path = std::path::PathBuf::from(format!("{}-wal", db_path.display()));
+    let pipe = Arc::new(IndexPipeline::new());
+    assert!(pipe.open(&db_path.to_string_lossy(), None));
+    // Force multi-run spilling on a moderate volume (4 KiB = 256 resident IDs).
+    pipe.set_reconciliation_seen_budget_bytes(4096);
+
+    let key = VolumeKey::new([0xB3; 16], 0x4444_5555);
+    let vol_id = pipe.resolve_volume(&key);
+    assert!(pipe.set_volume_available(vol_id, true, 1));
+    pipe.set_volume_rules(
+        vol_id,
+        VolumeSetting {
+            key: r"C:\".to_owned(),
+            enabled: true,
+            rules: Vec::new(),
+        },
+    );
+
+    let mut records = Vec::with_capacity(6_300);
+    records.push(make_mft_v2(5, 5, "C:", 0, 0, K_FILE_ATTRIBUTE_DIRECTORY));
+    records.push(make_mft_v2(10, 5, "Keep", 0, 0, K_FILE_ATTRIBUTE_DIRECTORY));
+    for i in 0..6_250u64 {
+        records.push(make_mft_v2(
+            1_000 + i,
+            10,
+            &format!("entry_{i:05}.dat"),
+            512,
+            4096,
+            K_FILE_ATTRIBUTE_ARCHIVE,
+        ));
+    }
+    assert!(pipe.apply_mft_batch_v2(vol_id, &records));
+    assert!(pipe.mark_scan_complete(vol_id));
+    assert!(pipe.rebuild_compact_index(Some(&cache_path)));
+    assert!(!pipe.compact_refresh_due(1));
+
+    // 1. Large unchanged volume exceeding resident budget: stays bounded, spills, 0 WAL writes,
+    //    0 compact invalidations, all entries preserved, 0 leftover temp files.
+    let wal_before = std::fs::metadata(&wal_path).map_or(0, |m| m.len());
+    pipe.begin_reconciliation_pass(vol_id);
+    for batch in records.chunks(1024) {
+        assert!(pipe.apply_mft_batch_v2(vol_id, batch));
+    }
+    assert_eq!(
+        pipe.finish_reconciliation_pass(vol_id),
+        ReconciliationPassOutcome::Completed
+    );
+    let wal_after = std::fs::metadata(&wal_path).map_or(0, |m| m.len());
+    assert_eq!(
+        wal_after.saturating_sub(wal_before),
+        0,
+        "unchanged spilled pass must perform zero durable writes"
+    );
+    assert!(
+        !pipe.compact_refresh_due(1),
+        "unchanged spilled pass must not invalidate compact index"
+    );
+    let diag = pipe
+        .last_reconciliation_diagnostics(vol_id)
+        .expect("diagnostics");
+    assert!(diag.seen_peak_resident_bytes <= 4096);
+    assert!(diag.seen_spill_count > 0);
+    assert_eq!(diag.committed_total_ids, 0);
+    assert_eq!(
+        pipe.get_volume_metadata(vol_id).unwrap().entry_count,
+        records.len() as u64
+    );
+
+    // 2. Paused sweep between chunk 0 (5000 removals) and chunk 1 (1200 removals):
+    //    compact, live, and projection queries all exclude chunk-0 removals immediately,
+    //    and an unrelated foreground USN insert completes BEFORE chunk 1 resumes!
+    pipe.begin_reconciliation_pass(vol_id);
+    // Keep root, Keep dir, and 50 files (`entry_00000.dat`..`entry_00049.dat`).
+    assert!(pipe.apply_mft_batch_v2(vol_id, &records[..52]));
+
+    let paused = Arc::new(AtomicBool::new(false));
+    let resume = Arc::new(AtomicBool::new(false));
+    let p_flag = Arc::clone(&paused);
+    let r_flag = Arc::clone(&resume);
+    pipe.set_reconciliation_chunk_committed_hook(Some(Arc::new(move |_, chunk_idx, _| {
+        if chunk_idx == 0 {
+            p_flag.store(true, Ordering::Release);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !r_flag.load(Ordering::Acquire) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+    })));
+
+    let fin_pipe = Arc::clone(&pipe);
+    let fin_handle = thread::spawn(move || fin_pipe.finish_reconciliation_pass(vol_id));
+
+    let wait_t0 = Instant::now();
+    while !paused.load(Ordering::Acquire) && wait_t0.elapsed() < Duration::from_secs(5) {
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert!(paused.load(Ordering::Acquire));
+
+    // `entry_00050.dat` (FRN 1050) was the very first removed entry in chunk 0.
+    let probe_req = IndexedSearchRequest {
+        request_id: 401,
+        scope: 3,
+        sort_field: 0,
+        descending: false,
+        max_results: 10,
+        query: to_u16("entry_00050.dat"),
+        scope_path: Vec::new(),
+    };
+    let compact_or_default = pipe.search_indexed(&probe_req, None, None);
+    assert!(
+        compact_or_default.candidates.is_empty(),
+        "compact/default query must exclude committed chunk-0 removal during pause"
+    );
+    let mut live_timings = SearchTimings {
+        detailed_diagnostics: true,
+        ..Default::default()
+    };
+    let live_resp = pipe.search_indexed(&probe_req, Some(&mut live_timings), None);
+    assert!(live_resp.candidates.is_empty());
+    let mut proj_timings = SearchTimings {
+        projection_only: true,
+        ..Default::default()
+    };
+    let proj_resp = pipe.search_indexed(&probe_req, Some(&mut proj_timings), None);
+    assert!(proj_resp.candidates.is_empty());
+
+    // Unrelated foreground writer progresses while chunk 1 is paused.
+    let fg_name = to_u16("concurrent_fg_entry.txt");
+    assert!(pipe.apply_usn_batch_v2(
+        vol_id,
+        &[UsnDeltaV2 {
+            fixed: UsnDeltaFixedV2 {
+                usn: 77,
+                file_reference_number: 888_888,
+                parent_file_reference_number: 10,
+                reason: 0x100,
+                field_mask: K_USN_FIELD_MASK_ALL,
+                size_bytes: 256,
+                file_attributes: K_FILE_ATTRIBUTE_ARCHIVE,
+                file_name_length_chars: fg_name.len() as u16,
+                ..Default::default()
+            },
+            file_name: fg_name,
+        }],
+    ));
+
+    resume.store(true, Ordering::Release);
+    assert_eq!(
+        fin_handle.join().expect("finish join"),
+        ReconciliationPassOutcome::Completed
+    );
+    pipe.set_reconciliation_chunk_committed_hook(None);
+
+    // Final count = 52 kept + 1 concurrent foreground insert = 53.
+    assert_eq!(pipe.get_volume_metadata(vol_id).unwrap().entry_count, 53);
+    let fg_resp = pipe.search_indexed(
+        &IndexedSearchRequest {
+            request_id: 402,
+            query: to_u16("concurrent_fg_entry.txt"),
+            ..probe_req
+        },
+        None,
+        None,
+    );
+    assert_eq!(fg_resp.candidates.len(), 1);
+
+    let leftover_tmp = std::fs::read_dir(tmp.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("fastfiles.recon.")
+        })
+        .count();
+    assert_eq!(leftover_tmp, 0);
+    pipe.close();
+}

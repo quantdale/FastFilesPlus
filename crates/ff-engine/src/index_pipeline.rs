@@ -26,6 +26,10 @@ use ff_indexstore::projection::{
 use ff_indexstore::read_session::{
     CandidatePlannerProbe, ReadSessionFaultPoint, StoreReadSession, StoreReadSessionOptions,
 };
+use ff_indexstore::reconciliation_seen::{
+    K_DEFAULT_RECONCILIATION_SEEN_BUDGET_BYTES, K_ENTRY_KEY_BYTES, ReconciliationRemovalSpill,
+    ReconciliationSeenSet,
+};
 use ff_indexstore::store::Store;
 use ff_protocol::diagnostics::{
     DiagnosticCategory, DiagnosticCode, DiagnosticEvent, DiagnosticFormat, append_diagnostic,
@@ -83,6 +87,7 @@ const K_MAX_GENERATION_RESTARTS: usize = 3;
 const K_MAX_DURABLE_FALLBACK_CONFIGURATION_RETRIES: usize = 2;
 const K_MAXIMUM_FILENAME_INDEX_CANDIDATES: usize = 16 * 1024;
 const K_ANALYZE_RECORD_THRESHOLD: u64 = 10_000;
+const K_RECONCILIATION_ENUM_PAGE_ROWS: usize = 4_096;
 const K_RECONCILIATION_REMOVAL_CHUNK_ROWS: usize = 5_000;
 
 /// Default bounded top-of-tree snapshot directory count exported at rebuild/scan-complete.
@@ -130,12 +135,42 @@ pub enum VolumeWriteFaultBoundary {
     SetJournalPosition,
     InvalidateForReconciliation,
     ReconciliationEnumIds,
+    ReconciliationEnumPage { page_index: usize },
     ReconciliationRemoveChunk { chunk_index: usize },
     SetLastReconciliationTime,
 }
 
 pub type VolumeWriteFaultInjector =
     Arc<dyn Fn(VolumeWriteFaultBoundary, VolumeRowId) -> bool + Send + Sync>;
+/// Test/diagnostic hook invoked OUTSIDE `IndexPipeline::state` lock immediately after
+/// each reconciliation removal chunk commits (`volume_id`, `chunk_index`, `committed_total`).
+pub type ReconciliationChunkCommittedHook = Arc<dyn Fn(VolumeRowId, usize, usize) + Send + Sync>;
+
+/// Resource and contention diagnostics captured for the most recent reconciliation sweep
+/// on a volume (B3–B4).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ReconciliationDiagnostics {
+    pub seen_total_inserted: u64,
+    pub seen_peak_resident_entries: usize,
+    pub seen_peak_resident_bytes: usize,
+    pub seen_spill_count: u64,
+    pub seen_compaction_count: u64,
+    pub seen_peak_spill_bytes: u64,
+    pub enum_pages: usize,
+    pub enum_peak_page_ids: usize,
+    pub enum_peak_page_bytes: usize,
+    pub removal_staged_total: usize,
+    pub removal_peak_resident_ids: usize,
+    pub removal_peak_resident_bytes: usize,
+    pub removal_peak_spill_bytes: u64,
+    pub removal_chunks_committed: usize,
+    pub committed_peak_chunk_ids: usize,
+    pub committed_total_ids: usize,
+    pub concurrent_mutations_fenced: usize,
+    pub total_lock_hold_ms: f64,
+    pub max_lock_hold_ms: f64,
+    pub lock_acquisitions: usize,
+}
 
 /// Explicit outcome of `IndexPipeline::finish_reconciliation_pass`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -231,12 +266,63 @@ enum QueryMutationReason {
     Lifecycle,
 }
 
-#[derive(Default)]
 struct ReconciliationPassState {
     pass_id: u64,
     config_epoch: u64,
-    seen: HashSet<FileId>,
+    seen: Option<ReconciliationSeenSet>,
+    sweeping: bool,
+    concurrent_seen: HashSet<FileId>,
+    concurrent_seen_limit: usize,
     incomplete: bool,
+}
+
+impl ReconciliationPassState {
+    fn new(
+        pass_id: u64,
+        config_epoch: u64,
+        spill_dir: PathBuf,
+        resident_budget_bytes: usize,
+    ) -> Self {
+        let seen_set = ReconciliationSeenSet::new(spill_dir, resident_budget_bytes);
+        let concurrent_seen_limit = seen_set.max_resident_entries();
+        Self {
+            pass_id,
+            config_epoch,
+            seen: Some(seen_set),
+            sweeping: false,
+            concurrent_seen: HashSet::new(),
+            concurrent_seen_limit,
+            incomplete: false,
+        }
+    }
+
+    fn record_seen(&mut self, id: FileId) {
+        if self.incomplete {
+            return;
+        }
+        if self.sweeping {
+            if !self.concurrent_seen.contains(&id) {
+                if self.concurrent_seen.len() >= self.concurrent_seen_limit {
+                    self.incomplete = true;
+                    self.concurrent_seen.clear();
+                    return;
+                }
+                self.concurrent_seen.insert(id);
+            }
+        } else if let Some(seen) = self.seen.as_mut()
+            && !seen.insert(id)
+        {
+            self.incomplete = true;
+            seen.clear();
+        }
+    }
+
+    fn clear_storage(&mut self) {
+        if let Some(seen) = self.seen.as_mut() {
+            seen.clear();
+        }
+        self.concurrent_seen.clear();
+    }
 }
 
 #[derive(Clone)]
@@ -908,6 +994,9 @@ struct PipelineState {
     projection_memory_warning_issued: bool,
     reconciliation_pass_seq: u64,
     reconciliation_seen: HashMap<VolumeRowId, ReconciliationPassState>,
+    reconciliation_seen_budget_bytes: usize,
+    reconciliation_chunk_committed_hook: Option<ReconciliationChunkCommittedHook>,
+    last_reconciliation_diagnostics: HashMap<VolumeRowId, ReconciliationDiagnostics>,
 }
 
 struct PipelineCounters {
@@ -1011,6 +1100,9 @@ impl IndexPipeline {
                 projection_memory_warning_issued: false,
                 reconciliation_pass_seq: 0,
                 reconciliation_seen: HashMap::new(),
+                reconciliation_seen_budget_bytes: K_DEFAULT_RECONCILIATION_SEEN_BUDGET_BYTES,
+                reconciliation_chunk_committed_hook: None,
+                last_reconciliation_diagnostics: HashMap::new(),
             }),
             counters: Arc::new(PipelineCounters::default()),
             compact_index: parking_lot::RwLock::new(None),
@@ -1944,6 +2036,7 @@ impl IndexPipeline {
         self.compact_mutations_since_build
             .store(0, Ordering::Release);
         s.reconciliation_seen.clear();
+        s.last_reconciliation_diagnostics.clear();
         s.volume_rules.clear();
         s.compiled_volume_rules.clear();
         self.recompute_compact_bypass_locked(&s);
@@ -2537,7 +2630,7 @@ impl IndexPipeline {
                         && !rec.incomplete
                         && included
                     {
-                        rec.seen.insert(change.record.id);
+                        rec.record_seen(change.record.id);
                     }
                     if !included {
                         rule_excluded.push(EntryChange::remove(change.record.id));
@@ -2547,7 +2640,7 @@ impl IndexPipeline {
                 && !rec.incomplete
             {
                 for change in changes {
-                    rec.seen.insert(change.record.id);
+                    rec.record_seen(change.record.id);
                 }
             }
         }
@@ -2815,7 +2908,7 @@ impl IndexPipeline {
                             if let Some(rec) = reconciling.as_deref_mut()
                                 && !rec.incomplete
                             {
-                                rec.seen.insert(change.record.id);
+                                rec.record_seen(change.record.id);
                             }
                             if prev_unindexed_moved_dirs.contains(&change.record.id) {
                                 needs_recon = true;
@@ -2855,7 +2948,7 @@ impl IndexPipeline {
                 {
                     for change in changes {
                         if change.kind == EntryChangeKind::Upsert {
-                            rec.seen.insert(change.record.id);
+                            rec.record_seen(change.record.id);
                         }
                     }
                 }
@@ -3099,6 +3192,7 @@ impl IndexPipeline {
         }
         self.note_compact_source_mutation_locked(1);
         s.reconciliation_seen.remove(&id);
+        s.last_reconciliation_diagnostics.remove(&id);
         s.cached_volume_root_frns.remove(&id);
         s.volume_rules.remove(&id);
         s.compiled_volume_rules.remove(&id);
@@ -3114,26 +3208,52 @@ impl IndexPipeline {
         true
     }
 
+    /// Configures the per-volume resident tracking budget (in bytes) for reconciliation
+    /// seen-sets before spilling sorted runs to temporary storage.
+    pub fn set_reconciliation_seen_budget_bytes(&self, budget_bytes: usize) {
+        self.state.lock().reconciliation_seen_budget_bytes = budget_bytes;
+    }
+
+    /// Installs an optional hook invoked outside `IndexPipeline::state` lock after each
+    /// reconciliation removal chunk commits.
+    pub fn set_reconciliation_chunk_committed_hook(
+        &self,
+        hook: Option<ReconciliationChunkCommittedHook>,
+    ) {
+        self.state.lock().reconciliation_chunk_committed_hook = hook;
+    }
+
+    /// Returns resource and lock-hold diagnostics from the most recent reconciliation
+    /// pass on `id`, if one has run.
+    #[must_use]
+    pub fn last_reconciliation_diagnostics(
+        &self,
+        id: VolumeRowId,
+    ) -> Option<ReconciliationDiagnostics> {
+        self.state
+            .lock()
+            .last_reconciliation_diagnostics
+            .get(&id)
+            .copied()
+    }
+
     pub fn begin_reconciliation_pass(&self, id: VolumeRowId) {
         let _ = self.begin_crawl_reconciliation_pass(id);
     }
 
     /// Starts a generation- and configuration-fenced reconciliation pass for `id`, returning
-    /// its unique `pass_id`. Concurrent inserts on `id` are automatically added to `seen`
-    /// while obsolete passes or mid-pass configuration changes are rejected before pruning.
+    /// its unique `pass_id`. Concurrent inserts on `id` are automatically tracked while
+    /// obsolete passes or mid-pass configuration changes are rejected before pruning.
     pub fn begin_crawl_reconciliation_pass(&self, id: VolumeRowId) -> u64 {
         let mut s = self.state.lock();
         s.reconciliation_pass_seq = s.reconciliation_pass_seq.wrapping_add(1).max(1);
         let pass_id = s.reconciliation_pass_seq;
         let config_epoch = s.volume_configuration_epochs.get(&id).copied().unwrap_or(0);
+        let spill_dir = resolve_reconciliation_spill_dir(s.store.database_path_utf8());
+        let budget = s.reconciliation_seen_budget_bytes;
         s.reconciliation_seen.insert(
             id,
-            ReconciliationPassState {
-                pass_id,
-                config_epoch,
-                seen: HashSet::new(),
-                incomplete: false,
-            },
+            ReconciliationPassState::new(pass_id, config_epoch, spill_dir, budget),
         );
         record_metadata_only_update(&self.counters);
         pass_id
@@ -3181,133 +3301,513 @@ impl IndexPipeline {
         id: VolumeRowId,
         expected_pass_id: Option<u64>,
     ) -> ReconciliationPassOutcome {
-        let mut s = self.state.lock();
-        let Some(pass) = s.reconciliation_seen.get(&id) else {
-            return ReconciliationPassOutcome::NotActive;
+        let mut diag = ReconciliationDiagnostics::default();
+        let record_lock_hold = |d: &mut ReconciliationDiagnostics, held_start: Instant| {
+            let ms = held_start.elapsed().as_secs_f64() * 1000.0;
+            d.total_lock_hold_ms += ms;
+            if ms > d.max_lock_hold_ms {
+                d.max_lock_hold_ms = ms;
+            }
+            d.lock_acquisitions += 1;
         };
-        if let Some(expected) = expected_pass_id {
-            if pass.pass_id != expected {
+
+        // --- Phase 0: Validate & freeze discovery seen-set under brief lock ---
+        let (pass_id, config_epoch, start_lifecycle_epoch, spill_dir, seen_set) = {
+            let mut s = self.state.lock();
+            let lock_t0 = Instant::now();
+            if !s.store.is_open() {
+                s.reconciliation_seen.remove(&id);
+                record_lock_hold(&mut diag, lock_t0);
+                return ReconciliationPassOutcome::Incomplete;
+            }
+            let Some(pass) = s.reconciliation_seen.get(&id) else {
+                record_lock_hold(&mut diag, lock_t0);
+                return ReconciliationPassOutcome::NotActive;
+            };
+            if let Some(expected) = expected_pass_id
+                && pass.pass_id != expected
+            {
+                record_lock_hold(&mut diag, lock_t0);
+                return ReconciliationPassOutcome::NotActive;
+            }
+            if pass.sweeping {
+                record_lock_hold(&mut diag, lock_t0);
                 return ReconciliationPassOutcome::NotActive;
             }
             let current_config_epoch = s.volume_configuration_epochs.get(&id).copied().unwrap_or(0);
-            if pass.config_epoch != current_config_epoch {
+            if pass.config_epoch != current_config_epoch || pass.incomplete {
                 s.reconciliation_seen.remove(&id);
                 record_metadata_only_update(&self.counters);
+                record_lock_hold(&mut diag, lock_t0);
+                s.last_reconciliation_diagnostics.insert(id, diag);
                 return ReconciliationPassOutcome::Incomplete;
             }
-        }
-        if pass.incomplete {
-            s.reconciliation_seen.remove(&id);
-            record_metadata_only_update(&self.counters);
-            return ReconciliationPassOutcome::Incomplete;
-        }
-
-        let injected_enum_fail = s
-            .volume_write_fault_injector
-            .as_ref()
-            .is_some_and(|f| f(VolumeWriteFaultBoundary::ReconciliationEnumIds, id));
-        let (existing_ids, enum_ok) = if injected_enum_fail {
-            (Vec::new(), false)
-        } else {
-            s.store.list_entry_ids(id)
+            let pass_id = pass.pass_id;
+            let config_epoch = pass.config_epoch;
+            let start_lifecycle_epoch = self.counters.lifecycle_epoch.load(Ordering::Acquire);
+            let spill_dir = resolve_reconciliation_spill_dir(s.store.database_path_utf8());
+            let pass_mut = s.reconciliation_seen.get_mut(&id).expect("checked above");
+            pass_mut.sweeping = true;
+            let seen_set = pass_mut.seen.take();
+            record_lock_hold(&mut diag, lock_t0);
+            (
+                pass_id,
+                config_epoch,
+                start_lifecycle_epoch,
+                spill_dir,
+                seen_set,
+            )
         };
-        if !enum_ok {
-            s.reconciliation_seen.remove(&id);
-            record_metadata_only_update(&self.counters);
-            return ReconciliationPassOutcome::EnumerationFailed;
-        }
 
-        let mut removals = Vec::new();
-        {
-            let PipelineState {
-                ref projection,
-                ref reconciliation_seen,
-                ref mut compiled_volume_rules,
-                ..
-            } = *s;
-            let seen = &reconciliation_seen.get(&id).expect("checked above").seen;
-            let mut compiled_opt = compiled_volume_rules.get_mut(&id);
-            let mut scratch = Vec::with_capacity(256);
-            for existing_id in existing_ids {
-                let not_seen = !seen.contains(&existing_id);
-                let excluded = compiled_opt.as_deref_mut().is_some_and(|compiled| {
-                    !compiled.is_entry_included(projection, id, existing_id, &mut scratch)
-                });
-                if not_seen || excluded {
-                    removals.push(EntryChange::remove(existing_id));
+        let Some(seen_set) = seen_set else {
+            let mut s = self.state.lock();
+            let lock_t0 = Instant::now();
+            if s.reconciliation_seen
+                .get(&id)
+                .is_some_and(|p| p.pass_id == pass_id)
+            {
+                s.reconciliation_seen.remove(&id);
+            }
+            record_metadata_only_update(&self.counters);
+            record_lock_hold(&mut diag, lock_t0);
+            s.last_reconciliation_diagnostics.insert(id, diag);
+            return ReconciliationPassOutcome::Incomplete;
+        };
+
+        let seen_metrics = seen_set.metrics();
+        diag.seen_total_inserted = seen_metrics.total_inserted;
+        diag.seen_peak_resident_entries = seen_metrics.peak_resident_entries;
+        diag.seen_peak_resident_bytes = seen_metrics.peak_resident_bytes;
+        diag.seen_spill_count = seen_metrics.spill_count;
+        diag.seen_compaction_count = seen_metrics.compaction_count;
+        diag.seen_peak_spill_bytes = seen_metrics.peak_spill_bytes;
+
+        // Sort resident run / open spill merge readers OUTSIDE `self.state.lock()`.
+        let Ok(mut seen_cursor) = seen_set.into_sorted_cursor() else {
+            let mut s = self.state.lock();
+            let lock_t0 = Instant::now();
+            if s.reconciliation_seen
+                .get(&id)
+                .is_some_and(|p| p.pass_id == pass_id)
+            {
+                s.reconciliation_seen.remove(&id);
+            }
+            record_metadata_only_update(&self.counters);
+            record_lock_hold(&mut diag, lock_t0);
+            s.last_reconciliation_diagnostics.insert(id, diag);
+            return ReconciliationPassOutcome::EnumerationFailed;
+        };
+
+        // --- Phase A: Bounded keyset-paginated enumeration (complete BEFORE any deletion) ---
+        let mut removal_spill =
+            ReconciliationRemovalSpill::new(spill_dir, K_RECONCILIATION_REMOVAL_CHUNK_ROWS);
+        let mut page_ids: Vec<FileId> = Vec::with_capacity(K_RECONCILIATION_ENUM_PAGE_ROWS);
+        let mut page_removals: Vec<FileId> = Vec::new();
+        let mut rule_scratch: Vec<u16> = Vec::with_capacity(256);
+        let mut cursor_after: Option<FileId> = None;
+        let mut page_index = 0usize;
+
+        loop {
+            page_removals.clear();
+            let page_step = {
+                let mut s = self.state.lock();
+                let lock_t0 = Instant::now();
+                let res = (|| -> Result<bool, ReconciliationPassOutcome> {
+                    if !s.store.is_open()
+                        || self.counters.lifecycle_epoch.load(Ordering::Acquire)
+                            != start_lifecycle_epoch
+                    {
+                        if s.reconciliation_seen
+                            .get(&id)
+                            .is_some_and(|p| p.pass_id == pass_id)
+                        {
+                            s.reconciliation_seen.remove(&id);
+                        }
+                        return Err(ReconciliationPassOutcome::Incomplete);
+                    }
+                    let Some(pass) = s.reconciliation_seen.get(&id) else {
+                        return Err(ReconciliationPassOutcome::NotActive);
+                    };
+                    if pass.pass_id != pass_id {
+                        return Err(ReconciliationPassOutcome::NotActive);
+                    }
+                    let current_config_epoch =
+                        s.volume_configuration_epochs.get(&id).copied().unwrap_or(0);
+                    if pass.config_epoch != config_epoch
+                        || current_config_epoch != config_epoch
+                        || pass.incomplete
+                    {
+                        s.reconciliation_seen.remove(&id);
+                        record_metadata_only_update(&self.counters);
+                        return Err(ReconciliationPassOutcome::Incomplete);
+                    }
+
+                    let injected_enum_fail =
+                        s.volume_write_fault_injector.as_ref().is_some_and(|f| {
+                            f(VolumeWriteFaultBoundary::ReconciliationEnumIds, id)
+                                || f(
+                                    VolumeWriteFaultBoundary::ReconciliationEnumPage { page_index },
+                                    id,
+                                )
+                        });
+                    if injected_enum_fail {
+                        s.reconciliation_seen.remove(&id);
+                        record_metadata_only_update(&self.counters);
+                        return Err(ReconciliationPassOutcome::EnumerationFailed);
+                    }
+
+                    let (has_more, enum_ok) = s.store.list_entry_ids_page_into(
+                        id,
+                        cursor_after,
+                        K_RECONCILIATION_ENUM_PAGE_ROWS,
+                        &mut page_ids,
+                    );
+                    if !enum_ok {
+                        s.reconciliation_seen.remove(&id);
+                        record_metadata_only_update(&self.counters);
+                        return Err(ReconciliationPassOutcome::EnumerationFailed);
+                    }
+
+                    diag.enum_pages += 1;
+                    if page_ids.len() > diag.enum_peak_page_ids {
+                        diag.enum_peak_page_ids = page_ids.len();
+                        diag.enum_peak_page_bytes =
+                            page_ids.len().saturating_mul(K_ENTRY_KEY_BYTES);
+                    }
+
+                    {
+                        let PipelineState {
+                            ref projection,
+                            ref reconciliation_seen,
+                            ref mut compiled_volume_rules,
+                            ..
+                        } = *s;
+                        let pass_ref = reconciliation_seen.get(&id).expect("checked above");
+                        let mut compiled_opt = compiled_volume_rules.get_mut(&id);
+                        for &existing_id in &page_ids {
+                            let seen_in_discovery = match seen_cursor.contains_ordered(existing_id)
+                            {
+                                Ok(v) => v,
+                                Err(_) => {
+                                    return Err(ReconciliationPassOutcome::EnumerationFailed);
+                                }
+                            };
+                            let seen_concurrently = pass_ref.concurrent_seen.contains(&existing_id);
+                            if !seen_in_discovery && seen_concurrently {
+                                diag.concurrent_mutations_fenced += 1;
+                            }
+                            let not_seen = !seen_in_discovery && !seen_concurrently;
+                            let excluded = compiled_opt.as_deref_mut().is_some_and(|compiled| {
+                                !compiled.is_entry_included(
+                                    projection,
+                                    id,
+                                    existing_id,
+                                    &mut rule_scratch,
+                                )
+                            });
+                            if not_seen || excluded {
+                                page_removals.push(existing_id);
+                            }
+                        }
+                    }
+
+                    cursor_after = page_ids.last().copied();
+                    Ok(has_more)
+                })();
+                if let Err(outcome) = res {
+                    if outcome == ReconciliationPassOutcome::EnumerationFailed
+                        && s.reconciliation_seen
+                            .get(&id)
+                            .is_some_and(|p| p.pass_id == pass_id)
+                    {
+                        s.reconciliation_seen.remove(&id);
+                        record_metadata_only_update(&self.counters);
+                    }
+                    record_lock_hold(&mut diag, lock_t0);
+                    s.last_reconciliation_diagnostics.insert(id, diag);
+                    return outcome;
+                }
+                record_lock_hold(&mut diag, lock_t0);
+                res.expect("checked Ok")
+            };
+
+            // Stage removals into bounded queue (spilling to disk if needed) OUTSIDE lock.
+            for &rm_id in &page_removals {
+                if removal_spill.push(rm_id).is_err() {
+                    let mut s = self.state.lock();
+                    let lock_t0 = Instant::now();
+                    if s.reconciliation_seen
+                        .get(&id)
+                        .is_some_and(|p| p.pass_id == pass_id)
+                    {
+                        s.reconciliation_seen.remove(&id);
+                    }
+                    record_metadata_only_update(&self.counters);
+                    record_lock_hold(&mut diag, lock_t0);
+                    s.last_reconciliation_diagnostics.insert(id, diag);
+                    return ReconciliationPassOutcome::EnumerationFailed;
                 }
             }
+
+            if !page_step {
+                break;
+            }
+            page_index += 1;
+            thread::yield_now();
         }
 
-        let mut searchable_mutation = false;
-        let mut secondary_applied = true;
+        // Release discovery seen-set memory and unlink its spill file before starting removals.
+        drop(seen_cursor);
+        page_ids.clear();
+        page_ids.shrink_to_fit();
+        page_removals.clear();
+        page_removals.shrink_to_fit();
+
+        diag.removal_staged_total = removal_spill.total_staged();
+        diag.removal_peak_resident_ids = removal_spill.peak_resident_ids();
+        diag.removal_peak_resident_bytes = removal_spill.peak_resident_bytes();
+        diag.removal_peak_spill_bytes = removal_spill.peak_spill_bytes();
+
+        // Fast path: unchanged volume (0 removals staged).
+        if removal_spill.is_empty() {
+            let mut s = self.state.lock();
+            let lock_t0 = Instant::now();
+            let outcome = if !s.store.is_open()
+                || self.counters.lifecycle_epoch.load(Ordering::Acquire) != start_lifecycle_epoch
+            {
+                if s.reconciliation_seen
+                    .get(&id)
+                    .is_some_and(|p| p.pass_id == pass_id)
+                {
+                    s.reconciliation_seen.remove(&id);
+                }
+                ReconciliationPassOutcome::Incomplete
+            } else if let Some(pass) = s.reconciliation_seen.get(&id) {
+                let current_config_epoch =
+                    s.volume_configuration_epochs.get(&id).copied().unwrap_or(0);
+                if pass.pass_id != pass_id {
+                    ReconciliationPassOutcome::NotActive
+                } else if pass.config_epoch != current_config_epoch || pass.incomplete {
+                    s.reconciliation_seen.remove(&id);
+                    record_metadata_only_update(&self.counters);
+                    ReconciliationPassOutcome::Incomplete
+                } else {
+                    s.reconciliation_seen.remove(&id);
+                    record_metadata_only_update(&self.counters);
+                    ReconciliationPassOutcome::Completed
+                }
+            } else {
+                ReconciliationPassOutcome::NotActive
+            };
+            record_lock_hold(&mut diag, lock_t0);
+            s.last_reconciliation_diagnostics.insert(id, diag);
+            return outcome;
+        }
+
+        // --- Phase B: Bounded, fenced chunked removal with per-chunk visibility ---
+        if removal_spill.finish_staging().is_err() {
+            let mut s = self.state.lock();
+            let lock_t0 = Instant::now();
+            if s.reconciliation_seen
+                .get(&id)
+                .is_some_and(|p| p.pass_id == pass_id)
+            {
+                s.reconciliation_seen.remove(&id);
+            }
+            record_metadata_only_update(&self.counters);
+            record_lock_hold(&mut diag, lock_t0);
+            s.last_reconciliation_diagnostics.insert(id, diag);
+            return ReconciliationPassOutcome::RemovalFailed {
+                committed_removals: 0,
+            };
+        }
+
+        let mut chunk_ids: Vec<FileId> = Vec::with_capacity(
+            removal_spill
+                .total_staged()
+                .min(K_RECONCILIATION_REMOVAL_CHUNK_ROWS),
+        );
+        let mut chunk_changes: Vec<EntryChange> = Vec::with_capacity(chunk_ids.capacity());
+        let mut chunk_index = 0usize;
         let mut committed_removals = 0usize;
 
-        if !removals.is_empty() {
-            let injected = s
-                .secondary_pruning_fault_injector
-                .as_ref()
-                .is_some_and(|f| {
-                    f(
-                        SecondaryPruningBoundary::ReconciliationRemoval,
-                        id,
-                        &removals,
-                    )
-                });
-            if injected {
-                secondary_applied = false;
-            } else {
-                let mut committed_ids = Vec::with_capacity(removals.len());
-                for (chunk_index, chunk) in removals
-                    .chunks(K_RECONCILIATION_REMOVAL_CHUNK_ROWS)
-                    .enumerate()
+        loop {
+            match removal_spill.next_chunk(&mut chunk_ids, K_RECONCILIATION_REMOVAL_CHUNK_ROWS) {
+                Ok(true) => {}
+                Ok(false) => break,
+                Err(_) => {
+                    let mut s = self.state.lock();
+                    let lock_t0 = Instant::now();
+                    if s.reconciliation_seen
+                        .get(&id)
+                        .is_some_and(|p| p.pass_id == pass_id)
+                    {
+                        s.reconciliation_seen.remove(&id);
+                    }
+                    record_lock_hold(&mut diag, lock_t0);
+                    s.last_reconciliation_diagnostics.insert(id, diag);
+                    return ReconciliationPassOutcome::RemovalFailed { committed_removals };
+                }
+            }
+
+            let committed_hook = {
+                let mut s = self.state.lock();
+                let lock_t0 = Instant::now();
+
+                if !s.store.is_open()
+                    || self.counters.lifecycle_epoch.load(Ordering::Acquire)
+                        != start_lifecycle_epoch
                 {
+                    if s.reconciliation_seen
+                        .get(&id)
+                        .is_some_and(|p| p.pass_id == pass_id)
+                    {
+                        s.reconciliation_seen.remove(&id);
+                    }
+                    record_lock_hold(&mut diag, lock_t0);
+                    s.last_reconciliation_diagnostics.insert(id, diag);
+                    return ReconciliationPassOutcome::Incomplete;
+                }
+                let Some(pass) = s.reconciliation_seen.get(&id) else {
+                    record_lock_hold(&mut diag, lock_t0);
+                    s.last_reconciliation_diagnostics.insert(id, diag);
+                    return ReconciliationPassOutcome::NotActive;
+                };
+                if pass.pass_id != pass_id {
+                    record_lock_hold(&mut diag, lock_t0);
+                    s.last_reconciliation_diagnostics.insert(id, diag);
+                    return ReconciliationPassOutcome::NotActive;
+                }
+                let current_config_epoch =
+                    s.volume_configuration_epochs.get(&id).copied().unwrap_or(0);
+                if pass.config_epoch != current_config_epoch || pass.incomplete {
+                    s.reconciliation_seen.remove(&id);
+                    record_lock_hold(&mut diag, lock_t0);
+                    s.last_reconciliation_diagnostics.insert(id, diag);
+                    return ReconciliationPassOutcome::Incomplete;
+                }
+
+                // Fence newer concurrent mutations: never delete any entry inserted/updated
+                // after discovery froze.
+                let before_filter = chunk_ids.len();
+                chunk_ids.retain(|fid| !pass.concurrent_seen.contains(fid));
+                diag.concurrent_mutations_fenced += before_filter.saturating_sub(chunk_ids.len());
+
+                if chunk_ids.is_empty() {
+                    record_lock_hold(&mut diag, lock_t0);
+                    None
+                } else {
+                    chunk_changes.clear();
+                    for &fid in &chunk_ids {
+                        chunk_changes.push(EntryChange::remove(fid));
+                    }
+
+                    let secondary_fault =
+                        s.secondary_pruning_fault_injector
+                            .as_ref()
+                            .is_some_and(|f| {
+                                f(
+                                    SecondaryPruningBoundary::ReconciliationRemoval,
+                                    id,
+                                    &chunk_changes,
+                                )
+                            });
                     let chunk_fault = s.volume_write_fault_injector.as_ref().is_some_and(|f| {
                         f(
                             VolumeWriteFaultBoundary::ReconciliationRemoveChunk { chunk_index },
                             id,
                         )
                     });
-                    if chunk_fault || !s.store.apply_batch(id, chunk) {
-                        secondary_applied = false;
-                        break;
+                    if secondary_fault || chunk_fault {
+                        s.reconciliation_seen.remove(&id);
+                        record_lock_hold(&mut diag, lock_t0);
+                        s.last_reconciliation_diagnostics.insert(id, diag);
+                        return ReconciliationPassOutcome::RemovalFailed { committed_removals };
                     }
-                    for item in chunk {
-                        committed_ids.push(item.record.id);
+
+                    // Invalidate compact eligibility NO LATER THAN the first visible commit so
+                    // no concurrent compact query can observe stale rows after SQLite COMMIT.
+                    self.note_compact_source_mutation_locked(1);
+
+                    let Some(chunk_stats) = s.store.apply_batch_detailed(id, &chunk_changes) else {
+                        s.reconciliation_seen.remove(&id);
+                        record_lock_hold(&mut diag, lock_t0);
+                        s.last_reconciliation_diagnostics.insert(id, diag);
+                        return ReconciliationPassOutcome::RemovalFailed { committed_removals };
+                    };
+
+                    let effective = chunk_stats.effective_changes();
+                    if effective > 1 {
+                        self.note_compact_source_mutation_locked((effective - 1) as u64);
+                    }
+                    let chunk_committed = chunk_stats.removed;
+                    committed_removals += chunk_committed;
+                    diag.removal_chunks_committed += 1;
+                    diag.committed_total_ids = committed_removals;
+                    if chunk_ids.len() > diag.committed_peak_chunk_ids {
+                        diag.committed_peak_chunk_ids = chunk_ids.len();
+                    }
+
+                    // Synchronize projection and query-visible epoch for THIS committed chunk
+                    // before releasing the pipeline lock.
+                    s.projection.remove_batch(id, &chunk_ids, true);
+                    if effective > 0 {
+                        advance_query_visible_epoch_locked(
+                            &mut s,
+                            &self.counters,
+                            id,
+                            QueryMutationReason::EntryMutation,
+                            false,
+                        );
                     }
                     s.store
                         .checkpoint_if_wal_exceeds(K_WAL_FORCE_CHECKPOINT_THRESHOLD_BYTES);
+
+                    let hook = s.reconciliation_chunk_committed_hook.clone();
+                    record_lock_hold(&mut diag, lock_t0);
+                    Some((hook, chunk_index, committed_removals))
                 }
-                committed_removals = committed_ids.len();
-                if !committed_ids.is_empty() {
-                    self.note_compact_source_mutation_locked(committed_ids.len() as u64);
-                    s.projection.remove_batch(id, &committed_ids, true);
-                    searchable_mutation = true;
+            };
+
+            if let Some((hook_opt, committed_idx, total_committed)) = committed_hook {
+                if let Some(hook) = hook_opt {
+                    hook(id, committed_idx, total_committed);
                 }
+                chunk_index += 1;
             }
+            thread::yield_now();
         }
 
-        // Always clear `reconciliation_seen` once finished/aborted so a partial failure forces
-        // the next recovery pass to rebuild full `seen` coverage without pruning untouched entries.
-        s.reconciliation_seen.remove(&id);
-
-        if searchable_mutation {
-            advance_query_visible_epoch_locked(
-                &mut s,
-                &self.counters,
-                id,
-                QueryMutationReason::EntryMutation,
-                false,
-            );
+        // Finalize pass cleanly under brief lock.
+        let mut s = self.state.lock();
+        let lock_t0 = Instant::now();
+        let outcome = if !s.store.is_open()
+            || self.counters.lifecycle_epoch.load(Ordering::Acquire) != start_lifecycle_epoch
+        {
+            if s.reconciliation_seen
+                .get(&id)
+                .is_some_and(|p| p.pass_id == pass_id)
+            {
+                s.reconciliation_seen.remove(&id);
+            }
+            ReconciliationPassOutcome::Incomplete
+        } else if let Some(pass) = s.reconciliation_seen.get(&id) {
+            let current_config_epoch = s.volume_configuration_epochs.get(&id).copied().unwrap_or(0);
+            if pass.pass_id != pass_id {
+                ReconciliationPassOutcome::NotActive
+            } else if pass.config_epoch != current_config_epoch || pass.incomplete {
+                s.reconciliation_seen.remove(&id);
+                ReconciliationPassOutcome::Incomplete
+            } else {
+                s.reconciliation_seen.remove(&id);
+                ReconciliationPassOutcome::Completed
+            }
         } else {
-            record_metadata_only_update(&self.counters);
-        }
-
-        if secondary_applied || removals.is_empty() {
-            ReconciliationPassOutcome::Completed
-        } else {
-            ReconciliationPassOutcome::RemovalFailed { committed_removals }
-        }
+            ReconciliationPassOutcome::NotActive
+        };
+        record_lock_hold(&mut diag, lock_t0);
+        s.last_reconciliation_diagnostics.insert(id, diag);
+        outcome
     }
 
     #[must_use]
@@ -6332,7 +6832,7 @@ fn degrade_volume_cold_locked(
     s.projection.mark_volume_cold(volume_id);
     let recon_active = if let Some(rec) = s.reconciliation_seen.get_mut(&volume_id) {
         rec.incomplete = true;
-        rec.seen.clear();
+        rec.clear_storage();
         true
     } else {
         false
@@ -6554,6 +7054,20 @@ fn push_unique_managed_dir(dirs: &mut Vec<Vec<u16>>, path: &Path) {
     }
 }
 
+fn resolve_reconciliation_spill_dir(db_path_utf8: &str) -> PathBuf {
+    let is_memory = db_path_utf8.is_empty()
+        || db_path_utf8 == ":memory:"
+        || db_path_utf8.starts_with("file::memory:");
+    if !is_memory
+        && let Some(parent) = Path::new(db_path_utf8).parent()
+        && !parent.as_os_str().is_empty()
+        && parent.is_dir()
+    {
+        return parent.to_path_buf();
+    }
+    std::env::temp_dir()
+}
+
 fn register_default_managed_artifact_dirs_locked(s: &mut PipelineState, db_path_utf8: &str) {
     let is_memory = db_path_utf8.is_empty()
         || db_path_utf8 == ":memory:"
@@ -6598,6 +7112,7 @@ fn classify_internal_engine_artifact_name_u16(name: &[u16]) -> Option<EngineArti
             | b"fastfiles.db-journal"
             | b"fastfiles.ffidx"
     ) || slice.starts_with(b"fastfiles.ffidx.tmp")
+        || slice.starts_with(b"fastfiles.recon.")
     {
         Some(EngineArtifactKind::DataOrCache)
     } else if matches!(

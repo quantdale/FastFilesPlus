@@ -1675,6 +1675,94 @@ impl Store {
         }
     }
 
+    /// Keyset-paginated entry ID scan in SQLite's clustered primary-key order
+    /// `(frn_low ASC, frn_high ASC)` using signed `i64` tuple ordering.
+    /// Reuses `out`, writing at most `limit` IDs and returning `(has_more, ok)`.
+    pub fn list_entry_ids_page_into(
+        &self,
+        volume_row_id: VolumeRowId,
+        after: Option<FileId>,
+        limit: usize,
+        out: &mut Vec<FileId>,
+    ) -> (bool, bool) {
+        out.clear();
+        let Some(conn) = self.conn.as_ref() else {
+            return (false, false);
+        };
+        if limit == 0 {
+            return (false, true);
+        }
+        let fetch_limit = (limit.saturating_add(1)).min(i64::MAX as usize) as i64;
+        let mut stmt = match after {
+            None => match conn.prepare(
+                "SELECT frn_low, frn_high FROM entries \
+                 WHERE volume_id=?1 \
+                 ORDER BY frn_low ASC, frn_high ASC \
+                 LIMIT ?2;",
+            ) {
+                Ok(s) => s,
+                Err(_) => return (false, false),
+            },
+            Some(_) => match conn.prepare(
+                "SELECT frn_low, frn_high FROM entries \
+                 WHERE volume_id=?1 AND (frn_low, frn_high) > (?2, ?3) \
+                 ORDER BY frn_low ASC, frn_high ASC \
+                 LIMIT ?4;",
+            ) {
+                Ok(s) => s,
+                Err(_) => return (false, false),
+            },
+        };
+        let mut rows = match after {
+            None => match stmt.query(params![volume_row_id.0, fetch_limit]) {
+                Ok(r) => r,
+                Err(_) => return (false, false),
+            },
+            Some(cursor) => match stmt.query(params![
+                volume_row_id.0,
+                cursor.low as i64,
+                cursor.high as i64,
+                fetch_limit
+            ]) {
+                Ok(r) => r,
+                Err(_) => return (false, false),
+            },
+        };
+        let mut has_more = false;
+        loop {
+            match rows.next() {
+                Ok(Some(row)) => {
+                    if out.len() >= limit {
+                        has_more = true;
+                        break;
+                    }
+                    let Ok(low) = row.get::<_, i64>(0) else {
+                        return (false, false);
+                    };
+                    let Ok(high) = row.get::<_, i64>(1) else {
+                        return (false, false);
+                    };
+                    out.push(FileId::new(low as u64, high as u64));
+                }
+                Ok(None) => break,
+                Err(_) => return (false, false),
+            }
+        }
+        (has_more, true)
+    }
+
+    /// Convenience allocating wrapper around [`Self::list_entry_ids_page_into`].
+    pub fn list_entry_ids_page(
+        &self,
+        volume_row_id: VolumeRowId,
+        after: Option<FileId>,
+        limit: usize,
+    ) -> (Vec<FileId>, bool, bool) {
+        let mut out = Vec::with_capacity(limit.min(4096));
+        let (has_more, ok) = self.list_entry_ids_page_into(volume_row_id, after, limit, &mut out);
+        (out, has_more, ok)
+    }
+
     pub fn count_entries(&self, volume_row_id: VolumeRowId) -> u64 {
         let Some(conn) = self.conn.as_ref() else {
             return 0;

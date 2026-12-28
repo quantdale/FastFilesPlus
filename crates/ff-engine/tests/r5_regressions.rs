@@ -3100,3 +3100,205 @@ fn d1_d2_indexed_shallow_deep_refresh_disable_and_watch_overflow_failures() {
     snapshot_publisher.stop();
     pipeline.close();
 }
+
+#[test]
+fn b3_b4_late_enum_failure_second_chunk_rollback_restart_and_fencing() {
+    use ff_protocol::records::{K_USN_FIELD_MASK_ALL, UsnDeltaFixedV2, UsnDeltaV2};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let db_path = tmp.path().join("b3_b4_r5.db");
+    let db_utf8 = db_path.to_string_lossy().into_owned();
+    let key = VolumeKey::new([0xB4; 16], 0x7777_8888);
+    let vol_setting = VolumeSetting {
+        key: r"C:\".to_owned(),
+        enabled: true,
+        rules: Vec::new(),
+    };
+
+    let mut initial = Vec::with_capacity(6_520);
+    initial.push(make_mft_v2(5, 5, "C:", 0, 0, K_FILE_ATTRIBUTE_DIRECTORY));
+    initial.push(make_mft_v2(10, 5, "Dir", 0, 0, K_FILE_ATTRIBUTE_DIRECTORY));
+    for i in 0..6_500u64 {
+        initial.push(make_mft_v2(
+            1_000 + i,
+            10,
+            &format!("file_{i:05}.txt"),
+            100,
+            4096,
+            K_FILE_ATTRIBUTE_ARCHIVE,
+        ));
+    }
+
+    let pipe = Arc::new(IndexPipeline::new());
+    assert!(pipe.open(&db_utf8, None));
+    pipe.set_reconciliation_seen_budget_bytes(4096);
+    let vol_id = pipe.resolve_volume(&key);
+    assert!(pipe.set_volume_available(vol_id, true, 1));
+    pipe.set_volume_rules(vol_id, vol_setting.clone());
+    assert!(pipe.apply_mft_batch_v2(vol_id, &initial));
+    assert!(pipe.mark_scan_complete(vol_id));
+    assert!(pipe.set_last_reconciliation_time(vol_id, 999));
+
+    // 1. Late enumeration failure on page 1 (after page 0 succeeded) MUST NOT delete any rows!
+    pipe.begin_reconciliation_pass(vol_id);
+    assert!(pipe.apply_mft_batch_v2(vol_id, &initial[..12])); // keep only 12 rows
+    pipe.set_volume_write_fault_injector(Some(Arc::new(|b, _| {
+        b == VolumeWriteFaultBoundary::ReconciliationEnumPage { page_index: 1 }
+    })));
+    assert_eq!(
+        pipe.finish_reconciliation_pass(vol_id),
+        ReconciliationPassOutcome::EnumerationFailed
+    );
+    assert!(!pipe.is_reconciliation_pass_active(vol_id));
+    assert_eq!(
+        pipe.get_volume_metadata(vol_id).unwrap().entry_count,
+        initial.len() as u64,
+        "late enumeration failure must authorize zero pruning"
+    );
+    pipe.set_volume_write_fault_injector(None);
+
+    // 2. Concurrent mutation while removal chunk 1 is staged: entry re-upserted during pause
+    //    between chunk 0 and chunk 1 MUST NOT be deleted by stale chunk 1.
+    pipe.begin_reconciliation_pass(vol_id);
+    assert!(pipe.apply_mft_batch_v2(vol_id, &initial[..12])); // FRNs 1010..7499 staged for removal
+    // FRN 6500 (`file_05500.txt`) is in chunk 1 (index >= 5000). Re-upsert it after chunk 0!
+    let revive_pipe = Arc::clone(&pipe);
+    pipe.set_reconciliation_chunk_committed_hook(Some(Arc::new(move |vid, chunk_idx, _| {
+        if chunk_idx == 0 {
+            let name = to_u16("file_05500_revived.txt");
+            assert!(revive_pipe.apply_usn_batch_v2(
+                vid,
+                &[UsnDeltaV2 {
+                    fixed: UsnDeltaFixedV2 {
+                        usn: 55,
+                        file_reference_number: 6_500,
+                        parent_file_reference_number: 10,
+                        reason: 0x100,
+                        field_mask: K_USN_FIELD_MASK_ALL,
+                        size_bytes: 999,
+                        file_attributes: K_FILE_ATTRIBUTE_ARCHIVE,
+                        file_name_length_chars: name.len() as u16,
+                        ..Default::default()
+                    },
+                    file_name: name,
+                }],
+            ));
+        }
+    })));
+    // Also inject second-chunk rollback on chunk 1 AFTER the revive? First test config fence,
+    // so let chunk 1 run here to verify FRN 6500 survives chunk 1!
+    assert_eq!(
+        pipe.finish_reconciliation_pass(vol_id),
+        ReconciliationPassOutcome::Completed
+    );
+    pipe.set_reconciliation_chunk_committed_hook(None);
+    let diag_revive = pipe.last_reconciliation_diagnostics(vol_id).unwrap();
+    assert!(diag_revive.concurrent_mutations_fenced >= 1);
+    let revived_resp = pipe.search_indexed(
+        &IndexedSearchRequest {
+            request_id: 501,
+            scope: 3,
+            sort_field: 0,
+            descending: false,
+            max_results: 10,
+            query: to_u16("file_05500_revived.txt"),
+            scope_path: Vec::new(),
+        },
+        None,
+        None,
+    );
+    assert_eq!(
+        revived_resp.candidates.len(),
+        1,
+        "concurrently updated entry must not be removed by staged chunk 1"
+    );
+
+    // 3. Mid-pass configuration change rejects completing obsolete pass.
+    assert!(pipe.apply_mft_batch_v2(vol_id, &initial));
+    pipe.begin_reconciliation_pass(vol_id);
+    assert!(pipe.apply_mft_batch_v2(vol_id, &initial[..12]));
+    pipe.set_volume_rules(
+        vol_id,
+        VolumeSetting {
+            key: r"C:\".to_owned(),
+            enabled: true,
+            rules: vec![ff_protocol::settings::DirectoryRule {
+                path: r"C:\Excluded".to_owned(),
+                include: false,
+            }],
+        },
+    );
+    assert_eq!(
+        pipe.finish_reconciliation_pass(vol_id),
+        ReconciliationPassOutcome::Incomplete
+    );
+    assert_eq!(
+        pipe.get_volume_metadata(vol_id).unwrap().entry_count,
+        initial.len() as u64
+    );
+    // Restore original rules for part 4.
+    pipe.set_volume_rules(vol_id, vol_setting.clone());
+
+    // 4. Second-chunk rollback (`chunk_index: 1`) + engine restart + retry convergence.
+    pipe.begin_reconciliation_pass(vol_id);
+    assert!(pipe.apply_mft_batch_v2(vol_id, &initial[..12])); // 6490 removals -> 5000 + 1490
+    pipe.set_volume_write_fault_injector(Some(Arc::new(|b, _| {
+        b == VolumeWriteFaultBoundary::ReconciliationRemoveChunk { chunk_index: 1 }
+    })));
+    assert_eq!(
+        pipe.finish_reconciliation_pass(vol_id),
+        ReconciliationPassOutcome::RemovalFailed {
+            committed_removals: 5_000
+        }
+    );
+    assert!(!pipe.is_reconciliation_pass_active(vol_id));
+    assert_eq!(
+        pipe.get_volume_metadata(vol_id)
+            .unwrap()
+            .last_reconciliation_time,
+        999
+    );
+    pipe.close();
+
+    // Restart engine on the same DB: chunk-0 removals stay gone, untouched chunk-1 entries survive!
+    let reopened = IndexPipeline::new();
+    assert!(reopened.open(&db_utf8, None));
+    let reopened_vol = reopened.resolve_volume(&key);
+    reopened.set_volume_rules(reopened_vol, vol_setting);
+    reopened.rebuild_all(|_| {});
+    assert_eq!(
+        reopened
+            .get_volume_metadata(reopened_vol)
+            .unwrap()
+            .entry_count,
+        (initial.len() - 5_000) as u64,
+        "chunk 0 removals stay reflected and chunk 1 untouched entries survive across restart"
+    );
+
+    // Complete retry pass converges to the 12 kept entries.
+    reopened.begin_reconciliation_pass(reopened_vol);
+    assert!(reopened.apply_mft_batch_v2(reopened_vol, &initial[..12]));
+    assert_eq!(
+        reopened.finish_reconciliation_pass(reopened_vol),
+        ReconciliationPassOutcome::Completed
+    );
+    assert_eq!(
+        reopened
+            .get_volume_metadata(reopened_vol)
+            .unwrap()
+            .entry_count,
+        12
+    );
+
+    let leftover_tmp = std::fs::read_dir(tmp.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("fastfiles.recon.")
+        })
+        .count();
+    assert_eq!(leftover_tmp, 0);
+    reopened.close();
+}

@@ -769,3 +769,335 @@ fn bench_b2_replay_delta_matrix_0_1_100_percent() {
 
     pipe.close();
 }
+
+#[test]
+#[ignore]
+fn bench_b3_b4_reconciliation_profile() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread;
+    use std::time::Duration;
+
+    use ff_engine::index_pipeline::ReconciliationPassOutcome;
+    use ff_protocol::records::{K_USN_FIELD_MASK_ALL, UsnDeltaFixedV2, UsnDeltaV2};
+
+    const PER_VOL: usize = 20_000;
+
+    let build_vol_records = |drive: &str, count: usize| -> Vec<MftRecordV2> {
+        let mut out = Vec::with_capacity(count);
+        out.push(make_mft_v2(5, 5, drive, 0, true));
+        for d in 0..40u64 {
+            out.push(make_mft_v2(10 + d, 5, &format!("Dir_{d:02}"), 0, true));
+        }
+        for i in 0..(count - 41) {
+            let parent = 10 + (i as u64 % 40);
+            let name = format!("recon_item_{i:06}.dat");
+            out.push(make_mft_v2(
+                1000 + i as u64,
+                parent,
+                &name,
+                4096 + (i as u64 % 2048),
+                false,
+            ));
+        }
+        out
+    };
+
+    for num_vols in [1usize, 2usize] {
+        for delete_pct in [0usize, 1usize, 80usize] {
+            let tmp = TempDir::new().expect("tempdir");
+            let db_path = tmp.path().join(format!("b3_v{num_vols}_d{delete_pct}.db"));
+            let cache_path = tmp
+                .path()
+                .join(format!("b3_v{num_vols}_d{delete_pct}.ffidx"));
+            let wal_path = std::path::PathBuf::from(format!("{}-wal", db_path.display()));
+
+            let pipe = Arc::new(IndexPipeline::new());
+            assert!(pipe.open(&db_path.to_string_lossy(), None));
+            // Tight 64 KiB resident seen-set budget to verify bounded resident memory + spilling.
+            pipe.set_reconciliation_seen_budget_bytes(64 * 1024);
+
+            let mut vols = Vec::new();
+            for v in 0..num_vols {
+                let drive = if v == 0 { "C:" } else { "D:" };
+                let key = VolumeKey::new([0xB3 + v as u8; 16], 0x3000 + v as u32);
+                let vol_id = pipe.resolve_volume(&key);
+                assert!(pipe.set_volume_available(vol_id, true, 1));
+                pipe.set_volume_rules(
+                    vol_id,
+                    VolumeSetting {
+                        key: format!("{drive}\\"),
+                        enabled: true,
+                        rules: Vec::new(),
+                    },
+                );
+                let recs = build_vol_records(drive, PER_VOL);
+                assert!(pipe.apply_mft_batch_v2(vol_id, &recs));
+                assert!(pipe.mark_scan_complete(vol_id));
+                vols.push((vol_id, recs));
+            }
+            assert!(pipe.rebuild_compact_index(Some(&cache_path)));
+
+            // Begin reconciliation pass on all configured volumes (exercises 1-vol and 2-vol concurrent tracking).
+            for (vol_id, recs) in &vols {
+                pipe.begin_reconciliation_pass(*vol_id);
+                let keep_files = (PER_VOL - 41) * (100 - delete_pct) / 100;
+                let keep_end = 41 + keep_files;
+                for chunk in recs[..keep_end].chunks(4096) {
+                    assert!(pipe.apply_mft_batch_v2(*vol_id, chunk));
+                }
+            }
+
+            let wal_before = std::fs::metadata(&wal_path).map_or(0, |m| m.len());
+
+            // Spawn competing query + competing writer during finish_reconciliation_pass on vol 0.
+            let done = Arc::new(AtomicBool::new(false));
+            let q_pipe = Arc::clone(&pipe);
+            let q_done = Arc::clone(&done);
+            let q_handle = thread::spawn(move || {
+                let mut lat_ms = Vec::new();
+                let req = IndexedSearchRequest {
+                    request_id: 1,
+                    scope: 3,
+                    sort_field: 0,
+                    descending: false,
+                    max_results: 20,
+                    query: "recon_item_00000".encode_utf16().collect(),
+                    scope_path: Vec::new(),
+                };
+                while !q_done.load(Ordering::Acquire) {
+                    let t0 = Instant::now();
+                    let _ = q_pipe.search_indexed(&req, None, None);
+                    lat_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+                    thread::sleep(Duration::from_micros(200));
+                }
+                lat_ms
+            });
+
+            let w_pipe = Arc::clone(&pipe);
+            let w_done = Arc::clone(&done);
+            let writer_vol = vols[vols.len() - 1].0;
+            let w_handle = thread::spawn(move || {
+                let mut wait_ms = Vec::new();
+                let mut seq = 900_000u64;
+                while !w_done.load(Ordering::Acquire) {
+                    seq += 1;
+                    let name: Vec<u16> = format!("live_writer_{seq}.txt").encode_utf16().collect();
+                    let delta = UsnDeltaV2 {
+                        fixed: UsnDeltaFixedV2 {
+                            usn: seq,
+                            file_reference_number: seq,
+                            parent_file_reference_number: 10,
+                            reason: 0x100,
+                            field_mask: K_USN_FIELD_MASK_ALL,
+                            size_bytes: 128,
+                            file_attributes: K_FILE_ATTRIBUTE_ARCHIVE,
+                            file_name_length_chars: name.len() as u16,
+                            ..Default::default()
+                        },
+                        file_name: name,
+                    };
+                    let t0 = Instant::now();
+                    let _ = w_pipe.apply_usn_batch_v2(writer_vol, &[delta]);
+                    wait_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+                    thread::sleep(Duration::from_millis(1));
+                }
+                wait_ms
+            });
+
+            let t_finish = Instant::now();
+            for (vol_id, _) in &vols {
+                assert_eq!(
+                    pipe.finish_reconciliation_pass(*vol_id),
+                    ReconciliationPassOutcome::Completed
+                );
+            }
+            let finish_ms = t_finish.elapsed().as_secs_f64() * 1000.0;
+            done.store(true, Ordering::Release);
+
+            let mut q_lat = q_handle.join().expect("query thread");
+            let mut w_lat = w_handle.join().expect("writer thread");
+            q_lat.sort_by(f64::total_cmp);
+            w_lat.sort_by(f64::total_cmp);
+            let q_p95 = percentile(&q_lat, 0.95);
+            let w_p95 = percentile(&w_lat, 0.95);
+            let wal_after = std::fs::metadata(&wal_path).map_or(0, |m| m.len());
+            let wal_growth = wal_after.saturating_sub(wal_before);
+            let mut max_seen_peak_bytes = 0usize;
+            let mut sum_seen_spills = 0u64;
+            let mut max_seen_spill_bytes = 0u64;
+            let mut max_enum_page_ids = 0usize;
+            let mut max_rm_peak_ids = 0usize;
+            let mut max_rm_spill_bytes = 0u64;
+            let mut max_committed_chunk_ids = 0usize;
+            let mut total_lock_ms = 0.0f64;
+            let mut max_single_lock_ms = 0.0f64;
+            let mut total_removed = 0usize;
+            let mut total_seen = 0u64;
+            for (vol_id, _) in &vols {
+                let d = pipe
+                    .last_reconciliation_diagnostics(*vol_id)
+                    .expect("reconciliation diagnostics");
+                max_seen_peak_bytes = max_seen_peak_bytes.max(d.seen_peak_resident_bytes);
+                sum_seen_spills += d.seen_spill_count;
+                max_seen_spill_bytes = max_seen_spill_bytes.max(d.seen_peak_spill_bytes);
+                max_enum_page_ids = max_enum_page_ids.max(d.enum_peak_page_ids);
+                max_rm_peak_ids = max_rm_peak_ids.max(d.removal_peak_resident_ids);
+                max_rm_spill_bytes = max_rm_spill_bytes.max(d.removal_peak_spill_bytes);
+                max_committed_chunk_ids = max_committed_chunk_ids.max(d.committed_peak_chunk_ids);
+                total_lock_ms += d.total_lock_hold_ms;
+                max_single_lock_ms = max_single_lock_ms.max(d.max_lock_hold_ms);
+                total_removed += d.committed_total_ids;
+                total_seen += d.seen_total_inserted;
+            }
+            let leftover_tmp = std::fs::read_dir(tmp.path())
+                .map(|rd| {
+                    rd.filter_map(|e| e.ok())
+                        .filter(|e| {
+                            e.file_name()
+                                .to_string_lossy()
+                                .starts_with("fastfiles.recon.")
+                        })
+                        .count()
+                })
+                .unwrap_or(0);
+            assert_eq!(leftover_tmp, 0, "all spill temp files must be cleaned up");
+            assert!(max_seen_peak_bytes <= 64 * 1024);
+            assert!(max_enum_page_ids <= 4_096);
+            assert!(max_rm_peak_ids <= 5_000);
+            assert!(max_committed_chunk_ids <= 5_000);
+
+            println!(
+                "BENCH_METRIC track=B3 name=recon_v{num_vols}_del{delete_pct}pct finish_ms={finish_ms:.2} total_lock_ms={total_lock_ms:.2} max_lock_ms={max_single_lock_ms:.2} wal_growth_bytes={wal_growth} query_p95_ms={q_p95:.2} writer_p95_ms={w_p95:.2} seen_peak_bytes={max_seen_peak_bytes} seen_spills={sum_seen_spills} seen_spill_bytes={max_seen_spill_bytes} enum_peak_ids={max_enum_page_ids} rm_peak_ids={max_rm_peak_ids} rm_spill_bytes={max_rm_spill_bytes} committed_peak_chunk_ids={max_committed_chunk_ids} total_seen={total_seen} total_removed={total_removed} leftover_tmp={leftover_tmp}"
+            );
+            pipe.close();
+        }
+    }
+
+    // B4 visibility & lock-release probe: pause between chunk 0 and chunk 1 (12,000 removals -> 3 chunks).
+    {
+        let tmp = TempDir::new().expect("tempdir");
+        let db_path = tmp.path().join("b4_pause_probe.db");
+        let cache_path = tmp.path().join("b4_pause_probe.ffidx");
+        let pipe = Arc::new(IndexPipeline::new());
+        assert!(pipe.open(&db_path.to_string_lossy(), None));
+        let vol_id = pipe.resolve_volume(&VolumeKey::new([0xB4; 16], 0x4000));
+        assert!(pipe.set_volume_available(vol_id, true, 1));
+        pipe.set_volume_rules(
+            vol_id,
+            VolumeSetting {
+                key: r"C:\".to_owned(),
+                enabled: true,
+                rules: Vec::new(),
+            },
+        );
+        let recs = build_vol_records("C:", 12_050);
+        assert!(pipe.apply_mft_batch_v2(vol_id, &recs));
+        assert!(pipe.mark_scan_complete(vol_id));
+        assert!(pipe.rebuild_compact_index(Some(&cache_path)));
+
+        pipe.begin_reconciliation_pass(vol_id);
+        // Keep only root + dirs (41 entries) -> 12,009 removals across 3 chunks (5000, 5000, 2009).
+        assert!(pipe.apply_mft_batch_v2(vol_id, &recs[..41]));
+
+        let paused_after_chunk0 = Arc::new(AtomicBool::new(false));
+        let release_chunk1 = Arc::new(AtomicBool::new(false));
+        let p_flag = Arc::clone(&paused_after_chunk0);
+        let r_flag = Arc::clone(&release_chunk1);
+        pipe.set_reconciliation_chunk_committed_hook(Some(Arc::new(move |_, chunk_idx, _| {
+            if chunk_idx == 0 {
+                p_flag.store(true, Ordering::Release);
+                let deadline = Instant::now() + Duration::from_millis(250);
+                while !r_flag.load(Ordering::Acquire) && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+        })));
+
+        let finish_pipe = Arc::clone(&pipe);
+        let finish_handle = thread::spawn(move || finish_pipe.finish_reconciliation_pass(vol_id));
+
+        let wait_start = Instant::now();
+        while !paused_after_chunk0.load(Ordering::Acquire)
+            && wait_start.elapsed() < Duration::from_secs(5)
+        {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(paused_after_chunk0.load(Ordering::Acquire));
+
+        // Probe compact/live query for an item removed in chunk 0 (`recon_item_000000.dat`, FRN 1000).
+        let compact_probe_pipe = Arc::clone(&pipe);
+        let compact_probe = thread::spawn(move || {
+            let t0 = Instant::now();
+            let resp = compact_probe_pipe.search_indexed(
+                &IndexedSearchRequest {
+                    request_id: 77,
+                    scope: 3,
+                    sort_field: 0,
+                    descending: false,
+                    max_results: 10,
+                    query: "recon_item_000000.dat".encode_utf16().collect(),
+                    scope_path: Vec::new(),
+                },
+                None,
+                None,
+            );
+            (resp.candidates.len(), t0.elapsed().as_secs_f64() * 1000.0)
+        });
+
+        // Probe unrelated foreground writer progress while chunk 1 is paused.
+        let writer_probe_pipe = Arc::clone(&pipe);
+        let writer_probe = thread::spawn(move || {
+            let name: Vec<u16> = "foreground_during_pause.txt".encode_utf16().collect();
+            let delta = UsnDeltaV2 {
+                fixed: UsnDeltaFixedV2 {
+                    usn: 1,
+                    file_reference_number: 999_999,
+                    parent_file_reference_number: 10,
+                    reason: 0x100,
+                    field_mask: K_USN_FIELD_MASK_ALL,
+                    size_bytes: 64,
+                    file_attributes: K_FILE_ATTRIBUTE_ARCHIVE,
+                    file_name_length_chars: name.len() as u16,
+                    ..Default::default()
+                },
+                file_name: name,
+            };
+            let t0 = Instant::now();
+            let ok = writer_probe_pipe.apply_usn_batch_v2(vol_id, &[delta]);
+            (ok, t0.elapsed().as_secs_f64() * 1000.0)
+        });
+
+        // Both probes must complete BEFORE we release chunk 1!
+        let (stale_hits_during_pause, query_ms_during_pause) =
+            compact_probe.join().expect("compact probe");
+        let (writer_ok, writer_ms_during_pause) = writer_probe.join().expect("writer probe");
+        release_chunk1.store(true, Ordering::Release);
+
+        let outcome = finish_handle.join().expect("finish handle");
+        assert_eq!(outcome, ReconciliationPassOutcome::Completed);
+        assert!(writer_ok);
+        assert_eq!(stale_hits_during_pause, 0);
+
+        // Concurrent entry inserted during pause MUST survive the sweep.
+        let fg_resp = pipe.search_indexed(
+            &IndexedSearchRequest {
+                request_id: 78,
+                scope: 3,
+                sort_field: 0,
+                descending: false,
+                max_results: 10,
+                query: "foreground_during_pause.txt".encode_utf16().collect(),
+                scope_path: Vec::new(),
+            },
+            None,
+            None,
+        );
+        assert_eq!(fg_resp.candidates.len(), 1);
+
+        println!(
+            "BENCH_METRIC track=B4 name=paused_chunk_visibility stale_chunk0_hits={stale_hits_during_pause} query_ms={query_ms_during_pause:.2} writer_wait_ms={writer_ms_during_pause:.2}"
+        );
+        pipe.close();
+    }
+}
