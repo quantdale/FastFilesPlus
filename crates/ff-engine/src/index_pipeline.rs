@@ -24,7 +24,8 @@ use ff_indexstore::projection::{
     ProjectionEntryCursor,
 };
 use ff_indexstore::read_session::{
-    CandidatePlannerProbe, ReadSessionFaultPoint, StoreReadSession, StoreReadSessionOptions,
+    CandidatePlannerProbe, K_COLD_SEARCH_BATCH_ROWS, ReadSessionFaultPoint, StoreReadSession,
+    StoreReadSessionOptions,
 };
 use ff_indexstore::reconciliation_seen::{
     K_DEFAULT_RECONCILIATION_SEEN_BUDGET_BYTES, K_ENTRY_KEY_BYTES, ReconciliationRemovalSpill,
@@ -231,6 +232,11 @@ pub struct SearchTimings {
     pub survivor_materialization_ms: f64,
     pub view_path_used: bool,
     pub result_count: usize,
+    pub peak_cold_live_records: usize,
+    pub peak_cold_live_name_bytes: usize,
+    pub durable_ancestor_sql_probes: u64,
+    pub durable_ancestor_cache_hits: u64,
+    pub durable_ancestor_cache_misses: u64,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -4972,6 +4978,11 @@ impl IndexPipeline {
         let mut candidate_name_copies = 0usize;
         let mut cold_rows_examined = 0usize;
         let mut cold_volumes_searched = 0usize;
+        let mut peak_cold_live_records = 0usize;
+        let mut peak_cold_live_name_bytes = 0usize;
+        let mut durable_ancestor_sql_probes = 0u64;
+        let mut durable_ancestor_cache_hits = 0u64;
+        let mut durable_ancestor_cache_misses = 0u64;
         let mut store_stream_ms = 0.0f64;
         let mut lock_wait_ms = 0.0f64;
         let mut max_lock_hold_ms = 0.0f64;
@@ -6007,8 +6018,10 @@ impl IndexPipeline {
                 }
             }
 
-            // --- Path 3: Cold Volume Durable Streaming ---
+            // --- Path 3: Cold Volume Durable Streaming (bounded resumable batches, M1–M2) ---
             if !stale && !is_cancelled() && !accumulator.is_cancelled() {
+                let mut ancestor_cache = DurableAncestorCache::new();
+                let mut cold_batch: Vec<EntryRecord> = Vec::with_capacity(K_COLD_SEARCH_BATCH_ROWS);
                 for &cold_vol_id in &context.ordered_cold {
                     if !cold_hook_called {
                         if let Some(ref hook) = context.phase_hook {
@@ -6016,7 +6029,7 @@ impl IndexPipeline {
                         }
                         cold_hook_called = true;
                     }
-                    if is_cancelled() || stale {
+                    if is_cancelled() || stale || accumulator.is_cancelled() {
                         break;
                     }
                     let Some(prefix_str) = context.prefix_strings.get(&cold_vol_id).cloned() else {
@@ -6026,173 +6039,229 @@ impl IndexPipeline {
                         continue;
                     }
                     cold_volumes_searched += 1;
-                    let stream_start = Instant::now();
-                    let cold_prefilter = cold_name_prefilter_needle(&search_request.query);
-
-                    let mut collected_records: Vec<EntryRecord> = Vec::new();
-                    let streamed = {
-                        let reader = context.reader.as_mut().expect("checked");
-                        let visitor = |rec: &EntryRecord| -> bool {
-                            if is_cancelled() || stale {
-                                return false;
-                            }
-                            cold_rows_examined += 1;
-                            collected_records.push(rec.clone());
-                            true
-                        };
-                        if !context.force_canonical_cold_scan
-                            && let Some(ref needle) = cold_prefilter
-                        {
-                            reader.for_each_entry_with_ascii_name_until(
-                                cold_vol_id,
-                                needle,
-                                visitor,
-                            )
-                        } else {
-                            reader.for_each_entry_until(cold_vol_id, visitor)
-                        }
+                    let cold_prefilter = if context.force_canonical_cold_scan {
+                        None
+                    } else {
+                        cold_name_prefilter_needle(&search_request.query)
                     };
-                    store_stream_ms += stream_start.elapsed().as_secs_f64() * 1000.0;
-                    if !streamed && !is_cancelled() && !stale && !accumulator.is_cancelled() {
-                        stream_failed = true;
+
+                    let probes_before = context
+                        .reader
+                        .as_ref()
+                        .map_or(0, StoreReadSession::find_entry_sql_probes);
+                    let stream_open_start = Instant::now();
+                    let Some(mut cursor) = context
+                        .reader
+                        .as_mut()
+                        .expect("checked")
+                        .open_entry_batch_cursor(cold_vol_id, cold_prefilter.as_deref())
+                    else {
+                        store_stream_ms += stream_open_start.elapsed().as_secs_f64() * 1000.0;
+                        if !is_cancelled() && !stale && !accumulator.is_cancelled() {
+                            stream_failed = true;
+                        }
                         break;
+                    };
+                    store_stream_ms += stream_open_start.elapsed().as_secs_f64() * 1000.0;
+
+                    while !cursor.is_done() {
+                        if is_cancelled() || stale || accumulator.is_cancelled() || stream_failed {
+                            break;
+                        }
+                        let batch_start = Instant::now();
+                        let batch_ok = context
+                            .reader
+                            .as_mut()
+                            .expect("checked")
+                            .next_entry_batch_into(
+                                &mut cursor,
+                                K_COLD_SEARCH_BATCH_ROWS,
+                                &mut cold_batch,
+                            );
+                        store_stream_ms += batch_start.elapsed().as_secs_f64() * 1000.0;
+                        if !batch_ok {
+                            if !is_cancelled() && !stale && !accumulator.is_cancelled() {
+                                stream_failed = true;
+                            }
+                            break;
+                        }
+                        if cold_batch.is_empty() {
+                            break;
+                        }
+
+                        cold_rows_examined += cold_batch.len();
+                        if cold_batch.len() > peak_cold_live_records {
+                            peak_cold_live_records = cold_batch.len();
+                        }
+                        let batch_name_bytes: usize =
+                            cold_batch.iter().map(|r| r.name.len() * 2).sum();
+                        if batch_name_bytes > peak_cold_live_name_bytes {
+                            peak_cold_live_name_bytes = batch_name_bytes;
+                        }
+
+                        if !projection_only {
+                            let reader_cell = std::cell::RefCell::new(context.reader.take());
+                            let cache_cell = std::cell::RefCell::new(&mut ancestor_cache);
+                            let failed_cell = std::cell::Cell::new(stream_failed);
+                            for rec in cold_batch.drain(..) {
+                                if is_cancelled()
+                                    || stale
+                                    || accumulator.is_cancelled()
+                                    || failed_cell.get()
+                                {
+                                    break;
+                                }
+                                let rec_id = rec.id;
+                                let rec_parent_id = rec.parent_id;
+                                let is_volume_root = rec_parent_id == rec_id;
+                                if use_view_hot_path && !is_volume_root {
+                                    if rec.name.is_empty() {
+                                        continue;
+                                    }
+                                    let name_is_ascii = rec.name.iter().all(|&u| u <= 0x7f);
+                                    let view = CandidateView {
+                                        name: &rec.name,
+                                        folder: "",
+                                        size_bytes: rec.size_bytes,
+                                        modified_time: rec.last_modified_time,
+                                        is_directory: (rec.attributes & K_FILE_ATTRIBUTE_DIRECTORY)
+                                            != 0,
+                                        created_time: rec.creation_time,
+                                        volume_id: cold_vol_id.0,
+                                        id: rec_id.low,
+                                        parent_id: rec_parent_id.low,
+                                        persistent_indexed: true,
+                                        name_ascii_lower: false,
+                                        allocated_size_bytes: rec.allocated_size_bytes,
+                                        allocated_size_known: rec.allocated_size_known,
+                                        name_is_ascii,
+                                        is_hidden: (rec.attributes & K_FILE_ATTRIBUTE_HIDDEN) != 0,
+                                    };
+                                    if !folder_needed_for_view
+                                        && accumulator.can_pre_prune_before_match()
+                                        && !accumulator.would_admit_view(&view)
+                                    {
+                                        continue;
+                                    }
+                                    let view_accepted = if folder_needed_for_view {
+                                        search_request
+                                            .query
+                                            .matches_view_without_folder(&view, None)
+                                    } else {
+                                        search_request.query.matches_view(&view, None)
+                                    };
+                                    if !view_accepted {
+                                        continue;
+                                    }
+                                    if !folder_needed_for_view && !accumulator.admit_view(&view) {
+                                        continue;
+                                    }
+                                    let cand =
+                                        make_durable_candidate(&rec, cold_vol_id, &prefix_str);
+                                    if cand.name.is_empty() {
+                                        continue;
+                                    }
+                                    candidate_name_copies += 1;
+                                    let materialize = |cand: &mut Candidate| -> bool {
+                                        let mut reader_ref = reader_cell.borrow_mut();
+                                        let mut cache_ref = cache_cell.borrow_mut();
+                                        let reader = reader_ref.as_mut();
+                                        let ok = reader.is_some_and(|r| {
+                                            materialize_candidate_folder_durable_known_parent(
+                                                r,
+                                                &mut cache_ref,
+                                                &context.prefix_strings,
+                                                rec_id,
+                                                rec_parent_id,
+                                                cand,
+                                                &is_cancelled,
+                                            )
+                                        });
+                                        if !ok {
+                                            if reader_ref.as_ref().is_none_or(|r| r.failed()) {
+                                                failed_cell.set(true);
+                                            }
+                                            return false;
+                                        }
+                                        if context.rule_filter_active
+                                            && !candidate_included_by_rules(&context.rules, cand)
+                                        {
+                                            return false;
+                                        }
+                                        true
+                                    };
+                                    let cont = if !folder_needed_for_view {
+                                        accumulator.add_view_matched(cand, Some(&materialize))
+                                    } else {
+                                        accumulator.add(cand, Some(&materialize))
+                                    };
+                                    if !cont {
+                                        break;
+                                    }
+                                    candidate_objects_materialized += 1;
+                                } else {
+                                    let cand =
+                                        make_durable_candidate(&rec, cold_vol_id, &prefix_str);
+                                    if cand.name.is_empty() {
+                                        continue;
+                                    }
+                                    candidate_name_copies += 1;
+                                    let materialize = |cand: &mut Candidate| -> bool {
+                                        let mut reader_ref = reader_cell.borrow_mut();
+                                        let mut cache_ref = cache_cell.borrow_mut();
+                                        let reader = reader_ref.as_mut();
+                                        let ok = reader.is_some_and(|r| {
+                                            materialize_candidate_folder_durable_known_parent(
+                                                r,
+                                                &mut cache_ref,
+                                                &context.prefix_strings,
+                                                rec_id,
+                                                rec_parent_id,
+                                                cand,
+                                                &is_cancelled,
+                                            )
+                                        });
+                                        if !ok {
+                                            if reader_ref.as_ref().is_none_or(|r| r.failed()) {
+                                                failed_cell.set(true);
+                                            }
+                                            return false;
+                                        }
+                                        if context.rule_filter_active
+                                            && !candidate_included_by_rules(&context.rules, cand)
+                                        {
+                                            return false;
+                                        }
+                                        true
+                                    };
+                                    if !accumulator.add(cand, Some(&materialize)) {
+                                        break;
+                                    }
+                                    candidate_objects_materialized += 1;
+                                }
+                            }
+                            cold_batch.clear();
+                            context.reader = reader_cell.into_inner();
+                            stream_failed = failed_cell.get();
+                        } else {
+                            cold_batch.clear();
+                        }
                     }
 
-                    if !projection_only {
-                        let reader_cell = std::cell::RefCell::new(context.reader.take());
-                        let failed_cell = std::cell::Cell::new(stream_failed);
-                        for rec in collected_records {
-                            if is_cancelled()
-                                || stale
-                                || accumulator.is_cancelled()
-                                || failed_cell.get()
-                            {
-                                break;
-                            }
-                            let is_volume_root = rec.parent_id == rec.id;
-                            if use_view_hot_path && !is_volume_root {
-                                if rec.name.is_empty() {
-                                    continue;
-                                }
-                                let name_is_ascii = rec.name.iter().all(|&u| u <= 0x7f);
-                                let view = CandidateView {
-                                    name: &rec.name,
-                                    folder: "",
-                                    size_bytes: rec.size_bytes,
-                                    modified_time: rec.last_modified_time,
-                                    is_directory: (rec.attributes & K_FILE_ATTRIBUTE_DIRECTORY)
-                                        != 0,
-                                    created_time: rec.creation_time,
-                                    volume_id: cold_vol_id.0,
-                                    id: rec.id.low,
-                                    parent_id: rec.parent_id.low,
-                                    persistent_indexed: true,
-                                    name_ascii_lower: false,
-                                    allocated_size_bytes: rec.allocated_size_bytes,
-                                    allocated_size_known: rec.allocated_size_known,
-                                    name_is_ascii,
-                                    is_hidden: (rec.attributes & K_FILE_ATTRIBUTE_HIDDEN) != 0,
-                                };
-                                if !folder_needed_for_view
-                                    && accumulator.can_pre_prune_before_match()
-                                    && !accumulator.would_admit_view(&view)
-                                {
-                                    continue;
-                                }
-                                let view_accepted = if folder_needed_for_view {
-                                    search_request
-                                        .query
-                                        .matches_view_without_folder(&view, None)
-                                } else {
-                                    search_request.query.matches_view(&view, None)
-                                };
-                                if !view_accepted {
-                                    continue;
-                                }
-                                if !folder_needed_for_view && !accumulator.admit_view(&view) {
-                                    continue;
-                                }
-                                let cand = make_durable_candidate(&rec, cold_vol_id, &prefix_str);
-                                if cand.name.is_empty() {
-                                    continue;
-                                }
-                                candidate_name_copies += 1;
-                                let materialize = |cand: &mut Candidate| -> bool {
-                                    let mut reader_ref = reader_cell.borrow_mut();
-                                    let reader = reader_ref.as_mut();
-                                    let ok = reader.is_some_and(|r| {
-                                        materialize_candidate_folder_durable(
-                                            r,
-                                            &context.prefix_strings,
-                                            cand,
-                                            &is_cancelled,
-                                        )
-                                    });
-                                    if !ok {
-                                        if reader_ref.as_ref().is_none_or(|r| r.failed()) {
-                                            failed_cell.set(true);
-                                        }
-                                        return false;
-                                    }
-                                    if context.rule_filter_active
-                                        && !candidate_included_by_rules(&context.rules, cand)
-                                    {
-                                        return false;
-                                    }
-                                    true
-                                };
-                                let cont = if !folder_needed_for_view {
-                                    accumulator.add_view_matched(cand, Some(&materialize))
-                                } else {
-                                    accumulator.add(cand, Some(&materialize))
-                                };
-                                if !cont {
-                                    break;
-                                }
-                                candidate_objects_materialized += 1;
-                            } else {
-                                let cand = make_durable_candidate(&rec, cold_vol_id, &prefix_str);
-                                if cand.name.is_empty() {
-                                    continue;
-                                }
-                                candidate_name_copies += 1;
-                                let materialize = |cand: &mut Candidate| -> bool {
-                                    let mut reader_ref = reader_cell.borrow_mut();
-                                    let reader = reader_ref.as_mut();
-                                    let ok = reader.is_some_and(|r| {
-                                        materialize_candidate_folder_durable(
-                                            r,
-                                            &context.prefix_strings,
-                                            cand,
-                                            &is_cancelled,
-                                        )
-                                    });
-                                    if !ok {
-                                        if reader_ref.as_ref().is_none_or(|r| r.failed()) {
-                                            failed_cell.set(true);
-                                        }
-                                        return false;
-                                    }
-                                    if context.rule_filter_active
-                                        && !candidate_included_by_rules(&context.rules, cand)
-                                    {
-                                        return false;
-                                    }
-                                    true
-                                };
-                                if !accumulator.add(cand, Some(&materialize)) {
-                                    break;
-                                }
-                                candidate_objects_materialized += 1;
-                            }
-                        }
-                        context.reader = reader_cell.into_inner();
-                        stream_failed = failed_cell.get();
-                    }
+                    let probes_after = context
+                        .reader
+                        .as_ref()
+                        .map_or(probes_before, StoreReadSession::find_entry_sql_probes);
+                    durable_ancestor_sql_probes = durable_ancestor_sql_probes
+                        .saturating_add(probes_after.saturating_sub(probes_before));
                     if stream_failed {
                         break;
                     }
                 }
+                durable_ancestor_cache_hits =
+                    durable_ancestor_cache_hits.saturating_add(ancestor_cache.hits);
+                durable_ancestor_cache_misses =
+                    durable_ancestor_cache_misses.saturating_add(ancestor_cache.misses);
             }
 
             if is_cancelled() || accumulator.is_cancelled() {
@@ -6313,6 +6382,9 @@ impl IndexPipeline {
                 let mut accumulator =
                     SearchAccumulator::new(&search_request, Some(&is_cancelled), diag_opt);
 
+                let mut fallback_ancestor_cache = DurableAncestorCache::new();
+                let mut fallback_batch: Vec<EntryRecord> =
+                    Vec::with_capacity(K_COLD_SEARCH_BATCH_ROWS);
                 for &vol_id in &context.searchable_volumes {
                     if is_cancelled() || accumulator.is_cancelled() {
                         break;
@@ -6326,164 +6398,224 @@ impl IndexPipeline {
                         break;
                     }
                     cold_volumes_searched += 1;
-                    let stream_start = Instant::now();
-                    let durable_prefilter = cold_name_prefilter_needle(&search_request.query);
-                    let mut rows = Vec::new();
-                    let streamed = {
-                        let reader = context.reader.as_mut().expect("checked");
-                        let visitor = |rec: &EntryRecord| -> bool {
-                            if is_cancelled() {
-                                return false;
-                            }
-                            attempt_rows_streamed += 1;
-                            cold_rows_examined += 1;
-                            rows.push(rec.clone());
-                            true
-                        };
-                        if !context.force_canonical_cold_scan
-                            && let Some(ref needle) = durable_prefilter
-                        {
-                            reader.for_each_entry_with_ascii_name_until(vol_id, needle, visitor)
-                        } else {
-                            reader.for_each_entry_until(vol_id, visitor)
-                        }
+                    let durable_prefilter = if context.force_canonical_cold_scan {
+                        None
+                    } else {
+                        cold_name_prefilter_needle(&search_request.query)
                     };
-                    store_stream_ms += stream_start.elapsed().as_secs_f64() * 1000.0;
-                    if !streamed && !is_cancelled() {
-                        stream_failed = true;
+                    let probes_before = context
+                        .reader
+                        .as_ref()
+                        .map_or(0, StoreReadSession::find_entry_sql_probes);
+                    let stream_open_start = Instant::now();
+                    let Some(mut cursor) = context
+                        .reader
+                        .as_mut()
+                        .expect("checked")
+                        .open_entry_batch_cursor(vol_id, durable_prefilter.as_deref())
+                    else {
+                        store_stream_ms += stream_open_start.elapsed().as_secs_f64() * 1000.0;
+                        if !is_cancelled() {
+                            stream_failed = true;
+                        }
                         break;
+                    };
+                    store_stream_ms += stream_open_start.elapsed().as_secs_f64() * 1000.0;
+
+                    let durable_use_view = search_request.query.view_compatible;
+                    let durable_folder_needed = (search_request.scope
+                        != SearchScope::AllIndexedLocations)
+                        || search_request.query.requires_folder
+                        || search_request.candidate_filter_requires_folder;
+
+                    while !cursor.is_done() {
+                        if is_cancelled() || accumulator.is_cancelled() || stream_failed {
+                            break;
+                        }
+                        let batch_start = Instant::now();
+                        let batch_ok = context
+                            .reader
+                            .as_mut()
+                            .expect("checked")
+                            .next_entry_batch_into(
+                                &mut cursor,
+                                K_COLD_SEARCH_BATCH_ROWS,
+                                &mut fallback_batch,
+                            );
+                        store_stream_ms += batch_start.elapsed().as_secs_f64() * 1000.0;
+                        if !batch_ok {
+                            if !is_cancelled() {
+                                stream_failed = true;
+                            }
+                            break;
+                        }
+                        if fallback_batch.is_empty() {
+                            break;
+                        }
+
+                        attempt_rows_streamed += fallback_batch.len();
+                        cold_rows_examined += fallback_batch.len();
+                        if fallback_batch.len() > peak_cold_live_records {
+                            peak_cold_live_records = fallback_batch.len();
+                        }
+                        let batch_name_bytes: usize =
+                            fallback_batch.iter().map(|r| r.name.len() * 2).sum();
+                        if batch_name_bytes > peak_cold_live_name_bytes {
+                            peak_cold_live_name_bytes = batch_name_bytes;
+                        }
+
+                        if !projection_only {
+                            let reader_cell = std::cell::RefCell::new(context.reader.take());
+                            let cache_cell = std::cell::RefCell::new(&mut fallback_ancestor_cache);
+                            let failed_cell = std::cell::Cell::new(stream_failed);
+                            for rec in fallback_batch.drain(..) {
+                                if is_cancelled() || accumulator.is_cancelled() || failed_cell.get()
+                                {
+                                    break;
+                                }
+                                let rec_id = rec.id;
+                                let rec_parent_id = rec.parent_id;
+                                let is_volume_root = rec_parent_id == rec_id;
+                                if durable_use_view && !is_volume_root {
+                                    if rec.name.is_empty() {
+                                        continue;
+                                    }
+                                    let name_is_ascii = rec.name.iter().all(|&u| u <= 0x7f);
+                                    let view = CandidateView {
+                                        name: &rec.name,
+                                        folder: "",
+                                        size_bytes: rec.size_bytes,
+                                        modified_time: rec.last_modified_time,
+                                        is_directory: (rec.attributes & K_FILE_ATTRIBUTE_DIRECTORY)
+                                            != 0,
+                                        created_time: rec.creation_time,
+                                        volume_id: vol_id.0,
+                                        id: rec_id.low,
+                                        parent_id: rec_parent_id.low,
+                                        persistent_indexed: true,
+                                        name_ascii_lower: false,
+                                        allocated_size_bytes: rec.allocated_size_bytes,
+                                        allocated_size_known: rec.allocated_size_known,
+                                        name_is_ascii,
+                                        is_hidden: (rec.attributes & K_FILE_ATTRIBUTE_HIDDEN) != 0,
+                                    };
+                                    let accepted = if durable_folder_needed {
+                                        search_request
+                                            .query
+                                            .matches_view_without_folder(&view, None)
+                                    } else {
+                                        search_request.query.matches_view(&view, None)
+                                    };
+                                    if !accepted {
+                                        continue;
+                                    }
+                                    if !durable_folder_needed && !accumulator.admit_view(&view) {
+                                        continue;
+                                    }
+                                    let cand = make_durable_candidate(&rec, vol_id, &prefix_str);
+                                    if cand.name.is_empty() {
+                                        continue;
+                                    }
+                                    candidate_name_copies += 1;
+                                    let materialize = |cand: &mut Candidate| -> bool {
+                                        let mut reader_ref = reader_cell.borrow_mut();
+                                        let mut cache_ref = cache_cell.borrow_mut();
+                                        let reader = reader_ref.as_mut();
+                                        let ok = reader.is_some_and(|r| {
+                                            materialize_candidate_folder_durable_known_parent(
+                                                r,
+                                                &mut cache_ref,
+                                                &context.prefix_strings,
+                                                rec_id,
+                                                rec_parent_id,
+                                                cand,
+                                                &is_cancelled,
+                                            )
+                                        });
+                                        if !ok {
+                                            if reader_ref.as_ref().is_none_or(|r| r.failed()) {
+                                                failed_cell.set(true);
+                                            }
+                                            return false;
+                                        }
+                                        if context.rule_filter_active
+                                            && !candidate_included_by_rules(&context.rules, cand)
+                                        {
+                                            return false;
+                                        }
+                                        true
+                                    };
+                                    let cont = if !durable_folder_needed {
+                                        accumulator.add_view_matched(cand, Some(&materialize))
+                                    } else {
+                                        accumulator.add(cand, Some(&materialize))
+                                    };
+                                    if !cont {
+                                        break;
+                                    }
+                                    candidate_objects_materialized += 1;
+                                } else {
+                                    let cand = make_durable_candidate(&rec, vol_id, &prefix_str);
+                                    if cand.name.is_empty() {
+                                        continue;
+                                    }
+                                    candidate_name_copies += 1;
+                                    let materialize = |cand: &mut Candidate| -> bool {
+                                        let mut reader_ref = reader_cell.borrow_mut();
+                                        let mut cache_ref = cache_cell.borrow_mut();
+                                        let reader = reader_ref.as_mut();
+                                        let ok = reader.is_some_and(|r| {
+                                            materialize_candidate_folder_durable_known_parent(
+                                                r,
+                                                &mut cache_ref,
+                                                &context.prefix_strings,
+                                                rec_id,
+                                                rec_parent_id,
+                                                cand,
+                                                &is_cancelled,
+                                            )
+                                        });
+                                        if !ok {
+                                            if reader_ref.as_ref().is_none_or(|r| r.failed()) {
+                                                failed_cell.set(true);
+                                            }
+                                            return false;
+                                        }
+                                        if context.rule_filter_active
+                                            && !candidate_included_by_rules(&context.rules, cand)
+                                        {
+                                            return false;
+                                        }
+                                        true
+                                    };
+                                    if !accumulator.add(cand, Some(&materialize)) {
+                                        break;
+                                    }
+                                    candidate_objects_materialized += 1;
+                                }
+                            }
+                            fallback_batch.clear();
+                            context.reader = reader_cell.into_inner();
+                            stream_failed = failed_cell.get();
+                        } else {
+                            fallback_batch.clear();
+                        }
                     }
 
-                    if !projection_only {
-                        let durable_use_view = search_request.query.view_compatible;
-                        let durable_folder_needed = (search_request.scope
-                            != SearchScope::AllIndexedLocations)
-                            || search_request.query.requires_folder
-                            || search_request.candidate_filter_requires_folder;
-                        let reader_cell = std::cell::RefCell::new(context.reader.take());
-                        let failed_cell = std::cell::Cell::new(stream_failed);
-                        for rec in rows {
-                            if is_cancelled() || accumulator.is_cancelled() || failed_cell.get() {
-                                break;
-                            }
-                            let is_volume_root = rec.parent_id == rec.id;
-                            if durable_use_view && !is_volume_root {
-                                if rec.name.is_empty() {
-                                    continue;
-                                }
-                                let name_is_ascii = rec.name.iter().all(|&u| u <= 0x7f);
-                                let view = CandidateView {
-                                    name: &rec.name,
-                                    folder: "",
-                                    size_bytes: rec.size_bytes,
-                                    modified_time: rec.last_modified_time,
-                                    is_directory: (rec.attributes & K_FILE_ATTRIBUTE_DIRECTORY)
-                                        != 0,
-                                    created_time: rec.creation_time,
-                                    volume_id: vol_id.0,
-                                    id: rec.id.low,
-                                    parent_id: rec.parent_id.low,
-                                    persistent_indexed: true,
-                                    name_ascii_lower: false,
-                                    allocated_size_bytes: rec.allocated_size_bytes,
-                                    allocated_size_known: rec.allocated_size_known,
-                                    name_is_ascii,
-                                    is_hidden: (rec.attributes & K_FILE_ATTRIBUTE_HIDDEN) != 0,
-                                };
-                                let accepted = if durable_folder_needed {
-                                    search_request
-                                        .query
-                                        .matches_view_without_folder(&view, None)
-                                } else {
-                                    search_request.query.matches_view(&view, None)
-                                };
-                                if !accepted {
-                                    continue;
-                                }
-                                if !durable_folder_needed && !accumulator.admit_view(&view) {
-                                    continue;
-                                }
-                                let cand = make_durable_candidate(&rec, vol_id, &prefix_str);
-                                if cand.name.is_empty() {
-                                    continue;
-                                }
-                                candidate_name_copies += 1;
-                                let materialize = |cand: &mut Candidate| -> bool {
-                                    let mut reader_ref = reader_cell.borrow_mut();
-                                    let reader = reader_ref.as_mut();
-                                    let ok = reader.is_some_and(|r| {
-                                        materialize_candidate_folder_durable(
-                                            r,
-                                            &context.prefix_strings,
-                                            cand,
-                                            &is_cancelled,
-                                        )
-                                    });
-                                    if !ok {
-                                        if reader_ref.as_ref().is_none_or(|r| r.failed()) {
-                                            failed_cell.set(true);
-                                        }
-                                        return false;
-                                    }
-                                    if context.rule_filter_active
-                                        && !candidate_included_by_rules(&context.rules, cand)
-                                    {
-                                        return false;
-                                    }
-                                    true
-                                };
-                                let cont = if !durable_folder_needed {
-                                    accumulator.add_view_matched(cand, Some(&materialize))
-                                } else {
-                                    accumulator.add(cand, Some(&materialize))
-                                };
-                                if !cont {
-                                    break;
-                                }
-                                candidate_objects_materialized += 1;
-                            } else {
-                                let cand = make_durable_candidate(&rec, vol_id, &prefix_str);
-                                if cand.name.is_empty() {
-                                    continue;
-                                }
-                                candidate_name_copies += 1;
-                                let materialize = |cand: &mut Candidate| -> bool {
-                                    let mut reader_ref = reader_cell.borrow_mut();
-                                    let reader = reader_ref.as_mut();
-                                    let ok = reader.is_some_and(|r| {
-                                        materialize_candidate_folder_durable(
-                                            r,
-                                            &context.prefix_strings,
-                                            cand,
-                                            &is_cancelled,
-                                        )
-                                    });
-                                    if !ok {
-                                        if reader_ref.as_ref().is_none_or(|r| r.failed()) {
-                                            failed_cell.set(true);
-                                        }
-                                        return false;
-                                    }
-                                    if context.rule_filter_active
-                                        && !candidate_included_by_rules(&context.rules, cand)
-                                    {
-                                        return false;
-                                    }
-                                    true
-                                };
-                                if !accumulator.add(cand, Some(&materialize)) {
-                                    break;
-                                }
-                                candidate_objects_materialized += 1;
-                            }
-                        }
-                        context.reader = reader_cell.into_inner();
-                        stream_failed = failed_cell.get();
-                    }
+                    let probes_after = context
+                        .reader
+                        .as_ref()
+                        .map_or(probes_before, StoreReadSession::find_entry_sql_probes);
+                    durable_ancestor_sql_probes = durable_ancestor_sql_probes
+                        .saturating_add(probes_after.saturating_sub(probes_before));
                     if stream_failed {
                         break;
                     }
                 }
+                durable_ancestor_cache_hits =
+                    durable_ancestor_cache_hits.saturating_add(fallback_ancestor_cache.hits);
+                durable_ancestor_cache_misses =
+                    durable_ancestor_cache_misses.saturating_add(fallback_ancestor_cache.misses);
 
                 durable_fallback_rows_streamed += attempt_rows_streamed;
                 self.counters
@@ -6609,6 +6741,11 @@ impl IndexPipeline {
             t.candidates_visited = search_response.candidates_visited;
             t.result_count = search_response.results.len();
             t.truncated = search_response.truncated;
+            t.peak_cold_live_records = peak_cold_live_records;
+            t.peak_cold_live_name_bytes = peak_cold_live_name_bytes;
+            t.durable_ancestor_sql_probes = durable_ancestor_sql_probes;
+            t.durable_ancestor_cache_hits = durable_ancestor_cache_hits;
+            t.durable_ancestor_cache_misses = durable_ancestor_cache_misses;
         }
 
         result.status = IndexedSearchStatus::Completed;
@@ -7384,6 +7521,212 @@ fn materialize_candidate_folder(
     true
 }
 
+const K_MAX_DURABLE_ANCESTOR_CACHE_ENTRIES: usize = 1024;
+const K_MAX_DURABLE_ANCESTOR_CACHE_BYTES: usize = 256 * 1024;
+
+#[derive(Clone)]
+enum CachedDurableAncestor {
+    Root,
+    Dir(Arc<str>),
+    Invalid,
+}
+
+impl CachedDurableAncestor {
+    #[inline]
+    fn approx_bytes(&self) -> usize {
+        match self {
+            Self::Root | Self::Invalid => 48,
+            Self::Dir(s) => 64 + s.len(),
+        }
+    }
+}
+
+/// Bounded, read-revision-aware ancestor folder cache for cold/durable search (M2).
+///
+/// Keyed by full `(VolumeRowId, FileId)` and automatically invalidated whenever
+/// `StoreReadSession::read_revision()` changes. Detects cycles immediately via a
+/// per-walk `visited` set and caches both valid folder paths and non-transient
+/// invalid (cyclic/missing) ancestry without ever caching I/O reader failures.
+struct DurableAncestorCache {
+    revision: u64,
+    entries: HashMap<(VolumeRowId, FileId), CachedDurableAncestor>,
+    order: VecDeque<(VolumeRowId, FileId)>,
+    approx_bytes: usize,
+    hits: u64,
+    misses: u64,
+}
+
+impl DurableAncestorCache {
+    fn new() -> Self {
+        Self {
+            revision: 0,
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            approx_bytes: 0,
+            hits: 0,
+            misses: 0,
+        }
+    }
+
+    fn sync_revision(&mut self, revision: u64) {
+        if self.revision != revision {
+            self.entries.clear();
+            self.order.clear();
+            self.approx_bytes = 0;
+            self.revision = revision;
+        }
+    }
+
+    fn insert(&mut self, key: (VolumeRowId, FileId), value: CachedDurableAncestor) {
+        if self.entries.contains_key(&key) {
+            return;
+        }
+        let added = value.approx_bytes();
+        while (self.entries.len() >= K_MAX_DURABLE_ANCESTOR_CACHE_ENTRIES
+            || self.approx_bytes.saturating_add(added) > K_MAX_DURABLE_ANCESTOR_CACHE_BYTES)
+            && let Some(oldest) = self.order.pop_front()
+        {
+            if let Some(removed) = self.entries.remove(&oldest) {
+                self.approx_bytes = self.approx_bytes.saturating_sub(removed.approx_bytes());
+            }
+        }
+        self.approx_bytes = self.approx_bytes.saturating_add(added);
+        self.order.push_back(key);
+        self.entries.insert(key, value);
+    }
+
+    fn resolve_parent_folder(
+        &mut self,
+        read_session: &mut StoreReadSession,
+        vol_id: VolumeRowId,
+        prefix: &str,
+        parent_id: FileId,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Option<String> {
+        let rev = read_session.read_revision();
+        if rev == 0 {
+            return None;
+        }
+        self.sync_revision(rev);
+
+        if let Some(cached) = self.entries.get(&(vol_id, parent_id)) {
+            self.hits = self.hits.saturating_add(1);
+            return match cached {
+                CachedDurableAncestor::Root => Some(format!("{prefix}\\")),
+                CachedDurableAncestor::Dir(path) => Some(path.to_string()),
+                CachedDurableAncestor::Invalid => None,
+            };
+        }
+        self.misses = self.misses.saturating_add(1);
+
+        enum WalkBase {
+            Root,
+            Dir(Arc<str>),
+        }
+
+        let mut chain: Vec<(FileId, Vec<u16>)> = Vec::new();
+        let mut visited: HashSet<FileId> = HashSet::new();
+        let mut current = parent_id;
+        let mut base: Option<WalkBase> = None;
+        let mut non_transient_invalid = false;
+
+        for _ in 0..4096 {
+            if cancelled() {
+                return None;
+            }
+            if let Some(cached) = self.entries.get(&(vol_id, current)) {
+                match cached {
+                    CachedDurableAncestor::Root => {
+                        base = Some(WalkBase::Root);
+                        break;
+                    }
+                    CachedDurableAncestor::Dir(s) => {
+                        base = Some(WalkBase::Dir(Arc::clone(s)));
+                        break;
+                    }
+                    CachedDurableAncestor::Invalid => {
+                        non_transient_invalid = true;
+                        break;
+                    }
+                }
+            }
+            if !visited.insert(current) {
+                non_transient_invalid = true;
+                break;
+            }
+            let Some(node) = read_session.find_entry(vol_id, current) else {
+                if read_session.failed() {
+                    // Never cache transient/injected reader failures as invalid ancestry.
+                    return None;
+                }
+                non_transient_invalid = true;
+                break;
+            };
+            if node.parent_id == node.id {
+                self.insert((vol_id, node.id), CachedDurableAncestor::Root);
+                base = Some(WalkBase::Root);
+                break;
+            }
+            chain.push((node.id, node.name));
+            current = node.parent_id;
+        }
+
+        let Some(base) = base else {
+            if non_transient_invalid || !read_session.failed() {
+                self.insert((vol_id, current), CachedDurableAncestor::Invalid);
+                for (id, _) in chain {
+                    self.insert((vol_id, id), CachedDurableAncestor::Invalid);
+                }
+            }
+            return None;
+        };
+
+        if chain.is_empty() {
+            return match base {
+                WalkBase::Root => Some(format!("{prefix}\\")),
+                WalkBase::Dir(s) => Some(s.to_string()),
+            };
+        }
+
+        let mut cur_path = match base {
+            WalkBase::Root => prefix.to_owned(),
+            WalkBase::Dir(s) => s.to_string(),
+        };
+        for (node_id, seg) in chain.into_iter().rev() {
+            cur_path.push('\\');
+            cur_path.push_str(&String::from_utf16_lossy(&seg));
+            let arc: Arc<str> = Arc::from(cur_path.as_str());
+            self.insert((vol_id, node_id), CachedDurableAncestor::Dir(arc));
+        }
+        Some(cur_path)
+    }
+}
+
+fn materialize_candidate_folder_durable_known_parent(
+    read_session: &mut StoreReadSession,
+    cache: &mut DurableAncestorCache,
+    prefixes: &HashMap<VolumeRowId, String>,
+    entry_id: FileId,
+    parent_id: FileId,
+    candidate: &mut Candidate,
+    cancelled: &dyn Fn() -> bool,
+) -> bool {
+    let vol_id = VolumeRowId(candidate.volume_id);
+    let Some(prefix) = prefixes.get(&vol_id) else {
+        return false;
+    };
+    if parent_id == entry_id {
+        return true;
+    }
+    let Some(folder) =
+        cache.resolve_parent_folder(read_session, vol_id, prefix, parent_id, cancelled)
+    else {
+        return false;
+    };
+    candidate.folder = folder;
+    true
+}
+
 fn materialize_candidate_folder_durable(
     read_session: &mut StoreReadSession,
     prefixes: &HashMap<VolumeRowId, String>,
@@ -7400,34 +7743,12 @@ fn materialize_candidate_folder_durable(
     if entry.parent_id == entry.id {
         return true;
     }
-    let mut segments_reversed: Vec<Vec<u16>> = Vec::new();
-    let mut current = entry.parent_id;
-    let mut reached_root = false;
-    for _ in 0..4096 {
-        if cancelled() {
-            return false;
-        }
-        let Some(parent) = read_session.find_entry(vol_id, current) else {
-            break;
-        };
-        if parent.parent_id == parent.id {
-            reached_root = true;
-            break;
-        }
-        segments_reversed.push(parent.name);
-        current = parent.parent_id;
-    }
-    if !reached_root {
+    let mut local_cache = DurableAncestorCache::new();
+    let Some(folder) =
+        local_cache.resolve_parent_folder(read_session, vol_id, prefix, entry.parent_id, cancelled)
+    else {
         return false;
-    }
-    let mut folder = prefix.clone();
-    if segments_reversed.is_empty() {
-        folder.push('\\');
-    }
-    for seg in segments_reversed.iter().rev() {
-        folder.push('\\');
-        folder.push_str(&String::from_utf16_lossy(seg));
-    }
+    };
     candidate.folder = folder;
     true
 }

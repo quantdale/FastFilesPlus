@@ -1101,3 +1101,162 @@ fn bench_b3_b4_reconciliation_profile() {
         pipe.close();
     }
 }
+
+#[test]
+#[ignore]
+fn bench_m1_m3_cold_search_and_cancel_profile() {
+    use ff_engine::index_pipeline::SearchTimings;
+
+    // 1. M1: Cold search with no ASCII prefilter (`*` / `size:>0`) across increasing row counts
+    //    and fixed limits 1, 10, 500 on a deep 10-level sibling hierarchy.
+    for total_rows in [2_000usize, 10_000, 40_000] {
+        let tmp = TempDir::new().expect("tempdir");
+        let db_path = tmp.path().join(format!("m1_cold_{total_rows}.db"));
+        let pipe = IndexPipeline::new();
+        assert!(pipe.open(&db_path.to_string_lossy(), None));
+        let vol_id = pipe.resolve_volume(&VolumeKey::new([0xD1; 16], total_rows as u32));
+        assert!(pipe.set_volume_available(vol_id, true, 1));
+        pipe.set_volume_rules(
+            vol_id,
+            VolumeSetting {
+                key: r"C:\".to_owned(),
+                enabled: true,
+                rules: Vec::new(),
+            },
+        );
+
+        let mut recs = Vec::with_capacity(total_rows + 20);
+        recs.push(make_mft_v2(5, 5, "C:", 0, true));
+        // Build a 10-level deep directory chain: FRNs 10..20.
+        let mut parent = 5u64;
+        for depth in 0..10u64 {
+            let dir_frn = 10 + depth;
+            recs.push(make_mft_v2(
+                dir_frn,
+                parent,
+                &format!("Level_{depth:02}"),
+                0,
+                true,
+            ));
+            parent = dir_frn;
+        }
+        let deep_leaf_dir = parent;
+        // All file rows are siblings inside the 10-level deep folder!
+        for i in 0..total_rows {
+            recs.push(make_mft_v2(
+                1_000 + i as u64,
+                deep_leaf_dir,
+                &format!("sibling_payload_{i:06}_report.txt"),
+                1024 + (i as u64 % 4096),
+                false,
+            ));
+        }
+        assert!(pipe.apply_mft_batch_v2(vol_id, &recs));
+        assert!(pipe.mark_scan_complete(vol_id));
+        // Evict to cold so search executes Path 3 (cold durable streaming).
+        pipe.unload_volume_from_projection(vol_id);
+        assert!(pipe.is_volume_evicted(vol_id));
+
+        for limit in [1u32, 10, 500] {
+            let req = IndexedSearchRequest {
+                request_id: limit as u64,
+                scope: 3,
+                sort_field: 0,
+                descending: false,
+                max_results: limit,
+                query: "size:>0".encode_utf16().collect(), // no ASCII prefilter
+                scope_path: Vec::new(),
+            };
+            let mut timings = SearchTimings {
+                detailed_diagnostics: true,
+                ..Default::default()
+            };
+            let t0 = Instant::now();
+            let resp = pipe.search_indexed(&req, Some(&mut timings), None);
+            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(resp.status, IndexedSearchStatus::Completed);
+            assert_eq!(resp.candidates.len(), limit as usize);
+            assert!(timings.cold_search_used);
+            assert!(timings.peak_cold_live_records <= 512);
+            assert!(timings.durable_ancestor_sql_probes <= 20);
+            println!(
+                "BENCH_METRIC track=M1 name=cold_broad_n{total_rows}_lim{limit} total_ms={elapsed_ms:.2} stream_ms={:.2} cold_rows={} peak_live_recs={} peak_name_bytes={} sql_probes={} cache_hits={} cache_misses={} mat_objs={} name_copies={}",
+                timings.store_stream_ms,
+                timings.cold_rows_examined,
+                timings.peak_cold_live_records,
+                timings.peak_cold_live_name_bytes,
+                timings.durable_ancestor_sql_probes,
+                timings.durable_ancestor_cache_hits,
+                timings.durable_ancestor_cache_misses,
+                timings.candidate_objects_materialized,
+                timings.candidate_name_copies
+            );
+        }
+        pipe.close();
+    }
+
+    // 2. M2: Cyclic-parent ancestry stress (20 sibling files under a 2-node parent cycle).
+    {
+        let tmp = TempDir::new().expect("tempdir");
+        let db_path = tmp.path().join("m2_cycle.db");
+        let pipe = IndexPipeline::new();
+        assert!(pipe.open(&db_path.to_string_lossy(), None));
+        let vol_id = pipe.resolve_volume(&VolumeKey::new([0xD2; 16], 0xC1C1));
+        assert!(pipe.set_volume_available(vol_id, true, 1));
+        pipe.set_volume_rules(
+            vol_id,
+            VolumeSetting {
+                key: r"C:\".to_owned(),
+                enabled: true,
+                rules: Vec::new(),
+            },
+        );
+        let mut recs = vec![
+            make_mft_v2(5, 5, "C:", 0, true),
+            make_mft_v2(10, 5, "ValidDir", 0, true),
+            make_mft_v2(11, 10, "valid_file.txt", 100, false),
+            // 2-node cycle: 50 <-> 51
+            make_mft_v2(50, 51, "CycleA", 0, true),
+            make_mft_v2(51, 50, "CycleB", 0, true),
+        ];
+        for i in 0..20u64 {
+            recs.push(make_mft_v2(
+                200 + i,
+                50,
+                &format!("cyclic_child_{i:02}.txt"),
+                50,
+                false,
+            ));
+        }
+        assert!(pipe.apply_mft_batch_v2(vol_id, &recs));
+        pipe.unload_volume_from_projection(vol_id);
+
+        let req = IndexedSearchRequest {
+            request_id: 99,
+            scope: 3,
+            sort_field: 0,
+            descending: false,
+            max_results: 50,
+            query: ".txt".encode_utf16().collect(),
+            scope_path: Vec::new(),
+        };
+        let mut timings = SearchTimings {
+            detailed_diagnostics: true,
+            ..Default::default()
+        };
+        let t0 = Instant::now();
+        let resp = pipe.search_indexed(&req, Some(&mut timings), None);
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(resp.status, IndexedSearchStatus::Completed);
+        assert_eq!(resp.candidates.len(), 1); // only valid_file.txt resolves; cyclic rows never fabricate paths
+        assert!(timings.durable_ancestor_sql_probes <= 6);
+        println!(
+            "BENCH_METRIC track=M2 name=cold_cyclic_20_hits total_ms={elapsed_ms:.2} cold_rows={} sql_probes={} cache_hits={} valid_hits={}",
+            timings.cold_rows_examined,
+            timings.durable_ancestor_sql_probes,
+            timings.durable_ancestor_cache_hits,
+            resp.candidates.len()
+        );
+        pipe.close();
+    }
+}

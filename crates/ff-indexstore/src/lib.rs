@@ -750,4 +750,141 @@ mod tests {
         expected.sort_by_key(|&id| crate::reconciliation_seen::file_id_to_sqlite_key(id));
         assert_eq!(paged, expected);
     }
+
+    #[test]
+    fn m1_batch_cursor_snapshot_isolation_revision_check_and_atomic_fallback() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let db_utf8 = tmp
+            .path()
+            .join("m1_cursor.db")
+            .to_string_lossy()
+            .into_owned();
+        let mut store = Store::new();
+        assert!(store.open(&db_utf8).opened);
+        let (vol, _) = store
+            .get_or_create_volume(&VolumeKey::new([0xD1; 16], 0x9999))
+            .expect("create volume");
+
+        let mut changes = vec![EntryChange::upsert(make_entry(
+            5, 5, "C:", 0, 0, true, 0x10,
+        ))];
+        for i in 0..120u64 {
+            let name = if i % 3 == 0 {
+                format!("alpha_hit_{i:03}.txt")
+            } else {
+                format!("other_file_{i:03}.bin")
+            };
+            changes.push(EntryChange::upsert(make_entry(
+                100 + i,
+                5,
+                &name,
+                64,
+                4096,
+                true,
+                0x20,
+            )));
+        }
+        assert!(store.apply_batch(vol, &changes));
+
+        // 1. FullScan batched cursor preserves snapshot isolation across concurrent writes
+        //    and returns exact ordered rows across bounded batches.
+        let mut s1 = store.open_read_session().expect("s1");
+        let mut s2 = store.open_read_session().expect("s2");
+        assert_ne!(s1.read_revision(), s2.read_revision());
+        let mut cursor = s1.open_entry_batch_cursor(vol, None).expect("full cursor");
+        let mut batch = Vec::new();
+        assert!(s1.next_entry_batch_into(&mut cursor, 17, &mut batch));
+        assert_eq!(batch.len(), 17);
+        let mut collected = batch.clone();
+
+        // Concurrent write AFTER s1 opened must NOT leak into s1's remaining batches!
+        assert!(store.apply_batch(
+            vol,
+            &[EntryChange::upsert(make_entry(
+                9_999,
+                5,
+                "alpha_late_write.txt",
+                64,
+                4096,
+                true,
+                0x20,
+            ))]
+        ));
+
+        // Snapshot revision mismatch: passing s1's cursor to s2 MUST fail cleanly.
+        assert!(!s2.next_entry_batch_into(&mut cursor, 17, &mut batch));
+        assert!(s2.failed());
+
+        while !cursor.is_done() {
+            assert!(s1.next_entry_batch_into(&mut cursor, 17, &mut batch));
+            assert!(batch.len() <= 17);
+            collected.extend_from_slice(&batch);
+        }
+        assert_eq!(collected.len(), 121);
+        assert!(collected.iter().all(|r| r.id != FileId::from_ntfs(9_999)));
+
+        // 2. StagedKeys cursor (FTS5 route) delivers exact alpha_hit rows in bounded batches
+        //    with zero duplicates.
+        let mut s3 = store.open_read_session().expect("s3");
+        let mut key_cursor = s3
+            .open_entry_batch_cursor(vol, Some("alpha_"))
+            .expect("fts cursor");
+        assert_eq!(key_cursor.staged_key_count(), 41); // 40 original + 1 late write
+        let mut fts_ids = Vec::new();
+        while !key_cursor.is_done() {
+            assert!(s3.next_entry_batch_into(&mut key_cursor, 11, &mut batch));
+            assert!(batch.len() <= 11);
+            fts_ids.extend(batch.iter().map(|r| r.id));
+        }
+        assert_eq!(fts_ids.len(), 41);
+        let unique: BTreeSet<FileId> = fts_ids.iter().copied().collect();
+        assert_eq!(unique.len(), 41);
+
+        // 3. CandidateStreamError triggers atomic fallback to AsciiLikeScan with ZERO duplicates.
+        let mut s_fallback = store
+            .open_read_session_with_options(StoreReadSessionOptions {
+                fault_injector: Some(Box::new(|p| {
+                    p == ReadSessionFaultPoint::CandidateStreamError
+                })),
+                ..Default::default()
+            })
+            .expect("fallback session");
+        let mut fb_cursor = s_fallback
+            .open_entry_batch_cursor(vol, Some("alpha_"))
+            .expect("fallback cursor");
+        assert_eq!(fb_cursor.staged_key_count(), 0);
+        let mut fb_ids = Vec::new();
+        while !fb_cursor.is_done() {
+            assert!(s_fallback.next_entry_batch_into(&mut fb_cursor, 11, &mut batch));
+            fb_ids.extend(batch.iter().map(|r| r.id));
+        }
+        assert_eq!(fb_ids, fts_ids);
+
+        // 4. Mid-batch fatal Stream fault clears `out`, sets `failed()`, and returns `false`.
+        let hits_seen = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits_seen);
+        let mut s_stream_err = store
+            .open_read_session_with_options(StoreReadSessionOptions {
+                fault_injector: Some(Box::new(move |p| {
+                    p == ReadSessionFaultPoint::Stream
+                        && hits_clone.fetch_add(1, Ordering::Relaxed) >= 20
+                })),
+                ..Default::default()
+            })
+            .expect("stream err session");
+        let mut err_cursor = s_stream_err
+            .open_entry_batch_cursor(vol, None)
+            .expect("err cursor");
+        assert!(s_stream_err.next_entry_batch_into(&mut err_cursor, 15, &mut batch));
+        assert_eq!(batch.len(), 15);
+        assert!(!s_stream_err.next_entry_batch_into(&mut err_cursor, 15, &mut batch));
+        assert!(batch.is_empty());
+        assert!(s_stream_err.failed());
+
+        s1.close();
+        s2.close();
+        s3.close();
+        s_fallback.close();
+        s_stream_err.close();
+    }
 }

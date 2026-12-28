@@ -2446,3 +2446,246 @@ fn k2_paused_cold_build_allows_concurrent_reads_and_commits_and_mixed_volume_siz
 
     pipe.close();
 }
+
+#[test]
+fn m1_m2_cold_batched_streaming_ancestor_cache_cycles_fallback_and_route_parity() {
+    use ff_engine::index_pipeline::SearchTestHooks;
+    use ff_indexstore::read_session::ReadSessionFaultPoint;
+    use ff_protocol::ui_protocol::IndexedSearchResponse;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let db_path = tmp.path().join("m1_m2_parity.db");
+    let cache_path = tmp.path().join("m1_m2_parity.ffidx");
+
+    let pipe = IndexPipeline::new();
+    assert!(pipe.open(&db_path.to_string_lossy(), None));
+    let vol_id = pipe.resolve_volume(&VolumeKey::new([0xD3; 16], 0xD301));
+    assert!(pipe.set_volume_available(vol_id, true, 1));
+    pipe.set_volume_rules(
+        vol_id,
+        VolumeSetting {
+            key: r"C:\".to_owned(),
+            enabled: true,
+            rules: Vec::new(),
+        },
+    );
+
+    // Build a 10-level deep directory chain (FRNs 10..20), plus a missing-parent orphan (900)
+    // and a 2-node cyclic parent chain (50 <-> 51) with 40 cyclic siblings!
+    let mut recs = Vec::with_capacity(2_600);
+    recs.push(make_mft(5, 5, "C:", 0, true));
+    let mut parent = 5u64;
+    for depth in 0..10u64 {
+        let dir_frn = 10 + depth;
+        recs.push(make_mft(
+            dir_frn,
+            parent,
+            &format!("Deep_{depth:02}"),
+            0,
+            true,
+        ));
+        parent = dir_frn;
+    }
+    let deep_leaf = parent;
+    for i in 0..2_500u64 {
+        let name = if i % 5 == 0 {
+            format!("deep_sibling_{i:05}_alpha.txt")
+        } else {
+            format!("broad_entry_{i:05}.dat")
+        };
+        recs.push(make_mft(
+            1_000 + i,
+            deep_leaf,
+            &name,
+            100 + (i % 997),
+            false,
+        ));
+    }
+    // Missing-parent orphan + 2-node parent cycle (`CycleA <-> CycleB`).
+    recs.push(make_mft(
+        900,
+        999_999, // missing parent!
+        "orphan_alpha.txt",
+        256,
+        false,
+    ));
+    recs.push(make_mft(50, 51, "CycleA", 0, true));
+    recs.push(make_mft(51, 50, "CycleB", 0, true));
+    for i in 0..40u64 {
+        recs.push(make_mft(
+            5_000 + i,
+            50,
+            &format!("cyclic_alpha_{i:02}.txt"),
+            300 + i,
+            false,
+        ));
+    }
+
+    assert!(pipe.apply_mft_batch_v2(vol_id, &recs));
+    assert!(pipe.mark_scan_complete(vol_id));
+    assert!(pipe.rebuild_compact_index(Some(&cache_path)));
+
+    type SearchParitySig = (IndexedSearchStatus, bool, Vec<(i64, u64, String, String)>);
+    let extract_sig = |resp: &IndexedSearchResponse| -> SearchParitySig {
+        (
+            resp.status,
+            resp.truncated,
+            resp.candidates
+                .iter()
+                .map(|c| {
+                    (
+                        c.volume_id,
+                        c.id,
+                        String::from_utf16_lossy(&c.name),
+                        String::from_utf16_lossy(&c.folder),
+                    )
+                })
+                .collect(),
+        )
+    };
+
+    // 1. Capture reference ordered IDs, paths & truncation from hot projection + compact index.
+    let queries = [
+        ("size:>0", 1u32, 0u8),
+        ("size:>0", 10, 0),
+        ("size:>0", 500, 0),
+        ("deep_sibling_", 10, 0),
+        ("deep_sibling_", 500, 0),
+        ("deep_sibling_", 500, 3), // sort by Size
+        ("a", 25, 1),              // 1-char no ASCII prefilter, sort by Name
+    ];
+    let mut reference_hot = Vec::new();
+    let mut reference_compact = Vec::new();
+    for &(q, limit, sort_field) in &queries {
+        let req = IndexedSearchRequest {
+            request_id: 1,
+            scope: 3,
+            sort_field,
+            descending: false,
+            max_results: limit,
+            query: q.encode_utf16().collect(),
+            scope_path: Vec::new(),
+        };
+        let mut hot_t = SearchTimings {
+            detailed_diagnostics: true,
+            ..Default::default()
+        };
+        reference_hot.push(extract_sig(&pipe.search_indexed(
+            &req,
+            Some(&mut hot_t),
+            None,
+        )));
+        reference_compact.push(extract_sig(&pipe.search_indexed(&req, None, None)));
+    }
+
+    // 2. Evict to cold and verify exact parity + bounded live records + ancestor cache reuse
+    //    across BOTH normal cold route AND `force_canonical_cold_scan` AND `CandidateStreamError` fallback!
+    pipe.unload_volume_from_projection(vol_id);
+    assert!(pipe.is_volume_evicted(vol_id));
+
+    for (idx, &(q, limit, sort_field)) in queries.iter().enumerate() {
+        let req = IndexedSearchRequest {
+            request_id: 100 + idx as u64,
+            scope: 3,
+            sort_field,
+            descending: false,
+            max_results: limit,
+            query: q.encode_utf16().collect(),
+            scope_path: Vec::new(),
+        };
+        let mut cold_t = SearchTimings {
+            detailed_diagnostics: true,
+            ..Default::default()
+        };
+        let cold_resp = pipe.search_indexed(&req, Some(&mut cold_t), None);
+        assert!(cold_t.cold_search_used);
+        assert!(
+            cold_t.peak_cold_live_records <= 512,
+            "cold peak live records {} exceeded 512 batch cap for q={q:?} lim={limit}",
+            cold_t.peak_cold_live_records
+        );
+        // Deep 10-level sibling + cyclic + missing-parent hits must stay within tiny SQL probe count!
+        assert!(
+            cold_t.durable_ancestor_sql_probes <= 30,
+            "ancestor SQL probes {} too high for q={q:?} lim={limit}",
+            cold_t.durable_ancestor_sql_probes
+        );
+        assert_eq!(
+            extract_sig(&cold_resp),
+            reference_hot[idx],
+            "cold batched search must match hot projection parity for q={q:?} lim={limit}"
+        );
+        // Verify cyclic and orphan rows NEVER fabricated paths.
+        for c in &cold_resp.candidates {
+            let name = String::from_utf16_lossy(&c.name);
+            assert!(!name.starts_with("cyclic_alpha_"));
+            assert_ne!(name, "orphan_alpha.txt");
+        }
+    }
+
+    // Check compact index vs hot/cold parity on valid queries (`deep_sibling_` across limits & sorts).
+    assert_eq!(reference_compact[3], reference_hot[3]);
+    assert_eq!(reference_compact[4], reference_hot[4]);
+    assert_eq!(reference_compact[5], reference_hot[5]);
+
+    // 3. Staged FTS5 `CandidateStreamError` fallback: zero duplicates and exact parity with reference.
+    pipe.set_read_session_fault_injector(Some(Arc::new(|p| {
+        p == ReadSessionFaultPoint::CandidateStreamError
+    })));
+    let fts_req = IndexedSearchRequest {
+        request_id: 300,
+        scope: 3,
+        sort_field: 0,
+        descending: false,
+        max_results: 500,
+        query: "deep_sibling_".encode_utf16().collect(),
+        scope_path: Vec::new(),
+    };
+    let mut fb_t = SearchTimings {
+        detailed_diagnostics: true,
+        ..Default::default()
+    };
+    let fb_resp = pipe.search_indexed(&fts_req, Some(&mut fb_t), None);
+    assert_eq!(fb_resp.status, IndexedSearchStatus::Completed);
+    assert_eq!(fb_resp.candidates.len(), 500);
+    assert!(fb_t.peak_cold_live_records <= 512);
+    assert!(fb_t.durable_ancestor_sql_probes <= 20);
+    assert!(fb_t.durable_ancestor_cache_hits >= 490);
+    assert_eq!(extract_sig(&fb_resp), reference_hot[4]);
+    assert_eq!(extract_sig(&fb_resp), reference_compact[4]);
+    // Verify zero duplicate IDs.
+    let fb_ids: std::collections::HashSet<u64> = fb_resp.candidates.iter().map(|c| c.id).collect();
+    assert_eq!(fb_ids.len(), fb_resp.candidates.len());
+
+    // 4. Mid-batch fatal `Stream` error returns `Unavailable` (NEVER a falsely complete prefix!).
+    let stream_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let sc = Arc::clone(&stream_count);
+    pipe.set_read_session_fault_injector(Some(Arc::new(move |p| {
+        p == ReadSessionFaultPoint::Stream
+            && sc.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 600
+    })));
+    pipe.set_search_test_hooks(SearchTestHooks {
+        force_canonical_cold_scan: true,
+        ..Default::default()
+    });
+    let mut err_t = SearchTimings {
+        detailed_diagnostics: true,
+        ..Default::default()
+    };
+    let err_resp = pipe.search_indexed(&fts_req, Some(&mut err_t), None);
+    assert_eq!(
+        err_resp.status,
+        IndexedSearchStatus::Unavailable,
+        "mid-batch stream failure must return Unavailable, not a falsely complete prefix"
+    );
+    assert!(err_resp.candidates.is_empty());
+
+    // 5. `FindEntry` fault returns `Unavailable` cleanly (not silently dropped as invalid ancestry!).
+    pipe.set_read_session_fault_injector(Some(Arc::new(|p| p == ReadSessionFaultPoint::FindEntry)));
+    let find_err_resp = pipe.search_indexed(&fts_req, Some(&mut err_t), None);
+    assert_eq!(find_err_resp.status, IndexedSearchStatus::Unavailable);
+
+    pipe.set_read_session_fault_injector(None);
+    pipe.set_search_test_hooks(SearchTestHooks::default());
+    pipe.close();
+}

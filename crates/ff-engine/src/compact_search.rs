@@ -11,6 +11,7 @@ use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
 use ff_indexstore::compact_index::{
     CompactRecord, CompactSearchIndex, ExtLookupRef, TrigramLookupRef, compute_needle_char_mask,
@@ -111,6 +112,8 @@ impl Drop for WorkerDeathGuard {
     }
 }
 
+const K_CANCEL_WAIT_POLL_INTERVAL: Duration = Duration::from_millis(1);
+
 struct DispatchGuard<'a> {
     shared: &'a PoolShared,
     _lock: parking_lot::MutexGuard<'a, ()>,
@@ -120,15 +123,21 @@ struct DispatchGuard<'a> {
 impl<'a> DispatchGuard<'a> {
     fn wait_and_finish(
         mut self,
-        bg_fn: &(dyn Fn(usize) + Sync),
+        serial_bg_fn: &mut dyn FnMut(usize),
+        poll_cancel: &mut dyn FnMut(),
     ) -> Result<(), SearchExecutionError> {
+        poll_cancel();
         // Brief spin avoids kernel sleep overhead on fast 0.2–2 ms queries.
-        for _ in 0..256 {
+        for spin in 0..256u32 {
             if self.shared.pending_fast.load(Ordering::Acquire) == 0 {
                 break;
             }
+            if (spin & 31) == 31 {
+                poll_cancel();
+            }
             std::hint::spin_loop();
         }
+        poll_cancel();
 
         let panicked = {
             let mut guard = self
@@ -150,7 +159,8 @@ impl<'a> DispatchGuard<'a> {
                     let task_idx = guard.next_task;
                     guard.next_task += 1;
                     drop(guard);
-                    bg_fn(task_idx);
+                    poll_cancel();
+                    serial_bg_fn(task_idx);
                     guard = self
                         .shared
                         .job
@@ -158,10 +168,18 @@ impl<'a> DispatchGuard<'a> {
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     continue;
                 }
-                guard = self
+                let (next_guard, _) = self
                     .shared
                     .done_cvar
-                    .wait(guard)
+                    .wait_timeout(guard, K_CANCEL_WAIT_POLL_INTERVAL)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                drop(next_guard);
+                // Poll external cancellation source outside `self.shared.job` lock.
+                poll_cancel();
+                guard = self
+                    .shared
+                    .job
+                    .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
             let panicked = guard.worker_panicked;
@@ -176,6 +194,24 @@ impl<'a> DispatchGuard<'a> {
             Err(SearchExecutionError::WorkerPanicked)
         } else {
             Ok(())
+        }
+    }
+}
+
+struct ScopeWorkerDoneGuard<'a> {
+    lock: &'a Mutex<usize>,
+    cvar: &'a Condvar,
+}
+
+impl Drop for ScopeWorkerDoneGuard<'_> {
+    fn drop(&mut self) {
+        let mut rem = self
+            .lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *rem = rem.saturating_sub(1);
+        if *rem == 0 {
+            self.cvar.notify_all();
         }
     }
 }
@@ -377,24 +413,74 @@ impl SearchWorkerPool {
     /// Guarantees all admitted readers finish before returning (even if `caller_fn` or a worker
     /// panics) and returns `Err(SearchExecutionError::WorkerPanicked)` if any background worker
     /// fails.
+    #[cfg(test)]
     fn execute(
         &self,
         num_tasks: usize,
         caller_fn: impl FnOnce(),
         bg_fn: &(dyn Fn(usize) + Sync),
     ) -> Result<(), SearchExecutionError> {
-        self.execute_with_fallback_spawner(num_tasks, caller_fn, bg_fn, |scope, w, bg| {
-            std::thread::Builder::new()
-                .name(format!("ff-search-fb{w}"))
-                .spawn_scoped(scope, move || bg(w))
-        })
+        let mut serial_bg = |w| bg_fn(w);
+        let mut no_poll = || {};
+        self.execute_with_cancel_polling(num_tasks, caller_fn, bg_fn, &mut serial_bg, &mut no_poll)
     }
 
+    fn execute_with_cancel_polling(
+        &self,
+        num_tasks: usize,
+        caller_fn: impl FnOnce(),
+        bg_fn: &(dyn Fn(usize) + Sync),
+        serial_bg_fn: &mut dyn FnMut(usize),
+        poll_cancel: &mut dyn FnMut(),
+    ) -> Result<(), SearchExecutionError> {
+        self.execute_with_fallback_spawner_and_cancel_polling(
+            num_tasks,
+            caller_fn,
+            bg_fn,
+            serial_bg_fn,
+            poll_cancel,
+            |scope, w, bg| {
+                std::thread::Builder::new()
+                    .name(format!("ff-search-fb{w}"))
+                    .spawn_scoped(scope, move || bg(w))
+            },
+        )
+    }
+
+    #[cfg(test)]
     fn execute_with_fallback_spawner<S>(
         &self,
         num_tasks: usize,
         caller_fn: impl FnOnce(),
         bg_fn: &(dyn Fn(usize) + Sync),
+        fallback_spawner: S,
+    ) -> Result<(), SearchExecutionError>
+    where
+        S: for<'s, 'env> FnMut(
+            &'s std::thread::Scope<'s, 'env>,
+            usize,
+            &'env (dyn Fn(usize) + Sync + 'env),
+        ) -> io::Result<std::thread::ScopedJoinHandle<'s, ()>>,
+    {
+        let mut serial_bg = |w| bg_fn(w);
+        let mut no_poll = || {};
+        self.execute_with_fallback_spawner_and_cancel_polling(
+            num_tasks,
+            caller_fn,
+            bg_fn,
+            &mut serial_bg,
+            &mut no_poll,
+            fallback_spawner,
+        )
+    }
+
+    fn execute_with_fallback_spawner_and_cancel_polling<S>(
+        &self,
+        num_tasks: usize,
+        caller_fn: impl FnOnce(),
+        bg_fn: &(dyn Fn(usize) + Sync),
+        serial_bg_fn: &mut dyn FnMut(usize),
+        poll_cancel: &mut dyn FnMut(),
         mut fallback_spawner: S,
     ) -> Result<(), SearchExecutionError>
     where
@@ -435,7 +521,8 @@ impl SearchWorkerPool {
                 drop(dispatch_guard);
                 caller_fn();
                 for t in 1..num_tasks {
-                    bg_fn(t);
+                    poll_cancel();
+                    serial_bg_fn(t);
                 }
                 return Ok(());
             }
@@ -451,36 +538,60 @@ impl SearchWorkerPool {
             // blocks until all admitted workers exit before stack inputs unwind.
             caller_fn();
 
-            return scope_guard.wait_and_finish(bg_fn);
+            return scope_guard.wait_and_finish(serial_bg_fn, poll_cancel);
         }
 
         // Concurrent caller fallback: bounded `std::thread::scope` with serial fallback on
-        // oversubscription or individual spawn failure, and strict join error propagation.
+        // oversubscription or individual spawn failure, caller cancel polling while waiting,
+        // and strict join error propagation.
         let live_cap = self.worker_count();
         let Some(_ticket) = self.try_acquire_fallback_ticket() else {
             caller_fn();
             for t in 1..num_tasks {
-                bg_fn(t);
+                poll_cancel();
+                serial_bg_fn(t);
             }
             return Ok(());
         };
         if live_cap <= 1 {
             caller_fn();
             for t in 1..num_tasks {
-                bg_fn(t);
+                poll_cancel();
+                serial_bg_fn(t);
             }
             return Ok(());
         }
 
         let active_tasks = num_tasks.min(live_cap);
         let mut any_panicked = false;
+        let remaining_lock = Mutex::new(0usize);
+        let remaining_cvar = Condvar::new();
+        let tracked_bg = |w: usize| {
+            let _done = ScopeWorkerDoneGuard {
+                lock: &remaining_lock,
+                cvar: &remaining_cvar,
+            };
+            bg_fn(w);
+        };
         std::thread::scope(|scope| {
             let mut handles = Vec::with_capacity(active_tasks - 1);
             let mut serial_tasks = Vec::new();
             for w in 1..active_tasks {
-                match fallback_spawner(scope, w, bg_fn) {
+                {
+                    let mut rem = remaining_lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    *rem += 1;
+                }
+                match fallback_spawner(scope, w, &tracked_bg) {
                     Ok(h) => handles.push(h),
-                    Err(_) => serial_tasks.push(w),
+                    Err(_) => {
+                        let mut rem = remaining_lock
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        *rem = rem.saturating_sub(1);
+                        serial_tasks.push(w);
+                    }
                 }
             }
             for w in active_tasks..num_tasks {
@@ -488,7 +599,21 @@ impl SearchWorkerPool {
             }
             caller_fn();
             for w in serial_tasks {
-                bg_fn(w);
+                poll_cancel();
+                serial_bg_fn(w);
+            }
+            // Poll cancellation while waiting for scoped fallback workers before joining.
+            loop {
+                poll_cancel();
+                let rem = remaining_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if *rem == 0 {
+                    break;
+                }
+                let _ = remaining_cvar
+                    .wait_timeout(rem, K_CANCEL_WAIT_POLL_INTERVAL)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
             for h in handles {
                 if h.join().is_err() {
@@ -1603,6 +1728,44 @@ pub fn search_compact_index(
     scope_path_str: &str,
     is_cancelled: &dyn Fn() -> bool,
 ) -> Option<IndexedSearchResponse> {
+    search_compact_index_inner(
+        index,
+        request,
+        query_str,
+        scope_path_str,
+        is_cancelled,
+        None,
+    )
+}
+
+/// Variant of [`search_compact_index`] accepting a `Sync` cancellation predicate so every
+/// partition worker observes external cancellation directly at bounded checkpoints without
+/// waiting for caller-thread polling intervals.
+pub fn search_compact_index_sync(
+    index: &CompactSearchIndex,
+    request: &IndexedSearchRequest,
+    query_str: &str,
+    scope_path_str: &str,
+    is_cancelled: &(dyn Fn() -> bool + Sync),
+) -> Option<IndexedSearchResponse> {
+    search_compact_index_inner(
+        index,
+        request,
+        query_str,
+        scope_path_str,
+        is_cancelled,
+        Some(is_cancelled),
+    )
+}
+
+fn search_compact_index_inner(
+    index: &CompactSearchIndex,
+    request: &IndexedSearchRequest,
+    query_str: &str,
+    scope_path_str: &str,
+    is_cancelled: &dyn Fn() -> bool,
+    sync_cancelled: Option<&(dyn Fn() -> bool + Sync)>,
+) -> Option<IndexedSearchResponse> {
     if index.is_empty() {
         return None;
     }
@@ -1753,15 +1916,33 @@ pub fn search_compact_index(
 
     let (mut hits, truncated) = match candidate_source {
         CandidateSource::Empty => (Vec::new(), false),
-        CandidateSource::Slice(slice) => {
-            evaluate_partitioned(&eval_ctx, EvalInput::Slice(slice), is_cancelled).ok()?
-        }
-        CandidateSource::Owned(vec) => {
-            evaluate_partitioned(&eval_ctx, EvalInput::Slice(&vec), is_cancelled).ok()?
-        }
-        CandidateSource::Range(start, end) => {
-            evaluate_partitioned(&eval_ctx, EvalInput::Range(start, end), is_cancelled).ok()?
-        }
+        CandidateSource::Slice(slice) => evaluate_partitioned(
+            SearchWorkerPool::global(),
+            &eval_ctx,
+            EvalInput::Slice(slice),
+            is_cancelled,
+            sync_cancelled,
+            None,
+        )
+        .ok()?,
+        CandidateSource::Owned(vec) => evaluate_partitioned(
+            SearchWorkerPool::global(),
+            &eval_ctx,
+            EvalInput::Slice(&vec),
+            is_cancelled,
+            sync_cancelled,
+            None,
+        )
+        .ok()?,
+        CandidateSource::Range(start, end) => evaluate_partitioned(
+            SearchWorkerPool::global(),
+            &eval_ctx,
+            EvalInput::Range(start, end),
+            is_cancelled,
+            sync_cancelled,
+            None,
+        )
+        .ok()?,
     };
 
     if is_cancelled() {
@@ -2138,16 +2319,20 @@ fn eval_partition(
     (local, local_truncated)
 }
 
+type PartitionHook<'a> = &'a (dyn Fn(usize, usize) + Sync);
+
 fn evaluate_partitioned(
+    pool: &SearchWorkerPool,
     ctx: &EvalContext<'_>,
     input: EvalInput<'_>,
     is_cancelled: &dyn Fn() -> bool,
+    sync_cancelled: Option<&(dyn Fn() -> bool + Sync)>,
+    on_partition_checkpoint: Option<PartitionHook<'_>>,
 ) -> Result<(Vec<ScoredHit>, bool), SearchExecutionError> {
     let n = input.len();
     if n == 0 {
         return Ok((Vec::new(), false));
     }
-    let pool = SearchWorkerPool::global();
     let prune_trigger = ctx
         .max_results
         .saturating_add((ctx.max_results / 4).max(64));
@@ -2161,7 +2346,12 @@ fn evaluate_partitioned(
             worker_regexes,
             prune_trigger,
             false,
-            |_| is_cancelled(),
+            |step| {
+                if let Some(hook) = on_partition_checkpoint {
+                    hook(0, step);
+                }
+                is_cancelled()
+            },
         ));
     }
 
@@ -2173,7 +2363,66 @@ fn evaluate_partitioned(
         .map(|_| Mutex::new((Vec::new(), false)))
         .collect();
 
-    pool.execute(
+    let eval_worker_slice = |w: usize, check_cancel: &mut dyn FnMut(usize) -> bool| {
+        let start = w * chunk_size;
+        if start >= n {
+            return;
+        }
+        let end = (start + chunk_size).min(n);
+        let local_regexes: Vec<(CompiledRegexFilter, bool)> = ctx
+            .plan
+            .map(|p| {
+                p.regexes
+                    .iter()
+                    .map(|(re, neg)| (re.clone_for_worker(), *neg))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let worker_regexes = if local_regexes.is_empty() {
+            None
+        } else {
+            Some(local_regexes.as_slice())
+        };
+        let batch = eval_partition(
+            ctx,
+            input.subslice(start, end),
+            worker_regexes,
+            prune_trigger,
+            true,
+            |step| {
+                if let Some(hook) = on_partition_checkpoint {
+                    hook(w, step);
+                }
+                check_cancel(step)
+            },
+        );
+        let mut slot = results[w]
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *slot = batch;
+    };
+
+    let mut serial_bg_fn = |w: usize| {
+        let mut check_serial = |_| {
+            if cancel_flag.load(Ordering::Relaxed) {
+                return true;
+            }
+            if is_cancelled() {
+                cancel_flag.store(true, Ordering::Release);
+                true
+            } else {
+                false
+            }
+        };
+        eval_worker_slice(w, &mut check_serial);
+    };
+    let mut poll_cancel = || {
+        if !cancel_flag.load(Ordering::Relaxed) && is_cancelled() {
+            cancel_flag.store(true, Ordering::Release);
+        }
+    };
+
+    pool.execute_with_cancel_polling(
         active_workers,
         || {
             let end = chunk_size.min(n);
@@ -2185,9 +2434,15 @@ fn evaluate_partitioned(
                 worker_regexes,
                 prune_trigger,
                 true,
-                |_| {
+                |step| {
+                    if let Some(hook) = on_partition_checkpoint {
+                        hook(0, step);
+                    }
+                    if cancel_flag.load(Ordering::Relaxed) {
+                        return true;
+                    }
                     if is_cancelled() {
-                        cancel_flag.store(true, Ordering::Relaxed);
+                        cancel_flag.store(true, Ordering::Release);
                         true
                     } else {
                         false
@@ -2200,38 +2455,22 @@ fn evaluate_partitioned(
             *slot = batch;
         },
         &|w| {
-            let start = w * chunk_size;
-            if start >= n {
-                return;
-            }
-            let end = (start + chunk_size).min(n);
-            let local_regexes: Vec<(CompiledRegexFilter, bool)> = ctx
-                .plan
-                .map(|p| {
-                    p.regexes
-                        .iter()
-                        .map(|(re, neg)| (re.clone_for_worker(), *neg))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let worker_regexes = if local_regexes.is_empty() {
-                None
-            } else {
-                Some(local_regexes.as_slice())
+            let mut check_bg = |_| {
+                if cancel_flag.load(Ordering::Relaxed) {
+                    return true;
+                }
+                if let Some(sc) = sync_cancelled
+                    && sc()
+                {
+                    cancel_flag.store(true, Ordering::Release);
+                    return true;
+                }
+                false
             };
-            let batch = eval_partition(
-                ctx,
-                input.subslice(start, end),
-                worker_regexes,
-                prune_trigger,
-                true,
-                |_| cancel_flag.load(Ordering::Relaxed),
-            );
-            let mut slot = results[w]
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *slot = batch;
+            eval_worker_slice(w, &mut check_bg);
         },
+        &mut serial_bg_fn,
+        &mut poll_cancel,
     )?;
 
     Ok(merge_worker_batches(results))
@@ -3962,5 +4201,276 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn m3_uneven_partition_cancellation_observed_in_pooled_fallback_and_serial_modes() {
+        use std::sync::Barrier;
+
+        // Build a 65,536-record index so parallel partitioning splits cleanly across 4 workers
+        // (~16,384 rows per partition -> >= 4 cancellation checkpoints per partition).
+        let mut proj = Projection::new();
+        let vol = VolumeRowId(1);
+        let key = VolumeKey::new([0x33; 16], 0x3333);
+        proj.upsert(
+            vol,
+            &make_full_entry(5, 5, "C:", true, 0, 0, true, 100, 100),
+        );
+        proj.upsert(
+            vol,
+            &make_full_entry(10, 5, "Work", true, 0, 0, true, 100, 100),
+        );
+        for i in 0..65_536u64 {
+            proj.upsert(
+                vol,
+                &make_full_entry(
+                    100 + i,
+                    10,
+                    &format!("payload_item_{i:06}.txt"),
+                    false,
+                    1024,
+                    4096,
+                    true,
+                    100,
+                    100,
+                ),
+            );
+        }
+        let idx = CompactSearchIndex::build_from_projection(
+            &proj,
+            &[(vol, key, "C:".to_owned(), true)],
+            0,
+            1,
+        );
+        let total_records = idx.records.len();
+        assert!(total_records >= 65_536);
+
+        let lazy_parsed: OnceLock<Query> = OnceLock::new();
+        let plan = CompactQueryPlan::compile_direct("a", &idx);
+        let ctx = EvalContext {
+            index: &idx,
+            query_str: "a",
+            scope_path_str: "",
+            lazy_parsed: &lazy_parsed,
+            plan: plan.as_ref(),
+            primary_term: "a",
+            primary_lower_bytes: b"a",
+            vol_mask: 1,
+            required_char_mask: 0,
+            scope_dir_idx: None,
+            recursive: false,
+            sort_field: SortField::Relevance,
+            descending: false,
+            max_results: 20,
+        };
+
+        // Helper: run uneven partition test where partition 1 pauses until partition 0 finishes
+        // completely, then cancellation is asserted and partition 1 resumes.
+        let run_uneven_case = |pool: &SearchWorkerPool, use_sync: bool| {
+            let p0_finished = Arc::new(AtomicBool::new(false));
+            let p1_paused = Arc::new(AtomicBool::new(false));
+            let p1_release = Arc::new(AtomicBool::new(false));
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let caller_polled_cancel = Arc::new(AtomicBool::new(false));
+            let p1_checkpoints_after_cancel = Arc::new(AtomicUsize::new(0));
+            let p1_max_step = Arc::new(AtomicUsize::new(0));
+
+            let p0_done_hook = Arc::clone(&p0_finished);
+            let p1_paused_hook = Arc::clone(&p1_paused);
+            let p1_release_hook = Arc::clone(&p1_release);
+            let cancel_hook = Arc::clone(&cancelled);
+            let p1_after_hook = Arc::clone(&p1_checkpoints_after_cancel);
+            let p1_max_hook = Arc::clone(&p1_max_step);
+
+            let chunk_size = total_records.div_ceil(pool.worker_count().max(1));
+            let last_p0_checkpoint = ((chunk_size - 1) / 4096) * 4096;
+
+            let hook = move |w: usize, step: usize| {
+                if w == 0 && step >= last_p0_checkpoint {
+                    p0_done_hook.store(true, Ordering::Release);
+                }
+                if w == 1 {
+                    p1_max_hook.fetch_max(step, Ordering::AcqRel);
+                    if step == 0 {
+                        p1_paused_hook.store(true, Ordering::Release);
+                        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                        while !p1_release_hook.load(Ordering::Acquire)
+                            && std::time::Instant::now() < deadline
+                        {
+                            std::thread::sleep(Duration::from_micros(100));
+                        }
+                    } else if cancel_hook.load(Ordering::Acquire) {
+                        p1_after_hook.fetch_add(1, Ordering::AcqRel);
+                    }
+                }
+            };
+
+            let ctrl_p0 = Arc::clone(&p0_finished);
+            let ctrl_p1 = Arc::clone(&p1_paused);
+            let ctrl_cancel = Arc::clone(&cancelled);
+            let ctrl_polled = Arc::clone(&caller_polled_cancel);
+            let ctrl_release = Arc::clone(&p1_release);
+            let controller = std::thread::spawn(move || {
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                while (!ctrl_p0.load(Ordering::Acquire) || !ctrl_p1.load(Ordering::Acquire))
+                    && std::time::Instant::now() < deadline
+                {
+                    std::thread::sleep(Duration::from_micros(200));
+                }
+                // Wait briefly so partition 0 has definitely returned into wait_and_finish / scope wait.
+                std::thread::sleep(Duration::from_millis(2));
+                ctrl_cancel.store(true, Ordering::Release);
+                if !use_sync {
+                    // For non-Sync caller-polling mode, verify the waiting caller thread actively
+                    // polls `is_cancelled()` AFTER partition 0 returned (baseline never polls!).
+                    let poll_deadline = std::time::Instant::now() + Duration::from_secs(2);
+                    while !ctrl_polled.load(Ordering::Acquire)
+                        && std::time::Instant::now() < poll_deadline
+                    {
+                        std::thread::sleep(Duration::from_micros(200));
+                    }
+                    assert!(
+                        ctrl_polled.load(Ordering::Acquire),
+                        "caller thread must poll is_cancelled() while waiting for slow tail"
+                    );
+                }
+                ctrl_release.store(true, Ordering::Release);
+            });
+
+            let cancel_check = || {
+                let v = cancelled.load(Ordering::Acquire);
+                if v {
+                    caller_polled_cancel.store(true, Ordering::Release);
+                }
+                v
+            };
+            let sync_opt: Option<&(dyn Fn() -> bool + Sync)> =
+                if use_sync { Some(&cancel_check) } else { None };
+            let res = evaluate_partitioned(
+                pool,
+                &ctx,
+                EvalInput::Range(0, total_records),
+                &cancel_check,
+                sync_opt,
+                Some(&hook),
+            );
+            controller.join().expect("controller");
+            assert!(res.is_ok());
+            assert!(cancelled.load(Ordering::Acquire));
+            (
+                p1_checkpoints_after_cancel.load(Ordering::Acquire),
+                p1_max_step.load(Ordering::Acquire),
+            )
+        };
+
+        // 1. Pooled execution (non-Sync caller-polling while waiting after partition 0 returns).
+        let pool = SearchWorkerPool::with_spawner(4, |id, body| {
+            std::thread::Builder::new()
+                .name(format!("ff-m3-pool-{id}"))
+                .spawn(body)
+        });
+        let (after_pooled, max_step_pooled) = run_uneven_case(&pool, false);
+        assert_eq!(
+            after_pooled, 0,
+            "pooled worker must stop at step 0 checkpoint after caller poll observes cancel (max_step={max_step_pooled})"
+        );
+        assert_eq!(max_step_pooled, 0);
+
+        // 2. Pooled execution with Sync cancellation and ZERO wait between cancel & unblock.
+        let (after_sync, max_step_sync) = run_uneven_case(&pool, true);
+        assert_eq!(
+            after_sync, 0,
+            "sync worker must observe cancel immediately upon resuming without wait (max_step={max_step_sync})"
+        );
+        assert_eq!(max_step_sync, 0);
+
+        // 3. Concurrent fallback (`dispatch_lock` held by another caller -> `std::thread::scope`).
+        let lock_ready = Arc::new(Barrier::new(2));
+        let lock_release = Arc::new(Barrier::new(2));
+        let lr1 = Arc::clone(&lock_ready);
+        let lrel1 = Arc::clone(&lock_release);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let _held = pool.dispatch_lock.lock();
+                lr1.wait();
+                lrel1.wait();
+            });
+            lock_ready.wait();
+            let (after_fb, max_step_fb) = run_uneven_case(&pool, false);
+            assert_eq!(
+                after_fb, 0,
+                "concurrent fallback worker must observe caller-polled cancel before exhausting tail (max_step={max_step_fb})"
+            );
+            assert_eq!(max_step_fb, 0);
+            lock_release.wait();
+        });
+
+        // 4. Serial recovery (`live_workers == 0` / fallback tickets exhausted):
+        //    cancel flips right when partition 0 finishes -> partitions 1..N must stop at step 0!
+        let serial_pool = SearchWorkerPool::with_spawner(4, |_, _| {
+            Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "force serial recovery",
+            ))
+        });
+        let serial_cancel = Arc::new(AtomicBool::new(false));
+        let serial_p1_steps = Arc::new(AtomicUsize::new(0));
+        let sc_hook = Arc::clone(&serial_cancel);
+        let sp1_hook = Arc::clone(&serial_p1_steps);
+        let serial_hook = move |w: usize, step: usize| {
+            if w == 0 && step >= 4096 {
+                sc_hook.store(true, Ordering::Release);
+            } else if w > 0 {
+                sp1_hook.fetch_add(1, Ordering::AcqRel);
+            }
+        };
+        let serial_check = || serial_cancel.load(Ordering::Acquire);
+        let serial_res = evaluate_partitioned(
+            &serial_pool,
+            &ctx,
+            EvalInput::Range(0, total_records),
+            &serial_check,
+            None,
+            Some(&serial_hook),
+        );
+        assert!(serial_res.is_ok());
+        // With `worker_count() == 1`, single-partition path stops at step 4096.
+        // Now also test multi-task serial fallback when `dispatch_lock` AND all fallback tickets are held!
+        let held_dispatch = pool.dispatch_lock.lock();
+        let mut tickets = Vec::new();
+        while let Some(t) = pool.try_acquire_fallback_ticket() {
+            tickets.push(t);
+        }
+        let fb_serial_cancel = Arc::new(AtomicBool::new(false));
+        let fb_p1_after_zero = Arc::new(AtomicUsize::new(0));
+        let fbc_hook = Arc::clone(&fb_serial_cancel);
+        let fbp1_hook = Arc::clone(&fb_p1_after_zero);
+        let chunk_size_4 = total_records.div_ceil(4);
+        let last_p0_ck = ((chunk_size_4 - 1) / 4096) * 4096;
+        let fb_serial_hook = move |w: usize, step: usize| {
+            if w == 0 && step >= last_p0_ck {
+                fbc_hook.store(true, Ordering::Release);
+            } else if w >= 1 && step > 0 {
+                fbp1_hook.fetch_add(1, Ordering::AcqRel);
+            }
+        };
+        let fb_serial_check = || fb_serial_cancel.load(Ordering::Acquire);
+        let fb_serial_res = evaluate_partitioned(
+            &pool,
+            &ctx,
+            EvalInput::Range(0, total_records),
+            &fb_serial_check,
+            None,
+            Some(&fb_serial_hook),
+        );
+        assert!(fb_serial_res.is_ok());
+        assert_eq!(
+            fb_p1_after_zero.load(Ordering::Acquire),
+            0,
+            "serial fallback partitions 1..N must stop immediately at step 0 after cancel"
+        );
+        drop(tickets);
+        drop(held_dispatch);
+        drop(serial_hook);
     }
 }
