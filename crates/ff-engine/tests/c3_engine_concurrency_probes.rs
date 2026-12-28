@@ -3649,6 +3649,9 @@ fn z3_reversed_watch_registration_and_release_preserve_newer_owner() {
         Some(dl),
     ));
     let _ = read_ui_frame_timeout(&client2, Duration::from_secs(2)).expect("SubscribeAck2");
+    // Write a marker file so Worker 2's post-release request produces a fresh snapshot generation
+    // once its watch registration completes and is armed!
+    fs::write(dir_rel.join("post_release_installed.txt"), b"1").expect("post_release_installed");
     assert!(PipeFraming::write_frame_overlapped(
         &client2,
         UiMessageType::RequestDirectory.to_u16(),
@@ -3661,14 +3664,26 @@ fn z3_reversed_watch_registration_and_release_preserve_newer_owner() {
         Some(dl),
     ));
     let w_dl = Instant::now() + Duration::from_secs(5);
-    while harness
-        .server
-        .current_watch_owner_token_for_testing(&dir_rel_u16)
-        .is_none_or(|t| t <= rel_old_tok)
-    {
+    loop {
+        let tok_ready = harness
+            .server
+            .current_watch_owner_token_for_testing(&dir_rel_u16)
+            .is_some_and(|t| t > rel_old_tok);
+        let snap_ready = tok_ready
+            && read_latest_snap()
+                .iter()
+                .find(|(p, _)| windows_path_equal_u16(p, &dir_rel_u16))
+                .is_some_and(|(_, d)| {
+                    d.entries
+                        .iter()
+                        .any(|e| String::from_utf16_lossy(&e.name) == "post_release_installed.txt")
+                });
+        if snap_ready {
+            break;
+        }
         assert!(
             Instant::now() < w_dl,
-            "timed out waiting for post-release owner"
+            "timed out waiting for post-release owner and armed watch"
         );
         thread::sleep(Duration::from_millis(10));
     }
@@ -3977,4 +3992,524 @@ fn z4_directory_queue_pressure_shared_failing_path_and_zero_worker_startup() {
 
     drop(c2);
     drop(c1);
+}
+
+/// Y1 & Y2:
+/// - Y1: When the last subscriber disconnects and a new caller arrives AFTER cancellation is
+///   observed but BEFORE `finish_job` runs, the new caller MUST receive a fresh traversal result
+///   (or terminal failure) — never silently dropped.
+/// - Y2: When a second subscriber arrives AFTER a committed subtree edit while an older read
+///   traversal is suspended, it MUST NOT inherit pre-commit totals as current.
+#[test]
+fn y1_y2_aggregate_cancellation_gap_and_committed_subtree_revision_fencing() {
+    use ff_engine::ui_server::UiServerAggregateHookPoint;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let db_path = tmp.path().join("y1_y2.db");
+    let pipeline = Arc::new(IndexPipeline::new());
+    assert!(pipeline.open(&db_path.to_string_lossy(), None));
+
+    let vol_key = VolumeKey::new([0x71; 16], 0x7171_0001);
+    let vol_id = pipeline.resolve_volume(&vol_key);
+    assert!(pipeline.set_volume_available(vol_id, true, 1));
+
+    // Build folder 100 with 2 subfolders (101, 102) and 2 files so traversal spans >1 batch
+    // and can be deterministically paused at `aggregate_batch_hook`.
+    let mut records = vec![
+        make_mft_v2(5, 5, "Y:", 0, 0, K_FILE_ATTRIBUTE_DIRECTORY),
+        make_mft_v2(100, 5, "RootFolder", 0, 0, K_FILE_ATTRIBUTE_DIRECTORY),
+        make_mft_v2(101, 100, "SubA", 0, 0, K_FILE_ATTRIBUTE_DIRECTORY),
+        make_mft_v2(102, 100, "SubB", 0, 0, K_FILE_ATTRIBUTE_DIRECTORY),
+        make_mft_v2(201, 101, "a.bin", 100, 4096, K_FILE_ATTRIBUTE_ARCHIVE),
+        make_mft_v2(202, 102, "b.bin", 200, 4096, K_FILE_ATTRIBUTE_ARCHIVE),
+    ];
+    // Add a few deeper subdirs so multi-batch walk reliably triggers batch hook.
+    for d in 0..80u64 {
+        records.push(make_mft_v2(
+            300 + d,
+            101,
+            &format!("sub_{d}"),
+            0,
+            0,
+            K_FILE_ATTRIBUTE_DIRECTORY,
+        ));
+    }
+    assert!(pipeline.apply_mft_batch_v2(vol_id, &records));
+
+    let harness = UiHarness::start("y1_y2", Arc::clone(&pipeline));
+    let dl = Instant::now() + Duration::from_secs(15);
+
+    let send_agg = |cli: &OwnedHandle, req_id: u64, frn: u64| {
+        let p = RequestFolderAggregatePayload {
+            request_id: req_id,
+            volume_row_id: vol_id.0,
+            parent_frn_low: frn,
+            parent_frn_high: 0,
+        };
+        assert!(PipeFraming::write_frame_overlapped(
+            cli,
+            UiMessageType::RequestFolderAggregate.to_u16(),
+            &p.to_le_bytes(),
+            None,
+            Some(dl),
+        ));
+    };
+
+    let read_agg = |cli: &OwnedHandle,
+                    expected_id: u64,
+                    timeout: Duration|
+     -> Option<FolderAggregateResultV2Payload> {
+        let end = Instant::now() + timeout;
+        while Instant::now() < end {
+            if let Some(f) = read_ui_frame_timeout(cli, Duration::from_millis(200))
+                && f.header.message_type == UiMessageType::FolderAggregateResultV2.to_u16()
+            {
+                let dec = FolderAggregateResultV2Payload::decode(&f.payload).unwrap();
+                if dec.request_id == expected_id {
+                    return Some(dec);
+                }
+            }
+        }
+        None
+    };
+
+    // --- Part A (Y1): Pause after cancellation observed and before finish_job ---
+    let batch_entered = Arc::new((parking_lot::Mutex::new(false), parking_lot::Condvar::new()));
+    let batch_release = Arc::new((parking_lot::Mutex::new(false), parking_lot::Condvar::new()));
+    let cancel_entered = Arc::new((parking_lot::Mutex::new(false), parking_lot::Condvar::new()));
+    let cancel_release = Arc::new((parking_lot::Mutex::new(false), parking_lot::Condvar::new()));
+    let _g_b = ZReleaseGuard(Arc::clone(&batch_release));
+    let _g_c = ZReleaseGuard(Arc::clone(&cancel_release));
+
+    {
+        let be = Arc::clone(&batch_entered);
+        let br = Arc::clone(&batch_release);
+        let fired = Arc::new(AtomicBool::new(false));
+        pipeline.set_aggregate_batch_hook_for_testing(Some(Arc::new(move |vid, frn, _batch| {
+            if vid == vol_id && frn == FileId::from_ntfs(100) && !fired.swap(true, Ordering::AcqRel)
+            {
+                *be.0.lock() = true;
+                be.1.notify_all();
+                let mut g = br.0.lock();
+                while !*g {
+                    br.1.wait(&mut g);
+                }
+            }
+        })));
+    }
+    {
+        let ce = Arc::clone(&cancel_entered);
+        let cr = Arc::clone(&cancel_release);
+        let fired = Arc::new(AtomicBool::new(false));
+        harness
+            .server
+            .set_aggregate_hook_for_testing(Some(Arc::new(move |point, _seq| {
+                if point == UiServerAggregateHookPoint::AfterCancelObservedBeforeFinish
+                    && !fired.swap(true, Ordering::AcqRel)
+                {
+                    *ce.0.lock() = true;
+                    ce.1.notify_all();
+                    let mut g = cr.0.lock();
+                    while !*g {
+                        cr.1.wait(&mut g);
+                    }
+                }
+            })));
+    }
+
+    let c1 = connect_pipe_client(&harness.pipe_name);
+    let c2 = connect_pipe_client(&harness.pipe_name);
+    for c in [&c1, &c2] {
+        assert!(PipeFraming::write_frame_overlapped(
+            c,
+            UiMessageType::Subscribe.to_u16(),
+            &[],
+            None,
+            Some(dl),
+        ));
+        let _ = read_ui_frame_timeout(c, Duration::from_secs(2)).expect("SubscribeAck");
+    }
+
+    // c1 starts traversal -> pauses in batch hook.
+    send_agg(&c1, 1, 100);
+    {
+        let w_dl = Instant::now() + Duration::from_secs(5);
+        let mut g = batch_entered.0.lock();
+        while !*g {
+            assert!(!batch_entered.1.wait_until(&mut g, w_dl).timed_out());
+        }
+    }
+
+    // Disconnect c1 (last subscriber!), wait for server to observe disconnect, then release batch hook
+    // so worker sees cancellation and pauses at `AfterCancelObservedBeforeFinish`!
+    drop(c1);
+    let wait_disc = Instant::now() + Duration::from_secs(3);
+    while harness.server.active_client_count() > 1 && Instant::now() < wait_disc {
+        thread::sleep(Duration::from_millis(10));
+    }
+    {
+        *batch_release.0.lock() = true;
+        batch_release.1.notify_all();
+    }
+    {
+        let w_dl = Instant::now() + Duration::from_secs(5);
+        let mut g = cancel_entered.0.lock();
+        while !*g {
+            assert!(!cancel_entered.1.wait_until(&mut g, w_dl).timed_out());
+        }
+    }
+
+    // Now c2 requests the EXACT same folder 100 during the cancellation gap!
+    send_agg(&c2, 2, 100);
+    thread::sleep(Duration::from_millis(40));
+    {
+        *cancel_release.0.lock() = true;
+        cancel_release.1.notify_all();
+    }
+
+    let direct_pre = pipeline
+        .get_folder_aggregate_until(vol_id, FileId::from_ntfs(100), &|| false)
+        .0
+        .expect("direct pre");
+    let c2_reply = read_agg(&c2, 2, Duration::from_secs(4))
+        .expect("Y1 violation: c2 arriving in cancellation gap received NO reply!");
+    assert_eq!(c2_reply.status, FolderAggregateStatus::Resolved);
+    assert_eq!(c2_reply.item_count, direct_pre.item_count);
+    assert_eq!(c2_reply.total_size_bytes, direct_pre.total_size_bytes);
+
+    // --- Part B (Y2): Committed subtree edit while older traversal is suspended ---
+    harness.server.set_aggregate_hook_for_testing(None);
+    let y2_entered = Arc::new((parking_lot::Mutex::new(false), parking_lot::Condvar::new()));
+    let y2_release = Arc::new((parking_lot::Mutex::new(false), parking_lot::Condvar::new()));
+    let _g_y2 = ZReleaseGuard(Arc::clone(&y2_release));
+    {
+        let ent = Arc::clone(&y2_entered);
+        let rel = Arc::clone(&y2_release);
+        let fired = Arc::new(AtomicBool::new(false));
+        pipeline.set_aggregate_batch_hook_for_testing(Some(Arc::new(move |vid, frn, _batch| {
+            if vid == vol_id && frn == FileId::from_ntfs(100) && !fired.swap(true, Ordering::AcqRel)
+            {
+                *ent.0.lock() = true;
+                ent.1.notify_all();
+                let mut g = rel.0.lock();
+                while !*g {
+                    rel.1.wait(&mut g);
+                }
+            }
+        })));
+    }
+
+    let c3 = connect_pipe_client(&harness.pipe_name);
+    assert!(PipeFraming::write_frame_overlapped(
+        &c3,
+        UiMessageType::Subscribe.to_u16(),
+        &[],
+        None,
+        Some(dl),
+    ));
+    let _ = read_ui_frame_timeout(&c3, Duration::from_secs(2)).expect("SubscribeAck c3");
+
+    // c2 starts pre-commit traversal -> pauses mid-walk holding pre-commit WAL read session.
+    send_agg(&c2, 10, 100);
+    {
+        let w_dl = Instant::now() + Duration::from_secs(5);
+        let mut g = y2_entered.0.lock();
+        while !*g {
+            assert!(!y2_entered.1.wait_until(&mut g, w_dl).timed_out());
+        }
+    }
+
+    // Commit a new file (`c_post.bin`, 500 bytes, 8192 alloc) into subtree 102!
+    let edit = vec![UsnDeltaV3 {
+        fixed: UsnDeltaFixedV3 {
+            usn: 50,
+            file_reference_number: 203,
+            parent_file_reference_number: 102,
+            reason: K_USN_REASON_FILE_CREATE | K_USN_REASON_DATA_EXTEND,
+            timestamp: 50,
+            creation_time: 50,
+            last_modified_time: 50,
+            last_access_time: 50,
+            size_bytes: 500,
+            allocated_size_bytes: 8192,
+            file_attributes: K_FILE_ATTRIBUTE_ARCHIVE,
+            field_mask: K_USN_FIELD_MASK_ALL | K_USN_FIELD_ALLOCATED_SIZE_BYTES,
+            file_name_length_chars: 10,
+        },
+        file_name: to_u16("c_post.bin"),
+    }];
+    assert!(pipeline.apply_usn_batch_v3(vol_id, &edit));
+
+    let direct_post = pipeline
+        .get_folder_aggregate_until(vol_id, FileId::from_ntfs(100), &|| false)
+        .0
+        .expect("direct post");
+    assert_eq!(direct_post.item_count, direct_pre.item_count + 1);
+    assert_eq!(
+        direct_post.total_size_bytes,
+        direct_pre.total_size_bytes + 500
+    );
+
+    // c3 submits AFTER the commit while c2's pre-commit read is STILL suspended!
+    send_agg(&c3, 11, 100);
+    let c3_reply = read_agg(&c3, 11, Duration::from_secs(4)).expect("c3 post-commit reply");
+
+    // Release c2's pre-commit traversal.
+    {
+        *y2_release.0.lock() = true;
+        y2_release.1.notify_all();
+    }
+    pipeline.set_aggregate_batch_hook_for_testing(None);
+    let _ = read_agg(&c2, 10, Duration::from_secs(4)).expect("c2 pre-commit reply");
+
+    assert_eq!(c3_reply.status, FolderAggregateStatus::Resolved);
+    assert_eq!(
+        c3_reply.item_count, direct_post.item_count,
+        "Y2 violation: post-commit subscriber inherited stale pre-commit item_count!"
+    );
+    assert_eq!(
+        c3_reply.total_size_bytes, direct_post.total_size_bytes,
+        "Y2 violation: post-commit subscriber inherited stale pre-commit total_size_bytes!"
+    );
+    assert_eq!(
+        c3_reply.total_allocated_size_bytes,
+        direct_post.total_allocated_size_bytes
+    );
+
+    let diag = harness.server.aggregate_waiter_diagnostics_for_testing();
+    assert_eq!(diag.total_waiters, 0);
+
+    drop(c3);
+    drop(c2);
+}
+
+/// Y3 server side: hot paused key bounds waiters per client, per key, and globally,
+/// rejects excess explicitly, lets a draining second client on an unrelated folder progress
+/// immediately, delivers 1 result each ONLY to live accepted waiters after disconnects,
+/// and drains all waiter counts to zero.
+#[test]
+fn y3_hot_key_bounds_waiters_preserves_independent_client_and_drains_on_recovery() {
+    let tmp = TempDir::new().expect("tempdir");
+    let db_path = tmp.path().join("y3_hot.db");
+    let pipeline = Arc::new(IndexPipeline::new());
+    assert!(pipeline.open(&db_path.to_string_lossy(), None));
+
+    let vol_key = VolumeKey::new([0x73; 16], 0x7373_0001);
+    let vol_id = pipeline.resolve_volume(&vol_key);
+    assert!(pipeline.set_volume_available(vol_id, true, 1));
+
+    // Folder A (frn=100, paused hot key) and Folder B (frn=200, independent fast folder).
+    let mut records = vec![
+        make_mft_v2(5, 5, "Y:", 0, 0, K_FILE_ATTRIBUTE_DIRECTORY),
+        make_mft_v2(100, 5, "HotA", 0, 0, K_FILE_ATTRIBUTE_DIRECTORY),
+        make_mft_v2(200, 5, "FastB", 0, 0, K_FILE_ATTRIBUTE_DIRECTORY),
+        make_mft_v2(201, 200, "b1.bin", 1234, 4096, K_FILE_ATTRIBUTE_ARCHIVE),
+        make_mft_v2(202, 200, "b2.bin", 2345, 4096, K_FILE_ATTRIBUTE_ARCHIVE),
+    ];
+    for d in 0..80u64 {
+        records.push(make_mft_v2(
+            1000 + d,
+            100,
+            &format!("hot_sub_{d}"),
+            0,
+            0,
+            K_FILE_ATTRIBUTE_DIRECTORY,
+        ));
+    }
+    records.push(make_mft_v2(
+        2001,
+        1000,
+        "a1.bin",
+        9000,
+        12288,
+        K_FILE_ATTRIBUTE_ARCHIVE,
+    ));
+    assert!(pipeline.apply_mft_batch_v2(vol_id, &records));
+
+    let direct_a = pipeline
+        .get_folder_aggregate_until(vol_id, FileId::from_ntfs(100), &|| false)
+        .0
+        .expect("direct A");
+    let direct_b = pipeline
+        .get_folder_aggregate_until(vol_id, FileId::from_ntfs(200), &|| false)
+        .0
+        .expect("direct B");
+
+    let harness = UiHarness::start("y3_hot", Arc::clone(&pipeline));
+    let dl = Instant::now() + Duration::from_secs(15);
+
+    let pause_entered = Arc::new((parking_lot::Mutex::new(false), parking_lot::Condvar::new()));
+    let pause_release = Arc::new((parking_lot::Mutex::new(false), parking_lot::Condvar::new()));
+    let _g_p = ZReleaseGuard(Arc::clone(&pause_release));
+    {
+        let ent = Arc::clone(&pause_entered);
+        let rel = Arc::clone(&pause_release);
+        let fired = Arc::new(AtomicBool::new(false));
+        pipeline.set_aggregate_batch_hook_for_testing(Some(Arc::new(move |vid, frn, _batch| {
+            if vid == vol_id && frn == FileId::from_ntfs(100) && !fired.swap(true, Ordering::AcqRel)
+            {
+                *ent.0.lock() = true;
+                ent.1.notify_all();
+                let mut g = rel.0.lock();
+                while !*g {
+                    rel.1.wait(&mut g);
+                }
+            }
+        })));
+    }
+
+    let c_flood = connect_pipe_client(&harness.pipe_name);
+    let c_drop = connect_pipe_client(&harness.pipe_name);
+    let c_other = connect_pipe_client(&harness.pipe_name);
+    for c in [&c_flood, &c_drop, &c_other] {
+        assert!(PipeFraming::write_frame_overlapped(
+            c,
+            UiMessageType::Subscribe.to_u16(),
+            &[],
+            None,
+            Some(dl),
+        ));
+        let _ = read_ui_frame_timeout(c, Duration::from_secs(2)).expect("SubscribeAck");
+    }
+
+    let send_agg = |cli: &OwnedHandle, req_id: u64, frn: u64| {
+        let p = RequestFolderAggregatePayload {
+            request_id: req_id,
+            volume_row_id: vol_id.0,
+            parent_frn_low: frn,
+            parent_frn_high: 0,
+        };
+        assert!(PipeFraming::write_frame_overlapped(
+            cli,
+            UiMessageType::RequestFolderAggregate.to_u16(),
+            &p.to_le_bytes(),
+            None,
+            Some(dl),
+        ));
+    };
+
+    // Start hot key A traversal and pause it.
+    send_agg(&c_flood, 1, 100);
+    {
+        let w_dl = Instant::now() + Duration::from_secs(5);
+        let mut g = pause_entered.0.lock();
+        while !*g {
+            assert!(!pause_entered.1.wait_until(&mut g, w_dl).timed_out());
+        }
+    }
+
+    // Flood 40 duplicate requests on `c_flood` (draining replies as they arrive so L1 pipe never stalls)
+    // and 4 requests on `c_drop` (which will disconnect before A completes).
+    let mut flood_incomplete = 0usize;
+    let mut flood_resolved = 0usize;
+    let mut flood_seen_ids = HashSet::new();
+    for req_id in 2..=40u64 {
+        send_agg(&c_flood, req_id, 100);
+    }
+    for req_id in 101..=104u64 {
+        send_agg(&c_drop, req_id, 100);
+    }
+
+    // Drain immediate explicit rejections (`Incomplete`) on `c_flood` while A is STILL paused!
+    let reject_dl = Instant::now() + Duration::from_secs(3);
+    while flood_incomplete < 24 && Instant::now() < reject_dl {
+        if let Some(f) = read_ui_frame_timeout(&c_flood, Duration::from_millis(150))
+            && f.header.message_type == UiMessageType::FolderAggregateResultV2.to_u16()
+        {
+            let dec = FolderAggregateResultV2Payload::decode(&f.payload).unwrap();
+            assert!(
+                flood_seen_ids.insert(dec.request_id),
+                "duplicate reply for request_id {}",
+                dec.request_id
+            );
+            assert_eq!(dec.status, FolderAggregateStatus::Incomplete);
+            flood_incomplete += 1;
+        }
+    }
+    let diag_paused = harness.server.aggregate_waiter_diagnostics_for_testing();
+    assert!(
+        diag_paused.peak_client_waiters <= 16,
+        "Y3 violation: per-client waiters {} exceeded cap 16!",
+        diag_paused.peak_client_waiters
+    );
+    assert!(
+        diag_paused.peak_total_waiters <= 32,
+        "Y3 violation: hot-key total waiters {} exceeded cap 32!",
+        diag_paused.peak_total_waiters
+    );
+    assert_eq!(
+        flood_incomplete, 24,
+        "Y3 violation: expected 24 explicit Incomplete rejections for 40 requests (cap 16), got {flood_incomplete}"
+    );
+
+    // While hot key A is STILL paused and overloaded, `c_other` requests unrelated folder B ->
+    // MUST complete promptly with exact totals!
+    let t_other = Instant::now();
+    send_agg(&c_other, 500, 200);
+    let mut got_b = None;
+    let b_dl = Instant::now() + Duration::from_secs(3);
+    while got_b.is_none() && Instant::now() < b_dl {
+        if let Some(f) = read_ui_frame_timeout(&c_other, Duration::from_millis(200))
+            && f.header.message_type == UiMessageType::FolderAggregateResultV2.to_u16()
+        {
+            let dec = FolderAggregateResultV2Payload::decode(&f.payload).unwrap();
+            if dec.request_id == 500 {
+                got_b = Some(dec);
+            }
+        }
+    }
+    let b_res = got_b.expect("unrelated folder B must complete while hot key A is paused");
+    assert_eq!(b_res.status, FolderAggregateStatus::Resolved);
+    assert_eq!(b_res.item_count, direct_b.item_count);
+    assert_eq!(b_res.total_size_bytes, direct_b.total_size_bytes);
+    assert!(
+        t_other.elapsed() < Duration::from_secs(2),
+        "unrelated client B stalled behind hot key A: {:?}",
+        t_other.elapsed()
+    );
+
+    // Disconnect `c_drop` BEFORE releasing A -> only live accepted waiters on `c_flood` settle!
+    drop(c_drop);
+    let wait_drop = Instant::now() + Duration::from_secs(3);
+    while harness.server.active_client_count() > 2 && Instant::now() < wait_drop {
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    // Release hot key A -> `c_flood`'s 16 accepted waiters receive 1 Resolved result each!
+    {
+        *pause_release.0.lock() = true;
+        pause_release.1.notify_all();
+    }
+    pipeline.set_aggregate_batch_hook_for_testing(None);
+
+    let res_dl = Instant::now() + Duration::from_secs(4);
+    while flood_resolved < 16 && Instant::now() < res_dl {
+        if let Some(f) = read_ui_frame_timeout(&c_flood, Duration::from_millis(200))
+            && f.header.message_type == UiMessageType::FolderAggregateResultV2.to_u16()
+        {
+            let dec = FolderAggregateResultV2Payload::decode(&f.payload).unwrap();
+            assert!(
+                flood_seen_ids.insert(dec.request_id),
+                "duplicate reply for request_id {}",
+                dec.request_id
+            );
+            assert_eq!(dec.status, FolderAggregateStatus::Resolved);
+            assert_eq!(dec.item_count, direct_a.item_count);
+            assert_eq!(dec.total_size_bytes, direct_a.total_size_bytes);
+            assert_eq!(
+                dec.total_allocated_size_bytes,
+                direct_a.total_allocated_size_bytes
+            );
+            flood_resolved += 1;
+        }
+    }
+    assert_eq!(flood_resolved, 16);
+    assert_eq!(flood_seen_ids.len(), 40);
+
+    // All retained demand MUST drain to 0!
+    let diag_final = harness.server.aggregate_waiter_diagnostics_for_testing();
+    assert_eq!(diag_final.total_waiters, 0);
+
+    drop(c_other);
+    drop(c_flood);
 }

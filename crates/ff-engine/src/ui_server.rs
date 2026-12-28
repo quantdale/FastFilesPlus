@@ -74,6 +74,9 @@ const K_MAX_CONCURRENT_ACTIVE_SEARCHES: usize = 2;
 const K_MAX_QUEUED_SEARCHES: usize = 8;
 const K_MAX_CONCURRENT_ACTIVE_AGGREGATES: usize = 2;
 const K_MAX_QUEUED_AGGREGATES: usize = 32;
+const K_MAX_AGGREGATE_WAITERS_PER_CLIENT: usize = 16;
+const K_MAX_AGGREGATE_WAITERS_PER_KEY: usize = 32;
+const K_MAX_AGGREGATE_WAITERS_TOTAL: usize = 128;
 const K_MAX_INDEXED_WATCHED_DIRECTORIES: usize = 16_384;
 const K_MAX_DEGRADED_WATCHED_DIRECTORIES: usize = 1_024;
 const K_PIPE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -116,6 +119,24 @@ pub enum UiServerPublishHookPoint {
 
 #[doc(hidden)]
 pub type UiServerPublishHook = Arc<dyn Fn(UiServerPublishHookPoint, u64) + Send + Sync>;
+
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiServerAggregateHookPoint {
+    AfterCancelObservedBeforeFinish,
+}
+
+#[doc(hidden)]
+pub type UiServerAggregateHook = Arc<dyn Fn(UiServerAggregateHookPoint, u64) + Send + Sync>;
+
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AggregateWaiterDiagnostics {
+    pub total_waiters: usize,
+    pub peak_total_waiters: usize,
+    pub peak_client_waiters: usize,
+    pub rejected_waiters: u64,
+}
 
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -541,6 +562,8 @@ struct AggregateWaiter {
 struct CoalescedAggregateJob {
     job_seq: u64,
     key: AggregateKey,
+    accepting_waiters: bool,
+    proven_revision: (u64, u64),
     waiters: Vec<AggregateWaiter>,
 }
 
@@ -552,8 +575,62 @@ struct AggregateCoordinatorState {
     queued_jobs: HashMap<AggregateKey, CoalescedAggregateJob>,
     active_jobs: HashMap<u64, CoalescedAggregateJob>,
     active_key_to_seq: HashMap<AggregateKey, u64>,
+    waiters_by_client: HashMap<u64, usize>,
+    waiters_by_key: HashMap<AggregateKey, usize>,
+    total_waiters: usize,
+    peak_total_waiters: usize,
+    peak_client_waiters: usize,
+    rejected_waiters: u64,
     completed_traversals: u64,
     coalesced_requests: u64,
+}
+
+impl AggregateCoordinatorState {
+    fn can_admit_waiter(&self, client_id: u64, key: AggregateKey) -> bool {
+        self.total_waiters < K_MAX_AGGREGATE_WAITERS_TOTAL
+            && self.waiters_by_client.get(&client_id).copied().unwrap_or(0)
+                < K_MAX_AGGREGATE_WAITERS_PER_CLIENT
+            && self.waiters_by_key.get(&key).copied().unwrap_or(0) < K_MAX_AGGREGATE_WAITERS_PER_KEY
+    }
+
+    fn record_waiter_added(&mut self, client_id: u64, key: AggregateKey) {
+        let client_cnt = self.waiters_by_client.entry(client_id).or_insert(0);
+        *client_cnt += 1;
+        self.peak_client_waiters = self.peak_client_waiters.max(*client_cnt);
+        let key_cnt = self.waiters_by_key.entry(key).or_insert(0);
+        *key_cnt += 1;
+        self.total_waiters += 1;
+        self.peak_total_waiters = self.peak_total_waiters.max(self.total_waiters);
+    }
+
+    fn record_waiters_removed(&mut self, key: AggregateKey, client_id: u64, count: usize) {
+        if count == 0 {
+            return;
+        }
+        if let Some(c) = self.waiters_by_client.get_mut(&client_id) {
+            *c = c.saturating_sub(count);
+            if *c == 0 {
+                self.waiters_by_client.remove(&client_id);
+            }
+        }
+        if let Some(k) = self.waiters_by_key.get_mut(&key) {
+            *k = k.saturating_sub(count);
+            if *k == 0 {
+                self.waiters_by_key.remove(&key);
+            }
+        }
+        self.total_waiters = self.total_waiters.saturating_sub(count);
+    }
+
+    fn close_job_admission(&mut self, job_seq: u64) {
+        if let Some(job) = self.active_jobs.get_mut(&job_seq) {
+            job.accepting_waiters = false;
+            let key = job.key;
+            if self.active_key_to_seq.get(&key) == Some(&job_seq) {
+                self.active_key_to_seq.remove(&key);
+            }
+        }
+    }
 }
 
 struct AggregateCoordinator {
@@ -574,6 +651,12 @@ impl AggregateCoordinator {
                 queued_jobs: HashMap::new(),
                 active_jobs: HashMap::new(),
                 active_key_to_seq: HashMap::new(),
+                waiters_by_client: HashMap::new(),
+                waiters_by_key: HashMap::new(),
+                total_waiters: 0,
+                peak_total_waiters: 0,
+                peak_client_waiters: 0,
+                rejected_waiters: 0,
                 completed_traversals: 0,
                 coalesced_requests: 0,
             }),
@@ -591,6 +674,9 @@ impl AggregateCoordinator {
             guard.queued_jobs.clear();
             guard.active_jobs.clear();
             guard.active_key_to_seq.clear();
+            guard.waiters_by_client.clear();
+            guard.waiters_by_key.clear();
+            guard.total_waiters = 0;
         }
         let mut handles = self.workers.lock();
         handles.clear();
@@ -610,7 +696,17 @@ impl AggregateCoordinator {
             let mut guard = self.state.lock();
             guard.stopping = true;
             guard.queue.clear();
-            guard.queued_jobs.clear();
+            let dropped_queued: Vec<CoalescedAggregateJob> =
+                guard.queued_jobs.drain().map(|(_, j)| j).collect();
+            for job in dropped_queued {
+                for w in job.waiters {
+                    guard.record_waiters_removed(job.key, w.client_id, 1);
+                }
+            }
+            let active_seqs: Vec<u64> = guard.active_jobs.keys().copied().collect();
+            for seq in active_seqs {
+                guard.close_job_admission(seq);
+            }
             self.cv.notify_all();
         }
         let handles: Vec<JoinHandle<()>> = std::mem::take(&mut *self.workers.lock());
@@ -629,6 +725,7 @@ impl AggregateCoordinator {
         request_id: u64,
         volume_row_id: VolumeRowId,
         parent_frn: FileId,
+        caller_revision: (u64, u64),
     ) -> Result<(), FolderAggregateStatus> {
         let key = AggregateKey {
             volume_row_id,
@@ -640,26 +737,48 @@ impl AggregateCoordinator {
         };
         let mut guard = self.state.lock();
         if guard.stopping {
+            guard.rejected_waiters = guard.rejected_waiters.saturating_add(1);
             return Err(FolderAggregateStatus::Incomplete);
         }
 
-        // Coalesce onto an already in-flight traversal for the same folder identity.
+        if !guard.can_admit_waiter(client_id, key) {
+            guard.rejected_waiters = guard.rejected_waiters.saturating_add(1);
+            return Err(FolderAggregateStatus::Incomplete);
+        }
+
+        // Coalesce onto an already in-flight traversal ONLY when admission is still open (Y1)
+        // AND its proven read revision covers at least the caller's admission revision (Y2).
         if let Some(&active_seq) = guard.active_key_to_seq.get(&key)
             && let Some(job) = guard.active_jobs.get_mut(&active_seq)
+            && job.accepting_waiters
+            && job.proven_revision.0 == caller_revision.0
+            && job.proven_revision.1 >= caller_revision.1
         {
             job.waiters.push(waiter);
+            guard.record_waiter_added(client_id, key);
             guard.coalesced_requests = guard.coalesced_requests.saturating_add(1);
             return Ok(());
         }
 
-        // Coalesce onto an already queued traversal for the same folder identity.
+        // Coalesce onto an already queued (not-yet-started) successor traversal for the same key.
+        // Because the queued job opens its read session AFTER all queued admissions, advancing
+        // `proven_revision` to the latest caller revision remains a strict lower bound on what
+        // its future WAL read session will observe.
         if let Some(job) = guard.queued_jobs.get_mut(&key) {
+            if caller_revision.0 > job.proven_revision.0
+                || (caller_revision.0 == job.proven_revision.0
+                    && caller_revision.1 > job.proven_revision.1)
+            {
+                job.proven_revision = caller_revision;
+            }
             job.waiters.push(waiter);
+            guard.record_waiter_added(client_id, key);
             guard.coalesced_requests = guard.coalesced_requests.saturating_add(1);
             return Ok(());
         }
 
         if guard.queued_jobs.len() >= K_MAX_QUEUED_AGGREGATES {
+            guard.rejected_waiters = guard.rejected_waiters.saturating_add(1);
             return Err(FolderAggregateStatus::Incomplete);
         }
 
@@ -670,10 +789,13 @@ impl AggregateCoordinator {
             CoalescedAggregateJob {
                 job_seq,
                 key,
+                accepting_waiters: true,
+                proven_revision: caller_revision,
                 waiters: vec![waiter],
             },
         );
         guard.queue.push_back(key);
+        guard.record_waiter_added(client_id, key);
         self.cv.notify_one();
         Ok(())
     }
@@ -681,28 +803,61 @@ impl AggregateCoordinator {
     fn remove_client(&self, client_id: u64) {
         let mut guard = self.state.lock();
         let mut empty_keys = Vec::new();
+        let mut queued_removed: Vec<(AggregateKey, usize)> = Vec::new();
         for (key, job) in &mut guard.queued_jobs {
+            let before = job.waiters.len();
             job.waiters.retain(|w| w.client_id != client_id);
+            let delta = before.saturating_sub(job.waiters.len());
+            if delta > 0 {
+                queued_removed.push((*key, delta));
+            }
             if job.waiters.is_empty() {
                 empty_keys.push(*key);
             }
+        }
+        for (key, delta) in queued_removed {
+            guard.record_waiters_removed(key, client_id, delta);
         }
         for key in empty_keys {
             guard.queued_jobs.remove(&key);
             guard.queue.retain(|k| *k != key);
         }
-        for job in guard.active_jobs.values_mut() {
+
+        let mut active_removed: Vec<(AggregateKey, usize)> = Vec::new();
+        let mut empty_active_seqs: Vec<u64> = Vec::new();
+        for (&seq, job) in &mut guard.active_jobs {
+            let before = job.waiters.len();
             job.waiters.retain(|w| w.client_id != client_id);
+            let delta = before.saturating_sub(job.waiters.len());
+            if delta > 0 {
+                active_removed.push((job.key, delta));
+            }
+            if job.waiters.is_empty() {
+                // Y1: Atomically close admission on the active job as soon as its last waiter leaves!
+                job.accepting_waiters = false;
+                empty_active_seqs.push(seq);
+            }
+        }
+        for (key, delta) in active_removed {
+            guard.record_waiters_removed(key, client_id, delta);
+        }
+        for seq in empty_active_seqs {
+            guard.close_job_admission(seq);
         }
     }
 
     fn is_job_cancelled(&self, job_seq: u64) -> bool {
-        let guard = self.state.lock();
-        guard.stopping
+        let mut guard = self.state.lock();
+        let cancelled = guard.stopping
             || guard
                 .active_jobs
                 .get(&job_seq)
-                .is_none_or(|job| job.waiters.is_empty())
+                .is_none_or(|job| job.waiters.is_empty());
+        if cancelled {
+            // Y1: Close admission atomically BEFORE returning the cancellation decision!
+            guard.close_job_admission(job_seq);
+        }
+        cancelled
     }
 
     fn finish_job(&self, job_seq: u64) -> Vec<AggregateWaiter> {
@@ -710,6 +865,9 @@ impl AggregateCoordinator {
         let waiters = if let Some(job) = guard.active_jobs.remove(&job_seq) {
             if guard.active_key_to_seq.get(&job.key) == Some(&job_seq) {
                 guard.active_key_to_seq.remove(&job.key);
+            }
+            for w in &job.waiters {
+                guard.record_waiters_removed(job.key, w.client_id, 1);
             }
             guard.completed_traversals = guard.completed_traversals.saturating_add(1);
             job.waiters
@@ -726,6 +884,16 @@ impl AggregateCoordinator {
     fn stats(&self) -> (u64, u64) {
         let guard = self.state.lock();
         (guard.completed_traversals, guard.coalesced_requests)
+    }
+
+    fn waiter_diagnostics(&self) -> AggregateWaiterDiagnostics {
+        let guard = self.state.lock();
+        AggregateWaiterDiagnostics {
+            total_waiters: guard.total_waiters,
+            peak_total_waiters: guard.peak_total_waiters,
+            peak_client_waiters: guard.peak_client_waiters,
+            rejected_waiters: guard.rejected_waiters,
+        }
     }
 }
 
@@ -994,6 +1162,7 @@ pub struct UiServer {
     spawn_fault_injector: Mutex<Option<UiServerSpawnFaultInjector>>,
     directory_hook: Mutex<Option<UiServerDirectoryHook>>,
     publish_hook: Mutex<Option<UiServerPublishHook>>,
+    aggregate_hook: Mutex<Option<UiServerAggregateHook>>,
     dir_enum_fault_injector: Mutex<Option<DirectoryEnumeratorFaultInjector>>,
     peer_session_verification_enabled: AtomicBool,
     running: AtomicBool,
@@ -1052,6 +1221,7 @@ impl UiServer {
             spawn_fault_injector: Mutex::new(None),
             directory_hook: Mutex::new(None),
             publish_hook: Mutex::new(None),
+            aggregate_hook: Mutex::new(None),
             dir_enum_fault_injector: Mutex::new(None),
             peer_session_verification_enabled: AtomicBool::new(true),
             running: AtomicBool::new(false),
@@ -1124,6 +1294,17 @@ impl UiServer {
     #[doc(hidden)]
     pub fn set_publish_hook_for_testing(&self, hook: Option<UiServerPublishHook>) {
         *self.publish_hook.lock() = hook;
+    }
+
+    #[doc(hidden)]
+    pub fn set_aggregate_hook_for_testing(&self, hook: Option<UiServerAggregateHook>) {
+        *self.aggregate_hook.lock() = hook;
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn aggregate_waiter_diagnostics_for_testing(&self) -> AggregateWaiterDiagnostics {
+        self.aggregate_coordinator.waiter_diagnostics()
     }
 
     #[doc(hidden)]
@@ -2283,11 +2464,13 @@ impl UiServer {
                 }
                 let vol_id = VolumeRowId(req.volume_row_id);
                 let parent_frn = FileId::new(req.parent_frn_low, req.parent_frn_high);
+                let caller_revision = self.pipeline.volume_snapshot_epoch(vol_id);
                 if let Err(status) = self.aggregate_coordinator.enqueue(
                     client.id,
                     req.request_id,
                     vol_id,
                     parent_frn,
+                    caller_revision,
                 ) {
                     let result = FolderAggregateResultV2Payload {
                         request_id: req.request_id,
@@ -2708,13 +2891,21 @@ impl UiServer {
             .into_iter()
             .map(fold_ascii_char)
             .collect();
-        let mut ws = self.working_set.lock();
-        let should_evict = ws.directories.get(&key).is_some_and(|e| {
-            e.owner_token == evicted_token && matches!(e.source, WatchSource::Degraded { .. })
-        });
-        if should_evict && ws.directories.remove(&key).is_some() {
-            ws.degraded_count = ws.degraded_count.saturating_sub(1);
-            ws.revision = ws.revision.wrapping_add(1);
+        let evicted = {
+            let mut ws = self.working_set.lock();
+            let should_evict = ws.directories.get(&key).is_some_and(|e| {
+                e.owner_token == evicted_token && matches!(e.source, WatchSource::Degraded { .. })
+            });
+            if should_evict && ws.directories.remove(&key).is_some() {
+                ws.degraded_count = ws.degraded_count.saturating_sub(1);
+                ws.revision = ws.revision.wrapping_add(1);
+                true
+            } else {
+                false
+            }
+        };
+        if evicted && self.running.load(Ordering::Acquire) {
+            self.publish_snapshot();
         }
     }
 
@@ -2940,6 +3131,10 @@ impl UiServer {
                     if let Some(next_key) = guard.queue.pop_front() {
                         if let Some(job) = guard.queued_jobs.remove(&next_key) {
                             let seq = job.job_seq;
+                            // Atomically transition from queued to active with its proven
+                            // lower-bound revision so compatible same-revision arrivals never
+                            // split across two workers while post-commit arrivals route to a
+                            // fresh successor traversal (Y1, Y2).
                             guard.active_key_to_seq.insert(next_key, seq);
                             guard.active_jobs.insert(seq, job);
                             guard.active_count += 1;
@@ -2994,18 +3189,35 @@ impl UiServer {
                 None
             };
 
+            if result_template.is_none() {
+                let agg_hook = self.aggregate_hook.lock().clone();
+                if let Some(hook) = agg_hook {
+                    hook(
+                        UiServerAggregateHookPoint::AfterCancelObservedBeforeFinish,
+                        job_seq,
+                    );
+                }
+            }
+
             let waiters = self.aggregate_coordinator.finish_job(job_seq);
-            if let Some(template) = result_template {
-                for w in waiters {
-                    let client = self.clients.lock().get(&w.client_id).cloned();
-                    if let Some(client) = client {
-                        let mut resp = template;
-                        resp.request_id = w.request_id;
-                        client.enqueue_discrete(
-                            UiMessageType::FolderAggregateResultV2,
-                            resp.to_le_bytes().to_vec(),
-                        );
-                    }
+            let template_to_send = result_template.unwrap_or(FolderAggregateResultV2Payload {
+                request_id: 0,
+                status: FolderAggregateStatus::Incomplete,
+                item_count: 0,
+                total_size_bytes: 0,
+                total_allocated_size_bytes: 0,
+                allocated_bytes_known_count: 0,
+                allocated_bytes_total_count: 0,
+            });
+            for w in waiters {
+                let client = self.clients.lock().get(&w.client_id).cloned();
+                if let Some(client) = client {
+                    let mut resp = template_to_send;
+                    resp.request_id = w.request_id;
+                    client.enqueue_discrete(
+                        UiMessageType::FolderAggregateResultV2,
+                        resp.to_le_bytes().to_vec(),
+                    );
                 }
             }
         }

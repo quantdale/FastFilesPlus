@@ -156,6 +156,8 @@ const K_LOCAL_FALLBACK_ENUM_BUFFER_SIZE: usize = 64 * 1024;
 const K_SNAPSHOT_DECODE_MAX_RETRIES: u32 = 3;
 const K_SNAPSHOT_DECODE_RETRY_DELAY: Duration = Duration::from_millis(25);
 const K_MAX_ANNOUNCEMENT_QUEUE_LEN: usize = 64;
+const K_CLIENT_MAX_PENDING_AGGREGATES: usize = 16;
+const K_CLIENT_AGGREGATE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Immutable parsed snapshot for one published generation.
 #[derive(Debug, Clone)]
@@ -396,6 +398,12 @@ enum DecodeOutcome {
     },
 }
 
+struct PendingFolderAggregate {
+    key: (i64, u64, u64),
+    deadline: Instant,
+    callback: FolderAggregateCallback,
+}
+
 /// Immutable per-connection transport session owning its pipe handle, cancellation event,
 /// and all pending request callbacks/acknowledgements (N1, N2).
 struct ClientSession {
@@ -406,7 +414,7 @@ struct ClientSession {
     unavailable_callbacks: Mutex<VecDeque<PendingUnavailableVolumes>>,
     forget_callbacks: Mutex<VecDeque<PendingForgetUnavailableVolume>>,
     volume_status_callbacks: Mutex<VecDeque<PendingVolumeStatus>>,
-    aggregate_callbacks: Mutex<BTreeMap<u64, FolderAggregateCallback>>,
+    aggregate_callbacks: Mutex<BTreeMap<u64, PendingFolderAggregate>>,
     indexed_search_callbacks: Mutex<BTreeMap<u64, IndexedSearchCallback>>,
     storage_snapshot_callbacks: Mutex<BTreeMap<u64, StorageSnapshotCallback>>,
     #[allow(clippy::type_complexity)]
@@ -470,8 +478,8 @@ impl ClientSession {
         for (request_id, cb) in storage {
             cb(request_id, StorageSnapshotStatus::Failed, None);
         }
-        for (request_id, cb) in aggregates {
-            cb(FolderAggregateDelivery::unavailable(request_id));
+        for (request_id, entry) in aggregates {
+            (entry.callback)(FolderAggregateDelivery::unavailable(request_id));
         }
         for item in unavail {
             (item.callback)(Vec::new());
@@ -486,6 +494,37 @@ impl ClientSession {
         for item in vol_status {
             (item.callback)(Vec::new());
         }
+    }
+
+    fn earliest_aggregate_deadline(&self) -> Option<Instant> {
+        self.aggregate_callbacks
+            .lock()
+            .values()
+            .map(|e| e.deadline)
+            .min()
+    }
+
+    fn reap_expired_aggregates(&self, now: Instant) -> usize {
+        let expired: Vec<(u64, PendingFolderAggregate)> = {
+            let mut map = self.aggregate_callbacks.lock();
+            let expired_ids: Vec<u64> = map
+                .iter()
+                .filter(|(_, e)| e.deadline <= now)
+                .map(|(&id, _)| id)
+                .collect();
+            let mut out = Vec::with_capacity(expired_ids.len());
+            for id in expired_ids {
+                if let Some(entry) = map.remove(&id) {
+                    out.push((id, entry));
+                }
+            }
+            out
+        };
+        let count = expired.len();
+        for (req_id, entry) in expired {
+            (entry.callback)(FolderAggregateDelivery::unavailable(req_id));
+        }
+        count
     }
 }
 
@@ -546,6 +585,7 @@ struct Inner {
     decode_open_hook: Mutex<Option<DecodeOpenHook>>,
     worker_spawn_hook: Mutex<Option<WorkerSpawnHook>>,
     reconnect_delay: Mutex<Duration>,
+    aggregate_limits: Mutex<(usize, Duration)>,
     invalidation_state: (Mutex<VecDeque<String>>, Condvar),
     last_request_id: AtomicU64,
     next_session_id: AtomicU64,
@@ -583,6 +623,10 @@ impl Inner {
             decode_open_hook: Mutex::new(None),
             worker_spawn_hook: Mutex::new(None),
             reconnect_delay: Mutex::new(K_RECONNECT_DELAY),
+            aggregate_limits: Mutex::new((
+                K_CLIENT_MAX_PENDING_AGGREGATES,
+                K_CLIENT_AGGREGATE_TIMEOUT,
+            )),
             invalidation_state: (Mutex::new(VecDeque::new()), Condvar::new()),
             last_request_id: AtomicU64::new(0),
             next_session_id: AtomicU64::new(0),
@@ -659,7 +703,10 @@ impl Inner {
         }
         target.cancel_io();
         target.drain_and_fail_all_callbacks();
-        self.invalidation_state.1.notify_all();
+        {
+            let _guard = self.invalidation_state.0.lock();
+            self.invalidation_state.1.notify_all();
+        }
     }
 
     /// Atomically gates admission, registers request ownership on the active `ClientSession`,
@@ -1822,16 +1869,16 @@ impl Inner {
                 UiMessageType::FolderAggregateResult => {
                     if let Some(res) = FolderAggregateResultPayload::decode(&frame.payload) {
                         let cb = session.aggregate_callbacks.lock().remove(&res.request_id);
-                        if let Some(cb) = cb {
-                            cb(FolderAggregateDelivery::from_v1(&res));
+                        if let Some(entry) = cb {
+                            (entry.callback)(FolderAggregateDelivery::from_v1(&res));
                         }
                     }
                 }
                 UiMessageType::FolderAggregateResultV2 => {
                     if let Some(res) = FolderAggregateResultV2Payload::decode(&frame.payload) {
                         let cb = session.aggregate_callbacks.lock().remove(&res.request_id);
-                        if let Some(cb) = cb {
-                            cb(FolderAggregateDelivery::from_v2(&res));
+                        if let Some(entry) = cb {
+                            (entry.callback)(FolderAggregateDelivery::from_v2(&res));
                         }
                     }
                 }
@@ -2031,22 +2078,37 @@ impl Inner {
     fn invalidation_loop(&self) {
         let (lock, cv) = &self.invalidation_state;
         while self.running.load(Ordering::Acquire) {
+            if let Some(session) = self.active_session() {
+                let _ = session.reap_expired_aggregates(Instant::now());
+            }
             let path = {
                 let mut queue = lock.lock();
                 loop {
                     if !self.running.load(Ordering::Acquire) {
                         return;
                     }
-                    let pipe_ready = self.active_session().is_some();
+                    let active = self.active_session();
+                    let pipe_ready = active.is_some();
                     if !queue.is_empty() && pipe_ready {
                         break;
                     }
+                    if let Some(deadline) = active
+                        .as_ref()
+                        .and_then(|s| s.earliest_aggregate_deadline())
+                    {
+                        if Instant::now() >= deadline {
+                            break;
+                        }
+                        let _ = cv.wait_until(&mut queue, deadline);
+                        continue;
+                    }
                     cv.wait(&mut queue);
                 }
-                let Some(front) = queue.front().cloned() else {
-                    continue;
-                };
-                front
+                queue.front().cloned()
+            };
+
+            let Some(path) = path else {
+                continue;
             };
 
             if self.send_directory_request(&path) {
@@ -2439,6 +2501,20 @@ impl EngineClient {
             .map_or(0, |s| s.indexed_search_callbacks.lock().len())
     }
 
+    #[must_use]
+    pub fn pending_folder_aggregate_count(&self) -> usize {
+        self.inner
+            .active_session()
+            .map_or(0, |s| s.aggregate_callbacks.lock().len())
+    }
+
+    #[doc(hidden)]
+    pub fn set_aggregate_limits_for_testing(&self, max_pending: usize, timeout: Duration) {
+        *self.inner.aggregate_limits.lock() = (max_pending.max(1), timeout);
+        let _guard = self.inner.invalidation_state.0.lock();
+        self.inner.invalidation_state.1.notify_all();
+    }
+
     pub fn retry_connect(&self) {
         let (lock, cv) = &self.inner.retry_state;
         *lock.lock() = true;
@@ -2453,6 +2529,13 @@ impl EngineClient {
         callback: FolderAggregateCallback,
     ) -> u64 {
         let request_id = self.inner.last_request_id.fetch_add(1, Ordering::AcqRel) + 1;
+        let (max_pending, timeout) = *self.inner.aggregate_limits.lock();
+        let now = Instant::now();
+        if let Some(session) = self.inner.active_session() {
+            let _ = session.reap_expired_aggregates(now);
+        }
+
+        let key = (volume_row_id, parent_frn_low, parent_frn_high);
         let payload = RequestFolderAggregatePayload {
             request_id,
             volume_row_id,
@@ -2461,15 +2544,68 @@ impl EngineClient {
         }
         .to_le_bytes()
         .to_vec();
-        if let Err(cb) = self.inner.admit_frame_with_registration(
-            UiMessageType::RequestFolderAggregate.to_u16(),
-            payload,
-            callback,
-            |session, cb| {
-                session.aggregate_callbacks.lock().insert(request_id, cb);
-            },
-        ) {
-            cb(FolderAggregateDelivery::unavailable(request_id));
+
+        // Atomically check transport + per-client aggregate budget, replacing any obsolete
+        // callback for the same folder key and rejecting distinct excess keys explicitly (Y3).
+        let frame_bytes = FRAME_HEADER_SIZE.saturating_add(payload.len());
+        let outcome: Result<Option<(u64, PendingFolderAggregate)>, FolderAggregateCallback> = {
+            if !self.inner.running.load(Ordering::Acquire) {
+                Err(callback)
+            } else {
+                let (lock, cv) = &self.inner.write_queue;
+                let mut q = lock.lock();
+                if let Some(session) = q.active_session.as_ref().cloned()
+                    && !session.is_retired()
+                    && q.frames.len() < q.max_frames
+                    && q.queued_bytes.saturating_add(frame_bytes) <= q.max_bytes
+                {
+                    let mut map = session.aggregate_callbacks.lock();
+                    let existing_same_key = map
+                        .iter()
+                        .find(|(_, entry)| entry.key == key)
+                        .map(|(&old_id, _)| old_id);
+                    if existing_same_key.is_none() && map.len() >= max_pending {
+                        Err(callback)
+                    } else {
+                        let replaced = existing_same_key
+                            .and_then(|old_id| map.remove(&old_id).map(|entry| (old_id, entry)));
+                        map.insert(
+                            request_id,
+                            PendingFolderAggregate {
+                                key,
+                                deadline: now + timeout,
+                                callback,
+                            },
+                        );
+                        drop(map);
+                        q.frames.push_back(ClientOutboundFrame {
+                            session,
+                            message_type: UiMessageType::RequestFolderAggregate.to_u16(),
+                            payload,
+                        });
+                        q.queued_bytes = q.queued_bytes.saturating_add(frame_bytes);
+                        cv.notify_one();
+                        Ok(replaced)
+                    }
+                } else {
+                    Err(callback)
+                }
+            }
+        };
+
+        match outcome {
+            Ok(replaced) => {
+                if let Some((old_id, old_entry)) = replaced {
+                    (old_entry.callback)(FolderAggregateDelivery::unavailable(old_id));
+                }
+                // Lock `invalidation_state.0` while notifying so `invalidation_loop` cannot
+                // miss the new aggregate timeout deadline between its check and `cv.wait`.
+                let _guard = self.inner.invalidation_state.0.lock();
+                self.inner.invalidation_state.1.notify_one();
+            }
+            Err(cb) => {
+                cb(FolderAggregateDelivery::unavailable(request_id));
+            }
         }
         request_id
     }
@@ -5836,5 +5972,262 @@ mod tests {
             after_handles <= baseline_handles + 6,
             "handle leak across repeated start/stop: baseline={baseline_handles}, after={after_handles}"
         );
+    }
+
+    /// Y3 client side: bounded folder aggregate callback retention through duplicate-key
+    /// replacement, per-client overload cap, automatic timeout retirement, and disconnect.
+    #[test]
+    fn y3_bounded_client_aggregate_retention_replacement_overload_and_timeout() {
+        use ff_ipc::pipe_listener::{DEFAULT_MAX_CONCURRENT_CONNECTIONS, PipeListener};
+        use ff_protocol::ui_protocol::{
+            FolderAggregateResultV2Payload, RequestFolderAggregatePayload,
+        };
+
+        let tok = format!(
+            "{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let pipe_name = format!(r"\\.\pipe\FastFiles.Y3Client.{tok}");
+        let section_prefix = format!(r"Local\FastFiles.Y3Snap.{tok}");
+        let _m1 = TestSnapshotMapping::create(&section_prefix, 1);
+
+        let reply_gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let rg_srv = Arc::clone(&reply_gate);
+        let sec_srv = section_prefix.clone();
+
+        let listener = PipeListener::new();
+        listener
+            .start_with_shutdown(
+                &pipe_name,
+                None,
+                DEFAULT_MAX_CONCURRENT_CONNECTIONS,
+                move |pipe, stop| {
+                    let dl = Some(Instant::now() + Duration::from_secs(5));
+                    let (st, fr) = read_frame_overlapped_detailed(&pipe, Some(stop.as_ref()), dl);
+                    if st != FrameReadStatus::Ok || fr.is_none() {
+                        return;
+                    }
+                    let ack = SubscribeAckPayload {
+                        generation_id: 1,
+                        section_name: sec_srv.encode_utf16().collect(),
+                    }
+                    .encode()
+                    .unwrap();
+                    if !write_frame_overlapped(
+                        &pipe,
+                        UiMessageType::SubscribeAck.to_u16(),
+                        &ack,
+                        Some(stop.as_ref()),
+                        dl,
+                    ) {
+                        return;
+                    }
+                    let mut held: Vec<RequestFolderAggregatePayload> = Vec::new();
+                    while stop.wait(0) != 0 {
+                        let (rs, rf) = read_frame_overlapped_detailed(
+                            &pipe,
+                            Some(stop.as_ref()),
+                            Some(Instant::now() + Duration::from_millis(25)),
+                        );
+                        if rs == FrameReadStatus::Ok
+                            && let Some(f) = rf
+                            && f.header.message_type
+                                == UiMessageType::RequestFolderAggregate.to_u16()
+                            && let Some(p) = RequestFolderAggregatePayload::decode(&f.payload)
+                        {
+                            held.push(p);
+                        } else if rs == FrameReadStatus::Disconnected
+                            || rs == FrameReadStatus::Cancelled
+                        {
+                            break;
+                        }
+                        if *rg_srv.0.lock() && !held.is_empty() {
+                            for req in held.drain(..) {
+                                let r = FolderAggregateResultV2Payload {
+                                    request_id: req.request_id,
+                                    status: FolderAggregateStatus::Resolved,
+                                    item_count: 3,
+                                    total_size_bytes: 300,
+                                    total_allocated_size_bytes: 4096,
+                                    allocated_bytes_known_count: 3,
+                                    allocated_bytes_total_count: 3,
+                                };
+                                let _ = write_frame_overlapped(
+                                    &pipe,
+                                    UiMessageType::FolderAggregateResultV2.to_u16(),
+                                    &r.to_le_bytes(),
+                                    Some(stop.as_ref()),
+                                    Some(Instant::now() + Duration::from_secs(2)),
+                                );
+                            }
+                        }
+                    }
+                },
+            )
+            .expect("start listener");
+
+        let client = EngineClient::new();
+        let _rg_guard = BoolReleaseGuard(Arc::clone(&reply_gate));
+        client.set_aggregate_limits_for_testing(4, Duration::from_secs(10));
+
+        let connected = Arc::new((Mutex::new(false), Condvar::new()));
+        let conn_cb = Arc::clone(&connected);
+        client.start(
+            Arc::new(|_| {}),
+            Arc::new(move |st, _| {
+                if st == EngineConnectionState::Connected {
+                    *conn_cb.0.lock() = true;
+                    conn_cb.1.notify_all();
+                }
+            }),
+            Arc::new(|_, _| {}),
+            Some(&pipe_name),
+        );
+        {
+            let dl = Instant::now() + Duration::from_secs(4);
+            let mut g = connected.0.lock();
+            while !*g {
+                assert!(!connected.1.wait_until(&mut g, dl).timed_out());
+            }
+        }
+
+        // 1) Replacement retirement: 20 identical requests for the same folder keep pending == 1!
+        let mut counts = Vec::new();
+        let mut statuses = Vec::new();
+        for _ in 0..20 {
+            let cnt = Arc::new(AtomicUsize::new(0));
+            let st = Arc::new(Mutex::new(None));
+            let c_cb = Arc::clone(&cnt);
+            let s_cb = Arc::clone(&st);
+            client.request_folder_aggregate(
+                1,
+                500,
+                0,
+                Box::new(move |d| {
+                    c_cb.fetch_add(1, Ordering::AcqRel);
+                    *s_cb.lock() = Some(d.status);
+                }),
+            );
+            counts.push(cnt);
+            statuses.push(st);
+        }
+        assert_eq!(
+            client.pending_folder_aggregate_count(),
+            1,
+            "Y3 violation: duplicate folder aggregate requests accumulated {} callbacks instead of 1!",
+            client.pending_folder_aggregate_count()
+        );
+        for (i, cnt) in counts[..19].iter().enumerate() {
+            assert_eq!(
+                cnt.load(Ordering::Acquire),
+                1,
+                "obsolete replaced callback {i} must settle once immediately"
+            );
+            assert_eq!(*statuses[i].lock(), Some(FolderAggregateStatus::NotFound));
+        }
+
+        // 2) Overload cap across distinct folders (cap = 4; 1 already pending -> 3 more accepted, 8 rejected!).
+        let mut excess_counts = Vec::new();
+        let mut excess_statuses = Vec::new();
+        for frn in 600..611u64 {
+            let cnt = Arc::new(AtomicUsize::new(0));
+            let st = Arc::new(Mutex::new(None));
+            let c_cb = Arc::clone(&cnt);
+            let s_cb = Arc::clone(&st);
+            client.request_folder_aggregate(
+                1,
+                frn,
+                0,
+                Box::new(move |d| {
+                    c_cb.fetch_add(1, Ordering::AcqRel);
+                    *s_cb.lock() = Some(d.status);
+                }),
+            );
+            excess_counts.push(cnt);
+            excess_statuses.push(st);
+        }
+        assert!(
+            client.pending_folder_aggregate_count() <= 4,
+            "Y3 violation: client pending aggregate count {} exceeded cap 4!",
+            client.pending_folder_aggregate_count()
+        );
+        for (i, cnt) in excess_counts[3..].iter().enumerate() {
+            assert_eq!(
+                cnt.load(Ordering::Acquire),
+                1,
+                "overload-rejected callback {i} must settle explicitly"
+            );
+            assert_eq!(
+                *excess_statuses[3 + i].lock(),
+                Some(FolderAggregateStatus::NotFound)
+            );
+        }
+
+        // Release server replies -> all 4 accepted settle Resolved and pending count reaches 0!
+        {
+            *reply_gate.0.lock() = true;
+            reply_gate.1.notify_all();
+        }
+        let dl = Instant::now() + Duration::from_secs(3);
+        while client.pending_folder_aggregate_count() > 0 && Instant::now() < dl {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(client.pending_folder_aggregate_count(), 0);
+        assert_eq!(counts[19].load(Ordering::Acquire), 1);
+        assert_eq!(*statuses[19].lock(), Some(FolderAggregateStatus::Resolved));
+        for i in 0..3 {
+            assert_eq!(excess_counts[i].load(Ordering::Acquire), 1);
+            assert_eq!(
+                *excess_statuses[i].lock(),
+                Some(FolderAggregateStatus::Resolved)
+            );
+        }
+
+        // 3) Automatic timeout retirement while peer is silent + late reply causes zero double-settlement!
+        {
+            *reply_gate.0.lock() = false;
+        }
+        client.set_aggregate_limits_for_testing(4, Duration::from_millis(60));
+        let to_cnt = Arc::new(AtomicUsize::new(0));
+        let to_st = Arc::new((Mutex::new(None), Condvar::new()));
+        let tc = Arc::clone(&to_cnt);
+        let ts = Arc::clone(&to_st);
+        client.request_folder_aggregate(
+            1,
+            777,
+            0,
+            Box::new(move |d| {
+                tc.fetch_add(1, Ordering::AcqRel);
+                *ts.0.lock() = Some(d.status);
+                ts.1.notify_all();
+            }),
+        );
+        {
+            let dl = Instant::now() + Duration::from_secs(2);
+            let mut g = to_st.0.lock();
+            while g.is_none() {
+                assert!(
+                    !to_st.1.wait_until(&mut g, dl).timed_out(),
+                    "Y3 violation: timed-out aggregate callback was never retired!"
+                );
+            }
+            assert_eq!(*g, Some(FolderAggregateStatus::NotFound));
+        }
+        assert_eq!(client.pending_folder_aggregate_count(), 0);
+
+        // Late server reply arrives AFTER timeout -> must NOT double-invoke!
+        {
+            *reply_gate.0.lock() = true;
+            reply_gate.1.notify_all();
+        }
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(to_cnt.load(Ordering::Acquire), 1);
+
+        client.stop();
+        listener.stop();
     }
 }
