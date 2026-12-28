@@ -12,7 +12,8 @@ use ff_protocol::windows_path::windows_path_equal;
 use ff_ui_core::seams::storage_percentage::compute_storage_percentage;
 use ff_ui_core::seams::treemap_semantics::treemap_format_size;
 use ff_ui_core::storage::{
-    CushionTreemap, ExtensionSummary, StorageTree, TreemapHitResult, TreemapLayoutOptions,
+    CushionTreemap, ExtensionSummary, ScanCoverageStatus, StorageTree, TreemapHitResult,
+    TreemapLayoutOptions, format_node_allocated_label, format_summary_allocated_label,
 };
 use ff_ui_core::ui_theme::{ColorF, RectF, UiTheme};
 use ff_ui_win32::d2d_renderer::{D2DRenderer, TextStyle};
@@ -494,6 +495,36 @@ impl DiskMapView {
     #[must_use]
     pub fn is_scanning(&self) -> bool {
         self.scanning
+    }
+
+    /// Marks any displayed tree visibly incomplete when a scan is cancelled or fails
+    /// after an intermediate snapshot was already shown.
+    pub fn mark_incomplete(&mut self, status: ScanCoverageStatus) {
+        self.scanning = false;
+        if let Some(existing) = self.tree.as_ref() {
+            let mut updated = (**existing).clone();
+            updated.mark_coverage_status(status);
+            self.tree = Some(Arc::new(updated));
+        }
+        self.rebuild_header_layout();
+        self.notify_repaint();
+    }
+
+    /// Returns a concise coverage/accounting summary for the current tree (or empty if none).
+    #[must_use]
+    pub fn coverage_summary(&self) -> String {
+        self.tree
+            .as_ref()
+            .map(|t| t.format_coverage_summary())
+            .unwrap_or_default()
+    }
+
+    /// Truthful formatted "On Disk" label for `node_idx` in the folder tree.
+    #[must_use]
+    pub fn format_row_on_disk_label(&self, node_idx: u32) -> Option<String> {
+        let tree = self.tree.as_ref()?;
+        let node = tree.nodes.get(node_idx as usize)?;
+        Some(format_node_allocated_label(node))
     }
 
     /// Re-bakes the BGRA8 `CushionTreemap` GPU bitmap when needed, honoring the
@@ -1029,7 +1060,7 @@ impl DiskMapView {
         self.sorted_extensions = tree.extension_breakdown.clone();
         if self.use_allocated {
             self.sorted_extensions
-                .sort_by_key(|e| std::cmp::Reverse(e.allocated_bytes));
+                .sort_by_key(|e| std::cmp::Reverse(e.effective_allocated_bytes()));
         }
         let total_h = self.sorted_extensions.len() as f32 * 26.0;
         self.ext_scrollbar
@@ -1404,6 +1435,30 @@ impl DiskMapView {
                 draw_text_centered(ctx, &text_fmt, &seg.label, to_d2d_rect(seg.rect), &tb);
             }
         }
+        let summary = self.coverage_summary();
+        if !summary.is_empty() {
+            let badge_w =
+                (summary.len() as f32 * 6.5 + 16.0).min(self.breadcrumb_rect.width() * 0.55);
+            let badge_rect = RectF::new(
+                (self.breadcrumb_rect.right - badge_w - 8.0).max(self.breadcrumb_rect.left + 8.0),
+                self.breadcrumb_rect.top + 2.0,
+                self.breadcrumb_rect.right - 8.0,
+                self.breadcrumb_rect.bottom - 2.0,
+            );
+            let badge_col = if self.tree.as_ref().is_some_and(|t| {
+                t.has_incomplete_coverage() || !t.nodes[0].is_physical_total_exact()
+            }) {
+                theme.warning
+            } else {
+                theme.text_secondary
+            };
+            if let Some(tb) = renderer
+                .solid_brush(to_d2d_color(badge_col))
+                .and_then(|b| b.cast::<ID2D1Brush>().ok())
+            {
+                draw_text_centered(ctx, &text_fmt, &summary, to_d2d_rect(badge_rect), &tb);
+            }
+        }
     }
 
     fn render_folder_tree(
@@ -1548,7 +1603,11 @@ impl DiskMapView {
                     &tb,
                 );
                 let node = &tree.nodes[row.node_idx as usize];
-                let sz_str = treemap_format_size(node.logical_bytes);
+                let sz_str = if node.is_partial() {
+                    format!("{} (partial)", treemap_format_size(node.logical_bytes))
+                } else {
+                    treemap_format_size(node.logical_bytes)
+                };
                 draw_text_at(
                     ctx,
                     &caption_fmt,
@@ -1559,11 +1618,7 @@ impl DiskMapView {
                     &tb,
                 );
                 if cols.show_on_disk {
-                    let disk_str = if node.is_allocated_known() {
-                        treemap_format_size(node.allocated_bytes)
-                    } else {
-                        "\u{2014}".to_owned()
-                    };
+                    let disk_str = format_node_allocated_label(node);
                     draw_text_at(
                         ctx,
                         &caption_fmt,
@@ -1685,16 +1740,21 @@ impl DiskMapView {
                     2.0,
                 );
             }
-            let bytes = if self.use_allocated {
-                ext.allocated_bytes
+            let size_label = if self.use_allocated {
+                format_summary_allocated_label(
+                    ext.allocated_bytes,
+                    ext.estimated_allocated_bytes,
+                    ext.allocation_coverage,
+                    ext.identity_uncertain,
+                    tree.is_partial,
+                    ext.logical_bytes,
+                )
+            } else if tree.is_partial {
+                format!("{} (partial)", treemap_format_size(ext.logical_bytes))
             } else {
-                ext.logical_bytes
+                treemap_format_size(ext.logical_bytes)
             };
-            let label = format!(
-                "{}  ({})",
-                tree.extension_of(ext.ext_id),
-                treemap_format_size(bytes)
-            );
+            let label = format!("{}  ({size_label})", tree.extension_of(ext.ext_id));
             if let Some(tb) = renderer
                 .solid_brush(to_d2d_color(theme.text))
                 .and_then(|b| b.cast::<ID2D1Brush>().ok())
@@ -1833,8 +1893,22 @@ impl DiskMapView {
         } else {
             tree.name_of(idx).to_owned()
         };
-        let bytes = tree.metric_bytes(idx, self.use_allocated);
-        let tip = format!("{name} \u{2022} {}", treemap_format_size(bytes));
+        let node = &tree.nodes[idx as usize];
+        let size_str = if self.hovered_hit.is_aggregated {
+            let bytes = tree.metric_bytes(idx, self.use_allocated);
+            if node.is_partial() {
+                format!("{} (partial)", treemap_format_size(bytes))
+            } else {
+                treemap_format_size(bytes)
+            }
+        } else if self.use_allocated {
+            format_node_allocated_label(node)
+        } else if node.is_partial() {
+            format!("{} (partial)", treemap_format_size(node.logical_bytes))
+        } else {
+            treemap_format_size(node.logical_bytes)
+        };
+        let tip = format!("{name} \u{2022} {size_str}");
         let tip_w = (tip.len() as f32 * 7.0 + 20.0).clamp(120.0, 360.0);
         let tip_h = 28.0;
         let x = (self.hover_mouse_x + 14.0)

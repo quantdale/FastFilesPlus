@@ -1,9 +1,11 @@
 //! Compact flat-arena storage tree (`StorageTree.h/.cpp`).
 
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::seams::treemap_semantics::treemap_format_size;
 
 #[derive(Default)]
 struct FastExtHasher(u64);
@@ -36,6 +38,55 @@ pub const K_STORAGE_FLAG_CLOUD_PLACEHOLDER: u8 = 1 << 1;
 pub const K_STORAGE_FLAG_ALLOCATED_KNOWN: u8 = 1 << 2;
 pub const K_STORAGE_FLAG_PARTIAL: u8 = 1 << 3;
 pub const K_STORAGE_FLAG_SPARSE_OR_COMPRESSED: u8 = 1 << 4;
+pub const K_STORAGE_FLAG_ALLOCATED_PARTIAL: u8 = 1 << 5;
+pub const K_STORAGE_FLAG_HARD_LINK_ALIAS: u8 = 1 << 6;
+pub const K_STORAGE_FLAG_IDENTITY_UNCERTAIN: u8 = 1 << 7;
+
+/// Completeness of physical allocation measurements for a node, summary, or scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AllocationCoverage {
+    /// No measured allocation data was available (all non-empty items used logical fallback).
+    #[default]
+    Unknown,
+    /// Mixed measured and unknown/fallback allocation items; combined total is an estimate.
+    Partial,
+    /// Every item in this node/group has verified measured allocation (including known zero).
+    Exact,
+}
+
+/// Overall scan coverage state, distinguishing a finished worker from a complete listing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScanCoverageStatus {
+    /// Progressive snapshot emitted while the scan is still running.
+    #[default]
+    InProgress,
+    /// Worker finished and every directory in scope enumerated cleanly.
+    Complete,
+    /// Worker finished, but one or more directories failed or stopped mid-enumeration.
+    Partial,
+    /// Scan was cancelled before completing; displayed/cached data is incomplete.
+    Cancelled,
+    /// Scan terminated due to an error; displayed/cached data is incomplete.
+    Failed,
+}
+
+/// Stable volume-scoped file identity used to deduplicate physical hard-link storage
+/// within a scan scope without collapsing navigable paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct StorageFileIdentity {
+    pub volume_id: u64,
+    pub file_id_low: u64,
+    pub file_id_high: u64,
+}
+
+impl StorageFileIdentity {
+    #[must_use]
+    pub const fn is_valid(&self) -> bool {
+        self.volume_id != 0
+            && !(self.file_id_low == 0 && self.file_id_high == 0)
+            && !(self.file_id_low == u64::MAX && self.file_id_high == u64::MAX)
+    }
+}
 
 pub const K_STORAGE_CATEGORY_OTHER: u8 = 0;
 pub const K_STORAGE_CATEGORY_VIDEOS: u8 = 1;
@@ -49,7 +100,7 @@ pub const K_STORAGE_CATEGORY_VMS: u8 = 8;
 pub const K_STORAGE_CATEGORY_GAMES: u8 = 9;
 pub const K_STORAGE_CATEGORY_COUNT: usize = 10;
 
-/// Compact flat-arena node representation.
+/// Compact flat-arena node representation (64 bytes, 1 cache line).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StorageNode {
     pub parent_idx: u32,
@@ -61,11 +112,21 @@ pub struct StorageNode {
     pub category_index: u8,
     pub flags: u8,
     pub logical_bytes: u64,
+    /// Measured physical allocated bytes ONLY (excludes logical fallback for unknown files;
+    /// zero for unknown-allocation files and for non-charged hard-link aliases).
     pub allocated_bytes: u64,
+    /// Combined physical estimate: `allocated_bytes` plus logical fallback for items whose
+    /// allocation is unknown. Equal to `allocated_bytes` when allocation coverage is `Exact`.
+    pub estimated_allocated_bytes: u64,
     pub file_count: u32,
     pub folder_count: u32,
     pub modified_time: u64,
 }
+
+const _: () = assert!(
+    std::mem::size_of::<StorageNode>() == 64,
+    "StorageNode should stay compact at 64 bytes"
+);
 
 impl Default for StorageNode {
     fn default() -> Self {
@@ -80,6 +141,7 @@ impl Default for StorageNode {
             flags: 0,
             logical_bytes: 0,
             allocated_bytes: 0,
+            estimated_allocated_bytes: 0,
             file_count: 0,
             folder_count: 0,
             modified_time: 0,
@@ -98,9 +160,27 @@ impl StorageNode {
         (self.flags & K_STORAGE_FLAG_CLOUD_PLACEHOLDER) != 0
     }
 
+    /// Returns `true` only when allocation is exact (all descendants have measured allocation).
     #[must_use]
     pub const fn is_allocated_known(&self) -> bool {
         (self.flags & K_STORAGE_FLAG_ALLOCATED_KNOWN) != 0
+            && (self.flags & K_STORAGE_FLAG_ALLOCATED_PARTIAL) == 0
+    }
+
+    #[must_use]
+    pub const fn is_allocated_partial(&self) -> bool {
+        (self.flags & K_STORAGE_FLAG_ALLOCATED_PARTIAL) != 0
+    }
+
+    #[must_use]
+    pub const fn allocation_coverage(&self) -> AllocationCoverage {
+        if (self.flags & K_STORAGE_FLAG_ALLOCATED_PARTIAL) != 0 {
+            AllocationCoverage::Partial
+        } else if (self.flags & K_STORAGE_FLAG_ALLOCATED_KNOWN) != 0 {
+            AllocationCoverage::Exact
+        } else {
+            AllocationCoverage::Unknown
+        }
     }
 
     #[must_use]
@@ -112,6 +192,112 @@ impl StorageNode {
     pub const fn is_sparse_or_compressed(&self) -> bool {
         (self.flags & K_STORAGE_FLAG_SPARSE_OR_COMPRESSED) != 0
     }
+
+    #[must_use]
+    pub const fn is_hard_link_alias(&self) -> bool {
+        (self.flags & K_STORAGE_FLAG_HARD_LINK_ALIAS) != 0
+    }
+
+    #[must_use]
+    pub const fn is_identity_uncertain(&self) -> bool {
+        (self.flags & K_STORAGE_FLAG_IDENTITY_UNCERTAIN) != 0
+    }
+
+    /// Returns `true` when physical allocation is exact, enumeration is complete, and file
+    /// identities were verified so shared physical storage is not unverified.
+    #[must_use]
+    pub const fn is_physical_total_exact(&self) -> bool {
+        matches!(self.allocation_coverage(), AllocationCoverage::Exact)
+            && !self.is_identity_uncertain()
+            && !self.is_partial()
+    }
+
+    /// Returns measured allocated bytes when exact, or the combined measured+fallback estimate
+    /// when allocation coverage is partial or unknown.
+    #[must_use]
+    pub const fn effective_allocated_bytes(&self) -> u64 {
+        if self.is_allocated_known() {
+            self.allocated_bytes
+        } else if self.estimated_allocated_bytes != 0 || self.allocated_bytes == 0 {
+            self.estimated_allocated_bytes
+        } else {
+            self.allocated_bytes
+        }
+    }
+}
+
+/// Truthful human-readable physical ("On Disk") size label for a single node.
+///
+/// Distinguishes known zero (`"0 B"`), non-charged hard-link aliases (`"0 B (shared)"`),
+/// unknown allocation (`"Unknown"` / `"~X (est.)"`), mixed/partial estimates (`"~X (est.)"`),
+/// unverified hard-link identity totals (`"~X (est.)"`), and partial directory enumeration.
+#[must_use]
+pub fn format_node_allocated_label(node: &StorageNode) -> String {
+    if !node.is_dir() && node.is_hard_link_alias() {
+        return "0 B (shared)".to_owned();
+    }
+    format_summary_allocated_label(
+        node.allocated_bytes,
+        node.effective_allocated_bytes(),
+        node.allocation_coverage(),
+        node.is_identity_uncertain(),
+        node.is_partial(),
+        node.logical_bytes,
+    )
+}
+
+/// Truthful human-readable physical ("On Disk") size label for an aggregate summary.
+#[must_use]
+pub fn format_summary_allocated_label(
+    measured_bytes: u64,
+    estimated_bytes: u64,
+    coverage: AllocationCoverage,
+    identity_uncertain: bool,
+    is_partial: bool,
+    logical_bytes: u64,
+) -> String {
+    match coverage {
+        AllocationCoverage::Exact => {
+            if identity_uncertain {
+                if is_partial {
+                    format!("~{} (est., partial)", treemap_format_size(measured_bytes))
+                } else {
+                    format!("~{} (est.)", treemap_format_size(measured_bytes))
+                }
+            } else if is_partial {
+                format!("{} (partial)", treemap_format_size(measured_bytes))
+            } else {
+                treemap_format_size(measured_bytes)
+            }
+        }
+        AllocationCoverage::Partial => {
+            if is_partial {
+                format!("~{} (est., partial)", treemap_format_size(estimated_bytes))
+            } else {
+                format!("~{} (est.)", treemap_format_size(estimated_bytes))
+            }
+        }
+        AllocationCoverage::Unknown => {
+            if estimated_bytes == 0 && logical_bytes == 0 {
+                if is_partial {
+                    "Unknown (partial)".to_owned()
+                } else {
+                    "Unknown".to_owned()
+                }
+            } else {
+                let est = if estimated_bytes > 0 {
+                    estimated_bytes
+                } else {
+                    logical_bytes
+                };
+                if is_partial {
+                    format!("~{} (est., partial)", treemap_format_size(est))
+                } else {
+                    format!("~{} (est.)", treemap_format_size(est))
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -119,8 +305,31 @@ pub struct ExtensionSummary {
     pub ext_id: u16,
     pub category_index: u8,
     pub logical_bytes: u64,
+    /// Measured physical allocated bytes only (deduplicated for proven hard links).
     pub allocated_bytes: u64,
+    /// Combined physical estimate (measured + logical fallback for unknown allocation).
+    pub estimated_allocated_bytes: u64,
+    pub allocation_coverage: AllocationCoverage,
+    pub identity_uncertain: bool,
     pub file_count: u32,
+    pub shared_alias_count: u32,
+}
+
+impl ExtensionSummary {
+    #[must_use]
+    pub const fn effective_allocated_bytes(&self) -> u64 {
+        match self.allocation_coverage {
+            AllocationCoverage::Exact => self.allocated_bytes,
+            AllocationCoverage::Partial | AllocationCoverage::Unknown => {
+                self.estimated_allocated_bytes
+            }
+        }
+    }
+
+    #[must_use]
+    pub const fn is_physical_exact(&self) -> bool {
+        matches!(self.allocation_coverage, AllocationCoverage::Exact) && !self.identity_uncertain
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -129,8 +338,31 @@ pub struct CategorySummary {
     pub id: String,
     pub label: String,
     pub logical_bytes: u64,
+    /// Measured physical allocated bytes only (deduplicated for proven hard links).
     pub allocated_bytes: u64,
+    /// Combined physical estimate (measured + logical fallback for unknown allocation).
+    pub estimated_allocated_bytes: u64,
+    pub allocation_coverage: AllocationCoverage,
+    pub identity_uncertain: bool,
     pub file_count: u32,
+    pub shared_alias_count: u32,
+}
+
+impl CategorySummary {
+    #[must_use]
+    pub const fn effective_allocated_bytes(&self) -> u64 {
+        match self.allocation_coverage {
+            AllocationCoverage::Exact => self.allocated_bytes,
+            AllocationCoverage::Partial | AllocationCoverage::Unknown => {
+                self.estimated_allocated_bytes
+            }
+        }
+    }
+
+    #[must_use]
+    pub const fn is_physical_exact(&self) -> bool {
+        matches!(self.allocation_coverage, AllocationCoverage::Exact) && !self.identity_uncertain
+    }
 }
 
 const EXTENSION_CATEGORY_TABLE: &[(&str, u8)] = &[
@@ -437,6 +669,10 @@ pub const fn node_metric_bytes(n: &StorageNode, use_allocated: bool) -> u64 {
     }
     if n.is_allocated_known() {
         n.allocated_bytes
+    } else if n.estimated_allocated_bytes != 0 {
+        n.estimated_allocated_bytes
+    } else if n.is_hard_link_alias() {
+        0
     } else {
         n.logical_bytes
     }
@@ -521,6 +757,14 @@ pub struct StorageTree {
     pub scan_elapsed_ms: u64,
     pub is_partial: bool,
     pub scan_complete: bool,
+    pub coverage_status: ScanCoverageStatus,
+    pub partial_dir_count: u32,
+    pub shared_file_groups: u32,
+    pub shared_alias_count: u32,
+    pub shared_bytes_saved: u64,
+    pub identity_uncertain: bool,
+    pub peak_identity_map_bytes: usize,
+    pending_file_identities: Vec<(u32, StorageFileIdentity)>,
 }
 
 impl StorageTree {
@@ -530,6 +774,119 @@ impl StorageTree {
             extensions: vec![String::new()],
             ..Default::default()
         }
+    }
+
+    /// Registers a volume-scoped file identity for `node_idx` to be deduplicated
+    /// deterministically during [`Self::finalize_rollups_at`].
+    pub fn register_file_identity(&mut self, node_idx: u32, id: StorageFileIdentity) {
+        if id.is_valid() {
+            self.pending_file_identities.push((node_idx, id));
+        } else if let Some(node) = self.nodes.get_mut(node_idx as usize)
+            && !node.is_dir()
+        {
+            node.flags |= K_STORAGE_FLAG_IDENTITY_UNCERTAIN;
+            self.identity_uncertain = true;
+        }
+    }
+
+    /// Updates this tree's scan coverage state (for example when a scan terminates as
+    /// `Cancelled` or `Failed` after an intermediate snapshot was cached or displayed).
+    pub fn mark_coverage_status(&mut self, status: ScanCoverageStatus) {
+        self.coverage_status = status;
+        match status {
+            ScanCoverageStatus::Complete => {
+                self.scan_complete = true;
+                self.is_partial = false;
+            }
+            ScanCoverageStatus::Partial => {
+                self.scan_complete = true;
+                self.is_partial = true;
+            }
+            ScanCoverageStatus::InProgress
+            | ScanCoverageStatus::Cancelled
+            | ScanCoverageStatus::Failed => {
+                self.scan_complete = false;
+                self.is_partial = true;
+            }
+        }
+    }
+
+    /// Returns `true` only when the scan finished AND every directory in scope enumerated cleanly.
+    #[must_use]
+    pub const fn is_listing_complete(&self) -> bool {
+        matches!(self.coverage_status, ScanCoverageStatus::Complete)
+            && self.scan_complete
+            && !self.is_partial
+    }
+
+    /// Returns `true` whenever coverage is incomplete (in-progress, partial, cancelled, or failed).
+    #[must_use]
+    pub const fn has_incomplete_coverage(&self) -> bool {
+        !self.is_listing_complete()
+    }
+
+    #[must_use]
+    pub fn root_allocation_coverage(&self) -> AllocationCoverage {
+        self.nodes.first().map_or(
+            AllocationCoverage::Unknown,
+            StorageNode::allocation_coverage,
+        )
+    }
+
+    /// Concise human-readable summary of enumeration coverage, allocation exactness,
+    /// and shared hard-link attribution for both Disk Map and Storage Analysis views.
+    #[must_use]
+    pub fn format_coverage_summary(&self) -> String {
+        let mut parts: Vec<String> = Vec::with_capacity(3);
+        match self.coverage_status {
+            ScanCoverageStatus::InProgress => parts.push("Scanning (partial)".to_owned()),
+            ScanCoverageStatus::Complete => {
+                if self.is_partial {
+                    parts.push("Partial coverage".to_owned());
+                } else {
+                    parts.push("Complete".to_owned());
+                }
+            }
+            ScanCoverageStatus::Partial => {
+                if self.partial_dir_count > 0 {
+                    parts.push(format!(
+                        "Partial ({} {} incomplete)",
+                        self.partial_dir_count,
+                        if self.partial_dir_count == 1 {
+                            "folder"
+                        } else {
+                            "folders"
+                        }
+                    ));
+                } else {
+                    parts.push("Partial coverage".to_owned());
+                }
+            }
+            ScanCoverageStatus::Cancelled => parts.push("Cancelled (incomplete)".to_owned()),
+            ScanCoverageStatus::Failed => parts.push("Failed (incomplete)".to_owned()),
+        }
+
+        let alloc_cov = self.root_allocation_coverage();
+        if alloc_cov != AllocationCoverage::Exact {
+            parts.push("Estimated allocation".to_owned());
+        } else if self.identity_uncertain {
+            parts.push("Estimated physical total (unverified links)".to_owned());
+        }
+
+        if self.shared_alias_count > 0 {
+            parts.push(format!(
+                "{} shared {} deduplicated ({} saved)",
+                self.shared_alias_count,
+                if self.shared_alias_count == 1 {
+                    "link"
+                } else {
+                    "links"
+                },
+                treemap_format_size(self.shared_bytes_saved)
+            ));
+        }
+
+        parts.join(" \u{00B7} ")
     }
 
     #[must_use]
@@ -869,11 +1226,139 @@ impl StorageTree {
         self.recent_large_files.clear();
 
         if self.nodes.is_empty() {
+            self.pending_file_identities.clear();
+            self.pending_file_identities.shrink_to_fit();
             return;
         }
         let node_count = self.nodes.len();
 
-        // Pass 1: Build BFS traversal order of directories from root (0) and compute O(N) bottom-up sums.
+        // Pass 0a: Normalize leaf file allocation fields so measured vs estimated bytes
+        // are strictly separated before deduplication and bottom-up rollups.
+        for node in &mut self.nodes {
+            if node.is_dir() {
+                continue;
+            }
+            node.flags &= !K_STORAGE_FLAG_ALLOCATED_PARTIAL;
+            if node.is_hard_link_alias() {
+                node.allocated_bytes = 0;
+                node.estimated_allocated_bytes = 0;
+            } else if node.is_allocated_known() {
+                node.estimated_allocated_bytes = node.allocated_bytes;
+            } else {
+                node.allocated_bytes = 0;
+                node.estimated_allocated_bytes = node.logical_bytes;
+            }
+            if node.is_identity_uncertain() {
+                self.identity_uncertain = true;
+            }
+        }
+
+        // Pass 0b: Deterministic volume-scoped hard-link deduplication BEFORE Pass 1 sums
+        // and Pass 2 sibling reordering. Every alias remains navigable with its logical size;
+        // measured physical allocation is charged once to the lexicographically smallest
+        // case-folded relative path within scope so attribution is invariant to scan order.
+        if !self.pending_file_identities.is_empty() {
+            let pending = std::mem::take(&mut self.pending_file_identities);
+            let pending_bytes =
+                pending.capacity() * std::mem::size_of::<(u32, StorageFileIdentity)>();
+            let mut volumes: Vec<u64> = Vec::with_capacity(2);
+            let mut seen_64: HashMap<(u32, u64), u32, BuildHasherDefault<FastExtHasher>> =
+                HashMap::with_capacity_and_hasher(
+                    pending.len(),
+                    BuildHasherDefault::<FastExtHasher>::default(),
+                );
+            let mut seen_128: HashMap<(u32, u64, u64), u32, BuildHasherDefault<FastExtHasher>> =
+                HashMap::default();
+            let mut shared_owners: HashSet<u32, BuildHasherDefault<FastExtHasher>> =
+                HashSet::default();
+
+            for (node_idx, id) in pending {
+                if (node_idx as usize) >= node_count
+                    || self.nodes[node_idx as usize].is_dir()
+                    || !id.is_valid()
+                {
+                    continue;
+                }
+                let vol_idx = match volumes.iter().position(|&v| v == id.volume_id) {
+                    Some(i) => i as u32,
+                    None => {
+                        let i = volumes.len() as u32;
+                        volumes.push(id.volume_id);
+                        i
+                    }
+                };
+
+                let existing_opt = if id.file_id_high == 0 {
+                    seen_64.get(&(vol_idx, id.file_id_low)).copied()
+                } else {
+                    seen_128
+                        .get(&(vol_idx, id.file_id_low, id.file_id_high))
+                        .copied()
+                };
+
+                let Some(existing_idx) = existing_opt else {
+                    if id.file_id_high == 0 {
+                        seen_64.insert((vol_idx, id.file_id_low), node_idx);
+                    } else {
+                        seen_128.insert((vol_idx, id.file_id_low, id.file_id_high), node_idx);
+                    }
+                    continue;
+                };
+
+                if existing_idx == node_idx {
+                    continue;
+                }
+
+                let candidate_wins =
+                    compare_relative_paths_ci(self, node_idx, existing_idx) == Ordering::Less;
+                let (winner_idx, loser_idx) = if candidate_wins {
+                    if id.file_id_high == 0 {
+                        seen_64.insert((vol_idx, id.file_id_low), node_idx);
+                    } else {
+                        seen_128.insert((vol_idx, id.file_id_low, id.file_id_high), node_idx);
+                    }
+                    shared_owners.remove(&existing_idx);
+                    shared_owners.insert(node_idx);
+                    (node_idx, existing_idx)
+                } else {
+                    shared_owners.insert(existing_idx);
+                    (existing_idx, node_idx)
+                };
+
+                // Preserve measured allocation on the winner if only the loser had it known.
+                let loser_known = self.nodes[loser_idx as usize].is_allocated_known();
+                let loser_alloc = self.nodes[loser_idx as usize].allocated_bytes;
+                let loser_est = self.nodes[loser_idx as usize].estimated_allocated_bytes;
+                if !self.nodes[winner_idx as usize].is_allocated_known() && loser_known {
+                    let w = &mut self.nodes[winner_idx as usize];
+                    w.flags |= K_STORAGE_FLAG_ALLOCATED_KNOWN;
+                    w.allocated_bytes = loser_alloc;
+                    w.estimated_allocated_bytes = loser_alloc;
+                }
+                self.nodes[winner_idx as usize].flags &= !K_STORAGE_FLAG_HARD_LINK_ALIAS;
+
+                let saved = if loser_known { loser_alloc } else { loser_est };
+                self.shared_bytes_saved = self.shared_bytes_saved.saturating_add(saved);
+                self.shared_alias_count = self.shared_alias_count.saturating_add(1);
+
+                let loser = &mut self.nodes[loser_idx as usize];
+                loser.flags |= K_STORAGE_FLAG_HARD_LINK_ALIAS;
+                loser.allocated_bytes = 0;
+                loser.estimated_allocated_bytes = 0;
+            }
+
+            self.shared_file_groups = self
+                .shared_file_groups
+                .saturating_add(shared_owners.len() as u32);
+            let map_bytes = pending_bytes
+                + seen_64.capacity() * (std::mem::size_of::<(u32, u64)>() + 8)
+                + seen_128.capacity() * (std::mem::size_of::<(u32, u64, u64)>() + 8)
+                + shared_owners.capacity() * 8;
+            self.peak_identity_map_bytes = self.peak_identity_map_bytes.max(map_bytes);
+        }
+
+        // Pass 1: Build BFS traversal order of directories from root (0) and compute O(N) bottom-up sums,
+        // propagating partial enumeration, uncertain identity, and exact/partial/unknown allocation coverage.
         let mut bfs_dirs = Vec::with_capacity((node_count / 8).max(16));
         if self.nodes[0].is_dir() {
             bfs_dirs.push(0u32);
@@ -898,46 +1383,102 @@ impl StorageTree {
             }
         }
 
+        // Count directly partial directories before upward propagation inflates parent counts.
+        let direct_partial_dirs = bfs_dirs
+            .iter()
+            .filter(|&&idx| self.nodes[idx as usize].is_partial())
+            .count() as u32;
+        self.partial_dir_count = self.partial_dir_count.max(direct_partial_dirs);
+        if direct_partial_dirs > 0 {
+            self.is_partial = true;
+        }
+
         for &u_idx in bfs_dirs.iter().rev() {
             let u = u_idx as usize;
             let dir = self.nodes[u];
             let mut sum_logical = 0u64;
-            let mut sum_allocated = 0u64;
+            let mut sum_measured_allocated = 0u64;
+            let mut sum_estimated_allocated = 0u64;
             let mut sum_files = 0u32;
             let mut sum_folders = 0u32;
-            let mut any_allocated_known = false;
+            let mut has_known_file = false;
+            let mut has_unknown_file = false;
+            let mut any_partial = dir.is_partial();
+            let mut any_uncertain_identity = dir.is_identity_uncertain();
 
             let start = dir.first_child_idx as usize;
             let count = dir.child_count as usize;
             if count > 0 && start < node_count && count <= node_count - start {
                 for child in &self.nodes[start..start + count] {
                     sum_logical = sum_logical.saturating_add(child.logical_bytes);
-                    if child.is_allocated_known() {
-                        sum_allocated = sum_allocated.saturating_add(child.allocated_bytes);
-                        any_allocated_known = true;
-                    } else {
-                        sum_allocated = sum_allocated.saturating_add(child.logical_bytes);
-                    }
+                    sum_measured_allocated =
+                        sum_measured_allocated.saturating_add(child.allocated_bytes);
+                    sum_estimated_allocated =
+                        sum_estimated_allocated.saturating_add(child.effective_allocated_bytes());
+                    any_partial |= child.is_partial();
+                    any_uncertain_identity |= child.is_identity_uncertain();
+
                     if child.is_dir() {
                         sum_folders = sum_folders
                             .saturating_add(1)
                             .saturating_add(child.folder_count);
                         sum_files = sum_files.saturating_add(child.file_count);
+                        match child.allocation_coverage() {
+                            AllocationCoverage::Exact => {
+                                // An empty subfolder carries no file measurements and must not
+                                // make a folder of unknown-allocation files look exact or partial.
+                                if child.file_count > 0 {
+                                    has_known_file = true;
+                                }
+                            }
+                            AllocationCoverage::Partial => {
+                                has_known_file = true;
+                                has_unknown_file = true;
+                            }
+                            AllocationCoverage::Unknown => {
+                                if child.file_count > 0 {
+                                    has_unknown_file = true;
+                                }
+                            }
+                        }
                     } else {
                         sum_files = sum_files.saturating_add(1);
+                        if child.is_allocated_known() {
+                            has_known_file = true;
+                        } else {
+                            has_unknown_file = true;
+                        }
                     }
                 }
             }
 
             let dir_mut = &mut self.nodes[u];
             dir_mut.logical_bytes = sum_logical;
-            dir_mut.allocated_bytes = sum_allocated;
+            dir_mut.allocated_bytes = sum_measured_allocated;
             dir_mut.file_count = sum_files;
             dir_mut.folder_count = sum_folders;
-            if any_allocated_known || count == 0 {
+
+            if any_partial {
+                dir_mut.flags |= K_STORAGE_FLAG_PARTIAL;
+                self.is_partial = true;
+            }
+            if any_uncertain_identity {
+                dir_mut.flags |= K_STORAGE_FLAG_IDENTITY_UNCERTAIN;
+                self.identity_uncertain = true;
+            }
+
+            if !has_unknown_file {
                 dir_mut.flags |= K_STORAGE_FLAG_ALLOCATED_KNOWN;
-            } else {
+                dir_mut.flags &= !K_STORAGE_FLAG_ALLOCATED_PARTIAL;
+                dir_mut.estimated_allocated_bytes = sum_measured_allocated;
+            } else if has_known_file {
                 dir_mut.flags &= !K_STORAGE_FLAG_ALLOCATED_KNOWN;
+                dir_mut.flags |= K_STORAGE_FLAG_ALLOCATED_PARTIAL;
+                dir_mut.estimated_allocated_bytes = sum_estimated_allocated;
+            } else {
+                dir_mut.flags &=
+                    !(K_STORAGE_FLAG_ALLOCATED_KNOWN | K_STORAGE_FLAG_ALLOCATED_PARTIAL);
+                dir_mut.estimated_allocated_bytes = sum_estimated_allocated;
             }
         }
 
@@ -1001,8 +1542,10 @@ impl StorageTree {
             }
         }
 
-        // Pass 3: Extension breakdown, category breakdown, and top-K min-heaps.
+        // Pass 3: Extension breakdown, category breakdown, and top-K min-heaps,
+        // keeping measured bytes and estimated totals distinct.
         let mut ext_totals = vec![ExtensionSummary::default(); self.extensions.len()];
+        let mut ext_cov_flags = vec![(false, false); self.extensions.len()]; // (has_known, has_unknown)
         for (i, es) in ext_totals.iter_mut().enumerate() {
             es.ext_id = i as u16;
         }
@@ -1016,9 +1559,14 @@ impl StorageTree {
                     label: Self::category_label(cat).to_owned(),
                     logical_bytes: 0,
                     allocated_bytes: 0,
+                    estimated_allocated_bytes: 0,
+                    allocation_coverage: AllocationCoverage::Unknown,
+                    identity_uncertain: false,
                     file_count: 0,
+                    shared_alias_count: 0,
                 }
             });
+        let mut cat_cov_flags = [(false, false); K_STORAGE_CATEGORY_COUNT];
 
         const MAX_LARGEST_FILES: usize = 500;
         const MAX_LARGEST_FOLDERS: usize = 200;
@@ -1036,11 +1584,8 @@ impl StorageTree {
 
         for (idx, n) in self.nodes.iter().enumerate() {
             let metric = node_metric_bytes(n, use_allocated_for_order);
-            let alloc = if n.is_allocated_known() {
-                n.allocated_bytes
-            } else {
-                n.logical_bytes
-            };
+            let measured_alloc = n.allocated_bytes;
+            let est_alloc = n.effective_allocated_bytes();
 
             if n.is_dir() {
                 if idx != 0
@@ -1071,15 +1616,29 @@ impl StorageTree {
             } else {
                 K_STORAGE_CATEGORY_OTHER
             };
-            let cs = &mut cat_totals[usize::from(cat)];
+            let cat_i = usize::from(cat);
+            let cs = &mut cat_totals[cat_i];
             cs.logical_bytes = cs.logical_bytes.saturating_add(n.logical_bytes);
-            cs.allocated_bytes = cs.allocated_bytes.saturating_add(alloc);
+            cs.allocated_bytes = cs.allocated_bytes.saturating_add(measured_alloc);
+            cs.estimated_allocated_bytes = cs.estimated_allocated_bytes.saturating_add(est_alloc);
             cs.file_count = cs.file_count.saturating_add(1);
+            if n.is_hard_link_alias() {
+                cs.shared_alias_count = cs.shared_alias_count.saturating_add(1);
+            }
+            if n.is_identity_uncertain() {
+                cs.identity_uncertain = true;
+            }
+            if n.is_allocated_known() {
+                cat_cov_flags[cat_i].0 = true;
+            } else {
+                cat_cov_flags[cat_i].1 = true;
+            }
 
             let ext_idx = usize::from(n.ext_id);
             if ext_idx >= ext_totals.len() {
                 let prev_len = ext_totals.len();
                 ext_totals.resize(ext_idx + 1, ExtensionSummary::default());
+                ext_cov_flags.resize(ext_idx + 1, (false, false));
                 for (i, es) in ext_totals.iter_mut().enumerate().skip(prev_len) {
                     es.ext_id = i as u16;
                 }
@@ -1089,8 +1648,20 @@ impl StorageTree {
                 es.category_index = cat;
             }
             es.logical_bytes = es.logical_bytes.saturating_add(n.logical_bytes);
-            es.allocated_bytes = es.allocated_bytes.saturating_add(alloc);
+            es.allocated_bytes = es.allocated_bytes.saturating_add(measured_alloc);
+            es.estimated_allocated_bytes = es.estimated_allocated_bytes.saturating_add(est_alloc);
             es.file_count = es.file_count.saturating_add(1);
+            if n.is_hard_link_alias() {
+                es.shared_alias_count = es.shared_alias_count.saturating_add(1);
+            }
+            if n.is_identity_uncertain() {
+                es.identity_uncertain = true;
+            }
+            if n.is_allocated_known() {
+                ext_cov_flags[ext_idx].0 = true;
+            } else {
+                ext_cov_flags[ext_idx].1 = true;
+            }
 
             if metric > 0 || n.logical_bytes > 0 {
                 if largest_file_heap.len() < MAX_LARGEST_FILES || metric >= min_file_primary {
@@ -1132,18 +1703,25 @@ impl StorageTree {
             }
         }
 
+        for (es, &(has_known, has_unknown)) in ext_totals.iter_mut().zip(ext_cov_flags.iter()) {
+            es.allocation_coverage = resolve_coverage(has_known, has_unknown);
+        }
+        for (cs, &(has_known, has_unknown)) in cat_totals.iter_mut().zip(cat_cov_flags.iter()) {
+            cs.allocation_coverage = resolve_coverage(has_known, has_unknown);
+        }
+
         self.extension_breakdown = ext_totals
             .into_iter()
             .filter(|es| es.file_count > 0)
             .collect();
         self.extension_breakdown.sort_by(|a, b| {
             let ma = if use_allocated_for_order {
-                a.allocated_bytes
+                a.effective_allocated_bytes()
             } else {
                 a.logical_bytes
             };
             let mb = if use_allocated_for_order {
-                b.allocated_bytes
+                b.effective_allocated_bytes()
             } else {
                 b.logical_bytes
             };
@@ -1158,12 +1736,12 @@ impl StorageTree {
             .collect();
         self.category_breakdown.sort_by(|a, b| {
             let ma = if use_allocated_for_order {
-                a.allocated_bytes
+                a.effective_allocated_bytes()
             } else {
                 a.logical_bytes
             };
             let mb = if use_allocated_for_order {
-                b.allocated_bytes
+                b.effective_allocated_bytes()
             } else {
                 b.logical_bytes
             };
@@ -1175,5 +1753,66 @@ impl StorageTree {
         self.top_largest_files = drain_top_k_descending(largest_file_heap);
         self.top_largest_folders = drain_top_k_descending(largest_folder_heap);
         self.recent_large_files = drain_top_k_descending(recent_large_heap);
+
+        // Synchronize overall `coverage_status` without clobbering explicit `Cancelled`/`Failed`.
+        if !matches!(
+            self.coverage_status,
+            ScanCoverageStatus::Cancelled | ScanCoverageStatus::Failed
+        ) {
+            self.coverage_status = if !self.scan_complete {
+                ScanCoverageStatus::InProgress
+            } else if self.is_partial {
+                ScanCoverageStatus::Partial
+            } else {
+                ScanCoverageStatus::Complete
+            };
+        }
     }
+}
+
+#[inline]
+const fn resolve_coverage(has_known: bool, has_unknown: bool) -> AllocationCoverage {
+    if !has_unknown {
+        AllocationCoverage::Exact
+    } else if has_known {
+        AllocationCoverage::Partial
+    } else {
+        AllocationCoverage::Unknown
+    }
+}
+
+fn compare_u16_segment_ci(a: &[u16], b: &[u16]) -> Ordering {
+    if a.iter().all(|&u| u <= 0x7F) && b.iter().all(|&u| u <= 0x7F) {
+        let common = a.len().min(b.len());
+        for i in 0..common {
+            let ca = (a[i] as u8).to_ascii_lowercase();
+            let cb = (b[i] as u8).to_ascii_lowercase();
+            if ca != cb {
+                return ca.cmp(&cb);
+            }
+        }
+        return a.len().cmp(&b.len()).then_with(|| a.cmp(b));
+    }
+    let la = String::from_utf16_lossy(a).to_lowercase();
+    let lb = String::from_utf16_lossy(b).to_lowercase();
+    la.cmp(&lb).then_with(|| a.cmp(b))
+}
+
+fn compare_relative_paths_ci(tree: &StorageTree, a: u32, b: u32) -> Ordering {
+    let chain_a = tree.ancestor_chain(a);
+    let chain_b = tree.ancestor_chain(b);
+    let mut ia = usize::from(chain_a.first() == Some(&0));
+    let mut ib = usize::from(chain_b.first() == Some(&0));
+    while ia < chain_a.len() && ib < chain_b.len() {
+        let ord =
+            compare_u16_segment_ci(tree.name_u16_of(chain_a[ia]), tree.name_u16_of(chain_b[ib]));
+        if ord != Ordering::Equal {
+            return ord;
+        }
+        ia += 1;
+        ib += 1;
+    }
+    (chain_a.len() - ia)
+        .cmp(&(chain_b.len() - ib))
+        .then_with(|| a.cmp(&b))
 }

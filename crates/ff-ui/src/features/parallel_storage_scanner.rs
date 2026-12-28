@@ -9,7 +9,9 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::io;
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicI64, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, Ordering,
+};
 use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -17,7 +19,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use crossbeam_deque::{Steal, Stealer, Worker};
 use ff_ui_core::storage::{
     K_STORAGE_CATEGORY_OTHER, K_STORAGE_FLAG_ALLOCATED_KNOWN, K_STORAGE_FLAG_CLOUD_PLACEHOLDER,
-    K_STORAGE_FLAG_DIR, K_STORAGE_FLAG_PARTIAL, K_STORAGE_FLAG_SPARSE_OR_COMPRESSED, StorageNode,
+    K_STORAGE_FLAG_DIR, K_STORAGE_FLAG_IDENTITY_UNCERTAIN, K_STORAGE_FLAG_PARTIAL,
+    K_STORAGE_FLAG_SPARSE_OR_COMPRESSED, ScanCoverageStatus, StorageFileIdentity, StorageNode,
     StorageTree,
 };
 use ff_ui_win32::extended_path::{extended_length_path, strip_extended_length_prefix};
@@ -27,16 +30,19 @@ use ff_ui_win32::guards::{
 use parking_lot::{Condvar, Mutex};
 use windows::Win32::Foundation::{
     ERROR_BAD_NET_RESP, ERROR_CALL_NOT_IMPLEMENTED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_FUNCTION,
-    ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, ERROR_NOT_SUPPORTED, GetLastError,
-    INVALID_HANDLE_VALUE,
+    ERROR_INVALID_LEVEL, ERROR_INVALID_PARAMETER, ERROR_NO_MORE_FILES, ERROR_NOT_SUPPORTED,
+    GetLastError, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_OFFLINE,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SPARSE_FILE, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_NO_RECALL, FILE_FULL_DIR_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FIND_FIRST_EX_LARGE_FETCH,
-    FileFullDirectoryInfo, FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW,
-    FindNextFileW, GetFileInformationByHandleEx, OPEN_EXISTING, WIN32_FIND_DATAW,
+    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_DIRECTORY,
+    FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SPARSE_FILE,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL, FILE_FULL_DIR_INFO,
+    FILE_ID_BOTH_DIR_INFO, FILE_ID_EXTD_DIR_INFO, FILE_ID_INFO, FILE_LIST_DIRECTORY,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FIND_FIRST_EX_LARGE_FETCH, FileFullDirectoryInfo, FileIdBothDirectoryInfo,
+    FileIdExtdDirectoryInfo, FileIdInfo, FindClose, FindExInfoBasic, FindExSearchNameMatch,
+    FindFirstFileExW, FindNextFileW, GetFileInformationByHandle, GetFileInformationByHandleEx,
+    GetVolumeInformationByHandleW, OPEN_EXISTING, WIN32_FIND_DATAW,
 };
 use windows_core::PCWSTR;
 
@@ -46,6 +52,12 @@ const K_ATTR_CLOUD_PLACEHOLDER_MASK: u32 =
     FILE_ATTRIBUTE_OFFLINE.0 | K_ATTR_RECALL_ON_OPEN | K_ATTR_RECALL_ON_DATA_ACCESS;
 const K_ATTR_SPARSE_OR_COMPRESSED_MASK: u32 =
     FILE_ATTRIBUTE_SPARSE_FILE.0 | FILE_ATTRIBUTE_COMPRESSED.0;
+const K_FILE_SUPPORTS_HARD_LINKS: u32 = 0x0040_0000;
+
+const K_DIR_INFO_MODE_ID_EXTD: u8 = 0;
+const K_DIR_INFO_MODE_ID_BOTH: u8 = 1;
+const K_DIR_INFO_MODE_FULL: u8 = 2;
+const K_DIR_INFO_MODE_FALLBACK: u8 = 3;
 
 /// 64 KiB 8-byte aligned directory enumeration buffer (`8192 * u64`), reused across scans
 /// inside the persistent scanner worker pool.
@@ -311,12 +323,15 @@ struct ScannedEntry {
     logical_bytes: u64,
     allocated_bytes: u64,
     modified_time: u64,
+    file_id_low: u64,
+    file_id_high: u64,
     child_dir_id: u32,
 }
 
 struct ScannedDirData {
     name_pool: Vec<u16>,
     entries: Vec<ScannedEntry>,
+    volume_id: u64,
     partial: bool,
 }
 
@@ -720,6 +735,12 @@ struct Session {
     outstanding_tasks: AtomicI64,
     work_generation: AtomicU64,
     idle_waiters: AtomicU32,
+    root_volume_queried: AtomicBool,
+    root_volume_id: AtomicU64,
+    /// `0` = unknown, `1` = volume does not support hard links, `2` = supports hard links.
+    root_supports_hard_links: AtomicU8,
+    /// Highest supported `GetFileInformationByHandleEx` directory enumeration class.
+    dir_info_mode: AtomicU8,
     coord_mutex: Mutex<CoordState>,
     work_cv: Condvar,
     progress_cv: Condvar,
@@ -834,6 +855,11 @@ impl Session {
                 };
 
                 let child_node_idx = tree.nodes.len() as u32;
+                let est_alloc = if (entry.flags & K_STORAGE_FLAG_ALLOCATED_KNOWN) != 0 {
+                    entry.allocated_bytes
+                } else {
+                    entry.logical_bytes
+                };
                 tree.nodes.push(StorageNode {
                     parent_idx: node_idx,
                     first_child_idx: 0,
@@ -844,14 +870,30 @@ impl Session {
                     category_index: cat_idx,
                     flags: entry.flags,
                     logical_bytes: entry.logical_bytes,
-                    allocated_bytes: entry.allocated_bytes,
+                    allocated_bytes: if (entry.flags & K_STORAGE_FLAG_ALLOCATED_KNOWN) != 0 {
+                        entry.allocated_bytes
+                    } else {
+                        0
+                    },
+                    estimated_allocated_bytes: est_alloc,
                     file_count: 0,
                     folder_count: 0,
                     modified_time: entry.modified_time,
                 });
                 added += 1;
 
-                if is_dir && entry.child_dir_id != u32::MAX {
+                if !is_dir {
+                    let id = StorageFileIdentity {
+                        volume_id: dir_data.volume_id,
+                        file_id_low: entry.file_id_low,
+                        file_id_high: entry.file_id_high,
+                    };
+                    if id.is_valid() {
+                        tree.register_file_identity(child_node_idx, id);
+                    } else if (entry.flags & K_STORAGE_FLAG_IDENTITY_UNCERTAIN) != 0 {
+                        tree.identity_uncertain = true;
+                    }
+                } else if entry.child_dir_id != u32::MAX {
                     bfs.push((child_node_idx, entry.child_dir_id));
                 }
             }
@@ -864,7 +906,21 @@ impl Session {
             tree.is_partial = true;
         }
         tree.scan_elapsed_ms = self.start_time.elapsed().as_millis() as u64;
-        tree.scan_complete = is_final && !self.cancelled.load(Ordering::Relaxed);
+        if !is_final {
+            tree.scan_complete = false;
+            tree.is_partial = true;
+            tree.coverage_status = ScanCoverageStatus::InProgress;
+        } else if self.failed.load(Ordering::Acquire) {
+            tree.scan_complete = false;
+            tree.is_partial = true;
+            tree.coverage_status = ScanCoverageStatus::Failed;
+        } else if self.cancelled.load(Ordering::Acquire) {
+            tree.scan_complete = false;
+            tree.is_partial = true;
+            tree.coverage_status = ScanCoverageStatus::Cancelled;
+        } else {
+            tree.scan_complete = true;
+        }
         tree.finalize_rollups_at(self.options.use_allocated_for_order, current_filetime());
 
         Some(Arc::new(tree))
@@ -940,9 +996,15 @@ fn should_fallback_to_find_first(err: u32) -> bool {
         || err == ERROR_NOT_SUPPORTED.0
         || err == ERROR_CALL_NOT_IMPLEMENTED.0
         || err == ERROR_BAD_NET_RESP.0
+        || err == ERROR_INVALID_LEVEL.0
 }
 
-fn compute_entry_flags(attrs: u32, is_dir: bool, allocated_known: bool) -> u8 {
+fn compute_entry_flags(
+    attrs: u32,
+    is_dir: bool,
+    allocated_known: bool,
+    identity_uncertain: bool,
+) -> u8 {
     let mut flags = 0u8;
     if is_dir {
         flags |= K_STORAGE_FLAG_DIR;
@@ -956,7 +1018,135 @@ fn compute_entry_flags(attrs: u32, is_dir: bool, allocated_known: bool) -> u8 {
     if (attrs & K_ATTR_SPARSE_OR_COMPRESSED_MASK) != 0 {
         flags |= K_STORAGE_FLAG_SPARSE_OR_COMPRESSED;
     }
+    if !is_dir && identity_uncertain {
+        flags |= K_STORAGE_FLAG_IDENTITY_UNCERTAIN;
+    }
     flags
+}
+
+/// Classifies `FindNextFileW` termination error: only `ERROR_NO_MORE_FILES` is a clean end.
+#[inline]
+const fn is_clean_find_next_end(err: u32) -> bool {
+    err == ERROR_NO_MORE_FILES.0
+}
+
+/// Queries volume serial number and hard-link capability once per scan from the first
+/// opened directory handle (zero per-file syscalls).
+fn ensure_volume_identity(session: &Session, h_dir: HANDLE) -> (u64, bool) {
+    if session.root_volume_queried.load(Ordering::Acquire) {
+        return (
+            session.root_volume_id.load(Ordering::Relaxed),
+            session.root_supports_hard_links.load(Ordering::Relaxed) != 1,
+        );
+    }
+
+    let mut vol_id = 0u64;
+    let mut file_id_info = FILE_ID_INFO::default();
+    // SAFETY: `h_dir` is a valid open directory handle and `file_id_info` matches `FileIdInfo`.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            h_dir,
+            FileIdInfo,
+            (&raw mut file_id_info).cast::<c_void>(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        )
+    }
+    .is_ok()
+    {
+        vol_id = file_id_info.VolumeSerialNumber;
+    } else {
+        let mut bhfi = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: `h_dir` is a valid open directory handle and `bhfi` is valid stack storage.
+        if unsafe { GetFileInformationByHandle(h_dir, &raw mut bhfi) }.is_ok() {
+            vol_id = u64::from(bhfi.dwVolumeSerialNumber);
+        }
+    }
+
+    let mut fs_flags = 0u32;
+    // SAFETY: Querying volume capability flags on an already-open directory handle.
+    let hl_support = if unsafe {
+        GetVolumeInformationByHandleW(h_dir, None, None, None, Some(&raw mut fs_flags), None)
+    }
+    .is_ok()
+    {
+        if (fs_flags & K_FILE_SUPPORTS_HARD_LINKS) != 0 {
+            2u8
+        } else {
+            1u8
+        }
+    } else {
+        0u8
+    };
+
+    session.root_volume_id.store(vol_id, Ordering::Relaxed);
+    session
+        .root_supports_hard_links
+        .store(hl_support, Ordering::Relaxed);
+    session.root_volume_queried.store(true, Ordering::Release);
+    (vol_id, hl_support != 1)
+}
+
+#[derive(Debug, Clone)]
+struct FallbackRawEntry {
+    name_w: Vec<u16>,
+    attrs: u32,
+    logical_bytes: u64,
+    modified_time: u64,
+}
+
+fn process_fallback_stream<F>(
+    cancelled: &AtomicBool,
+    local_names: &mut Vec<u16>,
+    local_entries: &mut Vec<ScannedEntry>,
+    out_partial: &mut bool,
+    mut next_entry: F,
+) where
+    F: FnMut() -> Result<Option<FallbackRawEntry>, u32>,
+{
+    loop {
+        if cancelled.load(Ordering::Relaxed) {
+            *out_partial = true;
+            break;
+        }
+        match next_entry() {
+            Ok(Some(raw)) => {
+                if raw.name_w.is_empty() || is_dot_or_dotdot_u16(&raw.name_w) {
+                    continue;
+                }
+                let is_dir = (raw.attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+                let is_reparse = (raw.attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
+                if is_dir && is_reparse {
+                    continue;
+                }
+                if local_entries.is_empty() {
+                    local_entries.reserve(16);
+                    local_names.reserve(256);
+                }
+                let name_offset = local_names.len() as u32;
+                let copy_len = raw.name_w.len().min(usize::from(u16::MAX));
+                local_names.extend_from_slice(&raw.name_w[..copy_len]);
+                let name_len = copy_len as u16;
+                local_entries.push(ScannedEntry {
+                    name_offset,
+                    name_len,
+                    flags: compute_entry_flags(raw.attrs, is_dir, false, !is_dir),
+                    logical_bytes: if is_dir { 0 } else { raw.logical_bytes },
+                    allocated_bytes: 0,
+                    modified_time: raw.modified_time,
+                    file_id_low: 0,
+                    file_id_high: 0,
+                    child_dir_id: u32::MAX,
+                });
+            }
+            Ok(None) => break,
+            Err(err) => {
+                if !is_clean_find_next_end(err) {
+                    *out_partial = true;
+                }
+                break;
+            }
+        }
+    }
 }
 
 fn scan_directory_fallback(
@@ -999,59 +1189,92 @@ fn scan_directory_fallback(
         }
     };
 
-    loop {
-        if cancelled.load(Ordering::Relaxed) {
-            break;
+    let mut have_current = true;
+    process_fallback_stream(cancelled, local_names, local_entries, out_partial, || {
+        if !have_current {
+            // SAFETY: Advancing `FindNextFileW` with valid handle and stack buffer.
+            if unsafe { FindNextFileW(handle, &raw mut ffd).is_err() } {
+                // SAFETY: Capturing immediate Win32 error to distinguish `ERROR_NO_MORE_FILES`
+                // from a real mid-enumeration I/O or permission error (A4).
+                let err = unsafe { GetLastError().0 };
+                return if is_clean_find_next_end(err) {
+                    Ok(None)
+                } else {
+                    Err(err)
+                };
+            }
         }
+        have_current = false;
         let nul_pos = ffd
             .cFileName
             .iter()
             .position(|&u| u == 0)
             .unwrap_or(ffd.cFileName.len());
-        let name_slice = &ffd.cFileName[..nul_pos];
-        if !name_slice.is_empty() && !is_dot_or_dotdot_u16(name_slice) {
-            let attrs = ffd.dwFileAttributes;
-            let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
-            let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
-
-            if !(is_dir && is_reparse) {
-                if local_entries.is_empty() {
-                    local_entries.reserve(16);
-                    local_names.reserve(256);
-                }
-                let name_offset = local_names.len() as u32;
-                let copy_len = name_slice.len().min(usize::from(u16::MAX));
-                local_names.extend_from_slice(&name_slice[..copy_len]);
-                let name_len = copy_len as u16;
-                let mod_time = (u64::from(ffd.ftLastWriteTime.dwHighDateTime) << 32)
-                    | u64::from(ffd.ftLastWriteTime.dwLowDateTime);
-                let (logical, allocated) = if is_dir {
-                    (0, 0)
-                } else {
-                    let sz = (u64::from(ffd.nFileSizeHigh) << 32) | u64::from(ffd.nFileSizeLow);
-                    (sz, sz)
-                };
-                local_entries.push(ScannedEntry {
-                    name_offset,
-                    name_len,
-                    flags: compute_entry_flags(attrs, is_dir, false),
-                    logical_bytes: logical,
-                    allocated_bytes: allocated,
-                    modified_time: mod_time,
-                    child_dir_id: u32::MAX,
-                });
-            }
-        }
-        // SAFETY: Advancing `FindNextFileW` with valid handle and stack buffer.
-        if unsafe { FindNextFileW(handle, &raw mut ffd).is_err() } {
-            break;
-        }
-    }
+        let mod_time = (u64::from(ffd.ftLastWriteTime.dwHighDateTime) << 32)
+            | u64::from(ffd.ftLastWriteTime.dwLowDateTime);
+        let logical = (u64::from(ffd.nFileSizeHigh) << 32) | u64::from(ffd.nFileSizeLow);
+        Ok(Some(FallbackRawEntry {
+            name_w: ffd.cFileName[..nul_pos].to_vec(),
+            attrs: ffd.dwFileAttributes,
+            logical_bytes: logical,
+            modified_time: mod_time,
+        }))
+    });
 
     // SAFETY: Closing `FindFirstFileExW` handle.
     unsafe {
         let _ = FindClose(handle);
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_scanned_dir_entry(
+    name_slice: &[u16],
+    attrs: u32,
+    logical: u64,
+    allocated: u64,
+    modified_time: u64,
+    volume_id: u64,
+    file_id_low: u64,
+    file_id_high: u64,
+    may_have_hard_links: bool,
+    local_names: &mut Vec<u16>,
+    local_entries: &mut Vec<ScannedEntry>,
+) {
+    if name_slice.is_empty() || is_dot_or_dotdot_u16(name_slice) {
+        return;
+    }
+    let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
+    let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
+    if is_dir && is_reparse {
+        return;
+    }
+    if local_entries.is_empty() {
+        local_entries.reserve(16);
+        local_names.reserve(256);
+    }
+    let name_offset = local_names.len() as u32;
+    let copy_len = name_slice.len().min(usize::from(u16::MAX));
+    local_names.extend_from_slice(&name_slice[..copy_len]);
+    let name_len = copy_len as u16;
+
+    let id = StorageFileIdentity {
+        volume_id,
+        file_id_low,
+        file_id_high,
+    };
+    let identity_uncertain = !is_dir && may_have_hard_links && !id.is_valid();
+    local_entries.push(ScannedEntry {
+        name_offset,
+        name_len,
+        flags: compute_entry_flags(attrs, is_dir, true, identity_uncertain),
+        logical_bytes: if is_dir { 0 } else { logical },
+        allocated_bytes: if is_dir { 0 } else { allocated },
+        modified_time,
+        file_id_low: if is_dir { 0 } else { file_id_low },
+        file_id_high: if is_dir { 0 } else { file_id_high },
+        child_dir_id: u32::MAX,
+    });
 }
 
 fn scan_single_directory(
@@ -1063,6 +1286,31 @@ fn scan_single_directory(
     let mut local_names: Vec<u16> = Vec::new();
     let mut local_entries: Vec<ScannedEntry> = Vec::new();
     let mut dir_partial = false;
+    let mut dir_volume_id = 0u64;
+
+    let initial_mode = session.dir_info_mode.load(Ordering::Relaxed);
+    if initial_mode == K_DIR_INFO_MODE_FALLBACK {
+        scan_directory_fallback(
+            &item.ext_path_w,
+            &session.cancelled,
+            &mut local_names,
+            &mut local_entries,
+            &mut dir_partial,
+        );
+        if dir_partial {
+            session.pool.any_partial.store(true, Ordering::Relaxed);
+        }
+        publish_directory(
+            session,
+            local_worker,
+            &item,
+            local_names,
+            local_entries,
+            dir_volume_id,
+            dir_partial,
+        );
+        return;
+    }
 
     item.ext_path_w.push(0);
     // SAFETY: Opening directory handle with `FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_NO_RECALL`
@@ -1095,6 +1343,8 @@ fn scan_single_directory(
             );
         } else {
             dir_partial = true;
+        }
+        if dir_partial {
             session.pool.any_partial.store(true, Ordering::Relaxed);
         }
         publish_directory(
@@ -1103,33 +1353,51 @@ fn scan_single_directory(
             &item,
             local_names,
             local_entries,
+            dir_volume_id,
             dir_partial,
         );
         return;
     };
 
-    let mut used_fallback = false;
+    let (vol_id, may_have_hard_links) = ensure_volume_identity(session, h_dir.as_raw());
+    dir_volume_id = vol_id;
+
+    let mut mode = session.dir_info_mode.load(Ordering::Relaxed);
+    let mut pages_read = 0u64;
     loop {
         if session.cancelled.load(Ordering::Relaxed) {
+            dir_partial = true;
             break;
         }
+        let info_class = match mode {
+            K_DIR_INFO_MODE_ID_EXTD => FileIdExtdDirectoryInfo,
+            K_DIR_INFO_MODE_ID_BOTH => FileIdBothDirectoryInfo,
+            _ => FileFullDirectoryInfo,
+        };
         // SAFETY: `aligned_buf` is 8-byte aligned (`u64`) and `K_ENUM_BUFFER_BYTES` (64 KiB) wide.
         let res = unsafe {
             GetFileInformationByHandleEx(
                 h_dir.as_raw(),
-                FileFullDirectoryInfo,
+                info_class,
                 aligned_buf.as_mut_ptr().cast::<c_void>(),
                 K_ENUM_BUFFER_BYTES,
             )
         };
         if let Err(err_obj) = res {
             let err = (err_obj.code().0 as u32) & 0xFFFF;
-            if err == ERROR_NO_MORE_FILES.0 || err == ERROR_FILE_NOT_FOUND.0 {
+            if err == ERROR_NO_MORE_FILES.0 {
                 break;
             }
-            if local_entries.is_empty() && should_fallback_to_find_first(err) {
+            if err == ERROR_FILE_NOT_FOUND.0 && pages_read == 0 {
+                break;
+            }
+            if pages_read == 0 && local_entries.is_empty() && should_fallback_to_find_first(err) {
+                if mode < K_DIR_INFO_MODE_FULL {
+                    mode += 1;
+                    session.dir_info_mode.fetch_max(mode, Ordering::Relaxed);
+                    continue;
+                }
                 drop(h_dir);
-                used_fallback = true;
                 scan_directory_fallback(
                     &item.ext_path_w,
                     &session.cancelled,
@@ -1137,81 +1405,172 @@ fn scan_single_directory(
                     &mut local_entries,
                     &mut dir_partial,
                 );
-            } else {
-                dir_partial = true;
-                session.pool.any_partial.store(true, Ordering::Relaxed);
+                break;
             }
+            dir_partial = true;
             break;
         }
 
+        pages_read += 1;
         let base_ptr = aligned_buf.as_ptr().cast::<u8>();
         let mut offset = 0usize;
         let max_bytes = K_ENUM_BUFFER_BYTES as usize;
-        let name_field_off = std::mem::offset_of!(FILE_FULL_DIR_INFO, FileName);
         let mut parsed_in_chunk = 0u32;
-        loop {
-            if (parsed_in_chunk & 63) == 0 && session.cancelled.load(Ordering::Relaxed) {
-                break;
-            }
-            parsed_in_chunk = parsed_in_chunk.wrapping_add(1);
-            if offset + std::mem::size_of::<FILE_FULL_DIR_INFO>() > max_bytes {
-                break;
-            }
-            // SAFETY: `offset` is bounded within `aligned_buf` and structs are 8-byte aligned by OS.
-            let info = unsafe { &*(base_ptr.add(offset).cast::<FILE_FULL_DIR_INFO>()) };
-            let name_bytes = info.FileNameLength as usize;
-            let char_count = name_bytes / 2;
-            let name_slice = if char_count > 0 && offset + name_field_off + name_bytes <= max_bytes
-            {
-                // SAFETY: `FileName` flexible array contains `char_count` UTF-16 code units within buffer.
-                unsafe { std::slice::from_raw_parts(info.FileName.as_ptr(), char_count) }
-            } else {
-                &[]
-            };
 
-            if !name_slice.is_empty() && !is_dot_or_dotdot_u16(name_slice) {
-                let attrs = info.FileAttributes;
-                let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
-                let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
-
-                if !(is_dir && is_reparse) {
-                    if local_entries.is_empty() {
-                        local_entries.reserve(16);
-                        local_names.reserve(256);
+        match mode {
+            K_DIR_INFO_MODE_ID_EXTD => {
+                let name_field_off = std::mem::offset_of!(FILE_ID_EXTD_DIR_INFO, FileName);
+                loop {
+                    if (parsed_in_chunk & 63) == 0 && session.cancelled.load(Ordering::Relaxed) {
+                        dir_partial = true;
+                        break;
                     }
-                    let name_offset = local_names.len() as u32;
-                    let copy_len = name_slice.len().min(usize::from(u16::MAX));
-                    local_names.extend_from_slice(&name_slice[..copy_len]);
-                    let name_len = copy_len as u16;
-                    let mod_time = info.LastWriteTime as u64;
-                    let (logical, allocated) = if is_dir {
-                        (0, 0)
+                    parsed_in_chunk = parsed_in_chunk.wrapping_add(1);
+                    if offset + std::mem::size_of::<FILE_ID_EXTD_DIR_INFO>() > max_bytes {
+                        break;
+                    }
+                    // SAFETY: `offset` is bounded within `aligned_buf` and structs are 8-byte aligned by OS.
+                    let info = unsafe { &*(base_ptr.add(offset).cast::<FILE_ID_EXTD_DIR_INFO>()) };
+                    let name_bytes = info.FileNameLength as usize;
+                    let char_count = name_bytes / 2;
+                    let name_slice = if char_count > 0
+                        && offset + name_field_off + name_bytes <= max_bytes
+                    {
+                        // SAFETY: `FileName` flexible array holds `char_count` UTF-16 code units within buffer.
+                        unsafe { std::slice::from_raw_parts(info.FileName.as_ptr(), char_count) }
                     } else {
-                        (
-                            (info.EndOfFile.max(0)) as u64,
-                            (info.AllocationSize.max(0)) as u64,
-                        )
+                        &[]
                     };
-                    local_entries.push(ScannedEntry {
-                        name_offset,
-                        name_len,
-                        flags: compute_entry_flags(attrs, is_dir, true),
-                        logical_bytes: logical,
-                        allocated_bytes: allocated,
-                        modified_time: mod_time,
-                        child_dir_id: u32::MAX,
-                    });
+                    let id_bytes = info.FileId.Identifier;
+                    let file_id_low = u64::from_le_bytes([
+                        id_bytes[0],
+                        id_bytes[1],
+                        id_bytes[2],
+                        id_bytes[3],
+                        id_bytes[4],
+                        id_bytes[5],
+                        id_bytes[6],
+                        id_bytes[7],
+                    ]);
+                    let file_id_high = u64::from_le_bytes([
+                        id_bytes[8],
+                        id_bytes[9],
+                        id_bytes[10],
+                        id_bytes[11],
+                        id_bytes[12],
+                        id_bytes[13],
+                        id_bytes[14],
+                        id_bytes[15],
+                    ]);
+                    push_scanned_dir_entry(
+                        name_slice,
+                        info.FileAttributes,
+                        info.EndOfFile.max(0) as u64,
+                        info.AllocationSize.max(0) as u64,
+                        info.LastWriteTime as u64,
+                        vol_id,
+                        file_id_low,
+                        file_id_high,
+                        may_have_hard_links,
+                        &mut local_names,
+                        &mut local_entries,
+                    );
+                    if info.NextEntryOffset == 0 {
+                        break;
+                    }
+                    offset += info.NextEntryOffset as usize;
                 }
             }
-
-            if info.NextEntryOffset == 0 {
-                break;
+            K_DIR_INFO_MODE_ID_BOTH => {
+                let name_field_off = std::mem::offset_of!(FILE_ID_BOTH_DIR_INFO, FileName);
+                loop {
+                    if (parsed_in_chunk & 63) == 0 && session.cancelled.load(Ordering::Relaxed) {
+                        dir_partial = true;
+                        break;
+                    }
+                    parsed_in_chunk = parsed_in_chunk.wrapping_add(1);
+                    if offset + std::mem::size_of::<FILE_ID_BOTH_DIR_INFO>() > max_bytes {
+                        break;
+                    }
+                    // SAFETY: `offset` is bounded within `aligned_buf` and structs are 8-byte aligned by OS.
+                    let info = unsafe { &*(base_ptr.add(offset).cast::<FILE_ID_BOTH_DIR_INFO>()) };
+                    let name_bytes = info.FileNameLength as usize;
+                    let char_count = name_bytes / 2;
+                    let name_slice = if char_count > 0
+                        && offset + name_field_off + name_bytes <= max_bytes
+                    {
+                        // SAFETY: `FileName` flexible array holds `char_count` UTF-16 code units within buffer.
+                        unsafe { std::slice::from_raw_parts(info.FileName.as_ptr(), char_count) }
+                    } else {
+                        &[]
+                    };
+                    let raw_id = info.FileId as u64;
+                    let valid_64 = raw_id != 0 && raw_id != u64::MAX && raw_id != i64::MAX as u64;
+                    push_scanned_dir_entry(
+                        name_slice,
+                        info.FileAttributes,
+                        info.EndOfFile.max(0) as u64,
+                        info.AllocationSize.max(0) as u64,
+                        info.LastWriteTime as u64,
+                        vol_id,
+                        if valid_64 { raw_id } else { 0 },
+                        0,
+                        may_have_hard_links,
+                        &mut local_names,
+                        &mut local_entries,
+                    );
+                    if info.NextEntryOffset == 0 {
+                        break;
+                    }
+                    offset += info.NextEntryOffset as usize;
+                }
             }
-            offset += info.NextEntryOffset as usize;
+            _ => {
+                let name_field_off = std::mem::offset_of!(FILE_FULL_DIR_INFO, FileName);
+                loop {
+                    if (parsed_in_chunk & 63) == 0 && session.cancelled.load(Ordering::Relaxed) {
+                        dir_partial = true;
+                        break;
+                    }
+                    parsed_in_chunk = parsed_in_chunk.wrapping_add(1);
+                    if offset + std::mem::size_of::<FILE_FULL_DIR_INFO>() > max_bytes {
+                        break;
+                    }
+                    // SAFETY: `offset` is bounded within `aligned_buf` and structs are 8-byte aligned by OS.
+                    let info = unsafe { &*(base_ptr.add(offset).cast::<FILE_FULL_DIR_INFO>()) };
+                    let name_bytes = info.FileNameLength as usize;
+                    let char_count = name_bytes / 2;
+                    let name_slice = if char_count > 0
+                        && offset + name_field_off + name_bytes <= max_bytes
+                    {
+                        // SAFETY: `FileName` flexible array holds `char_count` UTF-16 code units within buffer.
+                        unsafe { std::slice::from_raw_parts(info.FileName.as_ptr(), char_count) }
+                    } else {
+                        &[]
+                    };
+                    push_scanned_dir_entry(
+                        name_slice,
+                        info.FileAttributes,
+                        info.EndOfFile.max(0) as u64,
+                        info.AllocationSize.max(0) as u64,
+                        info.LastWriteTime as u64,
+                        0,
+                        0,
+                        0,
+                        may_have_hard_links,
+                        &mut local_names,
+                        &mut local_entries,
+                    );
+                    if info.NextEntryOffset == 0 {
+                        break;
+                    }
+                    offset += info.NextEntryOffset as usize;
+                }
+            }
         }
     }
 
-    if !used_fallback && dir_partial {
+    if dir_partial {
         session.pool.any_partial.store(true, Ordering::Relaxed);
     }
     publish_directory(
@@ -1220,6 +1579,7 @@ fn scan_single_directory(
         &item,
         local_names,
         local_entries,
+        dir_volume_id,
         dir_partial,
     );
 }
@@ -1230,6 +1590,7 @@ fn publish_directory(
     item: &WorkItem,
     local_names: Vec<u16>,
     mut local_entries: Vec<ScannedEntry>,
+    volume_id: u64,
     dir_partial: bool,
 ) {
     let mut file_count = 0u64;
@@ -1279,6 +1640,7 @@ fn publish_directory(
             .set(ScannedDirData {
                 name_pool: local_names,
                 entries: local_entries,
+                volume_id,
                 partial: dir_partial,
             })
             .is_ok()
@@ -1445,6 +1807,10 @@ fn build_session_and_workers(
         outstanding_tasks: AtomicI64::new(1),
         work_generation: AtomicU64::new(0),
         idle_waiters: AtomicU32::new(0),
+        root_volume_queried: AtomicBool::new(false),
+        root_volume_id: AtomicU64::new(0),
+        root_supports_hard_links: AtomicU8::new(0),
+        dir_info_mode: AtomicU8::new(K_DIR_INFO_MODE_ID_EXTD),
         coord_mutex: Mutex::new(CoordState { done: false }),
         work_cv: Condvar::new(),
         progress_cv: Condvar::new(),
@@ -2057,10 +2423,10 @@ mod tests {
         assert_eq!(tree.nodes[0].logical_bytes, 4608);
 
         // Verify FILE_ATTRIBUTE_UNPINNED (0x0010_0000) alone does NOT set cloud placeholder flag!
-        let flags_unpinned_only = compute_entry_flags(0x0010_0000, false, true);
+        let flags_unpinned_only = compute_entry_flags(0x0010_0000, false, true, false);
         assert_eq!(flags_unpinned_only & K_STORAGE_FLAG_CLOUD_PLACEHOLDER, 0);
         // Whereas FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS DOES set it.
-        let flags_recall = compute_entry_flags(K_ATTR_RECALL_ON_DATA_ACCESS, false, false);
+        let flags_recall = compute_entry_flags(K_ATTR_RECALL_ON_DATA_ACCESS, false, false, false);
         assert_ne!(flags_recall & K_STORAGE_FLAG_CLOUD_PLACEHOLDER, 0);
     }
 
@@ -2747,5 +3113,311 @@ mod tests {
                 .collect();
             assert_eq!(async_top_sizes, sync_top_sizes);
         }
+    }
+
+    #[test]
+    fn a4_fallback_second_page_error_marks_partial_while_keeping_usable_entries() {
+        use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_IO_DEVICE};
+
+        let make_raw = |name: &str, size: u64| FallbackRawEntry {
+            name_w: name.encode_utf16().collect(),
+            attrs: 0x80, // FILE_ATTRIBUTE_NORMAL
+            logical_bytes: size,
+            modified_time: 100,
+        };
+
+        // 1. Clean ERROR_NO_MORE_FILES after 3 entries -> NOT partial.
+        let mut names_ok = Vec::new();
+        let mut entries_ok = Vec::new();
+        let mut partial_ok = false;
+        let mut step_ok = 0usize;
+        process_fallback_stream(
+            &AtomicBool::new(false),
+            &mut names_ok,
+            &mut entries_ok,
+            &mut partial_ok,
+            || {
+                step_ok += 1;
+                match step_ok {
+                    1 => Ok(Some(make_raw("a.txt", 100))),
+                    2 => Ok(Some(make_raw("b.txt", 200))),
+                    3 => Ok(Some(make_raw("c.txt", 300))),
+                    _ => Err(ERROR_NO_MORE_FILES.0),
+                }
+            },
+        );
+        assert!(!partial_ok, "ERROR_NO_MORE_FILES must be a clean end");
+        assert_eq!(entries_ok.len(), 3);
+        // Fallback entries must have unknown allocation (measured=0) and uncertain identity.
+        assert_eq!(entries_ok[0].allocated_bytes, 0);
+        assert_eq!(entries_ok[0].flags & K_STORAGE_FLAG_ALLOCATED_KNOWN, 0);
+        assert_ne!(entries_ok[0].flags & K_STORAGE_FLAG_IDENTITY_UNCERTAIN, 0);
+
+        // 2. Page-2 error (ERROR_IO_DEVICE / ERROR_ACCESS_DENIED) -> keeps all 3 usable entries AND marks partial!
+        for err_code in [ERROR_IO_DEVICE.0, ERROR_ACCESS_DENIED.0] {
+            let mut names = Vec::new();
+            let mut entries = Vec::new();
+            let mut partial = false;
+            let mut step = 0usize;
+            process_fallback_stream(
+                &AtomicBool::new(false),
+                &mut names,
+                &mut entries,
+                &mut partial,
+                || {
+                    step += 1;
+                    match step {
+                        1 => Ok(Some(make_raw("keep1.txt", 1000))),
+                        2 => Ok(Some(make_raw("keep2.txt", 2000))),
+                        3 => Ok(Some(make_raw("keep3.txt", 3000))),
+                        _ => Err(err_code),
+                    }
+                },
+            );
+            assert!(
+                partial,
+                "mid-enumeration error {err_code} must mark directory partial"
+            );
+            assert_eq!(
+                entries.len(),
+                3,
+                "usable entries before error must be preserved"
+            );
+        }
+    }
+
+    #[test]
+    fn a4_a5_a6_both_views_report_partial_estimated_known_zero_and_shared_aliases() {
+        use crate::features::{DiskMapView, StorageAnalysisView};
+        use crate::shell_bridge::{DiskMapHost, StorageAnalysisHost};
+        use ff_ui_core::storage::{
+            AllocationCoverage, K_STORAGE_CATEGORY_DOCUMENTS, ScanCoverageStatus,
+        };
+
+        let mut tree = StorageTree::new();
+        tree.root_path = r"C:\Scope".to_owned();
+        tree.scan_complete = true;
+        let (r0, rl0) = tree.append_name("Scope");
+        let (da, dal) = tree.append_name("alpha");
+        let (db, dbl) = tree.append_name("beta");
+        let (dd, ddl) = tree.append_name("denied");
+        let (de, del) = tree.append_name("empty");
+        tree.nodes.push(StorageNode {
+            parent_idx: u32::MAX,
+            first_child_idx: 1,
+            child_count: 4,
+            name_offset: r0,
+            name_len: rl0,
+            flags: K_STORAGE_FLAG_DIR,
+            ..Default::default()
+        });
+        tree.nodes.push(StorageNode {
+            parent_idx: 0,
+            first_child_idx: 5,
+            child_count: 2,
+            name_offset: da,
+            name_len: dal,
+            flags: K_STORAGE_FLAG_DIR,
+            ..Default::default()
+        });
+        tree.nodes.push(StorageNode {
+            parent_idx: 0,
+            first_child_idx: 7,
+            child_count: 2,
+            name_offset: db,
+            name_len: dbl,
+            flags: K_STORAGE_FLAG_DIR,
+            ..Default::default()
+        });
+        tree.nodes.push(StorageNode {
+            parent_idx: 0,
+            name_offset: dd,
+            name_len: ddl,
+            flags: K_STORAGE_FLAG_DIR | K_STORAGE_FLAG_PARTIAL,
+            ..Default::default()
+        });
+        tree.nodes.push(StorageNode {
+            parent_idx: 0,
+            name_offset: de,
+            name_len: del,
+            flags: K_STORAGE_FLAG_DIR,
+            ..Default::default()
+        });
+
+        let ext_txt = tree.intern_extension(".txt");
+        let (f0, f0l) = tree.append_name("zero.txt");
+        let (f1, f1l) = tree.append_name("shared.txt");
+        let (f2, f2l) = tree.append_name("shared_alias.txt");
+        let (f3, f3l) = tree.append_name("unknown.txt");
+        // 5: zero.txt (known zero)
+        tree.nodes.push(StorageNode {
+            parent_idx: 1,
+            name_offset: f0,
+            name_len: f0l,
+            ext_id: ext_txt,
+            category_index: K_STORAGE_CATEGORY_DOCUMENTS,
+            flags: K_STORAGE_FLAG_ALLOCATED_KNOWN,
+            logical_bytes: 2048,
+            allocated_bytes: 0,
+            ..Default::default()
+        });
+        // 6: shared.txt (charged owner)
+        tree.nodes.push(StorageNode {
+            parent_idx: 1,
+            name_offset: f1,
+            name_len: f1l,
+            ext_id: ext_txt,
+            category_index: K_STORAGE_CATEGORY_DOCUMENTS,
+            flags: K_STORAGE_FLAG_ALLOCATED_KNOWN,
+            logical_bytes: 65_536,
+            allocated_bytes: 65_536,
+            ..Default::default()
+        });
+        // 7: shared_alias.txt (non-charged alias)
+        tree.nodes.push(StorageNode {
+            parent_idx: 2,
+            name_offset: f2,
+            name_len: f2l,
+            ext_id: ext_txt,
+            category_index: K_STORAGE_CATEGORY_DOCUMENTS,
+            flags: K_STORAGE_FLAG_ALLOCATED_KNOWN,
+            logical_bytes: 65_536,
+            allocated_bytes: 65_536,
+            ..Default::default()
+        });
+        // 8: unknown.txt (unknown allocation)
+        tree.nodes.push(StorageNode {
+            parent_idx: 2,
+            name_offset: f3,
+            name_len: f3l,
+            ext_id: ext_txt,
+            category_index: K_STORAGE_CATEGORY_DOCUMENTS,
+            flags: 0,
+            logical_bytes: 16_384,
+            allocated_bytes: 0,
+            ..Default::default()
+        });
+
+        let shared_id = StorageFileIdentity {
+            volume_id: 7,
+            file_id_low: 9001,
+            file_id_high: 0,
+        };
+        tree.register_file_identity(6, shared_id);
+        tree.register_file_identity(7, shared_id);
+        tree.finalize_rollups_at(false, 134_100_000_000_000_000);
+
+        assert_eq!(tree.root_allocation_coverage(), AllocationCoverage::Partial);
+        let arc_tree = Arc::new(tree);
+
+        let mut disk_map = DiskMapView::new();
+        let mut analysis = StorageAnalysisView::new();
+        disk_map.set_use_allocated(true);
+        analysis.set_use_allocated(true);
+        disk_map.set_tree(Some(Arc::clone(&arc_tree)));
+        analysis.set_tree(Some(Arc::clone(&arc_tree)));
+
+        // Both views report partial coverage, estimated allocation, and shared link dedup.
+        for summary in [disk_map.coverage_summary(), analysis.coverage_summary()] {
+            assert!(summary.contains("Partial"), "summary={summary}");
+            assert!(
+                summary.contains("Estimated allocation"),
+                "summary={summary}"
+            );
+            assert!(summary.contains("1 shared link"), "summary={summary}");
+        }
+        assert!(analysis.kpi_total_scanned_label().contains("partial"));
+        assert!(analysis.kpi_on_disk_label().contains("est."));
+
+        let zero_idx = (1..arc_tree.nodes.len() as u32)
+            .find(|&i| arc_tree.name_of(i) == "zero.txt")
+            .unwrap();
+        let alias_idx = (1..arc_tree.nodes.len() as u32)
+            .find(|&i| arc_tree.name_of(i) == "shared_alias.txt")
+            .unwrap();
+        let unk_idx = (1..arc_tree.nodes.len() as u32)
+            .find(|&i| arc_tree.name_of(i) == "unknown.txt")
+            .unwrap();
+        assert_eq!(
+            disk_map.format_row_on_disk_label(zero_idx).as_deref(),
+            Some("0 B")
+        );
+        assert_eq!(
+            disk_map.format_row_on_disk_label(alias_idx).as_deref(),
+            Some("0 B (shared)")
+        );
+        assert!(
+            disk_map
+                .format_row_on_disk_label(unk_idx)
+                .unwrap()
+                .contains("est.")
+        );
+
+        // Marking failed/cancelled updates both views' coverage summary visibly.
+        disk_map.mark_incomplete(ScanCoverageStatus::Failed);
+        analysis.mark_incomplete(ScanCoverageStatus::Failed);
+        assert!(disk_map.coverage_summary().contains("Failed (incomplete)"));
+        assert!(analysis.coverage_summary().contains("Failed (incomplete)"));
+    }
+
+    #[test]
+    fn a6_unsupported_identity_and_fallback_modes_scan_cleanly_and_mark_estimate() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let a = dir.path().join("a.bin");
+        let b = dir.path().join("b.bin");
+        std::fs::write(&a, vec![0x42u8; 32_768]).expect("write a");
+        std::fs::hard_link(&a, &b).expect("hard_link");
+        let root_str = dir.path().to_string_lossy().into_owned();
+
+        // 1. Default FileIdExtdDirectoryInfo: exact deduplicated physical size (32 KiB, NOT 64 KiB).
+        let exact = ParallelStorageScanner::scan_sync(&root_str, ScanOptions::default())
+            .expect("exact scan");
+        assert!(exact.is_listing_complete());
+        assert!(!exact.identity_uncertain);
+        assert_eq!(exact.nodes[0].file_count, 2);
+        assert_eq!(exact.nodes[0].logical_bytes, 65_536);
+        assert_eq!(exact.nodes[0].allocated_bytes, 32_768);
+        assert_eq!(exact.shared_alias_count, 1);
+
+        // 2. Simulate provider without FileId (`FileFullDirectoryInfo` mode): stays usable, marks estimate!
+        let run_with_mode = |mode: u8| -> Arc<StorageTree> {
+            let setup = build_session_and_workers(
+                normalize_scan_root(&root_str),
+                None,
+                ScanOptions {
+                    worker_threads: 1,
+                    emit_progressive_snapshots: false,
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect("setup");
+            setup.session.dir_info_mode.store(mode, Ordering::Release);
+            let mut buf = vec![0u64; K_ENUM_BUFFER_U64_LEN];
+            worker_loop(
+                Arc::clone(&setup.session),
+                0,
+                setup.workers.into_iter().next().unwrap(),
+                setup.stealers,
+                &mut buf,
+            );
+            setup.session.build_tree_snapshot(true).expect("snapshot")
+        };
+
+        let no_id_tree = run_with_mode(K_DIR_INFO_MODE_FULL);
+        assert!(no_id_tree.is_listing_complete());
+        assert!(no_id_tree.identity_uncertain);
+        assert!(!no_id_tree.nodes[0].is_physical_total_exact());
+        assert_eq!(no_id_tree.nodes[0].file_count, 2);
+
+        let fallback_tree = run_with_mode(K_DIR_INFO_MODE_FALLBACK);
+        assert!(fallback_tree.is_listing_complete());
+        assert!(fallback_tree.identity_uncertain);
+        assert_eq!(
+            fallback_tree.root_allocation_coverage(),
+            ff_ui_core::storage::AllocationCoverage::Unknown
+        );
+        assert_eq!(fallback_tree.nodes[0].allocated_bytes, 0);
+        assert_eq!(fallback_tree.nodes[0].estimated_allocated_bytes, 65_536);
     }
 }

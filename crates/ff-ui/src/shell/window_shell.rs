@@ -1979,11 +1979,18 @@ impl WindowShell {
             ShellAction::CancelStorageScan => {
                 self.scanner.cancel();
                 self.active_storage_scan_id = self.active_storage_scan_id.wrapping_add(1).max(1);
-                self.active_storage_scan_scope = None;
+                if let Some(prev_scope) = self.active_storage_scan_scope.take() {
+                    self.storage_tree_cache.mark_incomplete(
+                        &prev_scope,
+                        ff_ui_core::storage::ScanCoverageStatus::Cancelled,
+                    );
+                }
                 self.storage_scan_delivery
                     .invalidate(self.active_storage_scan_id);
-                self.disk_map.set_scan_progress(false, 0, 0, 0);
-                self.storage_analysis.set_scan_progress(false, 0, 0, 0);
+                self.disk_map
+                    .mark_incomplete(ff_ui_core::storage::ScanCoverageStatus::Cancelled);
+                self.storage_analysis
+                    .mark_incomplete(ff_ui_core::storage::ScanCoverageStatus::Cancelled);
                 self.request_repaint();
             }
             ShellAction::StorageMetricChanged(alloc) => {
@@ -6491,6 +6498,22 @@ impl WindowShell {
                             update.folders,
                             update.bytes,
                         );
+                    }
+                    if matches!(
+                        update.terminal,
+                        Some(ScanTerminalState::Failed | ScanTerminalState::Cancelled)
+                    ) {
+                        let status = if update.terminal == Some(ScanTerminalState::Failed) {
+                            ff_ui_core::storage::ScanCoverageStatus::Failed
+                        } else {
+                            ff_ui_core::storage::ScanCoverageStatus::Cancelled
+                        };
+                        self.storage_tree_cache
+                            .mark_incomplete(&update.scope_key, status);
+                        if scope_matches {
+                            self.disk_map.mark_incomplete(status);
+                            self.storage_analysis.mark_incomplete(status);
+                        }
                     }
                     if update.terminal == Some(ScanTerminalState::Failed) && scope_matches {
                         self.set_transient_status("Storage scan failed.");

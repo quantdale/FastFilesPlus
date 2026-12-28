@@ -9,12 +9,15 @@ use std::sync::Arc;
 
 pub use category_engine::{CategoryDefinition, CategoryEngine, CategoryMatch};
 pub use tree::{
-    CategorySummary, ExtensionSummary, K_STORAGE_CATEGORY_APPS, K_STORAGE_CATEGORY_ARCHIVES,
-    K_STORAGE_CATEGORY_AUDIO, K_STORAGE_CATEGORY_CODE, K_STORAGE_CATEGORY_COUNT,
-    K_STORAGE_CATEGORY_DOCUMENTS, K_STORAGE_CATEGORY_GAMES, K_STORAGE_CATEGORY_IMAGES,
-    K_STORAGE_CATEGORY_OTHER, K_STORAGE_CATEGORY_VIDEOS, K_STORAGE_CATEGORY_VMS,
-    K_STORAGE_FLAG_ALLOCATED_KNOWN, K_STORAGE_FLAG_CLOUD_PLACEHOLDER, K_STORAGE_FLAG_DIR,
-    K_STORAGE_FLAG_PARTIAL, K_STORAGE_FLAG_SPARSE_OR_COMPRESSED, StorageNode, StorageTree,
+    AllocationCoverage, CategorySummary, ExtensionSummary, K_STORAGE_CATEGORY_APPS,
+    K_STORAGE_CATEGORY_ARCHIVES, K_STORAGE_CATEGORY_AUDIO, K_STORAGE_CATEGORY_CODE,
+    K_STORAGE_CATEGORY_COUNT, K_STORAGE_CATEGORY_DOCUMENTS, K_STORAGE_CATEGORY_GAMES,
+    K_STORAGE_CATEGORY_IMAGES, K_STORAGE_CATEGORY_OTHER, K_STORAGE_CATEGORY_VIDEOS,
+    K_STORAGE_CATEGORY_VMS, K_STORAGE_FLAG_ALLOCATED_KNOWN, K_STORAGE_FLAG_ALLOCATED_PARTIAL,
+    K_STORAGE_FLAG_CLOUD_PLACEHOLDER, K_STORAGE_FLAG_DIR, K_STORAGE_FLAG_HARD_LINK_ALIAS,
+    K_STORAGE_FLAG_IDENTITY_UNCERTAIN, K_STORAGE_FLAG_PARTIAL, K_STORAGE_FLAG_SPARSE_OR_COMPRESSED,
+    ScanCoverageStatus, StorageFileIdentity, StorageNode, StorageTree, format_node_allocated_label,
+    format_summary_allocated_label,
 };
 pub use treemap::{
     CushionSurface, CushionTreemap, TreemapFolderRegion, TreemapHitResult, TreemapLayoutOptions,
@@ -84,6 +87,16 @@ impl BoundedStorageTreeCache {
             self.entries.pop_front();
         }
         self.entries.push_back((scope_key, tree));
+    }
+
+    /// Updates an existing cached entry for `scope_key` (if present) by marking it
+    /// incomplete with `status` so cancelled or failed cached results never look complete.
+    pub fn mark_incomplete(&mut self, scope_key: &str, status: ScanCoverageStatus) {
+        if let Some((_, existing)) = self.entries.iter_mut().find(|(k, _)| k == scope_key) {
+            let mut updated = (**existing).clone();
+            updated.mark_coverage_status(status);
+            *existing = Arc::new(updated);
+        }
     }
 
     pub fn clear(&mut self) {
@@ -289,5 +302,374 @@ mod tests {
         treemap.clear_and_shrink();
         assert!(treemap.leaf_tiles().is_empty());
         assert_eq!(treemap.retained_buffer_bytes(), 0);
+    }
+
+    #[test]
+    fn a4_a5_partial_propagation_mixed_allocation_and_known_zero_preservation() {
+        let mut tree = StorageTree::new();
+        tree.root_path = r"C:\Audit".to_owned();
+        tree.scan_complete = true;
+        let (r0, rl0) = tree.append_name("Audit");
+        let (d_mixed, dl_mixed) = tree.append_name("Mixed");
+        let (d_unknown_only, dl_unknown_only) = tree.append_name("UnknownOnly");
+        let (d_denied, dl_denied) = tree.append_name("DeniedNested");
+        let (d_empty1, dl_empty1) = tree.append_name("Empty1");
+        let (d_empty2, dl_empty2) = tree.append_name("Empty2");
+
+        // 0: Root (3 children: 1=Mixed, 2=UnknownOnly, 3=DeniedNested)
+        tree.nodes.push(StorageNode {
+            parent_idx: u32::MAX,
+            first_child_idx: 1,
+            child_count: 3,
+            name_offset: r0,
+            name_len: rl0,
+            flags: K_STORAGE_FLAG_DIR,
+            ..Default::default()
+        });
+        // 1: Mixed (4 children: 4=Empty1, 5=zero.doc, 6=sparse.doc, 7=unknown.doc)
+        tree.nodes.push(StorageNode {
+            parent_idx: 0,
+            first_child_idx: 4,
+            child_count: 4,
+            name_offset: d_mixed,
+            name_len: dl_mixed,
+            flags: K_STORAGE_FLAG_DIR,
+            ..Default::default()
+        });
+        // 2: UnknownOnly (2 children: 8=Empty2, 9=only_unknown.bin)
+        tree.nodes.push(StorageNode {
+            parent_idx: 0,
+            first_child_idx: 8,
+            child_count: 2,
+            name_offset: d_unknown_only,
+            name_len: dl_unknown_only,
+            flags: K_STORAGE_FLAG_DIR,
+            ..Default::default()
+        });
+        // 3: DeniedNested (partial dir)
+        tree.nodes.push(StorageNode {
+            parent_idx: 0,
+            name_offset: d_denied,
+            name_len: dl_denied,
+            flags: K_STORAGE_FLAG_DIR | K_STORAGE_FLAG_PARTIAL,
+            ..Default::default()
+        });
+
+        let ext_doc = tree.intern_extension(".doc");
+        let ext_bin = tree.intern_extension(".bin");
+        let (fz, fzl) = tree.append_name("zero.doc");
+        let (fs, fsl) = tree.append_name("sparse.doc");
+        let (fu, ful) = tree.append_name("unknown.doc");
+        let (fb, fbl) = tree.append_name("only_unknown.bin");
+
+        // 4: Empty1
+        tree.nodes.push(StorageNode {
+            parent_idx: 1,
+            name_offset: d_empty1,
+            name_len: dl_empty1,
+            flags: K_STORAGE_FLAG_DIR,
+            ..Default::default()
+        });
+        // 5: zero.doc (known zero allocation!)
+        tree.nodes.push(StorageNode {
+            parent_idx: 1,
+            name_offset: fz,
+            name_len: fzl,
+            ext_id: ext_doc,
+            category_index: K_STORAGE_CATEGORY_DOCUMENTS,
+            flags: K_STORAGE_FLAG_ALLOCATED_KNOWN,
+            logical_bytes: 4096,
+            allocated_bytes: 0,
+            ..Default::default()
+        });
+        // 6: sparse.doc (known sparse 4 KiB allocated for 64 KiB logical)
+        tree.nodes.push(StorageNode {
+            parent_idx: 1,
+            name_offset: fs,
+            name_len: fsl,
+            ext_id: ext_doc,
+            category_index: K_STORAGE_CATEGORY_DOCUMENTS,
+            flags: K_STORAGE_FLAG_ALLOCATED_KNOWN | K_STORAGE_FLAG_SPARSE_OR_COMPRESSED,
+            logical_bytes: 65_536,
+            allocated_bytes: 4096,
+            ..Default::default()
+        });
+        // 7: unknown.doc (unknown allocation, logical 8192)
+        tree.nodes.push(StorageNode {
+            parent_idx: 1,
+            name_offset: fu,
+            name_len: ful,
+            ext_id: ext_doc,
+            category_index: K_STORAGE_CATEGORY_DOCUMENTS,
+            flags: 0,
+            logical_bytes: 8192,
+            allocated_bytes: 8192, // fallback must be normalized out of measured bytes!
+            ..Default::default()
+        });
+        // 8: Empty2
+        tree.nodes.push(StorageNode {
+            parent_idx: 2,
+            name_offset: d_empty2,
+            name_len: dl_empty2,
+            flags: K_STORAGE_FLAG_DIR,
+            ..Default::default()
+        });
+        // 9: only_unknown.bin (unknown allocation)
+        tree.nodes.push(StorageNode {
+            parent_idx: 2,
+            name_offset: fb,
+            name_len: fbl,
+            ext_id: ext_bin,
+            category_index: K_STORAGE_CATEGORY_OTHER,
+            flags: 0,
+            logical_bytes: 16_384,
+            allocated_bytes: 0,
+            ..Default::default()
+        });
+
+        tree.finalize_rollups_at(false, 134_100_000_000_000_000);
+
+        // A4: Nested denied dir propagates partial to root and distinguishes finished vs complete.
+        assert!(tree.scan_complete);
+        assert!(tree.is_partial);
+        assert!(!tree.is_listing_complete());
+        assert_eq!(tree.coverage_status, ScanCoverageStatus::Partial);
+        assert_eq!(tree.partial_dir_count, 1);
+        assert!(tree.nodes[0].is_partial());
+
+        // A5: Mixed folder is Partial (NOT Exact!), measured = 4096, estimated = 4096 + 8192.
+        let mixed_idx = (1..tree.nodes.len() as u32)
+            .find(|&i| tree.name_of(i) == "Mixed")
+            .expect("Mixed");
+        let mixed = tree.nodes[mixed_idx as usize];
+        assert_eq!(mixed.allocation_coverage(), AllocationCoverage::Partial);
+        assert!(!mixed.is_allocated_known());
+        assert_eq!(mixed.allocated_bytes, 4096);
+        assert_eq!(mixed.estimated_allocated_bytes, 4096 + 8192);
+        assert!(format_node_allocated_label(&mixed).contains("est."));
+
+        // UnknownOnly + Empty2 must remain Unknown (empty subfolder must NOT flip it to Exact/Partial).
+        let unk_dir_idx = (1..tree.nodes.len() as u32)
+            .find(|&i| tree.name_of(i) == "UnknownOnly")
+            .expect("UnknownOnly");
+        let unk_dir = tree.nodes[unk_dir_idx as usize];
+        assert_eq!(unk_dir.allocation_coverage(), AllocationCoverage::Unknown);
+        assert!(!unk_dir.is_allocated_known());
+        assert_eq!(unk_dir.allocated_bytes, 0);
+        assert_eq!(unk_dir.estimated_allocated_bytes, 16_384);
+
+        // Known zero file stays Exact with "0 B" label.
+        let zero_idx = (1..tree.nodes.len() as u32)
+            .find(|&i| tree.name_of(i) == "zero.doc")
+            .expect("zero.doc");
+        let zero_node = tree.nodes[zero_idx as usize];
+        assert_eq!(zero_node.allocation_coverage(), AllocationCoverage::Exact);
+        assert_eq!(zero_node.allocated_bytes, 0);
+        assert_eq!(zero_node.estimated_allocated_bytes, 0);
+        assert_eq!(format_node_allocated_label(&zero_node), "0 B");
+
+        // Extension and category breakdowns keep measured vs estimated distinct.
+        let doc_cat = tree
+            .category_breakdown
+            .iter()
+            .find(|c| c.category_index == K_STORAGE_CATEGORY_DOCUMENTS)
+            .expect("documents cat");
+        assert_eq!(doc_cat.allocation_coverage, AllocationCoverage::Partial);
+        assert_eq!(doc_cat.allocated_bytes, 4096);
+        assert_eq!(doc_cat.estimated_allocated_bytes, 4096 + 8192);
+        assert_eq!(doc_cat.logical_bytes, 4096 + 65_536 + 8192);
+
+        let doc_ext = tree
+            .extension_breakdown
+            .iter()
+            .find(|e| e.ext_id == ext_doc)
+            .expect(".doc ext");
+        assert_eq!(doc_ext.allocation_coverage, AllocationCoverage::Partial);
+        assert_eq!(doc_ext.allocated_bytes, 4096);
+        assert_eq!(doc_ext.estimated_allocated_bytes, 4096 + 8192);
+
+        // Cache marks cancelled/failed cached results visibly incomplete.
+        let mut cache = BoundedStorageTreeCache::single_scope();
+        cache.insert(r"c:\audit".to_owned(), Arc::new(tree));
+        cache.mark_incomplete(r"c:\audit", ScanCoverageStatus::Cancelled);
+        let cached = cache.get(r"c:\audit").expect("cached");
+        assert_eq!(cached.coverage_status, ScanCoverageStatus::Cancelled);
+        assert!(cached.is_partial);
+        assert!(!cached.scan_complete);
+    }
+
+    #[test]
+    fn a6_deterministic_hard_link_ownership_across_orders_volumes_and_uncertain_identity() {
+        let build_two_alias_tree = |reverse_order: bool| -> StorageTree {
+            let mut tree = StorageTree::new();
+            tree.root_path = r"C:\Links".to_owned();
+            tree.scan_complete = true;
+            let (r0, rl0) = tree.append_name("Links");
+            let (da, dal) = tree.append_name(if reverse_order { "zeta" } else { "alpha" });
+            let (db, dbl) = tree.append_name(if reverse_order { "alpha" } else { "zeta" });
+            let (dv, dvl) = tree.append_name("other_vol");
+            let (du, dul) = tree.append_name("uncertain");
+            tree.nodes.push(StorageNode {
+                parent_idx: u32::MAX,
+                first_child_idx: 1,
+                child_count: 4,
+                name_offset: r0,
+                name_len: rl0,
+                flags: K_STORAGE_FLAG_DIR,
+                ..Default::default()
+            });
+            tree.nodes.push(StorageNode {
+                parent_idx: 0,
+                first_child_idx: 5,
+                child_count: 1,
+                name_offset: da,
+                name_len: dal,
+                flags: K_STORAGE_FLAG_DIR,
+                ..Default::default()
+            });
+            tree.nodes.push(StorageNode {
+                parent_idx: 0,
+                first_child_idx: 6,
+                child_count: 1,
+                name_offset: db,
+                name_len: dbl,
+                flags: K_STORAGE_FLAG_DIR,
+                ..Default::default()
+            });
+            tree.nodes.push(StorageNode {
+                parent_idx: 0,
+                first_child_idx: 7,
+                child_count: 1,
+                name_offset: dv,
+                name_len: dvl,
+                flags: K_STORAGE_FLAG_DIR,
+                ..Default::default()
+            });
+            tree.nodes.push(StorageNode {
+                parent_idx: 0,
+                first_child_idx: 8,
+                child_count: 1,
+                name_offset: du,
+                name_len: dul,
+                flags: K_STORAGE_FLAG_DIR,
+                ..Default::default()
+            });
+
+            let ext_bin = tree.intern_extension(".bin");
+            let names = [
+                (
+                    1u32,
+                    if reverse_order {
+                        "z_link.bin"
+                    } else {
+                        "a_link.bin"
+                    },
+                ),
+                (
+                    2u32,
+                    if reverse_order {
+                        "a_link.bin"
+                    } else {
+                        "z_link.bin"
+                    },
+                ),
+                (3u32, "same_num_other_vol.bin"),
+                (4u32, "no_id.bin"),
+            ];
+            for (parent, name) in names {
+                let (o, l) = tree.append_name(name);
+                tree.nodes.push(StorageNode {
+                    parent_idx: parent,
+                    name_offset: o,
+                    name_len: l,
+                    ext_id: ext_bin,
+                    category_index: K_STORAGE_CATEGORY_OTHER,
+                    flags: K_STORAGE_FLAG_ALLOCATED_KNOWN,
+                    logical_bytes: 65_536,
+                    allocated_bytes: 65_536,
+                    ..Default::default()
+                });
+            }
+
+            // Same volume (1) + same file ID (42) for both aliases in alpha and zeta.
+            let shared_id = StorageFileIdentity {
+                volume_id: 1,
+                file_id_low: 42,
+                file_id_high: 0,
+            };
+            tree.register_file_identity(5, shared_id);
+            tree.register_file_identity(6, shared_id);
+            // Same numeric file ID (42) on a DIFFERENT volume (2) -> must stay separate!
+            tree.register_file_identity(
+                7,
+                StorageFileIdentity {
+                    volume_id: 2,
+                    file_id_low: 42,
+                    file_id_high: 0,
+                },
+            );
+            // Invalid/unsupported identity -> stays separate and marks uncertain!
+            tree.register_file_identity(8, StorageFileIdentity::default());
+
+            tree.finalize_rollups_at(true, 134_100_000_000_000_000);
+            tree
+        };
+
+        let fwd = build_two_alias_tree(false);
+        let rev = build_two_alias_tree(true);
+
+        for tree in [&fwd, &rev] {
+            // All 4 logical paths remain navigable and counted in logical bytes.
+            assert_eq!(tree.nodes[0].file_count, 4);
+            assert_eq!(tree.nodes[0].logical_bytes, 4 * 65_536);
+            // Physical bytes: 1x shared + 1x other_vol + 1x no_id = 3 * 65_536 (shared counted ONCE).
+            assert_eq!(tree.nodes[0].allocated_bytes, 3 * 65_536);
+            assert_eq!(tree.shared_file_groups, 1);
+            assert_eq!(tree.shared_alias_count, 1);
+            assert_eq!(tree.shared_bytes_saved, 65_536);
+            // Unsupported identity file flags root as identity-uncertain estimate.
+            assert!(tree.identity_uncertain);
+            assert!(!tree.nodes[0].is_physical_total_exact());
+            assert!(format_node_allocated_label(&tree.nodes[0]).contains("est."));
+
+            let alpha = tree
+                .nodes
+                .iter()
+                .enumerate()
+                .find(|&(i, _)| tree.name_of(i as u32) == "alpha")
+                .expect("alpha")
+                .1;
+            let zeta = tree
+                .nodes
+                .iter()
+                .enumerate()
+                .find(|&(i, _)| tree.name_of(i as u32) == "zeta")
+                .expect("zeta")
+                .1;
+            let z_file = tree
+                .nodes
+                .iter()
+                .enumerate()
+                .find(|&(i, _)| tree.name_of(i as u32) == "z_link.bin")
+                .expect("z_link")
+                .1;
+            let other_vol = tree
+                .nodes
+                .iter()
+                .enumerate()
+                .find(|&(i, _)| tree.name_of(i as u32) == "other_vol")
+                .expect("other_vol")
+                .1;
+
+            // Deterministic ownership: `alpha\a_link.bin` ALWAYS owns the physical charge!
+            assert_eq!(alpha.allocated_bytes, 65_536);
+            assert_eq!(zeta.allocated_bytes, 0);
+            assert_eq!(zeta.logical_bytes, 65_536);
+            assert!(z_file.is_hard_link_alias());
+            assert_eq!(format_node_allocated_label(z_file), "0 B (shared)");
+            // Other volume with same numeric ID stays separate and exact!
+            assert_eq!(other_vol.allocated_bytes, 65_536);
+            assert!(other_vol.is_physical_total_exact());
+        }
     }
 }

@@ -618,3 +618,202 @@ fn bench_ui_folder_refresh_filter_sort_and_summaries() {
         "BENCH_METRIC track=R name=off_ui_cold_and_rapid_filter_input_delay p50_us={input_p50_us:.1} p95_us={input_p95_us:.1}"
     );
 }
+
+#[test]
+#[ignore]
+fn bench_a4_a6_accounting_and_hard_links() {
+    use ff_ui_core::storage::{K_STORAGE_CATEGORY_DOCUMENTS, K_STORAGE_FLAG_PARTIAL};
+
+    // 1. A4 baseline: nested partial folder propagation
+    let mut partial_tree = StorageTree::new();
+    partial_tree.root_path = r"C:\Partial".to_owned();
+    let (r0, rl0) = partial_tree.append_name("Partial");
+    let (d1, dl1) = partial_tree.append_name("DeniedSub");
+    partial_tree.nodes.push(StorageNode {
+        parent_idx: u32::MAX,
+        first_child_idx: 1,
+        child_count: 1,
+        name_offset: r0,
+        name_len: rl0,
+        flags: K_STORAGE_FLAG_DIR | K_STORAGE_FLAG_ALLOCATED_KNOWN,
+        ..Default::default()
+    });
+    partial_tree.nodes.push(StorageNode {
+        parent_idx: 0,
+        name_offset: d1,
+        name_len: dl1,
+        flags: K_STORAGE_FLAG_DIR | K_STORAGE_FLAG_PARTIAL,
+        ..Default::default()
+    });
+    partial_tree.finalize_rollups_at(false, 134_100_000_000_000_000);
+    println!(
+        "A4_PROBE root_is_partial={} tree_is_partial={} child_is_partial={}",
+        partial_tree.nodes[0].is_partial(),
+        partial_tree.is_partial,
+        partial_tree.nodes[1].is_partial()
+    );
+
+    // 2. A5 baseline: mixed allocation (known zero + unknown + empty subfolder)
+    let mut mixed_tree = StorageTree::new();
+    mixed_tree.root_path = r"C:\Mixed".to_owned();
+    let (m0, ml0) = mixed_tree.append_name("Mixed");
+    let (e1, el1) = mixed_tree.append_name("EmptyDir");
+    let (z1, zl1) = mixed_tree.append_name("zero.bin");
+    let (u1, ul1) = mixed_tree.append_name("unknown.bin");
+    mixed_tree.nodes.push(StorageNode {
+        parent_idx: u32::MAX,
+        first_child_idx: 1,
+        child_count: 3,
+        name_offset: m0,
+        name_len: ml0,
+        flags: K_STORAGE_FLAG_DIR,
+        ..Default::default()
+    });
+    mixed_tree.nodes.push(StorageNode {
+        parent_idx: 0,
+        name_offset: e1,
+        name_len: el1,
+        flags: K_STORAGE_FLAG_DIR,
+        ..Default::default()
+    });
+    mixed_tree.nodes.push(StorageNode {
+        parent_idx: 0,
+        name_offset: z1,
+        name_len: zl1,
+        category_index: K_STORAGE_CATEGORY_DOCUMENTS,
+        flags: K_STORAGE_FLAG_ALLOCATED_KNOWN,
+        logical_bytes: 4096,
+        allocated_bytes: 0,
+        ..Default::default()
+    });
+    mixed_tree.nodes.push(StorageNode {
+        parent_idx: 0,
+        name_offset: u1,
+        name_len: ul1,
+        category_index: K_STORAGE_CATEGORY_DOCUMENTS,
+        flags: 0,
+        logical_bytes: 8192,
+        allocated_bytes: 8192,
+        ..Default::default()
+    });
+    mixed_tree.finalize_rollups_at(false, 134_100_000_000_000_000);
+    println!(
+        "A5_PROBE root_allocated_known={} root_coverage={:?} root_logical={} root_measured_allocated={} root_estimated_allocated={}",
+        mixed_tree.nodes[0].is_allocated_known(),
+        mixed_tree.root_allocation_coverage(),
+        mixed_tree.nodes[0].logical_bytes,
+        mixed_tree.nodes[0].allocated_bytes,
+        mixed_tree.nodes[0].estimated_allocated_bytes
+    );
+
+    // 3. A6: real NTFS hard links (two aliases in separate folders)
+    let hl_tmp = TempDir::new().expect("tempdir");
+    let fa = hl_tmp.path().join("folder_a");
+    let fb = hl_tmp.path().join("folder_b");
+    std::fs::create_dir_all(&fa).expect("mkdir a");
+    std::fs::create_dir_all(&fb).expect("mkdir b");
+    let link_a = fa.join("shared.bin");
+    let link_b = fb.join("shared_alias.bin");
+    std::fs::write(&link_a, vec![0x5Au8; 65_536]).expect("write shared");
+    std::fs::hard_link(&link_a, &link_b).expect("hard_link");
+    let hl_tree = ParallelStorageScanner::scan_sync(
+        &hl_tmp.path().to_string_lossy(),
+        ScanOptions {
+            worker_threads: 4,
+            emit_progressive_snapshots: false,
+            ..Default::default()
+        },
+    )
+    .expect("scan hl");
+    println!(
+        "A6_TWO_ALIAS_PROBE files={} logical={} allocated={} shared_aliases={} saved_bytes={}",
+        hl_tree.nodes[0].file_count,
+        hl_tree.nodes[0].logical_bytes,
+        hl_tree.nodes[0].allocated_bytes,
+        hl_tree.shared_alias_count,
+        hl_tree.shared_bytes_saved
+    );
+
+    // 4. A6 timing & peak identity memory: ordinary vs alias-heavy real NTFS scans
+    let ord_tmp = TempDir::new().expect("ord");
+    for d in 0..200usize {
+        let dir = ord_tmp.path().join(format!("d_{d:04}"));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        for f in 0..25usize {
+            std::fs::write(dir.join(format!("f_{f:02}.txt")), b"ordinary-payload").expect("write");
+        }
+    }
+    let ord_root = ord_tmp.path().to_string_lossy().into_owned();
+    let mut ord_ms = Vec::with_capacity(5);
+    let mut ord_peak_id_bytes = 0usize;
+    for _ in 0..5 {
+        let t = Instant::now();
+        let tree = ParallelStorageScanner::scan_sync(
+            &ord_root,
+            ScanOptions {
+                worker_threads: 4,
+                emit_progressive_snapshots: false,
+                ..Default::default()
+            },
+        )
+        .expect("ord scan");
+        ord_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+        ord_peak_id_bytes = ord_peak_id_bytes.max(tree.peak_identity_map_bytes);
+        assert_eq!(tree.nodes[0].file_count, 5000);
+    }
+
+    let alias_tmp = TempDir::new().expect("alias");
+    let base_dir = alias_tmp.path().join("base");
+    std::fs::create_dir_all(&base_dir).expect("mkdir base");
+    let mut targets = Vec::with_capacity(20);
+    for t_idx in 0..20usize {
+        let p = base_dir.join(format!("target_{t_idx:02}.bin"));
+        std::fs::write(&p, vec![0x33u8; 65_536]).expect("write target");
+        targets.push(p);
+    }
+    for d in 0..100usize {
+        let dir = alias_tmp.path().join(format!("ad_{d:03}"));
+        std::fs::create_dir_all(&dir).expect("mkdir ad");
+        for (f, target) in targets.iter().enumerate() {
+            std::fs::hard_link(target, dir.join(format!("link_{d:03}_{f:02}.bin")))
+                .expect("hard_link");
+        }
+    }
+    let alias_root = alias_tmp.path().to_string_lossy().into_owned();
+    let mut alias_ms = Vec::with_capacity(5);
+    let mut alias_logical = 0u64;
+    let mut alias_alloc = 0u64;
+    let mut alias_peak_id_bytes = 0usize;
+    let mut alias_shared_count = 0u32;
+    for _ in 0..5 {
+        let t = Instant::now();
+        let tree = ParallelStorageScanner::scan_sync(
+            &alias_root,
+            ScanOptions {
+                worker_threads: 4,
+                emit_progressive_snapshots: false,
+                ..Default::default()
+            },
+        )
+        .expect("alias scan");
+        alias_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+        alias_logical = tree.nodes[0].logical_bytes;
+        alias_alloc = tree.nodes[0].allocated_bytes;
+        alias_peak_id_bytes = alias_peak_id_bytes.max(tree.peak_identity_map_bytes);
+        alias_shared_count = tree.shared_alias_count;
+    }
+
+    println!(
+        "BENCH_METRIC track=A name=ordinary_200d_5000f median_ms={:.2} peak_identity_kib={:.1}",
+        median(&mut ord_ms),
+        ord_peak_id_bytes as f64 / 1024.0
+    );
+    println!(
+        "BENCH_METRIC track=A name=alias_heavy_100d_2020f median_ms={:.2} logical={} allocated={} shared_aliases={} peak_identity_kib={:.1}",
+        median(&mut alias_ms),
+        alias_logical,
+        alias_alloc,
+        alias_shared_count,
+        alias_peak_id_bytes as f64 / 1024.0
+    );
+}

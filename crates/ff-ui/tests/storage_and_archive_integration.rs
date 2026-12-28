@@ -569,3 +569,149 @@ fn archive_operations_exclusive_outputs_collision_rejection_and_self_inclusion()
     );
     assert!(!ext_dir.join("bundle (2)").exists());
 }
+
+#[test]
+fn a4_a5_a6_ntfs_hard_links_alias_removal_scope_change_and_sparse_known_zero() {
+    use ff_ui_core::storage::{AllocationCoverage, format_node_allocated_label};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("hl_root");
+    let folder_a = root.join("alpha");
+    let folder_b = root.join("beta");
+    let folder_c = root.join("gamma");
+    fs::create_dir_all(&folder_a).expect("mkdir alpha");
+    fs::create_dir_all(&folder_b).expect("mkdir beta");
+    fs::create_dir_all(&folder_c).expect("mkdir gamma");
+
+    // Create 3 hard-link aliases of one 64 KiB file across 3 separate folders.
+    let link_a = folder_a.join("shared.bin");
+    let link_b = folder_b.join("shared_b.bin");
+    let link_c = folder_c.join("shared_c.bin");
+    fs::write(&link_a, vec![0xA5u8; 65_536]).expect("write shared");
+    fs::hard_link(&link_a, &link_b).expect("hard_link b");
+    fs::hard_link(&link_a, &link_c).expect("hard_link c");
+
+    // Create a genuine NTFS sparse file with 1 MiB logical length and 0 bytes allocated on disk!
+    let sparse_path = folder_c.join("sparse_zero.bin");
+    {
+        let _f = File::create(&sparse_path).expect("create sparse");
+    }
+    let sparse_status = Command::new("fsutil")
+        .args(["sparse", "setflag", &sparse_path.to_string_lossy()])
+        .output()
+        .expect("run fsutil sparse setflag");
+    assert!(
+        sparse_status.status.success(),
+        "fsutil sparse setflag failed: {}",
+        String::from_utf8_lossy(&sparse_status.stderr)
+    );
+    {
+        let f = fs::OpenOptions::new()
+            .write(true)
+            .open(&sparse_path)
+            .expect("open sparse");
+        f.set_len(1_048_576).expect("set_len 1 MiB sparse");
+    }
+
+    // Compare repeated scan orders (1 thread vs 4 threads x 5 runs): identical deterministic ownership!
+    for &(threads, run) in &[(1u32, 0), (4, 1), (4, 2), (4, 3), (4, 4)] {
+        let tree = ParallelStorageScanner::scan_sync(
+            &root.to_string_lossy(),
+            ScanOptions {
+                worker_threads: threads,
+                emit_progressive_snapshots: false,
+                ..Default::default()
+            },
+        )
+        .expect("scan_sync");
+
+        assert!(tree.is_listing_complete(), "run {run} must be complete");
+        assert!(!tree.identity_uncertain, "run {run} NTFS IDs are certain");
+        assert_eq!(tree.root_allocation_coverage(), AllocationCoverage::Exact);
+        assert_eq!(tree.nodes[0].file_count, 4, "all 3 aliases + sparse file");
+        assert_eq!(
+            tree.nodes[0].logical_bytes,
+            3 * 65_536 + 1_048_576,
+            "logical bytes preserve every path"
+        );
+        assert_eq!(
+            tree.nodes[0].allocated_bytes, 65_536,
+            "physical bytes charge shared file once and sparse zero as 0"
+        );
+        assert_eq!(tree.shared_file_groups, 1);
+        assert_eq!(tree.shared_alias_count, 2);
+        assert_eq!(tree.shared_bytes_saved, 2 * 65_536);
+
+        let a_dir = find_node(&tree, "alpha").expect("alpha");
+        let b_dir = find_node(&tree, "beta").expect("beta");
+        let c_dir = find_node(&tree, "gamma").expect("gamma");
+        assert_eq!(a_dir.allocated_bytes, 65_536);
+        assert_eq!(b_dir.allocated_bytes, 0);
+        assert_eq!(b_dir.logical_bytes, 65_536);
+        assert_eq!(c_dir.allocated_bytes, 0);
+
+        let shared_a = find_node(&tree, "shared.bin").expect("shared.bin");
+        let shared_b = find_node(&tree, "shared_b.bin").expect("shared_b.bin");
+        let sparse = find_node(&tree, "sparse_zero.bin").expect("sparse_zero.bin");
+        assert!(!shared_a.is_hard_link_alias());
+        assert!(shared_b.is_hard_link_alias());
+        assert_eq!(format_node_allocated_label(shared_b), "0 B (shared)");
+        assert!(sparse.is_allocated_known());
+        assert!(sparse.is_sparse_or_compressed());
+        assert_eq!(sparse.allocated_bytes, 0);
+        assert_eq!(sparse.logical_bytes, 1_048_576);
+        assert_eq!(format_node_allocated_label(sparse), "0 B");
+    }
+
+    // Scope change: scanning only `beta` charges `beta\shared_b.bin` since it's the sole alias in scope!
+    let beta_only = ParallelStorageScanner::scan_sync(
+        &folder_b.to_string_lossy(),
+        ScanOptions {
+            worker_threads: 2,
+            emit_progressive_snapshots: false,
+            ..Default::default()
+        },
+    )
+    .expect("scan beta only");
+    assert_eq!(beta_only.nodes[0].allocated_bytes, 65_536);
+    assert_eq!(beta_only.shared_alias_count, 0);
+    assert!(
+        !find_node(&beta_only, "shared_b.bin")
+            .unwrap()
+            .is_hard_link_alias()
+    );
+
+    // Alias removal: delete the previously charged `alpha\shared.bin`; `beta\shared_b.bin` must inherit charge!
+    fs::remove_file(&link_a).expect("remove link_a");
+    let after_remove = ParallelStorageScanner::scan_sync(
+        &root.to_string_lossy(),
+        ScanOptions {
+            worker_threads: 4,
+            emit_progressive_snapshots: false,
+            ..Default::default()
+        },
+    )
+    .expect("scan after remove");
+    assert_eq!(after_remove.nodes[0].file_count, 3);
+    assert_eq!(after_remove.nodes[0].logical_bytes, 2 * 65_536 + 1_048_576);
+    assert_eq!(after_remove.nodes[0].allocated_bytes, 65_536);
+    assert_eq!(after_remove.shared_alias_count, 1);
+    assert_eq!(
+        find_node(&after_remove, "alpha").unwrap().allocated_bytes,
+        0
+    );
+    assert_eq!(
+        find_node(&after_remove, "beta").unwrap().allocated_bytes,
+        65_536
+    );
+    assert!(
+        !find_node(&after_remove, "shared_b.bin")
+            .unwrap()
+            .is_hard_link_alias()
+    );
+    assert!(
+        find_node(&after_remove, "shared_c.bin")
+            .unwrap()
+            .is_hard_link_alias()
+    );
+}

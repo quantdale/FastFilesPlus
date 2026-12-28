@@ -99,6 +99,7 @@ fn build_synthetic_storage_tree(num_dirs: usize, files_per_dir: usize) -> Storag
                 flags: K_STORAGE_FLAG_ALLOCATED_KNOWN,
                 logical_bytes: sz,
                 allocated_bytes: (sz + 4095) & !4095,
+                estimated_allocated_bytes: (sz + 4095) & !4095,
                 file_count: 1,
                 folder_count: 0,
                 modified_time: 134_100_000_000_000_000,

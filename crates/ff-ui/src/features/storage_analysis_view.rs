@@ -10,7 +10,10 @@ use std::sync::Arc;
 
 use ff_protocol::windows_path::windows_path_equal;
 use ff_ui_core::seams::treemap_semantics::treemap_format_size;
-use ff_ui_core::storage::{CushionTreemap, StorageTree};
+use ff_ui_core::storage::{
+    AllocationCoverage, CushionTreemap, ScanCoverageStatus, StorageTree,
+    format_node_allocated_label, format_summary_allocated_label,
+};
 use ff_ui_core::ui_theme::{RectF, UiTheme};
 use ff_ui_win32::d2d_renderer::{D2DRenderer, TextStyle};
 use ff_ui_win32::drive_info::{
@@ -91,13 +94,41 @@ struct LeaderboardRow {
     is_dir: bool,
     is_cloud_placeholder: bool,
     is_sparse_or_compressed: bool,
+    is_partial: bool,
+    is_hard_link_alias: bool,
+    is_identity_uncertain: bool,
     name: String,
     secondary_text: String,
     logical_bytes: u64,
     allocated_bytes: u64,
+    estimated_allocated_bytes: u64,
     allocated_known: bool,
+    allocation_coverage: AllocationCoverage,
     modified_time: u64,
     bar_ratio: f32,
+}
+
+impl LeaderboardRow {
+    fn format_size_label(&self, use_allocated: bool) -> String {
+        if !use_allocated {
+            return if self.is_partial {
+                format!("{} (partial)", treemap_format_size(self.logical_bytes))
+            } else {
+                treemap_format_size(self.logical_bytes)
+            };
+        }
+        if !self.is_dir && self.is_hard_link_alias {
+            return "0 B (shared)".to_owned();
+        }
+        format_summary_allocated_label(
+            self.allocated_bytes,
+            self.estimated_allocated_bytes,
+            self.allocation_coverage,
+            self.is_identity_uncertain,
+            self.is_partial,
+            self.logical_bytes,
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -396,6 +427,65 @@ impl StorageAnalysisView {
         self.scanning
     }
 
+    /// Marks any displayed tree visibly incomplete when a scan is cancelled or fails
+    /// after an intermediate snapshot was already shown.
+    pub fn mark_incomplete(&mut self, status: ScanCoverageStatus) {
+        self.scanning = false;
+        if let Some(existing) = self.tree.as_ref() {
+            let mut updated = (**existing).clone();
+            updated.mark_coverage_status(status);
+            self.tree = Some(Arc::new(updated));
+        }
+        self.data_dirty = true;
+        self.layout_dirty = true;
+        self.notify_repaint();
+    }
+
+    /// Returns a concise coverage/accounting summary for the current tree (or empty if none).
+    #[must_use]
+    pub fn coverage_summary(&self) -> String {
+        self.tree
+            .as_ref()
+            .map(|t| t.format_coverage_summary())
+            .unwrap_or_default()
+    }
+
+    /// Truthful formatted "TOTAL SCANNED" KPI value.
+    #[must_use]
+    pub fn kpi_total_scanned_label(&self) -> String {
+        if let Some(t) = self.tree.as_ref()
+            && let Some(root) = t.nodes.first()
+        {
+            if t.has_incomplete_coverage() || root.is_partial() {
+                format!("{} (partial)", treemap_format_size(root.logical_bytes))
+            } else {
+                treemap_format_size(root.logical_bytes)
+            }
+        } else {
+            treemap_format_size(self.scan_bytes)
+        }
+    }
+
+    /// Truthful formatted "ON DISK" KPI value (distinguishes known zero, unknown, estimated, partial).
+    #[must_use]
+    pub fn kpi_on_disk_label(&self) -> String {
+        if let Some(t) = self.tree.as_ref()
+            && let Some(root) = t.nodes.first()
+        {
+            format_node_allocated_label(root)
+        } else {
+            "\u{2014}".to_owned()
+        }
+    }
+
+    /// Truthful formatted size label for a materialized leaderboard row.
+    #[must_use]
+    pub fn leaderboard_row_size_label(&self, row_idx: usize) -> Option<String> {
+        self.leaderboard_rows
+            .get(row_idx)
+            .map(|r| r.format_size_label(self.use_allocated))
+    }
+
     pub fn set_active_category_filter(&mut self, category_index: i8) {
         if self.active_category_filter != category_index {
             self.active_category_filter = category_index;
@@ -565,7 +655,7 @@ impl StorageAnalysisView {
             .cloned()
             .collect();
         if use_alloc {
-            ext_filtered.sort_by_key(|e| std::cmp::Reverse(e.allocated_bytes));
+            ext_filtered.sort_by_key(|e| std::cmp::Reverse(e.effective_allocated_bytes()));
         }
         ext_filtered.truncate(K_MAX_LEADERBOARD_ROWS);
 
@@ -600,11 +690,16 @@ impl StorageAnalysisView {
                         is_dir: false,
                         is_cloud_placeholder: node.is_cloud_placeholder(),
                         is_sparse_or_compressed: node.is_sparse_or_compressed(),
+                        is_partial: node.is_partial(),
+                        is_hard_link_alias: node.is_hard_link_alias(),
+                        is_identity_uncertain: node.is_identity_uncertain(),
                         name: tree.name_of(idx).to_owned(),
                         secondary_text: parent_path,
                         logical_bytes: node.logical_bytes,
                         allocated_bytes: node.allocated_bytes,
+                        estimated_allocated_bytes: node.effective_allocated_bytes(),
                         allocated_known: node.is_allocated_known(),
+                        allocation_coverage: node.allocation_coverage(),
                         modified_time: node.modified_time,
                         bar_ratio: (bytes as f32 / max_b as f32).clamp(0.0, 1.0),
                     });
@@ -625,6 +720,9 @@ impl StorageAnalysisView {
                         is_dir: true,
                         is_cloud_placeholder: node.is_cloud_placeholder(),
                         is_sparse_or_compressed: node.is_sparse_or_compressed(),
+                        is_partial: node.is_partial(),
+                        is_hard_link_alias: false,
+                        is_identity_uncertain: node.is_identity_uncertain(),
                         name: tree.name_of(idx).to_owned(),
                         secondary_text: parent_path,
                         logical_bytes: if cat_filter >= 0 {
@@ -637,7 +735,13 @@ impl StorageAnalysisView {
                         } else {
                             node.allocated_bytes
                         },
+                        estimated_allocated_bytes: if cat_filter >= 0 {
+                            bytes
+                        } else {
+                            node.effective_allocated_bytes()
+                        },
                         allocated_known: node.is_allocated_known(),
+                        allocation_coverage: node.allocation_coverage(),
                         modified_time: node.modified_time,
                         bar_ratio: (bytes as f32 / max_b as f32).clamp(0.0, 1.0),
                     });
@@ -646,7 +750,7 @@ impl StorageAnalysisView {
             LeaderboardTab::FileExtensions => {
                 let max_b = ext_filtered.first().map_or(1, |e| {
                     (if use_alloc {
-                        e.allocated_bytes
+                        e.effective_allocated_bytes()
                     } else {
                         e.logical_bytes
                     })
@@ -654,7 +758,7 @@ impl StorageAnalysisView {
                 });
                 for ext in ext_filtered {
                     let bytes = if use_alloc {
-                        ext.allocated_bytes
+                        ext.effective_allocated_bytes()
                     } else {
                         ext.logical_bytes
                     };
@@ -664,11 +768,16 @@ impl StorageAnalysisView {
                         is_dir: false,
                         is_cloud_placeholder: false,
                         is_sparse_or_compressed: false,
+                        is_partial: tree.is_partial,
+                        is_hard_link_alias: false,
+                        is_identity_uncertain: ext.identity_uncertain,
                         name: tree.extension_of(ext.ext_id).to_owned(),
                         secondary_text: StorageTree::category_label(ext.category_index).to_owned(),
                         logical_bytes: ext.logical_bytes,
                         allocated_bytes: ext.allocated_bytes,
-                        allocated_known: true,
+                        estimated_allocated_bytes: ext.effective_allocated_bytes(),
+                        allocated_known: ext.allocation_coverage == AllocationCoverage::Exact,
+                        allocation_coverage: ext.allocation_coverage,
                         modified_time: 0,
                         bar_ratio: (bytes as f32 / max_b as f32).clamp(0.0, 1.0),
                     });
@@ -761,7 +870,7 @@ impl StorageAnalysisView {
                 .iter()
                 .map(|c| {
                     if self.use_allocated {
-                        c.allocated_bytes
+                        c.effective_allocated_bytes()
                     } else {
                         c.logical_bytes
                     }
@@ -769,7 +878,7 @@ impl StorageAnalysisView {
                 .sum();
             for cat in &tree.category_breakdown {
                 let bytes = if self.use_allocated {
-                    cat.allocated_bytes
+                    cat.effective_allocated_bytes()
                 } else {
                     cat.logical_bytes
                 };
@@ -1442,16 +1551,16 @@ impl StorageAnalysisView {
                 "\u{2014}".to_owned()
             };
             (
-                treemap_format_size(root.logical_bytes),
-                treemap_format_size(root.allocated_bytes),
+                self.kpi_total_scanned_label(),
+                self.kpi_on_disk_label(),
                 root.file_count.to_string(),
                 root.folder_count.to_string(),
                 l_name,
             )
         } else {
             (
-                treemap_format_size(self.scan_bytes),
-                "\u{2014}".to_owned(),
+                self.kpi_total_scanned_label(),
+                self.kpi_on_disk_label(),
                 self.scan_files.to_string(),
                 self.scan_folders.to_string(),
                 "\u{2014}".to_owned(),
@@ -1507,10 +1616,18 @@ impl StorageAnalysisView {
             .solid_brush(to_d2d_color(theme.text))
             .and_then(|b| b.cast::<ID2D1Brush>().ok())
         {
+            let title = {
+                let cov = self.coverage_summary();
+                if cov.is_empty() {
+                    "Storage by Category".to_owned()
+                } else {
+                    format!("Storage by Category  \u{2022}  {cov}")
+                }
+            };
             draw_text_at(
                 ctx,
                 &sub_fmt,
-                "Storage by Category",
+                &title,
                 self.content_left,
                 self.cat_title_y - scroll_y,
                 self.cat_title_y + 22.0 - scroll_y,
@@ -1690,18 +1807,16 @@ impl StorageAnalysisView {
             } else if row.is_sparse_or_compressed {
                 label.push_str("  [Compressed]");
             }
+            if !row.is_dir && row.is_hard_link_alias {
+                label.push_str("  [Shared link]");
+            }
             if let Some(tb) = renderer
                 .solid_brush(to_d2d_color(theme.text))
                 .and_then(|b| b.cast::<ID2D1Brush>().ok())
             {
                 draw_text_at(ctx, &body_fmt, &label, rr.left + 8.0, top, bot - 4.0, &tb);
             }
-            let bytes = if self.use_allocated {
-                row.allocated_bytes
-            } else {
-                row.logical_bytes
-            };
-            let sz_str = treemap_format_size(bytes);
+            let sz_str = row.format_size_label(self.use_allocated);
             if let Some(tb) = renderer
                 .solid_brush(to_d2d_color(theme.text_secondary))
                 .and_then(|b| b.cast::<ID2D1Brush>().ok())
