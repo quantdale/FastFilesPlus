@@ -27,12 +27,14 @@ use ff_ui_core::file_ops::{
 use ff_ui_core::preview_model::{
     FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
 };
+use ff_ui_win32::extended_path::extended_length_path;
 use ff_ui_win32::guards::OwnedHwnd;
 use ff_ui_win32::util::to_wide_null;
 use parking_lot::Mutex;
 use windows::Win32::Foundation::{E_FAIL, HGLOBAL, HWND, LPARAM, LRESULT, S_OK, WPARAM};
 use windows::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_UNPINNED, FILE_FLAGS_AND_ATTRIBUTES, SetFileAttributesW,
+    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_UNPINNED,
+    FILE_FLAGS_AND_ATTRIBUTES, GetFileAttributesW, SetFileAttributesW,
 };
 use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
 use windows::Win32::System::Com::{
@@ -1347,4 +1349,195 @@ fn sta_file_operations_history_skip_partial_keep_both_and_duplicate_notification
     assert!(!ops_sim.can_redo());
     let status = format_file_op_terminal_status(&rep_ev.bridge, &rep_res);
     assert!(status.contains("cannot be reversed"), "status={status}");
+}
+
+#[test]
+fn sta_long_path_fallback_replacement_named_streams_and_history_integrity() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src_dir = dir.path().join("s".repeat(120)).join("r".repeat(120));
+    let dst_dir = dir.path().join("d".repeat(120)).join("t".repeat(120));
+    let ext_src_dir = extended_length_path(&src_dir.to_string_lossy());
+    let ext_dst_dir = extended_length_path(&dst_dir.to_string_lossy());
+    fs::create_dir_all(&ext_src_dir).expect("mkdir long src");
+    fs::create_dir_all(&ext_dst_dir).expect("mkdir long dst");
+
+    let count_fallback_stage_files = |dir_ext: &str| -> usize {
+        fs::read_dir(dir_ext)
+            .expect("read_dir")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".ff_stage_"))
+            .count()
+    };
+
+    // 1. Long-path Copy with ConflictChoice::Replace over a read-only sentinel succeeds via
+    //    staged replacement, preserves new payload, and leaves zero `.ff_stage_*` residue.
+    let rep_src = src_dir.join("sentinel.txt");
+    let rep_dst = dst_dir.join("sentinel.txt");
+    let ext_rep_src = extended_length_path(&rep_src.to_string_lossy());
+    let ext_rep_dst = extended_length_path(&rep_dst.to_string_lossy());
+    fs::write(&ext_rep_src, b"REPLACED_LONG_PAYLOAD").expect("write rep_src");
+    fs::write(&ext_rep_dst, b"OLD_READONLY_SENTINEL").expect("write rep_dst");
+    let ext_rep_dst_w = to_wide_null(&ext_rep_dst);
+    // SAFETY: Marking long-path sentinel read-only.
+    unsafe {
+        SetFileAttributesW(PCWSTR(ext_rep_dst_w.as_ptr()), FILE_ATTRIBUTE_READONLY)
+            .expect("set readonly");
+    }
+
+    let host_rep = TestHostWindow::new(ConflictChoice::Replace);
+    let ops_rep = FileOperations::new();
+    assert!(ops_rep.start(host_rep.bridge_hwnd()));
+
+    ops_rep.enqueue(BridgeFileOpRequest {
+        kind: BridgeFileOpKind::Copy,
+        sources: vec![rep_src.to_string_lossy().into_owned()],
+        destination: dst_dir.to_string_lossy().into_owned(),
+        new_name: String::new(),
+        recycle: false,
+        record_history: true,
+        clears_cut_clipboard: false,
+        cut_clipboard_sequence: 0,
+        undo_token: 0,
+        batch_rename_pairs: Vec::new(),
+    });
+    let ev_rep = host_rep.wait_for_file_op_terminal(&ops_rep, Duration::from_secs(10));
+    assert!(
+        ev_rep.bridge.failures.is_empty(),
+        "long-path staged replacement failed: {:?}",
+        ev_rep.bridge.failures
+    );
+    assert_eq!(
+        fs::read(&ext_rep_dst).expect("read replaced sentinel"),
+        b"REPLACED_LONG_PAYLOAD"
+    );
+    assert_eq!(count_fallback_stage_files(&ext_dst_dir), 0);
+    // Copy never records undo history.
+    assert!(!ops_rep.can_undo());
+
+    // 2. Long-path Copy with ConflictChoice::Cancel leaves read-only sentinel completely intact.
+    // SAFETY: Re-marking destination read-only to verify cancel leaves it untouched.
+    unsafe {
+        SetFileAttributesW(PCWSTR(ext_rep_dst_w.as_ptr()), FILE_ATTRIBUTE_READONLY)
+            .expect("re-set readonly");
+    }
+    fs::write(&ext_rep_src, b"SHOULD_NOT_OVERWRITE").expect("update rep_src");
+    let host_cancel = TestHostWindow::new(ConflictChoice::Cancel);
+    let ops_cancel = FileOperations::new();
+    assert!(ops_cancel.start(host_cancel.bridge_hwnd()));
+    ops_cancel.enqueue(BridgeFileOpRequest {
+        kind: BridgeFileOpKind::Copy,
+        sources: vec![rep_src.to_string_lossy().into_owned()],
+        destination: dst_dir.to_string_lossy().into_owned(),
+        new_name: String::new(),
+        recycle: false,
+        record_history: false,
+        clears_cut_clipboard: false,
+        cut_clipboard_sequence: 0,
+        undo_token: 0,
+        batch_rename_pairs: Vec::new(),
+    });
+    let ev_cancel = host_cancel.wait_for_file_op_terminal(&ops_cancel, Duration::from_secs(10));
+    assert_eq!(ev_cancel.bridge.kind, BridgeFileOpEventKind::Cancelled);
+    assert_eq!(
+        fs::read(&ext_rep_dst).expect("sentinel intact after cancel"),
+        b"REPLACED_LONG_PAYLOAD"
+    );
+    // SAFETY: Verifying read-only bit survived cancel untouched.
+    let ro_attrs = unsafe { GetFileAttributesW(PCWSTR(ext_rep_dst_w.as_ptr())) };
+    assert_ne!(ro_attrs & FILE_ATTRIBUTE_READONLY.0, 0);
+    assert_eq!(count_fallback_stage_files(&ext_dst_dir), 0);
+    ops_cancel.stop();
+
+    // Clear RO before tempdir drop.
+    // SAFETY: Clearing read-only on temp file.
+    unsafe {
+        let _ = SetFileAttributesW(PCWSTR(ext_rep_dst_w.as_ptr()), FILE_ATTRIBUTE_NORMAL);
+    }
+
+    // 3. Long-path multi-stream file (0-byte primary + nonempty named streams): Copy preserves
+    //    all streams while keeping source; Move + Undo preserves all streams in both directions.
+    let ads_src = src_dir.join("ads_only.txt");
+    let ads_dst = dst_dir.join("ads_only.txt");
+    let ext_ads_src = extended_length_path(&ads_src.to_string_lossy());
+    let ext_ads_dst = extended_length_path(&ads_dst.to_string_lossy());
+    fs::write(&ext_ads_src, b"").expect("write 0-byte primary");
+    fs::write(format!(r"{ext_ads_src}:secret:$DATA"), b"ADS_SECRET_LONG").expect("write secret");
+    fs::write(format!(r"{ext_ads_src}:tag:$DATA"), b"TAG_42").expect("write tag");
+
+    ops_rep.enqueue(BridgeFileOpRequest {
+        kind: BridgeFileOpKind::Copy,
+        sources: vec![ads_src.to_string_lossy().into_owned()],
+        destination: dst_dir.to_string_lossy().into_owned(),
+        new_name: String::new(),
+        recycle: false,
+        record_history: false,
+        clears_cut_clipboard: false,
+        cut_clipboard_sequence: 0,
+        undo_token: 0,
+        batch_rename_pairs: Vec::new(),
+    });
+    let ev_ads_copy = host_rep.wait_for_file_op_terminal(&ops_rep, Duration::from_secs(10));
+    assert!(
+        ev_ads_copy.bridge.failures.is_empty(),
+        "ADS long copy failed: {:?}",
+        ev_ads_copy.bridge.failures
+    );
+    assert_eq!(fs::read(&ext_ads_dst).expect("dst primary"), b"");
+    assert_eq!(
+        fs::read(format!(r"{ext_ads_dst}:secret:$DATA")).expect("dst secret"),
+        b"ADS_SECRET_LONG"
+    );
+    assert_eq!(
+        fs::read(format!(r"{ext_ads_dst}:tag:$DATA")).expect("dst tag"),
+        b"TAG_42"
+    );
+    assert!(Path::new(&ext_ads_src).exists());
+
+    // Remove copied destination, then run Move with history + Undo.
+    fs::remove_file(&ext_ads_dst).expect("remove copied ads_dst");
+    ops_rep.enqueue(BridgeFileOpRequest {
+        kind: BridgeFileOpKind::Move,
+        sources: vec![ads_src.to_string_lossy().into_owned()],
+        destination: dst_dir.to_string_lossy().into_owned(),
+        new_name: String::new(),
+        recycle: false,
+        record_history: true,
+        clears_cut_clipboard: false,
+        cut_clipboard_sequence: 0,
+        undo_token: 0,
+        batch_rename_pairs: Vec::new(),
+    });
+    let ev_ads_move = host_rep.wait_for_file_op_terminal(&ops_rep, Duration::from_secs(10));
+    assert!(
+        ev_ads_move.bridge.failures.is_empty(),
+        "ADS long move failed: {:?}",
+        ev_ads_move.bridge.failures
+    );
+    assert!(!Path::new(&ext_ads_src).exists());
+    assert_eq!(
+        fs::read(format!(r"{ext_ads_dst}:secret:$DATA")).expect("moved secret"),
+        b"ADS_SECRET_LONG"
+    );
+    assert!(ops_rep.can_undo());
+
+    assert!(ops_rep.execute_undo());
+    let ev_ads_undo = host_rep.wait_for_file_op_terminal(&ops_rep, Duration::from_secs(10));
+    assert!(
+        ev_ads_undo.bridge.failures.is_empty(),
+        "ADS long move undo failed: {:?}",
+        ev_ads_undo.bridge.failures
+    );
+    assert!(!Path::new(&ext_ads_dst).exists());
+    assert_eq!(fs::read(&ext_ads_src).expect("restored primary"), b"");
+    assert_eq!(
+        fs::read(format!(r"{ext_ads_src}:secret:$DATA")).expect("restored secret"),
+        b"ADS_SECRET_LONG"
+    );
+    assert_eq!(
+        fs::read(format!(r"{ext_ads_src}:tag:$DATA")).expect("restored tag"),
+        b"TAG_42"
+    );
+    assert_eq!(count_fallback_stage_files(&ext_src_dir), 0);
+    assert_eq!(count_fallback_stage_files(&ext_dst_dir), 0);
+    ops_rep.stop();
 }
