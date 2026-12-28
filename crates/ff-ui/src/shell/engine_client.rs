@@ -153,6 +153,9 @@ const K_CLIENT_MAX_OUTBOUND_BYTES: usize = 2 * 1024 * 1024;
 const K_MAX_CONNECT_ATTEMPTS: usize = 5;
 const K_MAX_INVALIDATION_QUEUE_SIZE: usize = 64;
 const K_LOCAL_FALLBACK_ENUM_BUFFER_SIZE: usize = 64 * 1024;
+const K_SNAPSHOT_DECODE_MAX_RETRIES: u32 = 3;
+const K_SNAPSHOT_DECODE_RETRY_DELAY: Duration = Duration::from_millis(25);
+const K_MAX_ANNOUNCEMENT_QUEUE_LEN: usize = 64;
 
 /// Immutable parsed snapshot for one published generation.
 #[derive(Debug, Clone)]
@@ -270,18 +273,15 @@ type ForgetUnavailableVolumeCallback = Box<dyn FnOnce(BridgeForgetVolumeResult) 
 type VolumeStatusCallback = Box<dyn FnOnce(Vec<BridgeVolumeStatusRecord>) + Send>;
 
 struct PendingUnavailableVolumes {
-    token: u64,
     callback: UnavailableVolumesCallback,
 }
 
 struct PendingForgetUnavailableVolume {
-    token: u64,
     volume_row_id: i64,
     callback: ForgetUnavailableVolumeCallback,
 }
 
 struct PendingVolumeStatus {
-    token: u64,
     callback: VolumeStatusCallback,
 }
 
@@ -292,6 +292,28 @@ struct PendingReleaseAck {
 
 #[doc(hidden)]
 pub type SnapshotDecodeHook = Arc<dyn Fn(u64) + Send + Sync>;
+#[doc(hidden)]
+pub type ClientWriterHook = Arc<dyn Fn(u64, u16) + Send + Sync>;
+#[doc(hidden)]
+pub type PostInstallAnnounceHook = Arc<dyn Fn(u64, u64) + Send + Sync>;
+#[doc(hidden)]
+pub type DecodeOpenHook = Arc<dyn Fn(u64, u32) -> Result<(), u32> + Send + Sync>;
+#[doc(hidden)]
+pub type WorkerSpawnHook = Arc<dyn Fn(&str) -> Result<(), std::io::Error> + Send + Sync>;
+
+/// Health of the latest decoded snapshot revision for the active session (N5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotFreshnessState {
+    /// No snapshot has been mapped for the active session yet.
+    Unavailable,
+    /// The latest announced revision has been decoded and installed.
+    Current,
+    /// A newer revision failed to decode; the last-known-good snapshot is retained.
+    Stale {
+        installed_generation: u64,
+        failed_generation: u64,
+    },
+}
 
 /// Proven index coverage classification for a specific search scope (Q2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -314,32 +336,167 @@ struct MappingState {
     cached_persistent_coverage: bool,
     cached_indexed_drives: HashSet<u8>,
     decode_session_id: u64,
+    stale_failed_generation: Option<u64>,
 }
 
 struct DecodeRequest {
     session_id: u64,
     section_prefix: String,
     generation: u64,
+    attempt: u32,
+    ready_at: Option<Instant>,
 }
 
-#[derive(Default)]
 struct DecodeQueueState {
     pending: Option<DecodeRequest>,
+    section_prefix: String,
+    installed_generation: u64,
     highest_requested_gen: u64,
     active_session_id: u64,
     active_decodes: usize,
     peak_active_decodes: usize,
+    max_retries: u32,
+    retry_delay: Duration,
+}
+
+impl Default for DecodeQueueState {
+    fn default() -> Self {
+        Self {
+            pending: None,
+            section_prefix: String::new(),
+            installed_generation: 0,
+            highest_requested_gen: 0,
+            active_session_id: 0,
+            active_decodes: 0,
+            peak_active_decodes: 0,
+            max_retries: K_SNAPSHOT_DECODE_MAX_RETRIES,
+            retry_delay: K_SNAPSHOT_DECODE_RETRY_DELAY,
+        }
+    }
+}
+
+#[derive(Default)]
+struct AnnouncementState {
+    active_session_id: u64,
+    last_announced_generation: u64,
+    queue: VecDeque<(u64, u64)>,
+    delivering: bool,
+}
+
+enum DecodeOutcome {
+    Ok {
+        snapshot: Arc<SnapshotReadResult>,
+        has_persistent: bool,
+    },
+    TransientOpenFailure {
+        win32_error: u32,
+    },
+    InvalidBytes {
+        win32_error: u32,
+    },
+}
+
+/// Immutable per-connection transport session owning its pipe handle, cancellation event,
+/// and all pending request callbacks/acknowledgements (N1, N2).
+struct ClientSession {
+    id: u64,
+    pipe: Arc<IpcOwnedHandle>,
+    cancel_event: EventGuard,
+    retired: AtomicBool,
+    unavailable_callbacks: Mutex<VecDeque<PendingUnavailableVolumes>>,
+    forget_callbacks: Mutex<VecDeque<PendingForgetUnavailableVolume>>,
+    volume_status_callbacks: Mutex<VecDeque<PendingVolumeStatus>>,
+    aggregate_callbacks: Mutex<BTreeMap<u64, FolderAggregateCallback>>,
+    indexed_search_callbacks: Mutex<BTreeMap<u64, IndexedSearchCallback>>,
+    storage_snapshot_callbacks: Mutex<BTreeMap<u64, StorageSnapshotCallback>>,
+    #[allow(clippy::type_complexity)]
+    release_acks: (Mutex<BTreeMap<u64, Arc<Mutex<PendingReleaseAck>>>>, Condvar),
+}
+
+impl ClientSession {
+    fn new(id: u64, pipe: Arc<IpcOwnedHandle>) -> Option<Self> {
+        let cancel_event = EventGuard::new_manual_reset(false).ok()?;
+        Some(Self {
+            id,
+            pipe,
+            cancel_event,
+            retired: AtomicBool::new(false),
+            unavailable_callbacks: Mutex::new(VecDeque::new()),
+            forget_callbacks: Mutex::new(VecDeque::new()),
+            volume_status_callbacks: Mutex::new(VecDeque::new()),
+            aggregate_callbacks: Mutex::new(BTreeMap::new()),
+            indexed_search_callbacks: Mutex::new(BTreeMap::new()),
+            storage_snapshot_callbacks: Mutex::new(BTreeMap::new()),
+            release_acks: (Mutex::new(BTreeMap::new()), Condvar::new()),
+        })
+    }
+
+    fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::Acquire)
+    }
+
+    fn cancel_io(&self) {
+        let _ = self.cancel_event.set();
+        Inner::cancel_handle(&self.pipe);
+    }
+
+    /// Detaches all pending callbacks and release-watch waiters bound to THIS session
+    /// under brief per-map locks and invokes every detached callback outside all locks.
+    /// Safe to call multiple times: each callback settles at most once.
+    fn drain_and_fail_all_callbacks(&self) {
+        let indexed = std::mem::take(&mut *self.indexed_search_callbacks.lock());
+        let storage = std::mem::take(&mut *self.storage_snapshot_callbacks.lock());
+        let aggregates = std::mem::take(&mut *self.aggregate_callbacks.lock());
+        let unavail = std::mem::take(&mut *self.unavailable_callbacks.lock());
+        let forget = std::mem::take(&mut *self.forget_callbacks.lock());
+        let vol_status = std::mem::take(&mut *self.volume_status_callbacks.lock());
+        {
+            let (lock, cv) = &self.release_acks;
+            let waiters = std::mem::take(&mut *lock.lock());
+            for (_, waiter) in waiters {
+                waiter.lock().completed = true;
+            }
+            cv.notify_all();
+        }
+
+        for (request_id, cb) in indexed {
+            cb(IndexedSearchResponse {
+                request_id,
+                status: IndexedSearchStatus::Unavailable,
+                truncated: false,
+                candidates: Vec::new(),
+            });
+        }
+        for (request_id, cb) in storage {
+            cb(request_id, StorageSnapshotStatus::Failed, None);
+        }
+        for (request_id, cb) in aggregates {
+            cb(FolderAggregateDelivery::unavailable(request_id));
+        }
+        for item in unavail {
+            (item.callback)(Vec::new());
+        }
+        for item in forget {
+            (item.callback)(BridgeForgetVolumeResult {
+                volume_row_id: item.volume_row_id,
+                succeeded: false,
+                error_code: ForgetUnavailableVolumeStatus::Failed as u32,
+            });
+        }
+        for item in vol_status {
+            (item.callback)(Vec::new());
+        }
+    }
 }
 
 struct ClientOutboundFrame {
-    session_id: u64,
+    session: Arc<ClientSession>,
     message_type: u16,
     payload: Vec<u8>,
 }
 
 struct ClientWriteQueue {
-    session_id: u64,
-    connected: bool,
+    active_session: Option<Arc<ClientSession>>,
     frames: VecDeque<ClientOutboundFrame>,
     queued_bytes: usize,
     max_frames: usize,
@@ -350,8 +507,7 @@ struct ClientWriteQueue {
 impl Default for ClientWriteQueue {
     fn default() -> Self {
         Self {
-            session_id: 0,
-            connected: false,
+            active_session: None,
             frames: VecDeque::new(),
             queued_bytes: 0,
             max_frames: K_CLIENT_MAX_OUTBOUND_FRAMES,
@@ -363,9 +519,7 @@ impl Default for ClientWriteQueue {
 
 #[derive(Default)]
 struct PipeState {
-    pipe: Option<Arc<IpcOwnedHandle>>,
     connecting_pipe: Option<Arc<IpcOwnedHandle>>,
-    retired_pipes: Vec<Arc<IpcOwnedHandle>>,
 }
 
 #[derive(Default)]
@@ -384,23 +538,22 @@ struct Inner {
     write_queue: (Mutex<ClientWriteQueue>, Condvar),
     mapping_state: Mutex<MappingState>,
     decode_queue: (Mutex<DecodeQueueState>, Condvar),
+    announcement_state: Mutex<AnnouncementState>,
     decode_hook: Mutex<Option<SnapshotDecodeHook>>,
+    writer_after_dequeue_hook: Mutex<Option<ClientWriterHook>>,
+    writer_before_retire_hook: Mutex<Option<ClientWriterHook>>,
+    post_install_before_announce_hook: Mutex<Option<PostInstallAnnounceHook>>,
+    decode_open_hook: Mutex<Option<DecodeOpenHook>>,
+    worker_spawn_hook: Mutex<Option<WorkerSpawnHook>>,
+    reconnect_delay: Mutex<Duration>,
     invalidation_state: (Mutex<VecDeque<String>>, Condvar),
     last_request_id: AtomicU64,
-    announced_generation: AtomicU64,
-    // Lock-free manual-reset shutdown event so `stop()` interrupts blocked pipe I/O immediately
-    // without ever waiting behind an active writer lock.
+    next_session_id: AtomicU64,
+    // Lock-free manual-reset shutdown event so `stop()` interrupts blocked handshake pipe I/O
+    // immediately without ever waiting behind an active writer lock.
     shutdown_event: EventGuard,
     isolated_job: Mutex<Option<SendJobHandle>>,
 
-    unavailable_callbacks: Mutex<(u64, VecDeque<PendingUnavailableVolumes>)>,
-    forget_callbacks: Mutex<(u64, VecDeque<PendingForgetUnavailableVolume>)>,
-    volume_status_callbacks: Mutex<(u64, VecDeque<PendingVolumeStatus>)>,
-    aggregate_callbacks: Mutex<BTreeMap<u64, FolderAggregateCallback>>,
-    indexed_search_callbacks: Mutex<BTreeMap<u64, IndexedSearchCallback>>,
-    storage_snapshot_callbacks: Mutex<BTreeMap<u64, StorageSnapshotCallback>>,
-    #[allow(clippy::type_complexity)]
-    release_acks: (Mutex<BTreeMap<u64, Arc<Mutex<PendingReleaseAck>>>>, Condvar),
     replay_config: Mutex<ReplayConfig>,
 
     on_new_generation: Mutex<Option<GenerationCallback>>,
@@ -422,20 +575,20 @@ impl Inner {
             write_queue: (Mutex::new(ClientWriteQueue::default()), Condvar::new()),
             mapping_state: Mutex::new(MappingState::default()),
             decode_queue: (Mutex::new(DecodeQueueState::default()), Condvar::new()),
+            announcement_state: Mutex::new(AnnouncementState::default()),
             decode_hook: Mutex::new(None),
+            writer_after_dequeue_hook: Mutex::new(None),
+            writer_before_retire_hook: Mutex::new(None),
+            post_install_before_announce_hook: Mutex::new(None),
+            decode_open_hook: Mutex::new(None),
+            worker_spawn_hook: Mutex::new(None),
+            reconnect_delay: Mutex::new(K_RECONNECT_DELAY),
             invalidation_state: (Mutex::new(VecDeque::new()), Condvar::new()),
             last_request_id: AtomicU64::new(0),
-            announced_generation: AtomicU64::new(0),
+            next_session_id: AtomicU64::new(0),
             shutdown_event: EventGuard::new_manual_reset(false)
                 .expect("failed to create EngineClient shutdown event"),
             isolated_job: Mutex::new(None),
-            unavailable_callbacks: Mutex::new((1, VecDeque::new())),
-            forget_callbacks: Mutex::new((1, VecDeque::new())),
-            volume_status_callbacks: Mutex::new((1, VecDeque::new())),
-            aggregate_callbacks: Mutex::new(BTreeMap::new()),
-            indexed_search_callbacks: Mutex::new(BTreeMap::new()),
-            storage_snapshot_callbacks: Mutex::new(BTreeMap::new()),
-            release_acks: (Mutex::new(BTreeMap::new()), Condvar::new()),
             replay_config: Mutex::new(ReplayConfig::default()),
             on_new_generation: Mutex::new(None),
             on_status: Mutex::new(None),
@@ -467,94 +620,93 @@ impl Inner {
         }
     }
 
-    fn close_pipe(&self) {
-        {
-            let (lock, cv) = &self.write_queue;
-            let mut q = lock.lock();
-            q.connected = false;
-            q.frames.clear();
-            q.queued_bytes = 0;
-            cv.notify_all();
-        }
-        let (pipe, retired) = {
-            let mut ps = self.pipe_state.lock();
-            (ps.pipe.take(), std::mem::take(&mut ps.retired_pipes))
-        };
-        if let Some(ref p) = pipe {
-            Self::cancel_handle(p);
-        }
-        for r in retired {
-            Self::cancel_handle(&r);
-        }
+    fn active_session(&self) -> Option<Arc<ClientSession>> {
+        self.write_queue
+            .0
+            .lock()
+            .active_session
+            .as_ref()
+            .filter(|s| !s.is_retired())
+            .cloned()
     }
 
-    /// Retires the active transport session after an ambiguous or failed write (including
-    /// timeouts and partial frames), canceling the reader and settling all pending callbacks once.
-    fn retire_session(&self, session_id: u64, failed_pipe: Option<&Arc<IpcOwnedHandle>>) {
+    /// Retires ONLY `target` (never a newer replacement session): marks it retired, removes
+    /// its queued frames, cancels its pipe + per-session cancel event, and settles ONLY its
+    /// callbacks and release-watch waiters once outside all locks (N1, N2).
+    fn retire_session(&self, target: &Arc<ClientSession>) {
         {
             let (lock, cv) = &self.write_queue;
             let mut q = lock.lock();
-            if q.session_id == session_id {
-                q.connected = false;
-                q.frames.clear();
-                q.queued_bytes = 0;
+            target.retired.store(true, Ordering::Release);
+            if q.active_session
+                .as_ref()
+                .is_some_and(|cur| cur.id == target.id)
+            {
+                q.active_session = None;
+                let mut retained = VecDeque::with_capacity(q.frames.len());
+                let mut retained_bytes = 0usize;
+                while let Some(frame) = q.frames.pop_front() {
+                    if frame.session.id != target.id {
+                        retained_bytes = retained_bytes
+                            .saturating_add(FRAME_HEADER_SIZE.saturating_add(frame.payload.len()));
+                        retained.push_back(frame);
+                    }
+                }
+                q.frames = retained;
+                q.queued_bytes = retained_bytes;
                 cv.notify_all();
             }
         }
-        let removed_pipe = {
-            let mut ps = self.pipe_state.lock();
-            let should_take = match failed_pipe {
-                Some(fp) => ps.pipe.as_ref().is_some_and(|p| p.as_raw() == fp.as_raw()),
-                None => ps.pipe.is_some(),
-            };
-            if should_take {
-                if let Some(old) = ps.pipe.take() {
-                    ps.retired_pipes.push(Arc::clone(&old));
-                    Some(old)
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        };
-        if let Some(ref p) = removed_pipe {
-            Self::cancel_handle(p);
-        } else if let Some(fp) = failed_pipe {
-            Self::cancel_handle(fp);
-        }
-        self.fail_indexed_search_callbacks();
-        self.fail_storage_snapshot_callbacks();
-        self.fail_folder_aggregate_callbacks();
-        self.fail_volume_and_status_callbacks();
-        self.fail_release_watch_acks();
+        target.cancel_io();
+        target.drain_and_fail_all_callbacks();
         self.invalidation_state.1.notify_all();
+    }
+
+    /// Atomically gates admission, registers request ownership on the active `ClientSession`,
+    /// and enqueues the outbound frame bound to that session (N1, N2, N3).
+    /// On failure, returns `Err(item)` with ZERO locks held so callers can invoke rejection
+    /// callbacks reentrantly without deadlocking.
+    fn admit_frame_with_registration<T, F>(
+        &self,
+        message_type: u16,
+        payload: Vec<u8>,
+        item: T,
+        register: F,
+    ) -> Result<Arc<ClientSession>, T>
+    where
+        F: FnOnce(&ClientSession, T),
+    {
+        if !self.running.load(Ordering::Acquire) {
+            return Err(item);
+        }
+        let frame_bytes = FRAME_HEADER_SIZE.saturating_add(payload.len());
+        let (lock, cv) = &self.write_queue;
+        let mut q = lock.lock();
+        let Some(session) = q.active_session.as_ref().cloned() else {
+            return Err(item);
+        };
+        if session.is_retired()
+            || q.frames.len() >= q.max_frames
+            || q.queued_bytes.saturating_add(frame_bytes) > q.max_bytes
+        {
+            return Err(item);
+        }
+        register(&session, item);
+        q.frames.push_back(ClientOutboundFrame {
+            session: Arc::clone(&session),
+            message_type,
+            payload,
+        });
+        q.queued_bytes = q.queued_bytes.saturating_add(frame_bytes);
+        cv.notify_one();
+        Ok(session)
     }
 
     /// Enqueues a frame onto the bounded asynchronous writer without performing any blocking
     /// pipe I/O on the caller (UI) thread. Returns `false` immediately when disconnected or full.
     fn write_current_frame(&self, message_type: u16, payload: &[u8]) -> bool {
-        if !self.running.load(Ordering::Acquire) {
-            return false;
-        }
-        let frame_bytes = FRAME_HEADER_SIZE.saturating_add(payload.len());
-        let (lock, cv) = &self.write_queue;
-        let mut q = lock.lock();
-        if !q.connected
-            || q.frames.len() >= q.max_frames
-            || q.queued_bytes.saturating_add(frame_bytes) > q.max_bytes
-        {
-            return false;
-        }
-        let session_id = q.session_id;
-        q.frames.push_back(ClientOutboundFrame {
-            session_id,
-            message_type,
-            payload: payload.to_vec(),
-        });
-        q.queued_bytes = q.queued_bytes.saturating_add(frame_bytes);
-        cv.notify_one();
-        true
+        self.admit_frame_with_registration(message_type, payload.to_vec(), (), |_, ()| {})
+            .is_ok()
     }
 
     fn writer_loop(&self) {
@@ -571,7 +723,12 @@ impl Inner {
                     if let Some(frame) = q.frames.pop_front() {
                         let frame_bytes = FRAME_HEADER_SIZE.saturating_add(frame.payload.len());
                         q.queued_bytes = q.queued_bytes.saturating_sub(frame_bytes);
-                        if !q.connected || frame.session_id != q.session_id {
+                        if frame.session.is_retired()
+                            || !q
+                                .active_session
+                                .as_ref()
+                                .is_some_and(|cur| cur.id == frame.session.id)
+                        {
                             // Drop stale frame from an earlier retired session.
                             continue;
                         }
@@ -582,61 +739,100 @@ impl Inner {
             };
 
             let (frame, timeout) = next_job;
-            let pipe = self.pipe_state.lock().pipe.clone();
-            let Some(pipe) = pipe else {
-                self.retire_session(frame.session_id, None);
+            let after_dequeue = self.writer_after_dequeue_hook.lock().clone();
+            if let Some(hook) = after_dequeue {
+                hook(frame.session.id, frame.message_type);
+            }
+
+            // Re-check retirement after releasing queue lock; even if racing, `frame.session.pipe`
+            // is immutably bound to `frame.session` and can never write onto a newer session's pipe.
+            if frame.session.is_retired() || !self.running.load(Ordering::Acquire) {
+                let before_retire = self.writer_before_retire_hook.lock().clone();
+                if let Some(hook) = before_retire {
+                    hook(frame.session.id, frame.message_type);
+                }
+                self.retire_session(&frame.session);
                 continue;
-            };
+            }
+
             let ok = write_frame_overlapped(
-                &*pipe,
+                &*frame.session.pipe,
                 frame.message_type,
                 &frame.payload,
-                Some(&self.shutdown_event),
+                Some(&frame.session.cancel_event),
                 Some(Instant::now() + timeout),
             );
             if !ok {
+                let before_retire = self.writer_before_retire_hook.lock().clone();
+                if let Some(hook) = before_retire {
+                    hook(frame.session.id, frame.message_type);
+                }
                 // Any failed write (including timeout or partial frame) leaves framing ambiguous:
-                // retire this session immediately so no subsequent frame reuses the broken pipe.
-                self.retire_session(frame.session_id, Some(&pipe));
+                // retire ONLY `frame.session` so no subsequent frame reuses the broken pipe and
+                // no newer replacement session is disturbed.
+                self.retire_session(&frame.session);
             }
         }
     }
 
     /// Validates and parses a snapshot generation off the UI thread while keeping
-    /// the immutable mapping alive only for the duration of parsing.
+    /// the immutable mapping alive only for the duration of parsing, distinguishing
+    /// transient mapping open failures from permanent invalid/corrupt bytes (N5).
     fn decode_snapshot_generation_off_ui(
         &self,
         section_prefix: &str,
         generation: u64,
-    ) -> Option<(Arc<SnapshotReadResult>, bool)> {
-        let view = SharedSnapshotView::open_generation(section_prefix, generation)?;
+        attempt: u32,
+    ) -> DecodeOutcome {
+        let open_hook = self.decode_open_hook.lock().clone();
+        if let Some(hook) = open_hook
+            && let Err(err) = hook(generation, attempt)
+        {
+            // SAFETY: Sets thread-local Win32 error for injected transient open failure.
+            unsafe {
+                SetLastError(windows::Win32::Foundation::WIN32_ERROR(err));
+            }
+            return DecodeOutcome::TransientOpenFailure { win32_error: err };
+        }
+        // Clear thread-local Win32 error so we can distinguish Win32 open/map failures
+        // (`GetLastError() != 0`) from header validation rejections (`GetLastError() == 0`).
+        // SAFETY: Clears calling thread's last-error slot.
+        unsafe {
+            SetLastError(windows::Win32::Foundation::WIN32_ERROR(0));
+        }
+        let Some(view) = SharedSnapshotView::open_generation(section_prefix, generation) else {
+            // SAFETY: Reads thread-local Win32 error after `open_generation`.
+            let err = unsafe { GetLastError().0 };
+            return if err != 0 {
+                DecodeOutcome::TransientOpenFailure { win32_error: err }
+            } else {
+                DecodeOutcome::InvalidBytes {
+                    win32_error: ERROR_INVALID_DATA.0,
+                }
+            };
+        };
         let hook = self.decode_hook.lock().clone();
         if let Some(hook) = hook {
             hook(generation);
         }
-        let dirs = view.parse_snapshot()?;
+        let Some(dirs) = view.parse_snapshot() else {
+            return DecodeOutcome::InvalidBytes {
+                win32_error: ERROR_INVALID_DATA.0,
+            };
+        };
         let has_persistent = dirs.values().any(|d| d.volume_row_id != 0);
         let snap = Arc::new(SnapshotReadResult {
             generation: view.generation(),
             directories: dirs,
         });
         drop(view);
-        Some((snap, has_persistent))
+        DecodeOutcome::Ok {
+            snapshot: snap,
+            has_persistent,
+        }
     }
 
-    fn map_snapshot_generation(&self, section_prefix: &str, generation: u64) -> bool {
-        let Some((snap, has_persistent)) =
-            self.decode_snapshot_generation_off_ui(section_prefix, generation)
-        else {
-            return false;
-        };
-        let session_id = {
-            let mut dq = self.decode_queue.0.lock();
-            dq.active_session_id = dq.active_session_id.wrapping_add(1).max(1);
-            dq.highest_requested_gen = generation;
-            dq.pending = None;
-            dq.active_session_id
-        };
+    fn compute_indexed_drives(snap: &SnapshotReadResult) -> HashSet<u8> {
         let mut indexed_drives = HashSet::new();
         for (path_u16, dir) in &snap.directories {
             if dir.status == DirectoryEnumerationStatus::Success
@@ -651,35 +847,87 @@ impl Inner {
                 }
             }
         }
-        let mut ms = self.mapping_state.lock();
-        ms.section_prefix = section_prefix.to_owned();
-        ms.mapped_generation = generation;
-        ms.cached_snapshot = Some(snap);
-        ms.cached_persistent_coverage = has_persistent;
-        ms.cached_indexed_drives = indexed_drives;
-        ms.decode_session_id = session_id;
-        true
+        indexed_drives
     }
 
-    fn enqueue_snapshot_decode(&self, generation: u64) {
-        let (prefix, session_id) = {
-            let ms = self.mapping_state.lock();
-            (ms.section_prefix.clone(), ms.decode_session_id)
-        };
-        if prefix.is_empty() || session_id == 0 {
+    fn enqueue_snapshot_decode(&self, session_id: u64, generation: u64) {
+        if session_id == 0 || generation == 0 {
             return;
         }
         let mut dq = self.decode_queue.0.lock();
-        if dq.active_session_id != session_id || generation <= dq.highest_requested_gen {
+        if dq.active_session_id != session_id || dq.section_prefix.is_empty() {
+            return;
+        }
+        if generation <= dq.installed_generation {
+            drop(dq);
+            let mut ev = DiagnosticEvent::new(
+                DiagnosticCategory::VolumeStateTransition,
+                DiagnosticCode::UiResultSuperseded,
+                "",
+                "",
+                "snapshot-generation-suppressed",
+                0,
+                generation,
+            );
+            ev.outcome = "stale-generation-suppressed".to_owned();
+            let _ = append_diagnostic(&ev, DiagnosticFormat::Text);
+            return;
+        }
+        if generation <= dq.highest_requested_gen {
             return;
         }
         dq.highest_requested_gen = generation;
+        let prefix = dq.section_prefix.clone();
         dq.pending = Some(DecodeRequest {
             session_id,
             section_prefix: prefix,
             generation,
+            attempt: 0,
+            ready_at: None,
         });
         self.decode_queue.1.notify_all();
+    }
+
+    /// Delivers queued snapshot announcements strictly in-order for the active session
+    /// without ever holding `mapping_state` or invoking overlapping callbacks (N4).
+    fn drain_snapshot_announcements(&self) {
+        struct DeliveringResetGuard<'a>(&'a Mutex<AnnouncementState>);
+        impl Drop for DeliveringResetGuard<'_> {
+            fn drop(&mut self) {
+                self.0.lock().delivering = false;
+            }
+        }
+
+        loop {
+            let next_gen = {
+                let mut ann = self.announcement_state.lock();
+                if ann.delivering {
+                    return;
+                }
+                let mut selected = None;
+                while let Some((sid, gen_id)) = ann.queue.pop_front() {
+                    if sid != 0
+                        && sid == ann.active_session_id
+                        && gen_id > ann.last_announced_generation
+                    {
+                        ann.last_announced_generation = gen_id;
+                        ann.delivering = true;
+                        selected = Some(gen_id);
+                        break;
+                    }
+                }
+                selected
+            };
+            let Some(gen_id) = next_gen else {
+                return;
+            };
+            let _reset = DeliveringResetGuard(&self.announcement_state);
+            let cb = self.on_new_generation.lock().clone();
+            if let Some(cb) = cb {
+                cb(gen_id);
+            }
+            drop(_reset);
+        }
     }
 
     fn decode_worker_loop(&self) {
@@ -691,108 +939,181 @@ impl Inner {
                     if !self.running.load(Ordering::Acquire) {
                         return;
                     }
-                    if let Some(r) = dq.pending.take() {
-                        dq.active_decodes += 1;
-                        dq.peak_active_decodes = dq.peak_active_decodes.max(dq.active_decodes);
-                        break r;
+                    if let Some(ref pending) = dq.pending {
+                        if let Some(ready_at) = pending.ready_at {
+                            let now = Instant::now();
+                            if now < ready_at {
+                                let _ = cv.wait_until(&mut dq, ready_at);
+                                continue;
+                            }
+                        }
+                        if let Some(r) = dq.pending.take() {
+                            dq.active_decodes += 1;
+                            dq.peak_active_decodes = dq.peak_active_decodes.max(dq.active_decodes);
+                            break r;
+                        }
                     }
                     cv.wait(&mut dq);
                 }
             };
 
-            let decoded =
-                self.decode_snapshot_generation_off_ui(&req.section_prefix, req.generation);
+            let outcome = self.decode_snapshot_generation_off_ui(
+                &req.section_prefix,
+                req.generation,
+                req.attempt,
+            );
 
-            {
-                let mut dq = self.decode_queue.0.lock();
-                dq.active_decodes = dq.active_decodes.saturating_sub(1);
-            }
-
-            let Some((snap, has_persistent)) = decoded else {
-                // SAFETY: Reads Win32 error from failed open/map when applicable.
-                let err = unsafe { GetLastError().0 };
-                let mut ev = DiagnosticEvent::new(
-                    DiagnosticCategory::VolumeStateTransition,
-                    DiagnosticCode::UiSnapshotReadFailed,
-                    "",
-                    "",
-                    "snapshot-generation-decode-failed",
-                    err,
-                    req.generation,
-                );
-                ev.outcome = "last-known-good-retained".to_owned();
-                let _ = append_diagnostic(&ev, DiagnosticFormat::Text);
-                continue;
-            };
-
-            let installed = {
-                let dq_session = self.decode_queue.0.lock().active_session_id;
-                let mut ms = self.mapping_state.lock();
-                if req.session_id != dq_session
-                    || req.session_id != ms.decode_session_id
-                    || req.generation <= ms.mapped_generation
-                {
-                    false
-                } else {
-                    let mut indexed_drives = HashSet::new();
-                    for (path_u16, dir) in &snap.directories {
-                        if dir.status == DirectoryEnumerationStatus::Success
-                            && dir.volume_row_id != 0
-                            && path_u16.len() >= 2
-                            && path_u16[1] == b':' as u16
-                            && path_u16[0] <= 0x7F
+            match outcome {
+                DecodeOutcome::Ok {
+                    snapshot,
+                    has_persistent,
+                } => {
+                    let indexed_drives = Self::compute_indexed_drives(&snapshot);
+                    let installed = {
+                        let mut dq = self.decode_queue.0.lock();
+                        dq.active_decodes = dq.active_decodes.saturating_sub(1);
+                        let mut ms = self.mapping_state.lock();
+                        let mut ann = self.announcement_state.lock();
+                        if req.session_id != dq.active_session_id
+                            || req.session_id != ms.decode_session_id
+                            || req.generation <= ms.mapped_generation
                         {
-                            let drive = (path_u16[0] as u8).to_ascii_uppercase();
-                            if drive.is_ascii_uppercase() {
-                                indexed_drives.insert(drive);
+                            false
+                        } else {
+                            dq.installed_generation = req.generation;
+                            ms.mapped_generation = req.generation;
+                            ms.cached_snapshot = Some(snapshot);
+                            ms.cached_persistent_coverage = has_persistent;
+                            ms.cached_indexed_drives = indexed_drives;
+                            ms.stale_failed_generation = None;
+                            if ann.active_session_id == req.session_id {
+                                while ann.queue.len() >= K_MAX_ANNOUNCEMENT_QUEUE_LEN {
+                                    ann.queue.pop_front();
+                                }
+                                ann.queue.push_back((req.session_id, req.generation));
                             }
+                            true
+                        }
+                    };
+
+                    if installed {
+                        let post_hook = self.post_install_before_announce_hook.lock().clone();
+                        if let Some(hook) = post_hook {
+                            hook(req.session_id, req.generation);
+                        }
+                        self.drain_snapshot_announcements();
+                    } else {
+                        let mut ev = DiagnosticEvent::new(
+                            DiagnosticCategory::VolumeStateTransition,
+                            DiagnosticCode::UiResultSuperseded,
+                            "",
+                            "",
+                            "snapshot-decode-stale-discarded",
+                            0,
+                            req.generation,
+                        );
+                        ev.outcome = "stale-decode-discarded".to_owned();
+                        let _ = append_diagnostic(&ev, DiagnosticFormat::Text);
+                    }
+                }
+                DecodeOutcome::TransientOpenFailure { win32_error } => {
+                    let outcome_label = {
+                        let mut dq = self.decode_queue.0.lock();
+                        dq.active_decodes = dq.active_decodes.saturating_sub(1);
+                        let mut ms = self.mapping_state.lock();
+                        let is_latest = req.session_id == dq.active_session_id
+                            && req.session_id == ms.decode_session_id
+                            && req.generation == dq.highest_requested_gen
+                            && req.generation > dq.installed_generation;
+                        if is_latest && req.attempt < dq.max_retries && dq.pending.is_none() {
+                            let delay = dq.retry_delay;
+                            dq.pending = Some(DecodeRequest {
+                                session_id: req.session_id,
+                                section_prefix: req.section_prefix,
+                                generation: req.generation,
+                                attempt: req.attempt + 1,
+                                ready_at: Some(Instant::now() + delay),
+                            });
+                            self.decode_queue.1.notify_all();
+                            "transient-open-retry-scheduled"
+                        } else if is_latest {
+                            // Exhausted bounded retries: allow future same-generation re-offer
+                            // and surface explicit stale status while retaining last-known-good.
+                            dq.highest_requested_gen = dq.installed_generation;
+                            ms.stale_failed_generation = Some(req.generation);
+                            "retry-exhausted-stale-retained"
+                        } else {
+                            "superseded-transient-open-failed"
+                        }
+                    };
+                    let mut ev = DiagnosticEvent::new(
+                        DiagnosticCategory::VolumeStateTransition,
+                        DiagnosticCode::UiSnapshotReadFailed,
+                        "",
+                        "",
+                        "snapshot-generation-decode-failed",
+                        win32_error,
+                        req.generation,
+                    );
+                    ev.outcome = outcome_label.to_owned();
+                    let _ = append_diagnostic(&ev, DiagnosticFormat::Text);
+                }
+                DecodeOutcome::InvalidBytes { win32_error } => {
+                    {
+                        let mut dq = self.decode_queue.0.lock();
+                        dq.active_decodes = dq.active_decodes.saturating_sub(1);
+                        let mut ms = self.mapping_state.lock();
+                        if req.session_id == dq.active_session_id
+                            && req.session_id == ms.decode_session_id
+                            && req.generation >= dq.highest_requested_gen
+                            && req.generation > dq.installed_generation
+                        {
+                            ms.stale_failed_generation = Some(req.generation);
                         }
                     }
-                    ms.mapped_generation = req.generation;
-                    ms.cached_snapshot = Some(snap);
-                    ms.cached_persistent_coverage = has_persistent;
-                    ms.cached_indexed_drives = indexed_drives;
-                    true
+                    let mut ev = DiagnosticEvent::new(
+                        DiagnosticCategory::VolumeStateTransition,
+                        DiagnosticCode::UiSnapshotReadFailed,
+                        "",
+                        "",
+                        "snapshot-generation-decode-failed",
+                        win32_error,
+                        req.generation,
+                    );
+                    ev.outcome = "invalid-bytes-stale-retained".to_owned();
+                    let _ = append_diagnostic(&ev, DiagnosticFormat::Text);
                 }
-            };
-
-            if installed {
-                self.announced_generation
-                    .fetch_max(req.generation, Ordering::AcqRel);
-                let cb = self.on_new_generation.lock().clone();
-                if let Some(cb) = cb {
-                    cb(req.generation);
-                }
-            } else {
-                let mut ev = DiagnosticEvent::new(
-                    DiagnosticCategory::VolumeStateTransition,
-                    DiagnosticCode::UiResultSuperseded,
-                    "",
-                    "",
-                    "snapshot-decode-stale-discarded",
-                    0,
-                    req.generation,
-                );
-                ev.outcome = "stale-decode-discarded".to_owned();
-                let _ = append_diagnostic(&ev, DiagnosticFormat::Text);
             }
         }
     }
 
-    fn unmap_snapshot_section(&self) {
+    fn unmap_snapshot_section(&self, expected_session_id: Option<u64>) {
         {
             let mut dq = self.decode_queue.0.lock();
-            dq.active_session_id = dq.active_session_id.wrapping_add(1).max(1);
+            if let Some(sid) = expected_session_id
+                && dq.active_session_id != sid
+            {
+                return;
+            }
+            dq.active_session_id = 0;
+            dq.section_prefix.clear();
+            dq.installed_generation = 0;
             dq.highest_requested_gen = 0;
             dq.pending = None;
+            let mut ms = self.mapping_state.lock();
+            ms.section_prefix.clear();
+            ms.mapped_generation = 0;
+            ms.cached_snapshot = None;
+            ms.cached_persistent_coverage = false;
+            ms.cached_indexed_drives.clear();
+            ms.decode_session_id = 0;
+            ms.stale_failed_generation = None;
+            let mut ann = self.announcement_state.lock();
+            ann.active_session_id = 0;
+            ann.last_announced_generation = 0;
+            ann.queue.clear();
+            self.decode_queue.1.notify_all();
         }
-        let mut ms = self.mapping_state.lock();
-        ms.section_prefix.clear();
-        ms.mapped_generation = 0;
-        ms.cached_snapshot = None;
-        ms.cached_persistent_coverage = false;
-        ms.cached_indexed_drives.clear();
-        ms.decode_session_id = 0;
         self.latest_volume_statuses.lock().clear();
     }
 
@@ -879,60 +1200,6 @@ impl Inner {
         ScopeCoverage::Covered
     }
 
-    fn fail_indexed_search_callbacks(&self) {
-        let pending = std::mem::take(&mut *self.indexed_search_callbacks.lock());
-        for (request_id, cb) in pending {
-            cb(IndexedSearchResponse {
-                request_id,
-                status: IndexedSearchStatus::Unavailable,
-                truncated: false,
-                candidates: Vec::new(),
-            });
-        }
-    }
-
-    fn fail_storage_snapshot_callbacks(&self) {
-        let pending = std::mem::take(&mut *self.storage_snapshot_callbacks.lock());
-        for (request_id, cb) in pending {
-            cb(request_id, StorageSnapshotStatus::Failed, None);
-        }
-    }
-
-    fn fail_folder_aggregate_callbacks(&self) {
-        let pending = std::mem::take(&mut *self.aggregate_callbacks.lock());
-        for (request_id, cb) in pending {
-            cb(FolderAggregateDelivery::unavailable(request_id));
-        }
-    }
-
-    fn fail_volume_and_status_callbacks(&self) {
-        let unavail = std::mem::take(&mut self.unavailable_callbacks.lock().1);
-        for item in unavail {
-            (item.callback)(Vec::new());
-        }
-        let forget = std::mem::take(&mut self.forget_callbacks.lock().1);
-        for item in forget {
-            (item.callback)(BridgeForgetVolumeResult {
-                volume_row_id: item.volume_row_id,
-                succeeded: false,
-                error_code: ForgetUnavailableVolumeStatus::Failed as u32,
-            });
-        }
-        let vol_status = std::mem::take(&mut self.volume_status_callbacks.lock().1);
-        for item in vol_status {
-            (item.callback)(Vec::new());
-        }
-    }
-
-    fn fail_release_watch_acks(&self) {
-        let (lock, cv) = &self.release_acks;
-        let waiters = std::mem::take(&mut *lock.lock());
-        for (_, waiter) in waiters {
-            waiter.lock().completed = true;
-        }
-        cv.notify_all();
-    }
-
     fn replay_pending_configuration(&self) {
         let (replay_config, pause_states) = {
             let mut rc = self.replay_config.lock();
@@ -952,10 +1219,11 @@ impl Inner {
     }
 
     fn wait_for_retry_delay(&self) -> bool {
+        let delay = *self.reconnect_delay.lock();
         let (lock, cv) = &self.retry_state;
         let mut requested = lock.lock();
         if self.running.load(Ordering::Acquire) && !*requested {
-            let _ = cv.wait_for(&mut requested, K_RECONNECT_DELAY);
+            let _ = cv.wait_for(&mut requested, delay);
         }
         *requested = false;
         self.running.load(Ordering::Acquire)
@@ -1231,8 +1499,8 @@ impl Inner {
         }
     }
 
-    fn connect_and_subscribe(&self) -> bool {
-        let fail = |state: &str, err: u32| -> bool {
+    fn connect_and_subscribe(&self) -> Option<Arc<ClientSession>> {
+        let fail = |state: &str, err: u32| -> Option<Arc<ClientSession>> {
             let _ = append_diagnostic(
                 &DiagnosticEvent::new(
                     DiagnosticCategory::VolumeStateTransition,
@@ -1249,7 +1517,7 @@ impl Inner {
             unsafe {
                 SetLastError(windows::Win32::Foundation::WIN32_ERROR(err));
             }
-            false
+            None
         };
 
         let pipe_name = self.engine_pipe_name.lock().clone();
@@ -1281,6 +1549,16 @@ impl Inner {
         {
             self.pipe_state.lock().connecting_pipe = Some(Arc::clone(&pipe));
         }
+        let clear_connecting = || {
+            let mut ps = self.pipe_state.lock();
+            if ps
+                .connecting_pipe
+                .as_ref()
+                .is_some_and(|p| p.as_raw() == pipe.as_raw())
+            {
+                ps.connecting_pipe = None;
+            }
+        };
 
         let mode = K_PIPE_READMODE_BYTE;
         // SAFETY: `pipe` is an open named-pipe client handle.
@@ -1290,14 +1568,7 @@ impl Inner {
         {
             // SAFETY: Reads Win32 error.
             let err = unsafe { GetLastError().0 };
-            let mut ps = self.pipe_state.lock();
-            if ps
-                .connecting_pipe
-                .as_ref()
-                .is_some_and(|p| p.as_raw() == pipe.as_raw())
-            {
-                ps.connecting_pipe = None;
-            }
+            clear_connecting();
             return fail("engine-connect-mode-failed", err);
         }
 
@@ -1312,14 +1583,7 @@ impl Inner {
         if !write_ok {
             // SAFETY: Reads Win32 error.
             let err = unsafe { GetLastError().0 };
-            let mut ps = self.pipe_state.lock();
-            if ps
-                .connecting_pipe
-                .as_ref()
-                .is_some_and(|p| p.as_raw() == pipe.as_raw())
-            {
-                ps.connecting_pipe = None;
-            }
+            clear_connecting();
             return fail("engine-connect-subscribe-write-failed", err);
         }
 
@@ -1329,47 +1593,33 @@ impl Inner {
             let _ = read_status;
             // SAFETY: Reads Win32 error.
             let err = unsafe { GetLastError().0 };
-            let mut ps = self.pipe_state.lock();
-            if ps
-                .connecting_pipe
-                .as_ref()
-                .is_some_and(|p| p.as_raw() == pipe.as_raw())
-            {
-                ps.connecting_pipe = None;
-            }
+            clear_connecting();
             return fail("engine-connect-subscribe-read-failed", err);
         };
 
         if UiMessageType::from_u16(frame.header.message_type) != Some(UiMessageType::SubscribeAck) {
-            let mut ps = self.pipe_state.lock();
-            if ps
-                .connecting_pipe
-                .as_ref()
-                .is_some_and(|p| p.as_raw() == pipe.as_raw())
-            {
-                ps.connecting_pipe = None;
-            }
+            clear_connecting();
             return fail("engine-connect-unexpected-reply", ERROR_INVALID_DATA.0);
         }
 
         let Some(ack) = SubscribeAckPayload::decode(&frame.payload) else {
-            let mut ps = self.pipe_state.lock();
-            if ps
-                .connecting_pipe
-                .as_ref()
-                .is_some_and(|p| p.as_raw() == pipe.as_raw())
-            {
-                ps.connecting_pipe = None;
-            }
+            clear_connecting();
             return fail("engine-connect-malformed-ack", ERROR_INVALID_DATA.0);
         };
 
         let section_name = String::from_utf16_lossy(&ack.section_name);
         let mut mapped_generation = ack.generation_id;
-        let mut mapped = self.map_snapshot_generation(&section_name, mapped_generation);
-        if !mapped && ack.generation_id != 0 && !section_name.is_empty() {
-            for _attempt in 0..3 {
-                if mapped || !self.running.load(Ordering::Acquire) {
+        let mut initial_decode =
+            match self.decode_snapshot_generation_off_ui(&section_name, mapped_generation, 0) {
+                DecodeOutcome::Ok {
+                    snapshot,
+                    has_persistent,
+                } => Some((snapshot, has_persistent)),
+                _ => None,
+            };
+        if initial_decode.is_none() && ack.generation_id != 0 && !section_name.is_empty() {
+            for attempt in 1..=3u32 {
+                if initial_decode.is_some() || !self.running.load(Ordering::Acquire) {
                     break;
                 }
                 if self.shutdown_event.wait(10) == 0 {
@@ -1377,51 +1627,79 @@ impl Inner {
                 }
                 for offset in 0..=4u64 {
                     let candidate_gen = ack.generation_id.saturating_add(offset);
-                    if self.map_snapshot_generation(&section_name, candidate_gen) {
+                    if let DecodeOutcome::Ok {
+                        snapshot,
+                        has_persistent,
+                    } = self.decode_snapshot_generation_off_ui(
+                        &section_name,
+                        candidate_gen,
+                        attempt,
+                    ) {
                         mapped_generation = candidate_gen;
-                        mapped = true;
+                        initial_decode = Some((snapshot, has_persistent));
                         break;
                     }
                 }
             }
         }
 
-        if !mapped {
+        let Some((initial_snap, initial_has_persistent)) = initial_decode else {
             // SAFETY: Reads Win32 error.
             let err = unsafe { GetLastError().0 };
-            let mut ps = self.pipe_state.lock();
-            if ps
-                .connecting_pipe
-                .as_ref()
-                .is_some_and(|p| p.as_raw() == pipe.as_raw())
-            {
-                ps.connecting_pipe = None;
-            }
+            clear_connecting();
             return fail("engine-connect-snapshot-map-failed", err);
-        }
+        };
 
+        let session_id = self.next_session_id.fetch_add(1, Ordering::AcqRel) + 1;
+        let Some(session) = ClientSession::new(session_id, Arc::clone(&pipe)).map(Arc::new) else {
+            // SAFETY: Reads Win32 error.
+            let err = unsafe { GetLastError().0 };
+            clear_connecting();
+            return fail("engine-connect-event-failed", err);
+        };
+        let indexed_drives = Self::compute_indexed_drives(&initial_snap);
+
+        // Publish transport session, decode queue, mapping state, and announcement queue in one
+        // atomic transition following global lock order:
+        // `write_queue -> decode_queue -> mapping_state -> announcement_state`.
         let (stopping, superseded) = {
             let mut q = self.write_queue.0.lock();
-            let mut ps = self.pipe_state.lock();
             let stopping = !self.running.load(Ordering::Acquire);
-            let superseded = !stopping && ps.pipe.is_some();
+            let superseded = !stopping && q.active_session.is_some();
             if !stopping && !superseded {
-                ps.pipe = Some(Arc::clone(&pipe));
-                q.session_id = q.session_id.wrapping_add(1).max(1);
-                q.connected = true;
+                q.active_session = Some(Arc::clone(&session));
                 q.frames.clear();
                 q.queued_bytes = 0;
                 self.write_queue.1.notify_all();
-            }
-            if ps
-                .connecting_pipe
-                .as_ref()
-                .is_some_and(|p| p.as_raw() == pipe.as_raw())
-            {
-                ps.connecting_pipe = None;
+
+                let mut dq = self.decode_queue.0.lock();
+                dq.active_session_id = session_id;
+                dq.section_prefix = section_name.clone();
+                dq.installed_generation = mapped_generation;
+                dq.highest_requested_gen = mapped_generation;
+                dq.pending = None;
+
+                let mut ms = self.mapping_state.lock();
+                ms.section_prefix = section_name;
+                ms.mapped_generation = mapped_generation;
+                ms.cached_snapshot = Some(initial_snap);
+                ms.cached_persistent_coverage = initial_has_persistent;
+                ms.cached_indexed_drives = indexed_drives;
+                ms.decode_session_id = session_id;
+                ms.stale_failed_generation = None;
+
+                let mut ann = self.announcement_state.lock();
+                ann.active_session_id = session_id;
+                ann.last_announced_generation = 0;
+                ann.queue.clear();
+                if mapped_generation != 0 {
+                    ann.queue.push_back((session_id, mapped_generation));
+                }
+                self.decode_queue.1.notify_all();
             }
             (stopping, superseded)
         };
+        clear_connecting();
 
         if stopping || superseded {
             return fail(
@@ -1434,8 +1712,6 @@ impl Inner {
             );
         }
 
-        self.announced_generation
-            .store(mapped_generation, Ordering::Release);
         self.set_connection_state(EngineConnectionState::Connected, false);
         {
             let (lock, cv) = &self.invalidation_state;
@@ -1455,28 +1731,18 @@ impl Inner {
             DiagnosticFormat::Text,
         );
 
-        // Immediately announce initial SubscribeAck generation outside all locks.
-        if mapped_generation != 0 {
-            let cb = self.on_new_generation.lock().clone();
-            if let Some(cb) = cb {
-                cb(mapped_generation);
-            }
-        }
-        true
+        // Immediately announce initial SubscribeAck generation outside all locks via ordered queue.
+        self.drain_snapshot_announcements();
+        Some(session)
     }
 
-    fn reader_loop(&self) {
-        let pipe = self.pipe_state.lock().pipe.clone();
-        let Some(pipe) = pipe else {
-            return;
-        };
-
+    fn reader_loop(&self, session: &Arc<ClientSession>) {
         loop {
-            if !self.running.load(Ordering::Acquire) {
+            if !self.running.load(Ordering::Acquire) || session.is_retired() {
                 break;
             }
             let (status, frame) =
-                read_frame_overlapped_detailed(&*pipe, Some(&self.shutdown_event), None);
+                read_frame_overlapped_detailed(&*session.pipe, Some(&session.cancel_event), None);
             if status != FrameReadStatus::Ok {
                 break;
             }
@@ -1492,22 +1758,7 @@ impl Inner {
                     if let Some(payload) = NewGenerationPayload::decode(&frame.payload)
                         && payload.generation_id != 0
                     {
-                        let announced = self.announced_generation.load(Ordering::Acquire);
-                        if payload.generation_id <= announced {
-                            let mut ev = DiagnosticEvent::new(
-                                DiagnosticCategory::VolumeStateTransition,
-                                DiagnosticCode::UiResultSuperseded,
-                                "",
-                                "",
-                                "snapshot-generation-suppressed",
-                                0,
-                                payload.generation_id,
-                            );
-                            ev.outcome = "stale-generation-suppressed".to_owned();
-                            let _ = append_diagnostic(&ev, DiagnosticFormat::Text);
-                            continue;
-                        }
-                        self.enqueue_snapshot_decode(payload.generation_id);
+                        self.enqueue_snapshot_decode(session.id, payload.generation_id);
                     }
                 }
                 UiMessageType::EngineStatus => {
@@ -1539,7 +1790,7 @@ impl Inner {
                                 last_seen_unix_secs: 0,
                             })
                             .collect();
-                        let cb = self.unavailable_callbacks.lock().1.pop_front();
+                        let cb = session.unavailable_callbacks.lock().pop_front();
                         if let Some(item) = cb {
                             (item.callback)(converted);
                         }
@@ -1549,15 +1800,14 @@ impl Inner {
                     if let Some(res) = ForgetUnavailableVolumeResultPayload::decode(&frame.payload)
                     {
                         let cb = {
-                            let mut guard = self.forget_callbacks.lock();
+                            let mut guard = session.forget_callbacks.lock();
                             if let Some(pos) = guard
-                                .1
                                 .iter()
                                 .position(|p| p.volume_row_id == res.volume_row_id)
                             {
-                                guard.1.remove(pos)
+                                guard.remove(pos)
                             } else {
-                                guard.1.pop_front()
+                                guard.pop_front()
                             }
                         };
                         if let Some(item) = cb {
@@ -1571,7 +1821,7 @@ impl Inner {
                 }
                 UiMessageType::FolderAggregateResult => {
                     if let Some(res) = FolderAggregateResultPayload::decode(&frame.payload) {
-                        let cb = self.aggregate_callbacks.lock().remove(&res.request_id);
+                        let cb = session.aggregate_callbacks.lock().remove(&res.request_id);
                         if let Some(cb) = cb {
                             cb(FolderAggregateDelivery::from_v1(&res));
                         }
@@ -1579,7 +1829,7 @@ impl Inner {
                 }
                 UiMessageType::FolderAggregateResultV2 => {
                     if let Some(res) = FolderAggregateResultV2Payload::decode(&frame.payload) {
-                        let cb = self.aggregate_callbacks.lock().remove(&res.request_id);
+                        let cb = session.aggregate_callbacks.lock().remove(&res.request_id);
                         if let Some(cb) = cb {
                             cb(FolderAggregateDelivery::from_v2(&res));
                         }
@@ -1587,7 +1837,7 @@ impl Inner {
                 }
                 UiMessageType::IndexedSearchResult => {
                     if let Some(resp) = parse_indexed_search_response(&frame.payload) {
-                        let cb = self
+                        let cb = session
                             .indexed_search_callbacks
                             .lock()
                             .remove(&resp.request_id);
@@ -1598,7 +1848,7 @@ impl Inner {
                 }
                 UiMessageType::IndexedSearchResultV2 => {
                     if let Some(resp) = parse_indexed_search_response_v2(&frame.payload) {
-                        let cb = self
+                        let cb = session
                             .indexed_search_callbacks
                             .lock()
                             .remove(&resp.request_id);
@@ -1622,7 +1872,7 @@ impl Inner {
                             })
                             .collect();
                         *self.latest_volume_statuses.lock() = converted.clone();
-                        let cb = self.volume_status_callbacks.lock().1.pop_front();
+                        let cb = session.volume_status_callbacks.lock().pop_front();
                         if let Some(item) = cb {
                             (item.callback)(converted);
                         }
@@ -1630,7 +1880,7 @@ impl Inner {
                 }
                 UiMessageType::ReleaseDirectoryWatchesAck => {
                     if let Some(ack) = ReleaseDirectoryWatchesAckPayload::decode(&frame.payload) {
-                        let (lock, cv) = &self.release_acks;
+                        let (lock, cv) = &session.release_acks;
                         let waiter = lock.lock().remove(&ack.request_id);
                         if let Some(w) = waiter {
                             let mut wg = w.lock();
@@ -1642,7 +1892,7 @@ impl Inner {
                 }
                 UiMessageType::StorageSnapshotReady => {
                     if let Some(ready) = parse_storage_snapshot_ready(&frame.payload) {
-                        let cb = self
+                        let cb = session
                             .storage_snapshot_callbacks
                             .lock()
                             .remove(&ready.request_id);
@@ -1700,12 +1950,12 @@ impl Inner {
             let pipe_name = self.engine_pipe_name.lock().clone();
             self.launch_engine_if_not_running(&pipe_name);
 
-            let mut connected = false;
+            let mut connected_session: Option<Arc<ClientSession>> = None;
             let mut attempts = 0usize;
             while self.running.load(Ordering::Acquire) && attempts < K_MAX_CONNECT_ATTEMPTS {
                 attempts += 1;
-                if self.connect_and_subscribe() {
-                    connected = true;
+                if let Some(session) = self.connect_and_subscribe() {
+                    connected_session = Some(session);
                     break;
                 }
                 // SAFETY: Reads Win32 error.
@@ -1729,7 +1979,7 @@ impl Inner {
             if !self.running.load(Ordering::Acquire) {
                 break;
             }
-            if !connected {
+            let Some(session) = connected_session else {
                 self.set_connection_state(EngineConnectionState::Unavailable, false);
                 let _ = append_diagnostic(
                     &DiagnosticEvent::new(
@@ -1750,21 +2000,15 @@ impl Inner {
                 }
                 *requested = false;
                 continue;
-            }
+            };
 
             self.set_connection_state(EngineConnectionState::Connected, false);
             self.replay_pending_configuration();
             had_connection = true;
-            self.reader_loop();
+            self.reader_loop(&session);
 
-            self.close_pipe();
-            self.fail_indexed_search_callbacks();
-            self.fail_storage_snapshot_callbacks();
-            self.fail_folder_aggregate_callbacks();
-            self.fail_volume_and_status_callbacks();
-            self.fail_release_watch_acks();
-            self.invalidation_state.1.notify_all();
-            self.unmap_snapshot_section();
+            self.retire_session(&session);
+            self.unmap_snapshot_section(Some(session.id));
 
             if !self.running.load(Ordering::Acquire) {
                 break;
@@ -1793,7 +2037,7 @@ impl Inner {
                     if !self.running.load(Ordering::Acquire) {
                         return;
                     }
-                    let pipe_ready = self.pipe_state.lock().pipe.is_some();
+                    let pipe_ready = self.active_session().is_some();
                     if !queue.is_empty() && pipe_ready {
                         break;
                     }
@@ -1893,6 +2137,24 @@ impl EngineClient {
         on_directory_error: DirectoryErrorCallback,
         pipe_name_override: Option<&str>,
     ) {
+        let _ = self.try_start(
+            on_new_generation,
+            on_status,
+            on_directory_error,
+            pipe_name_override,
+        );
+    }
+
+    /// Starts the client workers. If any required worker fails to spawn, rolls back all
+    /// already-started workers, releases partial resources, reports `Unavailable`, and
+    /// returns `false` so a subsequent start attempt can retry cleanly (N3).
+    pub fn try_start(
+        &self,
+        on_new_generation: GenerationCallback,
+        on_status: StatusCallback,
+        on_directory_error: DirectoryErrorCallback,
+        pipe_name_override: Option<&str>,
+    ) -> bool {
         self.stop();
 
         *self.inner.on_new_generation.lock() = Some(on_new_generation);
@@ -1917,35 +2179,95 @@ impl EngineClient {
         let _ = self.inner.shutdown_event.reset();
         self.inner.running.store(true, Ordering::Release);
 
+        let spawn_worker = |name: &str, f: Box<dyn FnOnce() + Send>| {
+            if let Some(hook) = self.inner.worker_spawn_hook.lock().clone()
+                && let Err(e) = hook(name)
+            {
+                return Err(e);
+            }
+            std::thread::Builder::new().name(name.to_owned()).spawn(f)
+        };
+
+        let mut started: Vec<JoinHandle<()>> = Vec::with_capacity(5);
+        let rollback = |started: Vec<JoinHandle<()>>| {
+            let active = {
+                let _retry_lock = self.inner.retry_state.0.lock();
+                let _inv_lock = self.inner.invalidation_state.0.lock();
+                let mut wq = self.inner.write_queue.0.lock();
+                let _dq_lock = self.inner.decode_queue.0.lock();
+                self.inner.running.store(false, Ordering::Release);
+                wq.frames.clear();
+                wq.queued_bytes = 0;
+                wq.active_session.take()
+            };
+            let _ = self.inner.shutdown_event.set();
+            if let Some(c) = self.inner.pipe_state.lock().connecting_pipe.clone() {
+                Inner::cancel_handle(&c);
+            }
+            if let Some(session) = active {
+                self.inner.retire_session(&session);
+            }
+            self.inner.retry_state.1.notify_all();
+            self.inner.invalidation_state.1.notify_all();
+            self.inner.write_queue.1.notify_all();
+            self.inner.decode_queue.1.notify_all();
+            for handle in started {
+                let _ = handle.join();
+            }
+            self.inner.unmap_snapshot_section(None);
+            *self.inner.isolated_job.lock() = None;
+            self.inner
+                .set_connection_state(EngineConnectionState::Unavailable, false);
+            false
+        };
+
         let w_inner = Arc::clone(&self.inner);
-        let writer = std::thread::Builder::new()
-            .name("ff-engine-write".to_owned())
-            .spawn(move || w_inner.writer_loop())
-            .expect("spawn engine writer thread");
+        let Ok(writer) = spawn_worker("ff-engine-write", Box::new(move || w_inner.writer_loop()))
+        else {
+            return rollback(started);
+        };
+        started.push(writer);
 
         let m_inner = Arc::clone(&self.inner);
-        let mgmt = std::thread::Builder::new()
-            .name("ff-engine-mgmt".to_owned())
-            .spawn(move || m_inner.management_loop())
-            .expect("spawn engine management thread");
+        let Ok(mgmt) = spawn_worker(
+            "ff-engine-mgmt",
+            Box::new(move || m_inner.management_loop()),
+        ) else {
+            return rollback(started);
+        };
+        started.push(mgmt);
 
         let i_inner = Arc::clone(&self.inner);
-        let inv = std::thread::Builder::new()
-            .name("ff-engine-inval".to_owned())
-            .spawn(move || i_inner.invalidation_loop())
-            .expect("spawn engine invalidation thread");
+        let Ok(inv) = spawn_worker(
+            "ff-engine-inval",
+            Box::new(move || i_inner.invalidation_loop()),
+        ) else {
+            return rollback(started);
+        };
+        started.push(inv);
 
         let d0_inner = Arc::clone(&self.inner);
-        let d0 = std::thread::Builder::new()
-            .name("ff-engine-decode-0".to_owned())
-            .spawn(move || d0_inner.decode_worker_loop())
-            .expect("spawn engine decode worker 0");
+        let Ok(d0) = spawn_worker(
+            "ff-engine-decode-0",
+            Box::new(move || d0_inner.decode_worker_loop()),
+        ) else {
+            return rollback(started);
+        };
+        started.push(d0);
 
         let d1_inner = Arc::clone(&self.inner);
-        let d1 = std::thread::Builder::new()
-            .name("ff-engine-decode-1".to_owned())
-            .spawn(move || d1_inner.decode_worker_loop())
-            .expect("spawn engine decode worker 1");
+        let Ok(d1) = spawn_worker(
+            "ff-engine-decode-1",
+            Box::new(move || d1_inner.decode_worker_loop()),
+        ) else {
+            return rollback(started);
+        };
+
+        let mut iter = started.into_iter();
+        let writer = iter.next().expect("writer handle");
+        let mgmt = iter.next().expect("mgmt handle");
+        let inv = iter.next().expect("inv handle");
+        let d0 = iter.next().expect("decode-0 handle");
 
         *self.threads.lock() = Some(ClientThreads {
             mgmt,
@@ -1953,38 +2275,35 @@ impl EngineClient {
             writer,
             decoders: [d0, d1],
         });
+        true
     }
 
     pub fn stop(&self) {
-        {
+        let active_session = {
             let _retry_lock = self.inner.retry_state.0.lock();
             let _inv_lock = self.inner.invalidation_state.0.lock();
-            let _wq_lock = self.inner.write_queue.0.lock();
+            let mut wq = self.inner.write_queue.0.lock();
             let _dq_lock = self.inner.decode_queue.0.lock();
             if !self.inner.running.swap(false, Ordering::AcqRel) {
                 return;
             }
-        }
+            wq.frames.clear();
+            wq.queued_bytes = 0;
+            wq.active_session.take()
+        };
         // Lock-free signal interrupts any stalled overlapped pipe read/write immediately.
         let _ = self.inner.shutdown_event.set();
-        self.inner.fail_release_watch_acks();
+        if let Some(c) = self.inner.pipe_state.lock().connecting_pipe.clone() {
+            Inner::cancel_handle(&c);
+        }
+        if let Some(ref session) = active_session {
+            self.inner.retire_session(session);
+        }
         self.inner.retry_state.1.notify_all();
         self.inner.invalidation_state.1.notify_all();
         self.inner.write_queue.1.notify_all();
         self.inner.decode_queue.1.notify_all();
 
-        let (connecting, current) = {
-            let ps = self.inner.pipe_state.lock();
-            (ps.connecting_pipe.clone(), ps.pipe.clone())
-        };
-        if let Some(ref c) = connecting {
-            Inner::cancel_handle(c);
-        }
-        if let Some(ref p) = current {
-            Inner::cancel_handle(p);
-        }
-
-        self.inner.close_pipe();
         if let Some(ClientThreads {
             mgmt,
             inv,
@@ -2000,11 +2319,10 @@ impl EngineClient {
             }
         }
 
-        self.inner.fail_indexed_search_callbacks();
-        self.inner.fail_storage_snapshot_callbacks();
-        self.inner.fail_folder_aggregate_callbacks();
-        self.inner.fail_volume_and_status_callbacks();
-        self.inner.unmap_snapshot_section();
+        if let Some(session) = active_session {
+            session.drain_and_fail_all_callbacks();
+        }
+        self.inner.unmap_snapshot_section(None);
         *self.inner.isolated_job.lock() = None;
     }
 
@@ -2024,6 +2342,61 @@ impl EngineClient {
     #[doc(hidden)]
     pub fn set_decode_hook_for_testing(&self, hook: Option<SnapshotDecodeHook>) {
         *self.inner.decode_hook.lock() = hook;
+    }
+
+    #[doc(hidden)]
+    pub fn set_writer_after_dequeue_hook_for_testing(&self, hook: Option<ClientWriterHook>) {
+        *self.inner.writer_after_dequeue_hook.lock() = hook;
+    }
+
+    #[doc(hidden)]
+    pub fn set_writer_before_retire_hook_for_testing(&self, hook: Option<ClientWriterHook>) {
+        *self.inner.writer_before_retire_hook.lock() = hook;
+    }
+
+    #[doc(hidden)]
+    pub fn set_post_install_before_announce_hook_for_testing(
+        &self,
+        hook: Option<PostInstallAnnounceHook>,
+    ) {
+        *self.inner.post_install_before_announce_hook.lock() = hook;
+    }
+
+    #[doc(hidden)]
+    pub fn set_decode_open_hook_for_testing(&self, hook: Option<DecodeOpenHook>) {
+        *self.inner.decode_open_hook.lock() = hook;
+    }
+
+    #[doc(hidden)]
+    pub fn set_worker_spawn_hook_for_testing(&self, hook: Option<WorkerSpawnHook>) {
+        *self.inner.worker_spawn_hook.lock() = hook;
+    }
+
+    #[doc(hidden)]
+    pub fn set_decode_retry_policy_for_testing(&self, max_retries: u32, retry_delay: Duration) {
+        let mut dq = self.inner.decode_queue.0.lock();
+        dq.max_retries = max_retries;
+        dq.retry_delay = retry_delay;
+    }
+
+    #[doc(hidden)]
+    pub fn set_reconnect_delay_for_testing(&self, delay: Duration) {
+        *self.inner.reconnect_delay.lock() = delay;
+    }
+
+    #[must_use]
+    pub fn snapshot_freshness(&self) -> SnapshotFreshnessState {
+        let ms = self.inner.mapping_state.lock();
+        if ms.cached_snapshot.is_none() {
+            SnapshotFreshnessState::Unavailable
+        } else if let Some(failed_generation) = ms.stale_failed_generation {
+            SnapshotFreshnessState::Stale {
+                installed_generation: ms.mapped_generation,
+                failed_generation,
+            }
+        } else {
+            SnapshotFreshnessState::Current
+        }
     }
 
     #[doc(hidden)]
@@ -2061,7 +2434,9 @@ impl EngineClient {
 
     #[must_use]
     pub fn pending_indexed_search_count(&self) -> usize {
-        self.inner.indexed_search_callbacks.lock().len()
+        self.inner
+            .active_session()
+            .map_or(0, |s| s.indexed_search_callbacks.lock().len())
     }
 
     pub fn retry_connect(&self) {
@@ -2078,28 +2453,22 @@ impl EngineClient {
         callback: FolderAggregateCallback,
     ) -> u64 {
         let request_id = self.inner.last_request_id.fetch_add(1, Ordering::AcqRel) + 1;
-        let connected = self.inner.running.load(Ordering::Acquire)
-            && self.inner.pipe_state.lock().pipe.is_some();
-        if !connected {
-            callback(FolderAggregateDelivery::unavailable(request_id));
-            return request_id;
-        }
-        self.inner
-            .aggregate_callbacks
-            .lock()
-            .insert(request_id, callback);
         let payload = RequestFolderAggregatePayload {
             request_id,
             volume_row_id,
             parent_frn_low,
             parent_frn_high,
         }
-        .to_le_bytes();
-        if !self
-            .inner
-            .write_current_frame(UiMessageType::RequestFolderAggregate.to_u16(), &payload)
-            && let Some(cb) = self.inner.aggregate_callbacks.lock().remove(&request_id)
-        {
+        .to_le_bytes()
+        .to_vec();
+        if let Err(cb) = self.inner.admit_frame_with_registration(
+            UiMessageType::RequestFolderAggregate.to_u16(),
+            payload,
+            callback,
+            |session, cb| {
+                session.aggregate_callbacks.lock().insert(request_id, cb);
+            },
+        ) {
             cb(FolderAggregateDelivery::unavailable(request_id));
         }
         request_id
@@ -2172,10 +2541,6 @@ impl EngineClient {
         let seq =
             (self.inner.last_request_id.fetch_add(1, Ordering::AcqRel) + 1) & 0x00FF_FFFF_FFFF_FFFF;
         let request_id = ((u64::from(lane) & 0xFF) << 56) | seq.max(1);
-        self.inner
-            .indexed_search_callbacks
-            .lock()
-            .insert(request_id, callback);
 
         let req = IndexedSearchRequest {
             request_id,
@@ -2187,31 +2552,26 @@ impl EngineClient {
             scope_path: scope_path.encode_utf16().collect(),
         };
         let Some(payload) = serialize_indexed_search_request(&req) else {
-            if let Some(cb) = self
-                .inner
-                .indexed_search_callbacks
-                .lock()
-                .remove(&request_id)
-            {
-                cb(IndexedSearchResponse {
-                    request_id,
-                    status: IndexedSearchStatus::InvalidRequest,
-                    truncated: false,
-                    candidates: Vec::new(),
-                });
-            }
+            callback(IndexedSearchResponse {
+                request_id,
+                status: IndexedSearchStatus::InvalidRequest,
+                truncated: false,
+                candidates: Vec::new(),
+            });
             return request_id;
         };
 
-        if !self
-            .inner
-            .write_current_frame(UiMessageType::RequestIndexedSearch.to_u16(), &payload)
-            && let Some(cb) = self
-                .inner
-                .indexed_search_callbacks
-                .lock()
-                .remove(&request_id)
-        {
+        if let Err(cb) = self.inner.admit_frame_with_registration(
+            UiMessageType::RequestIndexedSearch.to_u16(),
+            payload,
+            callback,
+            |session, cb| {
+                session
+                    .indexed_search_callbacks
+                    .lock()
+                    .insert(request_id, cb);
+            },
+        ) {
             cb(IndexedSearchResponse {
                 request_id,
                 status: IndexedSearchStatus::Unavailable,
@@ -2226,14 +2586,33 @@ impl EngineClient {
         if request_id == 0 {
             return;
         }
-        self.inner
-            .indexed_search_callbacks
-            .lock()
-            .remove(&request_id);
-        let payload = CancelIndexedSearchPayload { request_id }.to_le_bytes();
-        let _ = self
-            .inner
-            .write_current_frame(UiMessageType::CancelIndexedSearch.to_u16(), &payload);
+        let payload = CancelIndexedSearchPayload { request_id }
+            .to_le_bytes()
+            .to_vec();
+        let removed_cb = {
+            let (lock, cv) = &self.inner.write_queue;
+            let mut q = lock.lock();
+            let Some(session) = q.active_session.as_ref().cloned() else {
+                return;
+            };
+            let removed = session.indexed_search_callbacks.lock().remove(&request_id);
+            let frame_bytes = FRAME_HEADER_SIZE.saturating_add(payload.len());
+            if self.inner.running.load(Ordering::Acquire)
+                && !session.is_retired()
+                && q.frames.len() < q.max_frames
+                && q.queued_bytes.saturating_add(frame_bytes) <= q.max_bytes
+            {
+                q.frames.push_back(ClientOutboundFrame {
+                    session,
+                    message_type: UiMessageType::CancelIndexedSearch.to_u16(),
+                    payload,
+                });
+                q.queued_bytes = q.queued_bytes.saturating_add(frame_bytes);
+                cv.notify_one();
+            }
+            removed
+        };
+        drop(removed_cb);
     }
 
     pub fn request_storage_snapshot(
@@ -2252,18 +2631,21 @@ impl EngineClient {
         let Some(payload) = serialize_request_storage_snapshot(&req) else {
             return 0;
         };
-        self.inner
-            .storage_snapshot_callbacks
-            .lock()
-            .insert(request_id, callback);
-        if !self
+        if self
             .inner
-            .write_current_frame(UiMessageType::RequestStorageSnapshot.to_u16(), &payload)
+            .admit_frame_with_registration(
+                UiMessageType::RequestStorageSnapshot.to_u16(),
+                payload,
+                callback,
+                |session, cb| {
+                    session
+                        .storage_snapshot_callbacks
+                        .lock()
+                        .insert(request_id, cb);
+                },
+            )
+            .is_err()
         {
-            self.inner
-                .storage_snapshot_callbacks
-                .lock()
-                .remove(&request_id);
             return 0;
         }
         request_id
@@ -2494,30 +2876,18 @@ impl EngineControlBridge for EngineClient {
         &self,
         callback: Box<dyn FnOnce(Vec<BridgeVolumeStatusRecord>) + Send>,
     ) {
-        let token = {
-            let mut guard = self.inner.volume_status_callbacks.lock();
-            let t = guard.0;
-            guard.0 += 1;
-            guard
-                .1
-                .push_back(PendingVolumeStatus { token: t, callback });
-            t
-        };
-        if !self
-            .inner
-            .write_current_frame(UiMessageType::RequestVolumeStatus.to_u16(), &[])
-        {
-            let removed = {
-                let mut guard = self.inner.volume_status_callbacks.lock();
-                guard
-                    .1
-                    .iter()
-                    .position(|p| p.token == token)
-                    .and_then(|pos| guard.1.remove(pos))
-            };
-            if let Some(item) = removed {
-                (item.callback)(Vec::new());
-            }
+        if let Err(cb) = self.inner.admit_frame_with_registration(
+            UiMessageType::RequestVolumeStatus.to_u16(),
+            Vec::new(),
+            callback,
+            |session, cb| {
+                session
+                    .volume_status_callbacks
+                    .lock()
+                    .push_back(PendingVolumeStatus { callback: cb });
+            },
+        ) {
+            cb(Vec::new());
         }
     }
 
@@ -2525,30 +2895,18 @@ impl EngineControlBridge for EngineClient {
         &self,
         callback: Box<dyn FnOnce(Vec<BridgeUnavailableVolume>) + Send>,
     ) {
-        let token = {
-            let mut guard = self.inner.unavailable_callbacks.lock();
-            let t = guard.0;
-            guard.0 += 1;
-            guard
-                .1
-                .push_back(PendingUnavailableVolumes { token: t, callback });
-            t
-        };
-        if !self
-            .inner
-            .write_current_frame(UiMessageType::RequestUnavailableVolumes.to_u16(), &[])
-        {
-            let removed = {
-                let mut guard = self.inner.unavailable_callbacks.lock();
-                guard
-                    .1
-                    .iter()
-                    .position(|p| p.token == token)
-                    .and_then(|pos| guard.1.remove(pos))
-            };
-            if let Some(item) = removed {
-                (item.callback)(Vec::new());
-            }
+        if let Err(cb) = self.inner.admit_frame_with_registration(
+            UiMessageType::RequestUnavailableVolumes.to_u16(),
+            Vec::new(),
+            callback,
+            |session, cb| {
+                session
+                    .unavailable_callbacks
+                    .lock()
+                    .push_back(PendingUnavailableVolumes { callback: cb });
+            },
+        ) {
+            cb(Vec::new());
         }
     }
 
@@ -2557,37 +2915,28 @@ impl EngineControlBridge for EngineClient {
         volume_row_id: i64,
         callback: Box<dyn FnOnce(BridgeForgetVolumeResult) + Send>,
     ) {
-        let token = {
-            let mut guard = self.inner.forget_callbacks.lock();
-            let t = guard.0;
-            guard.0 += 1;
-            guard.1.push_back(PendingForgetUnavailableVolume {
-                token: t,
+        let payload = ForgetUnavailableVolumePayload { volume_row_id }
+            .to_le_bytes()
+            .to_vec();
+        if let Err(cb) = self.inner.admit_frame_with_registration(
+            UiMessageType::ForgetUnavailableVolume.to_u16(),
+            payload,
+            callback,
+            |session, cb| {
+                session
+                    .forget_callbacks
+                    .lock()
+                    .push_back(PendingForgetUnavailableVolume {
+                        volume_row_id,
+                        callback: cb,
+                    });
+            },
+        ) {
+            cb(BridgeForgetVolumeResult {
                 volume_row_id,
-                callback,
+                succeeded: false,
+                error_code: ForgetUnavailableVolumeStatus::Failed as u32,
             });
-            t
-        };
-        let payload = ForgetUnavailableVolumePayload { volume_row_id }.to_le_bytes();
-        if !self
-            .inner
-            .write_current_frame(UiMessageType::ForgetUnavailableVolume.to_u16(), &payload)
-        {
-            let removed = {
-                let mut guard = self.inner.forget_callbacks.lock();
-                guard
-                    .1
-                    .iter()
-                    .position(|p| p.token == token)
-                    .and_then(|pos| guard.1.remove(pos))
-            };
-            if let Some(item) = removed {
-                (item.callback)(BridgeForgetVolumeResult {
-                    volume_row_id,
-                    succeeded: false,
-                    error_code: ForgetUnavailableVolumeStatus::Failed as u32,
-                });
-            }
         }
     }
 
@@ -2626,7 +2975,7 @@ impl EngineControlBridge for EngineClient {
     fn release_directory_watches(&self, paths: &[String], timeout_ms: u32) -> u32 {
         if paths.is_empty()
             || !self.inner.running.load(Ordering::Acquire)
-            || self.inner.pipe_state.lock().pipe.is_none()
+            || self.inner.active_session().is_none()
         {
             return 0;
         }
@@ -2671,23 +3020,23 @@ impl EngineControlBridge for EngineClient {
                 released_count: 0,
                 completed: false,
             }));
-            self.inner
-                .release_acks
-                .0
-                .lock()
-                .insert(request_id, Arc::clone(&waiter));
-
-            if !self
-                .inner
-                .write_current_frame(UiMessageType::ReleaseDirectoryWatches.to_u16(), &payload)
-            {
-                self.inner.release_acks.0.lock().remove(&request_id);
+            let Ok(session) = self.inner.admit_frame_with_registration(
+                UiMessageType::ReleaseDirectoryWatches.to_u16(),
+                payload,
+                Arc::clone(&waiter),
+                |session, w| {
+                    session.release_acks.0.lock().insert(request_id, w);
+                },
+            ) else {
                 break;
-            }
+            };
 
-            let (lock, cv) = &self.inner.release_acks;
+            let (lock, cv) = &session.release_acks;
             let mut guard = lock.lock();
-            while self.inner.running.load(Ordering::Acquire) && !waiter.lock().completed {
+            while self.inner.running.load(Ordering::Acquire)
+                && !session.is_retired()
+                && !waiter.lock().completed
+            {
                 if cv.wait_until(&mut guard, deadline).timed_out() {
                     break;
                 }
@@ -3889,5 +4238,1603 @@ mod tests {
         client.stop();
         listener.stop();
         assert_eq!(client.pending_indexed_search_count(), 0);
+    }
+
+    fn current_process_handle_count() -> u32 {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> *mut c_void;
+            fn GetProcessHandleCount(hprocess: *mut c_void, pdwhandlecount: *mut u32) -> i32;
+        }
+        let mut count = 0u32;
+        // SAFETY: Querying handle count for the current process.
+        unsafe {
+            let _ = GetProcessHandleCount(GetCurrentProcess(), &raw mut count);
+        }
+        count
+    }
+
+    struct BoolReleaseGuard(Arc<(Mutex<bool>, Condvar)>);
+    impl Drop for BoolReleaseGuard {
+        fn drop(&mut self) {
+            *self.0.0.lock() = true;
+            self.0.1.notify_all();
+        }
+    }
+
+    fn create_mapping_with_raw_payload_for_tests(
+        prefix: &str,
+        generation: u64,
+        payload: &[u8],
+    ) -> Win32OwnedHandle {
+        use windows::Win32::Foundation::INVALID_HANDLE_VALUE;
+        let name = format!("{prefix}.{generation}");
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let total_size = (SnapshotSharedHeader::WIRE_SIZE + payload.len()) as u32;
+        // SAFETY: Creating test-owned shared-memory mapping.
+        let raw = unsafe {
+            CreateFileMappingW(
+                INVALID_HANDLE_VALUE,
+                None,
+                PAGE_READWRITE,
+                0,
+                total_size,
+                PCWSTR(wide.as_ptr()),
+            )
+        }
+        .expect("CreateFileMappingW");
+        let handle = Win32OwnedHandle::from_raw(raw).expect("valid handle");
+        // SAFETY: Writing header and payload into freshly created mapping.
+        unsafe {
+            let view = MapViewOfFile(raw, FILE_MAP_WRITE, 0, 0, total_size as usize);
+            assert!(!view.Value.is_null());
+            let hdr = SnapshotSharedHeader {
+                format_version: K_SNAPSHOT_FORMAT_VERSION,
+                reserved: 0,
+                generation,
+                payload_size_bytes: payload.len() as u64,
+            };
+            let hdr_bytes = hdr.to_le_bytes();
+            std::ptr::copy_nonoverlapping(
+                hdr_bytes.as_ptr(),
+                view.Value.cast::<u8>(),
+                SnapshotSharedHeader::WIRE_SIZE,
+            );
+            std::ptr::copy_nonoverlapping(
+                payload.as_ptr(),
+                view.Value.cast::<u8>().add(SnapshotSharedHeader::WIRE_SIZE),
+                payload.len(),
+            );
+            let _ = UnmapViewOfFile(view);
+        }
+        handle
+    }
+
+    fn make_valid_snapshot_payload_for_tests(file_name: &str) -> Vec<u8> {
+        let mut dirs = BTreeMap::new();
+        dirs.insert(
+            r"C:\NTestDir".encode_utf16().collect(),
+            SnapshotDirectory {
+                status: DirectoryEnumerationStatus::Success,
+                entries: vec![SnapshotDirectoryEntry {
+                    name: file_name.encode_utf16().collect(),
+                    size_bytes: 42,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        serialize_snapshot(&dirs).expect("serialize snapshot")
+    }
+
+    /// N1: Writer paused after dequeuing session A's frame while session B connects
+    /// MUST NOT send session A's frame to peer B, and session A's request settles at most once.
+    #[test]
+    fn n1_delayed_dequeue_cannot_cross_reconnect_to_session_b() {
+        use ff_ipc::pipe_listener::{DEFAULT_MAX_CONCURRENT_CONNECTIONS, PipeListener};
+        use ff_protocol::ui_protocol::{
+            parse_indexed_search_request, serialize_indexed_search_response_v2,
+        };
+
+        let tok = format!(
+            "{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let pipe_name = format!(r"\\.\pipe\FastFiles.N1.{tok}");
+        let section_prefix = format!(r"Local\FastFiles.N1Snap.{tok}");
+        let _m1 = TestSnapshotMapping::create(&section_prefix, 1);
+
+        let conn_counter = Arc::new(AtomicUsize::new(0));
+        let drop_peer_a = Arc::new((Mutex::new(false), Condvar::new()));
+        let peer_b_connected = Arc::new((Mutex::new(false), Condvar::new()));
+        let peer_b_seen_req_ids = Arc::new(Mutex::new(Vec::<u64>::new()));
+
+        let cc_srv = Arc::clone(&conn_counter);
+        let drop_a_srv = Arc::clone(&drop_peer_a);
+        let b_conn_srv = Arc::clone(&peer_b_connected);
+        let b_reqs_srv = Arc::clone(&peer_b_seen_req_ids);
+        let sec_srv = section_prefix.clone();
+
+        let listener = PipeListener::new();
+        listener
+            .start_with_shutdown(
+                &pipe_name,
+                None,
+                DEFAULT_MAX_CONCURRENT_CONNECTIONS,
+                move |pipe, stop| {
+                    let conn_idx = cc_srv.fetch_add(1, Ordering::AcqRel) + 1;
+                    let dl = Some(Instant::now() + Duration::from_secs(5));
+                    let (st, fr) = read_frame_overlapped_detailed(&pipe, Some(stop.as_ref()), dl);
+                    if st != FrameReadStatus::Ok || fr.is_none() {
+                        return;
+                    }
+                    let ack = SubscribeAckPayload {
+                        generation_id: 1,
+                        section_name: sec_srv.encode_utf16().collect(),
+                    }
+                    .encode()
+                    .unwrap();
+                    if !write_frame_overlapped(
+                        &pipe,
+                        UiMessageType::SubscribeAck.to_u16(),
+                        &ack,
+                        Some(stop.as_ref()),
+                        dl,
+                    ) {
+                        return;
+                    }
+                    if conn_idx == 1 {
+                        // Peer A: wait until test signals disconnect, then close pipe A immediately.
+                        let mut g = drop_a_srv.0.lock();
+                        while !*g && stop.wait(0) != 0 {
+                            let _ = drop_a_srv.1.wait_for(&mut g, Duration::from_millis(20));
+                        }
+                        return;
+                    }
+                    // Peer B: mark connected and record/reply to every IndexedSearch it receives.
+                    {
+                        *b_conn_srv.0.lock() = true;
+                        b_conn_srv.1.notify_all();
+                    }
+                    while stop.wait(0) != 0 {
+                        let (rs, rf) = read_frame_overlapped_detailed(
+                            &pipe,
+                            Some(stop.as_ref()),
+                            Some(Instant::now() + Duration::from_millis(50)),
+                        );
+                        if rs == FrameReadStatus::Timeout {
+                            continue;
+                        }
+                        if rs != FrameReadStatus::Ok {
+                            break;
+                        }
+                        if let Some(f) = rf
+                            && f.header.message_type == UiMessageType::RequestIndexedSearch.to_u16()
+                            && let Some(parsed) = parse_indexed_search_request(&f.payload)
+                        {
+                            b_reqs_srv.lock().push(parsed.request_id);
+                            let resp = IndexedSearchResponse {
+                                request_id: parsed.request_id,
+                                status: IndexedSearchStatus::Completed,
+                                truncated: false,
+                                candidates: Vec::new(),
+                            };
+                            let (bytes, _) = serialize_indexed_search_response_v2(&resp).unwrap();
+                            let _ = write_frame_overlapped(
+                                &pipe,
+                                UiMessageType::IndexedSearchResultV2.to_u16(),
+                                &bytes,
+                                Some(stop.as_ref()),
+                                Some(Instant::now() + Duration::from_secs(3)),
+                            );
+                        }
+                    }
+                },
+            )
+            .expect("start listener");
+
+        let writer_paused = Arc::new((Mutex::new(false), Condvar::new()));
+        let writer_release = Arc::new((Mutex::new(false), Condvar::new()));
+        let connected_events = Arc::new((Mutex::new(0usize), Condvar::new()));
+
+        let client = EngineClient::new();
+        // RAII release guards declared AFTER `client` so unwind unblocks threads before Drop!
+        let _drop_a_guard = BoolReleaseGuard(Arc::clone(&drop_peer_a));
+        let _writer_guard = BoolReleaseGuard(Arc::clone(&writer_release));
+
+        client.set_reconnect_delay_for_testing(Duration::from_millis(20));
+        {
+            let paused = Arc::clone(&writer_paused);
+            let release = Arc::clone(&writer_release);
+            let fired = Arc::new(AtomicBool::new(false));
+            client.set_writer_after_dequeue_hook_for_testing(Some(Arc::new(
+                move |_sid, msg_type| {
+                    if msg_type == UiMessageType::RequestIndexedSearch.to_u16()
+                        && !fired.swap(true, Ordering::AcqRel)
+                    {
+                        *paused.0.lock() = true;
+                        paused.1.notify_all();
+                        let mut g = release.0.lock();
+                        while !*g {
+                            release.1.wait(&mut g);
+                        }
+                    }
+                },
+            )));
+        }
+
+        let conn_cb = Arc::clone(&connected_events);
+        client.start(
+            Arc::new(|_| {}),
+            Arc::new(move |st, _| {
+                if st == EngineConnectionState::Connected {
+                    let mut g = conn_cb.0.lock();
+                    *g += 1;
+                    conn_cb.1.notify_all();
+                }
+            }),
+            Arc::new(|_, _| {}),
+            Some(&pipe_name),
+        );
+
+        // Wait for session A connected.
+        {
+            let dl = Instant::now() + Duration::from_secs(5);
+            let mut g = connected_events.0.lock();
+            while *g < 1 {
+                assert!(!connected_events.1.wait_until(&mut g, dl).timed_out());
+            }
+        }
+
+        // Enqueue session A search; writer dequeues it and pauses BEFORE pipe write.
+        let a_settle_count = Arc::new(AtomicUsize::new(0));
+        let a_status = Arc::new(Mutex::new(None));
+        let a_cnt_cb = Arc::clone(&a_settle_count);
+        let a_st_cb = Arc::clone(&a_status);
+        let req_a = client.request_indexed_search(
+            "from_session_a",
+            3,
+            "",
+            0,
+            false,
+            10,
+            Box::new(move |resp| {
+                a_cnt_cb.fetch_add(1, Ordering::AcqRel);
+                *a_st_cb.lock() = Some(resp.status);
+            }),
+        );
+
+        {
+            let dl = Instant::now() + Duration::from_secs(5);
+            let mut g = writer_paused.0.lock();
+            while !*g {
+                assert!(!writer_paused.1.wait_until(&mut g, dl).timed_out());
+            }
+        }
+
+        // Disconnect peer A and wait for client to reconnect to peer B!
+        {
+            *drop_peer_a.0.lock() = true;
+            drop_peer_a.1.notify_all();
+        }
+        {
+            let dl = Instant::now() + Duration::from_secs(5);
+            let mut g = peer_b_connected.0.lock();
+            while !*g {
+                assert!(!peer_b_connected.1.wait_until(&mut g, dl).timed_out());
+            }
+        }
+        // Wait until client finishes publishing session B (`Connected` fired again after reconnect).
+        {
+            let dl = Instant::now() + Duration::from_secs(5);
+            let mut g = connected_events.0.lock();
+            while *g < 3 {
+                assert!(!connected_events.1.wait_until(&mut g, dl).timed_out());
+            }
+        }
+
+        // Enqueue session B search while writer is still paused on A's dequeued frame.
+        let b_done = Arc::new((Mutex::new(None), Condvar::new()));
+        let b_done_cb = Arc::clone(&b_done);
+        let req_b = client.request_indexed_search(
+            "from_session_b",
+            3,
+            "",
+            0,
+            false,
+            10,
+            Box::new(move |resp| {
+                *b_done_cb.0.lock() = Some(resp.status);
+                b_done_cb.1.notify_all();
+            }),
+        );
+
+        // Release paused writer!
+        {
+            *writer_release.0.lock() = true;
+            writer_release.1.notify_all();
+        }
+
+        // Wait for session B's search to complete from peer B.
+        {
+            let dl = Instant::now() + Duration::from_secs(5);
+            let mut g = b_done.0.lock();
+            while g.is_none() {
+                assert!(!b_done.1.wait_until(&mut g, dl).timed_out());
+            }
+            assert_eq!(*g, Some(IndexedSearchStatus::Completed));
+        }
+
+        client.stop();
+        listener.stop();
+
+        let b_seen = peer_b_seen_req_ids.lock().clone();
+        assert!(
+            !b_seen.contains(&req_a),
+            "N1 violation: session A request {req_a} leaked onto session B pipe! B saw: {b_seen:?}"
+        );
+        assert!(
+            b_seen.contains(&req_b),
+            "session B request {req_b} was not delivered to peer B; B saw: {b_seen:?}"
+        );
+        assert_eq!(a_settle_count.load(Ordering::Acquire), 1);
+        assert_eq!(*a_status.lock(), Some(IndexedSearchStatus::Unavailable));
+    }
+
+    /// N2: Delayed write failure from session A arriving AFTER session B connects and registers
+    /// requests + release watch ack MUST NOT disconnect B or reject B's pending work.
+    #[test]
+    fn n2_late_write_failure_from_session_a_cannot_retire_session_b() {
+        use ff_ipc::pipe_listener::{DEFAULT_MAX_CONCURRENT_CONNECTIONS, PipeListener};
+        use ff_protocol::ui_protocol::{
+            FolderAggregateResultV2Payload, RequestFolderAggregatePayload,
+            parse_indexed_search_request, parse_release_directory_watches_request,
+            serialize_indexed_search_response_v2,
+        };
+
+        let tok = format!(
+            "{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let pipe_name = format!(r"\\.\pipe\FastFiles.N2.{tok}");
+        let section_prefix = format!(r"Local\FastFiles.N2Snap.{tok}");
+        let _m1 = TestSnapshotMapping::create(&section_prefix, 1);
+
+        let conn_counter = Arc::new(AtomicUsize::new(0));
+        let peer_a_drop = Arc::new((Mutex::new(false), Condvar::new()));
+        let peer_a_dropped = Arc::new((Mutex::new(false), Condvar::new()));
+        let peer_b_connected = Arc::new((Mutex::new(false), Condvar::new()));
+        let peer_b_reply_gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let peer_b_got_all_requests = Arc::new((Mutex::new(0usize), Condvar::new()));
+
+        let cc_srv = Arc::clone(&conn_counter);
+        let a_drop_srv = Arc::clone(&peer_a_drop);
+        let a_dropped_srv = Arc::clone(&peer_a_dropped);
+        let b_conn_srv = Arc::clone(&peer_b_connected);
+        let b_gate_srv = Arc::clone(&peer_b_reply_gate);
+        let b_got_srv = Arc::clone(&peer_b_got_all_requests);
+        let sec_srv = section_prefix.clone();
+
+        let listener = PipeListener::new();
+        listener
+            .start_with_shutdown(
+                &pipe_name,
+                None,
+                DEFAULT_MAX_CONCURRENT_CONNECTIONS,
+                move |pipe, stop| {
+                    let conn_idx = cc_srv.fetch_add(1, Ordering::AcqRel) + 1;
+                    let dl = Some(Instant::now() + Duration::from_secs(5));
+                    let (st, fr) = read_frame_overlapped_detailed(&pipe, Some(stop.as_ref()), dl);
+                    if st != FrameReadStatus::Ok || fr.is_none() {
+                        return;
+                    }
+                    let ack = SubscribeAckPayload {
+                        generation_id: 1,
+                        section_name: sec_srv.encode_utf16().collect(),
+                    }
+                    .encode()
+                    .unwrap();
+                    if !write_frame_overlapped(
+                        &pipe,
+                        UiMessageType::SubscribeAck.to_u16(),
+                        &ack,
+                        Some(stop.as_ref()),
+                        dl,
+                    ) {
+                        return;
+                    }
+                    if conn_idx == 1 {
+                        let mut g = a_drop_srv.0.lock();
+                        while !*g && stop.wait(0) != 0 {
+                            let _ = a_drop_srv.1.wait_for(&mut g, Duration::from_millis(20));
+                        }
+                        drop(pipe);
+                        *a_dropped_srv.0.lock() = true;
+                        a_dropped_srv.1.notify_all();
+                        return;
+                    }
+                    // Peer B: notify connected, read B's 3 requests, hold replies until late A retire finishes!
+                    {
+                        *b_conn_srv.0.lock() = true;
+                        b_conn_srv.1.notify_all();
+                    }
+                    let mut search_req_id = None;
+                    let mut agg_req_id = None;
+                    let mut release_req_id = None;
+                    while stop.wait(0) != 0
+                        && (search_req_id.is_none()
+                            || agg_req_id.is_none()
+                            || release_req_id.is_none())
+                    {
+                        let (rs, rf) = read_frame_overlapped_detailed(
+                            &pipe,
+                            Some(stop.as_ref()),
+                            Some(Instant::now() + Duration::from_millis(50)),
+                        );
+                        if rs == FrameReadStatus::Timeout {
+                            continue;
+                        }
+                        if rs != FrameReadStatus::Ok {
+                            return;
+                        }
+                        let Some(f) = rf else {
+                            return;
+                        };
+                        match UiMessageType::from_u16(f.header.message_type) {
+                            Some(UiMessageType::RequestIndexedSearch) => {
+                                if let Some(p) = parse_indexed_search_request(&f.payload) {
+                                    search_req_id = Some(p.request_id);
+                                    let mut c = b_got_srv.0.lock();
+                                    *c += 1;
+                                    b_got_srv.1.notify_all();
+                                }
+                            }
+                            Some(UiMessageType::RequestFolderAggregate) => {
+                                if let Some(p) = RequestFolderAggregatePayload::decode(&f.payload) {
+                                    agg_req_id = Some(p.request_id);
+                                    let mut c = b_got_srv.0.lock();
+                                    *c += 1;
+                                    b_got_srv.1.notify_all();
+                                }
+                            }
+                            Some(UiMessageType::ReleaseDirectoryWatches) => {
+                                if let Some(p) = parse_release_directory_watches_request(&f.payload)
+                                {
+                                    release_req_id = Some(p.request_id);
+                                    let mut c = b_got_srv.0.lock();
+                                    *c += 1;
+                                    b_got_srv.1.notify_all();
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+
+                    // Wait for test to release reply gate (after A's late failure has executed).
+                    {
+                        let mut g = b_gate_srv.0.lock();
+                        while !*g && stop.wait(0) != 0 {
+                            let _ = b_gate_srv.1.wait_for(&mut g, Duration::from_millis(20));
+                        }
+                    }
+                    let reply_dl = Some(Instant::now() + Duration::from_secs(3));
+                    if let Some(id) = search_req_id {
+                        let resp = IndexedSearchResponse {
+                            request_id: id,
+                            status: IndexedSearchStatus::Completed,
+                            truncated: false,
+                            candidates: Vec::new(),
+                        };
+                        let (bytes, _) = serialize_indexed_search_response_v2(&resp).unwrap();
+                        let _ = write_frame_overlapped(
+                            &pipe,
+                            UiMessageType::IndexedSearchResultV2.to_u16(),
+                            &bytes,
+                            Some(stop.as_ref()),
+                            reply_dl,
+                        );
+                    }
+                    if let Some(id) = agg_req_id {
+                        let r = FolderAggregateResultV2Payload {
+                            request_id: id,
+                            status: FolderAggregateStatus::Resolved,
+                            item_count: 5,
+                            total_size_bytes: 512,
+                            total_allocated_size_bytes: 4096,
+                            allocated_bytes_known_count: 5,
+                            allocated_bytes_total_count: 5,
+                        };
+                        let _ = write_frame_overlapped(
+                            &pipe,
+                            UiMessageType::FolderAggregateResultV2.to_u16(),
+                            &r.to_le_bytes(),
+                            Some(stop.as_ref()),
+                            reply_dl,
+                        );
+                    }
+                    if let Some(id) = release_req_id {
+                        let ack = ReleaseDirectoryWatchesAckPayload {
+                            request_id: id,
+                            released_count: 3,
+                        };
+                        let _ = write_frame_overlapped(
+                            &pipe,
+                            UiMessageType::ReleaseDirectoryWatchesAck.to_u16(),
+                            &ack.to_le_bytes(),
+                            Some(stop.as_ref()),
+                            reply_dl,
+                        );
+                    }
+                    while stop.wait(0) != 0 {
+                        let (rs, _) = read_frame_overlapped_detailed(
+                            &pipe,
+                            Some(stop.as_ref()),
+                            Some(Instant::now() + Duration::from_millis(50)),
+                        );
+                        if rs == FrameReadStatus::Disconnected || rs == FrameReadStatus::Cancelled {
+                            break;
+                        }
+                    }
+                },
+            )
+            .expect("start listener");
+
+        let after_dequeue_paused = Arc::new((Mutex::new(false), Condvar::new()));
+        let after_dequeue_release = Arc::new((Mutex::new(false), Condvar::new()));
+        let before_retire_paused = Arc::new((Mutex::new(false), Condvar::new()));
+        let before_retire_release = Arc::new((Mutex::new(false), Condvar::new()));
+
+        let client = Arc::new(EngineClient::new());
+        // Declare RAII guards AFTER `client` so unwind releases hooks before Drop joins threads!
+        let _g1 = BoolReleaseGuard(Arc::clone(&peer_a_drop));
+        let _g2 = BoolReleaseGuard(Arc::clone(&peer_b_reply_gate));
+        let _g3 = BoolReleaseGuard(Arc::clone(&after_dequeue_release));
+        let _g4 = BoolReleaseGuard(Arc::clone(&before_retire_release));
+
+        client.set_reconnect_delay_for_testing(Duration::from_millis(20));
+
+        // Pause session A's frame right after dequeue so we can drop pipe A, then let write fail
+        // and pause right before `retire_session`!
+        {
+            let paused = Arc::clone(&after_dequeue_paused);
+            let release = Arc::clone(&after_dequeue_release);
+            let fired = Arc::new(AtomicBool::new(false));
+            client.set_writer_after_dequeue_hook_for_testing(Some(Arc::new(
+                move |_sid, msg_type| {
+                    if msg_type == UiMessageType::RequestIndexedSearch.to_u16()
+                        && !fired.swap(true, Ordering::AcqRel)
+                    {
+                        *paused.0.lock() = true;
+                        paused.1.notify_all();
+                        let mut g = release.0.lock();
+                        while !*g {
+                            release.1.wait(&mut g);
+                        }
+                    }
+                },
+            )));
+        }
+        {
+            let paused = Arc::clone(&before_retire_paused);
+            let release = Arc::clone(&before_retire_release);
+            let fired = Arc::new(AtomicBool::new(false));
+            client.set_writer_before_retire_hook_for_testing(Some(Arc::new(
+                move |_sid, msg_type| {
+                    if msg_type == UiMessageType::RequestIndexedSearch.to_u16()
+                        && !fired.swap(true, Ordering::AcqRel)
+                    {
+                        *paused.0.lock() = true;
+                        paused.1.notify_all();
+                        let mut g = release.0.lock();
+                        while !*g {
+                            release.1.wait(&mut g);
+                        }
+                    }
+                },
+            )));
+        }
+
+        let connected_events = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let conn_cb = Arc::clone(&connected_events);
+        client.start(
+            Arc::new(|_| {}),
+            Arc::new(move |st, _| {
+                if st == EngineConnectionState::Connected {
+                    let mut g = conn_cb.0.lock();
+                    *g += 1;
+                    conn_cb.1.notify_all();
+                }
+            }),
+            Arc::new(|_, _| {}),
+            Some(&pipe_name),
+        );
+
+        // Wait for session A connected.
+        {
+            let dl = Instant::now() + Duration::from_secs(5);
+            let mut g = connected_events.0.lock();
+            while *g < 1 {
+                assert!(!connected_events.1.wait_until(&mut g, dl).timed_out());
+            }
+        }
+
+        // Submit session A search -> writer dequeues and pauses.
+        let a_settled = Arc::new(AtomicUsize::new(0));
+        let a_s_cb = Arc::clone(&a_settled);
+        client.request_indexed_search(
+            "a_fail",
+            3,
+            "",
+            0,
+            false,
+            10,
+            Box::new(move |_| {
+                a_s_cb.fetch_add(1, Ordering::AcqRel);
+            }),
+        );
+        {
+            let dl = Instant::now() + Duration::from_secs(5);
+            let mut g = after_dequeue_paused.0.lock();
+            while !*g {
+                assert!(!after_dequeue_paused.1.wait_until(&mut g, dl).timed_out());
+            }
+        }
+
+        // Close pipe A so A's write will fail cleanly and client will reconnect to B.
+        {
+            *peer_a_drop.0.lock() = true;
+            peer_a_drop.1.notify_all();
+        }
+        {
+            let dl = Instant::now() + Duration::from_secs(5);
+            let mut g = peer_a_dropped.0.lock();
+            while !*g {
+                assert!(!peer_a_dropped.1.wait_until(&mut g, dl).timed_out());
+            }
+        }
+
+        // Release writer so A's write fails -> hits `before_retire_paused`!
+        {
+            *after_dequeue_release.0.lock() = true;
+            after_dequeue_release.1.notify_all();
+        }
+        // Wait for peer B to connect AND client to finish connecting to B!
+        {
+            let dl = Instant::now() + Duration::from_secs(5);
+            let mut g = peer_b_connected.0.lock();
+            while !*g {
+                assert!(!peer_b_connected.1.wait_until(&mut g, dl).timed_out());
+            }
+        }
+        {
+            let dl = Instant::now() + Duration::from_secs(5);
+            let mut g = connected_events.0.lock();
+            while *g < 3 {
+                assert!(!connected_events.1.wait_until(&mut g, dl).timed_out());
+            }
+        }
+
+        // Wait for A's writer to reach `before_retire_paused` (in baseline or fixed code).
+        // Note: if fixed code detects A is already retired before writing, it may skip write_frame_overlapped
+        // and not hit `before_retire_paused`, which is ALSO safe — we cover that case cleanly too!
+        // Let's wait up to 100ms for `before_retire_paused`, then submit B's work and release!
+        {
+            let dl = Instant::now() + Duration::from_millis(150);
+            let mut g = before_retire_paused.0.lock();
+            while !*g {
+                if before_retire_paused.1.wait_until(&mut g, dl).timed_out() {
+                    break;
+                }
+            }
+        }
+
+        // Register B's search, aggregate, and release_directory_watches while A's late retire is pending!
+        let b_search_status = Arc::new((Mutex::new(None), Condvar::new()));
+        let bs_cb = Arc::clone(&b_search_status);
+        client.request_indexed_search(
+            "b_ok",
+            3,
+            "",
+            0,
+            false,
+            10,
+            Box::new(move |resp| {
+                *bs_cb.0.lock() = Some(resp.status);
+                bs_cb.1.notify_all();
+            }),
+        );
+
+        let b_agg_status = Arc::new((Mutex::new(None), Condvar::new()));
+        let ba_cb = Arc::clone(&b_agg_status);
+        client.request_folder_aggregate(
+            1,
+            20,
+            0,
+            Box::new(move |d| {
+                *ba_cb.0.lock() = Some(d.status);
+                ba_cb.1.notify_all();
+            }),
+        );
+
+        let client_for_rel = Arc::clone(&client);
+        let rel_handle = std::thread::spawn(move || {
+            client_for_rel.release_directory_watches(&[r"C:\Temp".to_owned()], 4000)
+        });
+
+        // Release A's late retire (if paused) so A's failure runs while B's requests are in flight!
+        {
+            *before_retire_release.0.lock() = true;
+            before_retire_release.1.notify_all();
+        }
+
+        // Wait until peer B receives all 3 requests from B, then release peer B's replies!
+        {
+            let dl = Instant::now() + Duration::from_secs(4);
+            let mut g = peer_b_got_all_requests.0.lock();
+            while *g < 3 {
+                assert!(
+                    !peer_b_got_all_requests.1.wait_until(&mut g, dl).timed_out(),
+                    "N2 violation: peer B only received {} of 3 requests (session B was killed by A!)",
+                    *g
+                );
+            }
+        }
+        {
+            *peer_b_reply_gate.0.lock() = true;
+            peer_b_reply_gate.1.notify_all();
+        }
+
+        // Assert ALL THREE session B operations settle from B's actual replies!
+        {
+            let dl = Instant::now() + Duration::from_secs(4);
+            let mut g = b_search_status.0.lock();
+            while g.is_none() {
+                assert!(!b_search_status.1.wait_until(&mut g, dl).timed_out());
+            }
+            assert_eq!(*g, Some(IndexedSearchStatus::Completed));
+        }
+        {
+            let dl = Instant::now() + Duration::from_secs(4);
+            let mut g = b_agg_status.0.lock();
+            while g.is_none() {
+                assert!(!b_agg_status.1.wait_until(&mut g, dl).timed_out());
+            }
+            assert_eq!(*g, Some(FolderAggregateStatus::Resolved));
+        }
+        let released = rel_handle.join().expect("release thread");
+        assert_eq!(
+            released, 3,
+            "N2 violation: B's release ack was retired by A!"
+        );
+        assert_eq!(a_settled.load(Ordering::Acquire), 1);
+
+        client.stop();
+        listener.stop();
+    }
+
+    /// N3: Partial worker startup rollback across all 5 workers + reentrant synchronous
+    /// rejection callbacks without deadlock or duplicate settlement.
+    #[test]
+    fn n3_startup_rollback_all_five_workers_and_reentrant_failure_callbacks() {
+        use std::sync::mpsc;
+
+        // Part A: Force each of the 5 workers to fail spawn in turn.
+        let worker_names = [
+            "ff-engine-write",
+            "ff-engine-mgmt",
+            "ff-engine-inval",
+            "ff-engine-decode-0",
+            "ff-engine-decode-1",
+        ];
+        let tok = format!(
+            "{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let pipe_name = format!(r"\\.\pipe\FastFiles.N3.{tok}");
+        let section_prefix = format!(r"Local\FastFiles.N3Snap.{tok}");
+        let _m1 = TestSnapshotMapping::create(&section_prefix, 1);
+
+        let client = Arc::new(EngineClient::new());
+        for &target_worker in &worker_names {
+            let saw_unavailable = Arc::new(AtomicBool::new(false));
+            let su_cb = Arc::clone(&saw_unavailable);
+            let target = target_worker.to_owned();
+            client.set_worker_spawn_hook_for_testing(Some(Arc::new(move |name| {
+                if name == target {
+                    Err(std::io::Error::other("injected spawn failure"))
+                } else {
+                    Ok(())
+                }
+            })));
+            let started_ok = client.try_start(
+                Arc::new(|_| {}),
+                Arc::new(move |st, _| {
+                    if st == EngineConnectionState::Unavailable {
+                        su_cb.store(true, Ordering::Release);
+                    }
+                }),
+                Arc::new(|_, _| {}),
+                Some(&pipe_name),
+            );
+            assert!(
+                !started_ok,
+                "N3: try_start should return false when {target_worker} fails"
+            );
+            assert!(
+                saw_unavailable.load(Ordering::Acquire),
+                "N3: failing {target_worker} did not report Unavailable"
+            );
+            assert_eq!(
+                client.connection_state(),
+                BridgeConnectionState::Unavailable
+            );
+        }
+
+        // Clear fault injector and verify a subsequent start connects cleanly!
+        client.set_worker_spawn_hook_for_testing(None);
+        let listener = PipeListener::new();
+        let sec_srv = section_prefix.clone();
+        listener
+            .start_with_shutdown(&pipe_name, None, 2, move |pipe, stop| {
+                let dl = Some(Instant::now() + Duration::from_secs(3));
+                let (st, fr) = read_frame_overlapped_detailed(&pipe, Some(stop.as_ref()), dl);
+                if st != FrameReadStatus::Ok || fr.is_none() {
+                    return;
+                }
+                let ack = SubscribeAckPayload {
+                    generation_id: 1,
+                    section_name: sec_srv.encode_utf16().collect(),
+                }
+                .encode()
+                .unwrap();
+                let _ = write_frame_overlapped(
+                    &pipe,
+                    UiMessageType::SubscribeAck.to_u16(),
+                    &ack,
+                    Some(stop.as_ref()),
+                    dl,
+                );
+                let _ = stop.wait(3_000);
+            })
+            .expect("start listener");
+
+        let recovered = Arc::new((Mutex::new(false), Condvar::new()));
+        let rec_cb = Arc::clone(&recovered);
+        client.start(
+            Arc::new(|_| {}),
+            Arc::new(move |st, _| {
+                if st == EngineConnectionState::Connected {
+                    *rec_cb.0.lock() = true;
+                    rec_cb.1.notify_all();
+                }
+            }),
+            Arc::new(|_, _| {}),
+            Some(&pipe_name),
+        );
+        {
+            let dl = Instant::now() + Duration::from_secs(4);
+            let mut g = recovered.0.lock();
+            while !*g {
+                assert!(!recovered.1.wait_until(&mut g, dl).timed_out());
+            }
+        }
+        client.stop();
+        listener.stop();
+
+        // Part B: Reentrant failure callbacks for BOTH indexed search and folder aggregate
+        // under a hard watchdog (must return without deadlock and with exact-once settlement).
+        let (done_tx, done_rx) = mpsc::channel();
+        let client_re = Arc::clone(&client);
+        let re_thread = std::thread::spawn(move || {
+            let s1_count = Arc::new(AtomicUsize::new(0));
+            let s2_count = Arc::new(AtomicUsize::new(0));
+            let s1_c = Arc::clone(&s1_count);
+            let s2_c = Arc::clone(&s2_count);
+            let c_search = Arc::clone(&client_re);
+            client_re.request_indexed_search(
+                "outer",
+                3,
+                "",
+                0,
+                false,
+                10,
+                Box::new(move |resp| {
+                    assert_eq!(resp.status, IndexedSearchStatus::Unavailable);
+                    s1_c.fetch_add(1, Ordering::AcqRel);
+                    let inner_c = Arc::clone(&s2_c);
+                    c_search.request_indexed_search(
+                        "inner",
+                        3,
+                        "",
+                        0,
+                        false,
+                        10,
+                        Box::new(move |resp2| {
+                            assert_eq!(resp2.status, IndexedSearchStatus::Unavailable);
+                            inner_c.fetch_add(1, Ordering::AcqRel);
+                        }),
+                    );
+                }),
+            );
+            assert_eq!(s1_count.load(Ordering::Acquire), 1);
+            assert_eq!(s2_count.load(Ordering::Acquire), 1);
+
+            // Also test reentrant folder aggregate rejection when outbound queue is full!
+            let a1_count = Arc::new(AtomicUsize::new(0));
+            let a2_count = Arc::new(AtomicUsize::new(0));
+            let a1_c = Arc::clone(&a1_count);
+            let a2_c = Arc::clone(&a2_count);
+            let c_agg = Arc::clone(&client_re);
+            client_re.request_folder_aggregate(
+                1,
+                1,
+                0,
+                Box::new(move |d| {
+                    assert_eq!(d.status, FolderAggregateStatus::NotFound);
+                    a1_c.fetch_add(1, Ordering::AcqRel);
+                    let inner_a = Arc::clone(&a2_c);
+                    c_agg.request_folder_aggregate(
+                        1,
+                        2,
+                        0,
+                        Box::new(move |d2| {
+                            assert_eq!(d2.status, FolderAggregateStatus::NotFound);
+                            inner_a.fetch_add(1, Ordering::AcqRel);
+                        }),
+                    );
+                }),
+            );
+            assert_eq!(a1_count.load(Ordering::Acquire), 1);
+            assert_eq!(a2_count.load(Ordering::Acquire), 1);
+            let _ = done_tx.send(());
+        });
+
+        done_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("N3 violation: reentrant failure callback deadlocked!");
+        re_thread.join().expect("reentrant thread");
+    }
+
+    /// N4: Session-scoped ordered snapshot announcements across low-generation reconnect
+    /// (A gen 100 -> B gen 1 -> B gen 2) and reversed same-session decode completions.
+    #[test]
+    fn n4_low_gen_reconnect_and_reversed_same_session_announcements() {
+        use ff_ipc::pipe_listener::{DEFAULT_MAX_CONCURRENT_CONNECTIONS, PipeListener};
+        use ff_protocol::ui_protocol::NewGenerationPayload;
+
+        let tok = format!(
+            "{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let pipe_name = format!(r"\\.\pipe\FastFiles.N4.{tok}");
+        let section_prefix = format!(r"Local\FastFiles.N4Snap.{tok}");
+
+        let _m99 = create_mapping_with_raw_payload_for_tests(
+            &section_prefix,
+            99,
+            &make_valid_snapshot_payload_for_tests("a99.txt"),
+        );
+        let _m100 = create_mapping_with_raw_payload_for_tests(
+            &section_prefix,
+            100,
+            &make_valid_snapshot_payload_for_tests("a100.txt"),
+        );
+        let _m1 = create_mapping_with_raw_payload_for_tests(
+            &section_prefix,
+            1,
+            &make_valid_snapshot_payload_for_tests("b1.txt"),
+        );
+        let _m2 = create_mapping_with_raw_payload_for_tests(
+            &section_prefix,
+            2,
+            &make_valid_snapshot_payload_for_tests("b2.txt"),
+        );
+        let _m3 = create_mapping_with_raw_payload_for_tests(
+            &section_prefix,
+            3,
+            &make_valid_snapshot_payload_for_tests("b3.txt"),
+        );
+
+        let conn_counter = Arc::new(AtomicUsize::new(0));
+        let drop_peer_a = Arc::new((Mutex::new(false), Condvar::new()));
+        let (b_gen_tx, b_gen_rx) = std::sync::mpsc::channel::<u64>();
+        let b_gen_rx = Arc::new(Mutex::new(b_gen_rx));
+
+        let cc_srv = Arc::clone(&conn_counter);
+        let drop_a_srv = Arc::clone(&drop_peer_a);
+        let b_rx_srv = Arc::clone(&b_gen_rx);
+        let sec_srv = section_prefix.clone();
+
+        let listener = PipeListener::new();
+        listener
+            .start_with_shutdown(
+                &pipe_name,
+                None,
+                DEFAULT_MAX_CONCURRENT_CONNECTIONS,
+                move |pipe, stop| {
+                    let conn_idx = cc_srv.fetch_add(1, Ordering::AcqRel) + 1;
+                    let dl = Some(Instant::now() + Duration::from_secs(5));
+                    let (st, fr) = read_frame_overlapped_detailed(&pipe, Some(stop.as_ref()), dl);
+                    if st != FrameReadStatus::Ok || fr.is_none() {
+                        return;
+                    }
+                    let init_gen = if conn_idx == 1 { 99 } else { 1 };
+                    let ack = SubscribeAckPayload {
+                        generation_id: init_gen,
+                        section_name: sec_srv.encode_utf16().collect(),
+                    }
+                    .encode()
+                    .unwrap();
+                    if !write_frame_overlapped(
+                        &pipe,
+                        UiMessageType::SubscribeAck.to_u16(),
+                        &ack,
+                        Some(stop.as_ref()),
+                        dl,
+                    ) {
+                        return;
+                    }
+                    if conn_idx == 1 {
+                        let p = NewGenerationPayload { generation_id: 100 }.to_le_bytes();
+                        let _ = write_frame_overlapped(
+                            &pipe,
+                            UiMessageType::NewGeneration.to_u16(),
+                            &p,
+                            Some(stop.as_ref()),
+                            dl,
+                        );
+                        let mut g = drop_a_srv.0.lock();
+                        while !*g && stop.wait(0) != 0 {
+                            let _ = drop_a_srv.1.wait_for(&mut g, Duration::from_millis(20));
+                        }
+                        return;
+                    }
+                    while stop.wait(0) != 0 {
+                        match b_rx_srv.lock().recv_timeout(Duration::from_millis(20)) {
+                            Ok(gen_id) => {
+                                let p = NewGenerationPayload {
+                                    generation_id: gen_id,
+                                }
+                                .to_le_bytes();
+                                if !write_frame_overlapped(
+                                    &pipe,
+                                    UiMessageType::NewGeneration.to_u16(),
+                                    &p,
+                                    Some(stop.as_ref()),
+                                    Some(Instant::now() + Duration::from_secs(3)),
+                                ) {
+                                    break;
+                                }
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
+                },
+            )
+            .expect("start listener");
+
+        let a100_paused = Arc::new((Mutex::new(false), Condvar::new()));
+        let a100_release = Arc::new((Mutex::new(false), Condvar::new()));
+        let b2_paused = Arc::new((Mutex::new(false), Condvar::new()));
+        let b2_release = Arc::new((Mutex::new(false), Condvar::new()));
+        let announced = Arc::new((Mutex::new(Vec::<u64>::new()), Condvar::new()));
+
+        let client = EngineClient::new();
+        // RAII release guards declared AFTER `client`!
+        let _g_drop_a = BoolReleaseGuard(Arc::clone(&drop_peer_a));
+        let _g_a100 = BoolReleaseGuard(Arc::clone(&a100_release));
+        let _g_b2 = BoolReleaseGuard(Arc::clone(&b2_release));
+
+        client.set_reconnect_delay_for_testing(Duration::from_millis(20));
+        {
+            let p100 = Arc::clone(&a100_paused);
+            let r100 = Arc::clone(&a100_release);
+            let p2 = Arc::clone(&b2_paused);
+            let r2 = Arc::clone(&b2_release);
+            let f100 = Arc::new(AtomicBool::new(false));
+            let f2 = Arc::new(AtomicBool::new(false));
+            client.set_post_install_before_announce_hook_for_testing(Some(Arc::new(
+                move |_sid, gen_id| {
+                    if gen_id == 100 && !f100.swap(true, Ordering::AcqRel) {
+                        *p100.0.lock() = true;
+                        p100.1.notify_all();
+                        let mut g = r100.0.lock();
+                        while !*g {
+                            r100.1.wait(&mut g);
+                        }
+                    } else if gen_id == 2 && !f2.swap(true, Ordering::AcqRel) {
+                        *p2.0.lock() = true;
+                        p2.1.notify_all();
+                        let mut g = r2.0.lock();
+                        while !*g {
+                            r2.1.wait(&mut g);
+                        }
+                    }
+                },
+            )));
+        }
+
+        let ann_cb = Arc::clone(&announced);
+        client.start(
+            Arc::new(move |g| {
+                ann_cb.0.lock().push(g);
+                ann_cb.1.notify_all();
+            }),
+            Arc::new(|_, _| {}),
+            Arc::new(|_, _| {}),
+            Some(&pipe_name),
+        );
+
+        // Wait until Worker 0 installs A gen 100 and pauses before announcing!
+        {
+            let dl = Instant::now() + Duration::from_secs(5);
+            let mut g = a100_paused.0.lock();
+            while !*g {
+                assert!(!a100_paused.1.wait_until(&mut g, dl).timed_out());
+            }
+        }
+
+        // Disconnect peer A -> client reconnects to peer B at generation 1!
+        {
+            *drop_peer_a.0.lock() = true;
+            drop_peer_a.1.notify_all();
+        }
+        {
+            let dl = Instant::now() + Duration::from_secs(5);
+            let mut g = announced.0.lock();
+            while !g.contains(&1) {
+                assert!(!announced.1.wait_until(&mut g, dl).timed_out());
+            }
+        }
+
+        // Now release A's paused gen 100 announcement!
+        {
+            *a100_release.0.lock() = true;
+            a100_release.1.notify_all();
+        }
+        std::thread::sleep(Duration::from_millis(60));
+
+        // Part A check: A's late gen 100 MUST NOT appear after B's gen 1 AND MUST NOT suppress B gen 2!
+        {
+            let history = announced.0.lock().clone();
+            let b1_idx = history.iter().position(|&g| g == 1).expect("B gen 1");
+            assert!(
+                !history[b1_idx..].contains(&100),
+                "N4 violation: stale session A gen 100 leaked after B gen 1! history={history:?}"
+            );
+        }
+
+        // Part B: Send B gen 2 (pauses after install), then B gen 3 (finishes first), then release B gen 2!
+        b_gen_tx.send(2).unwrap();
+        {
+            let dl = Instant::now() + Duration::from_secs(5);
+            let mut g = b2_paused.0.lock();
+            while !*g {
+                assert!(
+                    !b2_paused.1.wait_until(&mut g, dl).timed_out(),
+                    "N4 violation: B gen 2 was suppressed by stale session A gen 100!"
+                );
+            }
+        }
+
+        b_gen_tx.send(3).unwrap();
+        {
+            let dl = Instant::now() + Duration::from_secs(5);
+            let mut g = announced.0.lock();
+            while !g.contains(&3) {
+                assert!(!announced.1.wait_until(&mut g, dl).timed_out());
+            }
+        }
+
+        // Release paused B gen 2 -> MUST NOT deliver 2 AFTER 3!
+        {
+            *b2_release.0.lock() = true;
+            b2_release.1.notify_all();
+        }
+        std::thread::sleep(Duration::from_millis(60));
+
+        let history = announced.0.lock().clone();
+        let b1_idx = history.iter().position(|&g| g == 1).expect("B gen 1");
+        let b_tail = &history[b1_idx..];
+        for pair in b_tail.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "N4 violation: out-of-order same-session announcements in B: {b_tail:?}"
+            );
+        }
+        assert_eq!(client.read_snapshot_cached().unwrap().generation, 3);
+
+        client.stop();
+        listener.stop();
+    }
+
+    /// N5: Transient last-generation open failure recovers via bounded retry without a newer
+    /// generation; exhausted retry exposes `Stale` and allows same-gen re-offer; corrupt bytes
+    /// never retry in a loop; repeated start/stop keeps handle counts stable.
+    #[test]
+    fn n5_transient_open_recovery_stale_exhaustion_corrupt_no_loop_and_handle_stability() {
+        use ff_ipc::pipe_listener::{DEFAULT_MAX_CONCURRENT_CONNECTIONS, PipeListener};
+        use ff_protocol::ui_protocol::NewGenerationPayload;
+
+        let tok = format!(
+            "{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let pipe_name = format!(r"\\.\pipe\FastFiles.N5.{tok}");
+        let section_prefix = format!(r"Local\FastFiles.N5Snap.{tok}");
+
+        let _m1 = create_mapping_with_raw_payload_for_tests(
+            &section_prefix,
+            1,
+            &make_valid_snapshot_payload_for_tests("g1.txt"),
+        );
+        let _m2 = create_mapping_with_raw_payload_for_tests(
+            &section_prefix,
+            2,
+            &make_valid_snapshot_payload_for_tests("g2.txt"),
+        );
+        let _m3 = create_mapping_with_raw_payload_for_tests(
+            &section_prefix,
+            3,
+            &make_valid_snapshot_payload_for_tests("g3.txt"),
+        );
+        let _m4_corrupt = create_mapping_with_raw_payload_for_tests(
+            &section_prefix,
+            4,
+            &[0xFF, 0xFF, 0xFF, 0x7F, 0x01],
+        );
+        let _m5 = create_mapping_with_raw_payload_for_tests(
+            &section_prefix,
+            5,
+            &make_valid_snapshot_payload_for_tests("g5.txt"),
+        );
+
+        let (gen_tx, gen_rx) = std::sync::mpsc::channel::<u64>();
+        let gen_rx = Arc::new(Mutex::new(gen_rx));
+        let gen_rx_srv = Arc::clone(&gen_rx);
+        let sec_srv = section_prefix.clone();
+
+        let listener = PipeListener::new();
+        listener
+            .start_with_shutdown(
+                &pipe_name,
+                None,
+                DEFAULT_MAX_CONCURRENT_CONNECTIONS,
+                move |pipe, stop| {
+                    let dl = Some(Instant::now() + Duration::from_secs(5));
+                    let (st, fr) = read_frame_overlapped_detailed(&pipe, Some(stop.as_ref()), dl);
+                    if st != FrameReadStatus::Ok || fr.is_none() {
+                        return;
+                    }
+                    let ack = SubscribeAckPayload {
+                        generation_id: 1,
+                        section_name: sec_srv.encode_utf16().collect(),
+                    }
+                    .encode()
+                    .unwrap();
+                    if !write_frame_overlapped(
+                        &pipe,
+                        UiMessageType::SubscribeAck.to_u16(),
+                        &ack,
+                        Some(stop.as_ref()),
+                        dl,
+                    ) {
+                        return;
+                    }
+                    while stop.wait(0) != 0 {
+                        match gen_rx_srv.lock().recv_timeout(Duration::from_millis(20)) {
+                            Ok(gen_id) => {
+                                let p = NewGenerationPayload {
+                                    generation_id: gen_id,
+                                }
+                                .to_le_bytes();
+                                if !write_frame_overlapped(
+                                    &pipe,
+                                    UiMessageType::NewGeneration.to_u16(),
+                                    &p,
+                                    Some(stop.as_ref()),
+                                    Some(Instant::now() + Duration::from_secs(3)),
+                                ) {
+                                    break;
+                                }
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
+                },
+            )
+            .expect("start listener");
+
+        let client = EngineClient::new();
+        client.set_decode_retry_policy_for_testing(2, Duration::from_millis(15));
+
+        let g2_attempts = Arc::new(AtomicUsize::new(0));
+        let g3_attempts = Arc::new(AtomicUsize::new(0));
+        let g4_attempts = Arc::new(AtomicUsize::new(0));
+        {
+            let g2a = Arc::clone(&g2_attempts);
+            let g3a = Arc::clone(&g3_attempts);
+            let g4a = Arc::clone(&g4_attempts);
+            client.set_decode_open_hook_for_testing(Some(Arc::new(move |gen_id, _attempt| {
+                match gen_id {
+                    2 => {
+                        let n = g2a.fetch_add(1, Ordering::AcqRel);
+                        if n == 0 {
+                            Err(ERROR_FILE_NOT_FOUND.0)
+                        } else {
+                            Ok(())
+                        }
+                    }
+                    3 => {
+                        let n = g3a.fetch_add(1, Ordering::AcqRel);
+                        if n < 3 {
+                            Err(ERROR_FILE_NOT_FOUND.0)
+                        } else {
+                            Ok(())
+                        }
+                    }
+                    4 => {
+                        g4a.fetch_add(1, Ordering::AcqRel);
+                        Ok(())
+                    }
+                    _ => Ok(()),
+                }
+            })));
+        }
+
+        let last_gen = Arc::new(AtomicU64::new(0));
+        let lg_cb = Arc::clone(&last_gen);
+        client.start(
+            Arc::new(move |g| {
+                lg_cb.store(g, Ordering::Release);
+            }),
+            Arc::new(|_, _| {}),
+            Arc::new(|_, _| {}),
+            Some(&pipe_name),
+        );
+
+        let wait_gen = |target: u64| {
+            let dl = Instant::now() + Duration::from_secs(3);
+            while last_gen.load(Ordering::Acquire) != target && Instant::now() < dl {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(
+                last_gen.load(Ordering::Acquire),
+                target,
+                "timed out waiting for generation {target}"
+            );
+        };
+        wait_gen(1);
+        assert_eq!(client.snapshot_freshness(), SnapshotFreshnessState::Current);
+
+        // 1) Transient open failure once on final gen 2 -> recovers automatically via retry!
+        gen_tx.send(2).unwrap();
+        wait_gen(2);
+        assert_eq!(g2_attempts.load(Ordering::Acquire), 2);
+        assert_eq!(client.read_snapshot_cached().unwrap().generation, 2);
+        assert_eq!(client.snapshot_freshness(), SnapshotFreshnessState::Current);
+
+        // 2) Exhaust bounded retries on gen 3 (1 initial + 2 retries = 3) -> explicit Stale state!
+        gen_tx.send(3).unwrap();
+        let dl = Instant::now() + Duration::from_secs(3);
+        while client.snapshot_freshness()
+            != (SnapshotFreshnessState::Stale {
+                installed_generation: 2,
+                failed_generation: 3,
+            })
+            && Instant::now() < dl
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            client.snapshot_freshness(),
+            SnapshotFreshnessState::Stale {
+                installed_generation: 2,
+                failed_generation: 3,
+            }
+        );
+        assert_eq!(g3_attempts.load(Ordering::Acquire), 3);
+
+        // Re-offering the SAME generation 3 after exhaustion recovers cleanly!
+        gen_tx.send(3).unwrap();
+        wait_gen(3);
+        assert_eq!(client.read_snapshot_cached().unwrap().generation, 3);
+        assert_eq!(client.snapshot_freshness(), SnapshotFreshnessState::Current);
+
+        // 3) Corrupt payload bytes on gen 4 -> ZERO retry loop (exactly 1 attempt), explicit Stale!
+        gen_tx.send(4).unwrap();
+        let dl = Instant::now() + Duration::from_secs(2);
+        while client.snapshot_freshness()
+            != (SnapshotFreshnessState::Stale {
+                installed_generation: 3,
+                failed_generation: 4,
+            })
+            && Instant::now() < dl
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(
+            g4_attempts.load(Ordering::Acquire),
+            1,
+            "N5 violation: corrupt bytes retried {} times!",
+            g4_attempts.load(Ordering::Acquire)
+        );
+        assert_eq!(client.read_snapshot_cached().unwrap().generation, 3);
+        assert_eq!(
+            client.snapshot_freshness(),
+            SnapshotFreshnessState::Stale {
+                installed_generation: 3,
+                failed_generation: 4,
+            }
+        );
+
+        // 4) Later valid gen 5 recovers cleanly!
+        gen_tx.send(5).unwrap();
+        wait_gen(5);
+        assert_eq!(client.snapshot_freshness(), SnapshotFreshnessState::Current);
+
+        // 4b) Pending transient retry on gen 6 is immediately superseded when gen 7 arrives!
+        let _m6 = create_mapping_with_raw_payload_for_tests(
+            &section_prefix,
+            6,
+            &make_valid_snapshot_payload_for_tests("g6.txt"),
+        );
+        let _m7 = create_mapping_with_raw_payload_for_tests(
+            &section_prefix,
+            7,
+            &make_valid_snapshot_payload_for_tests("g7.txt"),
+        );
+        let g6_attempts = Arc::new(AtomicUsize::new(0));
+        let g6_entered = Arc::new((Mutex::new(false), Condvar::new()));
+        client.set_decode_retry_policy_for_testing(3, Duration::from_secs(2));
+        {
+            let g6a = Arc::clone(&g6_attempts);
+            let g6e = Arc::clone(&g6_entered);
+            client.set_decode_open_hook_for_testing(Some(Arc::new(move |gen_id, _attempt| {
+                if gen_id == 6 {
+                    g6a.fetch_add(1, Ordering::AcqRel);
+                    *g6e.0.lock() = true;
+                    g6e.1.notify_all();
+                    Err(ERROR_FILE_NOT_FOUND.0)
+                } else {
+                    Ok(())
+                }
+            })));
+        }
+        gen_tx.send(6).unwrap();
+        {
+            let dl = Instant::now() + Duration::from_secs(2);
+            let mut g = g6_entered.0.lock();
+            while !*g {
+                assert!(!g6_entered.1.wait_until(&mut g, dl).timed_out());
+            }
+        }
+        let t_sup = Instant::now();
+        gen_tx.send(7).unwrap();
+        wait_gen(7);
+        assert!(
+            t_sup.elapsed() < Duration::from_millis(500),
+            "N5: newer generation 7 waited behind gen 6's 2s retry delay ({:?})!",
+            t_sup.elapsed()
+        );
+        assert_eq!(g6_attempts.load(Ordering::Acquire), 1);
+        assert_eq!(client.snapshot_freshness(), SnapshotFreshnessState::Current);
+
+        client.stop();
+        listener.stop();
+        client.set_decode_open_hook_for_testing(None);
+
+        // 5) Repeated start/stop handle stability check against a peer that exits on disconnect.
+        let active_peer_handlers = Arc::new(AtomicUsize::new(0));
+        let ap_srv = Arc::clone(&active_peer_handlers);
+        let sec_srv2 = section_prefix.clone();
+        let pipe_name2 = format!(r"\\.\pipe\FastFiles.N5Handles.{tok}");
+        let listener2 = PipeListener::new();
+        listener2
+            .start_with_shutdown(
+                &pipe_name2,
+                None,
+                DEFAULT_MAX_CONCURRENT_CONNECTIONS,
+                move |pipe, stop| {
+                    struct ActiveGuard(Arc<AtomicUsize>);
+                    impl Drop for ActiveGuard {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, Ordering::AcqRel);
+                        }
+                    }
+                    ap_srv.fetch_add(1, Ordering::AcqRel);
+                    let _ag = ActiveGuard(Arc::clone(&ap_srv));
+                    let dl = Some(Instant::now() + Duration::from_secs(3));
+                    let (st, fr) = read_frame_overlapped_detailed(&pipe, Some(stop.as_ref()), dl);
+                    if st != FrameReadStatus::Ok || fr.is_none() {
+                        return;
+                    }
+                    let ack = SubscribeAckPayload {
+                        generation_id: 1,
+                        section_name: sec_srv2.encode_utf16().collect(),
+                    }
+                    .encode()
+                    .unwrap();
+                    let _ = write_frame_overlapped(
+                        &pipe,
+                        UiMessageType::SubscribeAck.to_u16(),
+                        &ack,
+                        Some(stop.as_ref()),
+                        dl,
+                    );
+                    while stop.wait(0) != 0 {
+                        let (rs, _) = read_frame_overlapped_detailed(
+                            &pipe,
+                            Some(stop.as_ref()),
+                            Some(Instant::now() + Duration::from_millis(50)),
+                        );
+                        if rs == FrameReadStatus::Disconnected || rs == FrameReadStatus::Cancelled {
+                            break;
+                        }
+                    }
+                },
+            )
+            .expect("start listener2");
+
+        // Warm up 1 cycle so any one-time Win32 lazy thread/pool handles are established.
+        let run_cycle = || {
+            let done = Arc::new((Mutex::new(false), Condvar::new()));
+            let d_cb = Arc::clone(&done);
+            client.start(
+                Arc::new(|_| {}),
+                Arc::new(move |st, _| {
+                    if st == EngineConnectionState::Connected {
+                        *d_cb.0.lock() = true;
+                        d_cb.1.notify_all();
+                    }
+                }),
+                Arc::new(|_, _| {}),
+                Some(&pipe_name2),
+            );
+            let dl = Instant::now() + Duration::from_secs(3);
+            let mut g = done.0.lock();
+            while !*g {
+                assert!(!done.1.wait_until(&mut g, dl).timed_out());
+            }
+            client.stop();
+            let peer_dl = Instant::now() + Duration::from_secs(2);
+            while active_peer_handlers.load(Ordering::Acquire) > 0 && Instant::now() < peer_dl {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        run_cycle();
+        let baseline_handles = current_process_handle_count();
+        for _ in 0..8 {
+            run_cycle();
+        }
+        let after_handles = current_process_handle_count();
+        listener2.stop();
+        assert!(
+            after_handles <= baseline_handles + 6,
+            "handle leak across repeated start/stop: baseline={baseline_handles}, after={after_handles}"
+        );
     }
 }
