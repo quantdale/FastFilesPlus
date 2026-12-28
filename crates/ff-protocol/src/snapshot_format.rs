@@ -272,6 +272,25 @@ fn write_u16_le_slice(dst: &mut [u8], units: &[u16]) {
     }
 }
 
+/// Exact serialized byte contribution of one `(path, dir)` entry inside a v3 snapshot
+/// payload (excluding the 4-byte top-level `dir_count` prefix).
+#[must_use]
+pub fn serialized_pooled_directory_bytes(
+    path: &[u16],
+    dir: &PooledSnapshotDirectory,
+) -> Option<usize> {
+    let mut total = add_wide_bytes(0, path.len())?;
+    total = total.checked_add(DIR_FIXED_BYTES)?;
+    if u32::try_from(dir.entries.len()).is_err() {
+        return None;
+    }
+    let entries_fixed = dir.entries.len().checked_mul(ENTRY_FIXED_BYTES + 4)?;
+    total = total.checked_add(entries_fixed)?;
+    let name_units: u64 = dir.entries.iter().map(|e| u64::from(e.name_len)).sum();
+    let name_bytes = usize::try_from(name_units).ok()?.checked_mul(2)?;
+    total.checked_add(name_bytes)
+}
+
 fn serialized_pooled_iter_size<'a, I>(count: usize, iter: I) -> usize
 where
     I: Iterator<Item = (&'a [u16], &'a PooledSnapshotDirectory)>,
@@ -281,29 +300,10 @@ where
     }
     let mut total = 4usize;
     for (path, dir) in iter {
-        let Some(next) = add_wide_bytes(total, path.len()) else {
+        let Some(entry_bytes) = serialized_pooled_directory_bytes(path, dir) else {
             return 0;
         };
-        let Some(next) = next.checked_add(DIR_FIXED_BYTES) else {
-            return 0;
-        };
-        if u32::try_from(dir.entries.len()).is_err() {
-            return 0;
-        }
-        let Some(entries_fixed) = dir.entries.len().checked_mul(ENTRY_FIXED_BYTES + 4) else {
-            return 0;
-        };
-        let Some(next) = next.checked_add(entries_fixed) else {
-            return 0;
-        };
-        let name_units: u64 = dir.entries.iter().map(|e| u64::from(e.name_len)).sum();
-        let Some(name_bytes) = usize::try_from(name_units)
-            .ok()
-            .and_then(|n| n.checked_mul(2))
-        else {
-            return 0;
-        };
-        let Some(next) = next.checked_add(name_bytes) else {
+        let Some(next) = total.checked_add(entry_bytes) else {
             return 0;
         };
         total = next;

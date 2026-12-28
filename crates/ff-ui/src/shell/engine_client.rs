@@ -290,14 +290,31 @@ struct PendingReleaseAck {
     completed: bool,
 }
 
+#[doc(hidden)]
+pub type SnapshotDecodeHook = Arc<dyn Fn(u64) + Send + Sync>;
+
 #[derive(Default)]
 struct MappingState {
-    view: Option<SharedSnapshotView>,
     section_prefix: String,
     mapped_generation: u64,
     cached_snapshot: Option<Arc<SnapshotReadResult>>,
-    cached_coverage_generation: u64,
     cached_persistent_coverage: bool,
+    decode_session_id: u64,
+}
+
+struct DecodeRequest {
+    session_id: u64,
+    section_prefix: String,
+    generation: u64,
+}
+
+#[derive(Default)]
+struct DecodeQueueState {
+    pending: Option<DecodeRequest>,
+    highest_requested_gen: u64,
+    active_session_id: u64,
+    active_decodes: usize,
+    peak_active_decodes: usize,
 }
 
 struct ClientOutboundFrame {
@@ -352,6 +369,8 @@ struct Inner {
     pipe_state: Mutex<PipeState>,
     write_queue: (Mutex<ClientWriteQueue>, Condvar),
     mapping_state: Mutex<MappingState>,
+    decode_queue: (Mutex<DecodeQueueState>, Condvar),
+    decode_hook: Mutex<Option<SnapshotDecodeHook>>,
     invalidation_state: (Mutex<VecDeque<String>>, Condvar),
     last_request_id: AtomicU64,
     announced_generation: AtomicU64,
@@ -387,6 +406,8 @@ impl Inner {
             pipe_state: Mutex::new(PipeState::default()),
             write_queue: (Mutex::new(ClientWriteQueue::default()), Condvar::new()),
             mapping_state: Mutex::new(MappingState::default()),
+            decode_queue: (Mutex::new(DecodeQueueState::default()), Condvar::new()),
+            decode_hook: Mutex::new(None),
             invalidation_state: (Mutex::new(VecDeque::new()), Condvar::new()),
             last_request_id: AtomicU64::new(0),
             announced_generation: AtomicU64::new(0),
@@ -565,43 +586,17 @@ impl Inner {
         }
     }
 
-    fn map_snapshot_generation(&self, section_prefix: &str, generation: u64) -> bool {
-        let Some(view) = SharedSnapshotView::open_generation(section_prefix, generation) else {
-            return false;
-        };
-        let mut ms = self.mapping_state.lock();
-        if ms.mapped_generation != generation {
-            ms.cached_snapshot = None;
-            ms.cached_coverage_generation = 0;
-            ms.cached_persistent_coverage = false;
-        }
-        ms.view = Some(view);
-        ms.section_prefix = section_prefix.to_owned();
-        ms.mapped_generation = generation;
-        true
-    }
-
-    fn unmap_snapshot_section(&self) {
-        let mut ms = self.mapping_state.lock();
-        ms.view = None;
-        ms.section_prefix.clear();
-        ms.mapped_generation = 0;
-        ms.cached_snapshot = None;
-        ms.cached_coverage_generation = 0;
-        ms.cached_persistent_coverage = false;
-    }
-
-    fn read_snapshot_cached(&self) -> Option<Arc<SnapshotReadResult>> {
-        let mut ms = self.mapping_state.lock();
-        let view = ms.view.as_ref()?;
-        let snapshot_gen = ms.mapped_generation;
-        if snapshot_gen == 0 {
-            return None;
-        }
-        if let Some(ref cached) = ms.cached_snapshot
-            && cached.generation == snapshot_gen
-        {
-            return Some(Arc::clone(cached));
+    /// Validates and parses a snapshot generation off the UI thread while keeping
+    /// the immutable mapping alive only for the duration of parsing.
+    fn decode_snapshot_generation_off_ui(
+        &self,
+        section_prefix: &str,
+        generation: u64,
+    ) -> Option<(Arc<SnapshotReadResult>, bool)> {
+        let view = SharedSnapshotView::open_generation(section_prefix, generation)?;
+        let hook = self.decode_hook.lock().clone();
+        if let Some(hook) = hook {
+            hook(generation);
         }
         let dirs = view.parse_snapshot()?;
         let has_persistent = dirs.values().any(|d| d.volume_row_id != 0);
@@ -609,26 +604,158 @@ impl Inner {
             generation: view.generation(),
             directories: dirs,
         });
-        ms.cached_snapshot = Some(Arc::clone(&snap));
-        ms.cached_coverage_generation = snapshot_gen;
+        drop(view);
+        Some((snap, has_persistent))
+    }
+
+    fn map_snapshot_generation(&self, section_prefix: &str, generation: u64) -> bool {
+        let Some((snap, has_persistent)) =
+            self.decode_snapshot_generation_off_ui(section_prefix, generation)
+        else {
+            return false;
+        };
+        let session_id = {
+            let mut dq = self.decode_queue.0.lock();
+            dq.active_session_id = dq.active_session_id.wrapping_add(1).max(1);
+            dq.highest_requested_gen = generation;
+            dq.pending = None;
+            dq.active_session_id
+        };
+        let mut ms = self.mapping_state.lock();
+        ms.section_prefix = section_prefix.to_owned();
+        ms.mapped_generation = generation;
+        ms.cached_snapshot = Some(snap);
         ms.cached_persistent_coverage = has_persistent;
-        Some(snap)
+        ms.decode_session_id = session_id;
+        true
+    }
+
+    fn enqueue_snapshot_decode(&self, generation: u64) {
+        let (prefix, session_id) = {
+            let ms = self.mapping_state.lock();
+            (ms.section_prefix.clone(), ms.decode_session_id)
+        };
+        if prefix.is_empty() || session_id == 0 {
+            return;
+        }
+        let mut dq = self.decode_queue.0.lock();
+        if dq.active_session_id != session_id || generation <= dq.highest_requested_gen {
+            return;
+        }
+        dq.highest_requested_gen = generation;
+        dq.pending = Some(DecodeRequest {
+            session_id,
+            section_prefix: prefix,
+            generation,
+        });
+        self.decode_queue.1.notify_all();
+    }
+
+    fn decode_worker_loop(&self) {
+        loop {
+            let req = {
+                let (lock, cv) = &self.decode_queue;
+                let mut dq = lock.lock();
+                loop {
+                    if !self.running.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if let Some(r) = dq.pending.take() {
+                        dq.active_decodes += 1;
+                        dq.peak_active_decodes = dq.peak_active_decodes.max(dq.active_decodes);
+                        break r;
+                    }
+                    cv.wait(&mut dq);
+                }
+            };
+
+            let decoded =
+                self.decode_snapshot_generation_off_ui(&req.section_prefix, req.generation);
+
+            {
+                let mut dq = self.decode_queue.0.lock();
+                dq.active_decodes = dq.active_decodes.saturating_sub(1);
+            }
+
+            let Some((snap, has_persistent)) = decoded else {
+                // SAFETY: Reads Win32 error from failed open/map when applicable.
+                let err = unsafe { GetLastError().0 };
+                let mut ev = DiagnosticEvent::new(
+                    DiagnosticCategory::VolumeStateTransition,
+                    DiagnosticCode::UiSnapshotReadFailed,
+                    "",
+                    "",
+                    "snapshot-generation-decode-failed",
+                    err,
+                    req.generation,
+                );
+                ev.outcome = "last-known-good-retained".to_owned();
+                let _ = append_diagnostic(&ev, DiagnosticFormat::Text);
+                continue;
+            };
+
+            let installed = {
+                let dq_session = self.decode_queue.0.lock().active_session_id;
+                let mut ms = self.mapping_state.lock();
+                if req.session_id != dq_session
+                    || req.session_id != ms.decode_session_id
+                    || req.generation <= ms.mapped_generation
+                {
+                    false
+                } else {
+                    ms.mapped_generation = req.generation;
+                    ms.cached_snapshot = Some(snap);
+                    ms.cached_persistent_coverage = has_persistent;
+                    true
+                }
+            };
+
+            if installed {
+                self.announced_generation
+                    .fetch_max(req.generation, Ordering::AcqRel);
+                let cb = self.on_new_generation.lock().clone();
+                if let Some(cb) = cb {
+                    cb(req.generation);
+                }
+            } else {
+                let mut ev = DiagnosticEvent::new(
+                    DiagnosticCategory::VolumeStateTransition,
+                    DiagnosticCode::UiResultSuperseded,
+                    "",
+                    "",
+                    "snapshot-decode-stale-discarded",
+                    0,
+                    req.generation,
+                );
+                ev.outcome = "stale-decode-discarded".to_owned();
+                let _ = append_diagnostic(&ev, DiagnosticFormat::Text);
+            }
+        }
+    }
+
+    fn unmap_snapshot_section(&self) {
+        {
+            let mut dq = self.decode_queue.0.lock();
+            dq.active_session_id = dq.active_session_id.wrapping_add(1).max(1);
+            dq.highest_requested_gen = 0;
+            dq.pending = None;
+        }
+        let mut ms = self.mapping_state.lock();
+        ms.section_prefix.clear();
+        ms.mapped_generation = 0;
+        ms.cached_snapshot = None;
+        ms.cached_persistent_coverage = false;
+        ms.decode_session_id = 0;
+    }
+
+    /// Foreground-safe O(1) snapshot read: never maps or parses on the UI thread (P4).
+    fn read_snapshot_cached(&self) -> Option<Arc<SnapshotReadResult>> {
+        self.mapping_state.lock().cached_snapshot.clone()
     }
 
     fn has_persistent_coverage(&self) -> bool {
-        {
-            let ms = self.mapping_state.lock();
-            if ms.view.is_none() || ms.mapped_generation == 0 {
-                return false;
-            }
-            if ms.cached_coverage_generation == ms.mapped_generation {
-                return ms.cached_persistent_coverage;
-            }
-        }
-        if self.read_snapshot_cached().is_none() {
-            return false;
-        }
-        self.mapping_state.lock().cached_persistent_coverage
+        let ms = self.mapping_state.lock();
+        ms.cached_snapshot.is_some() && ms.cached_persistent_coverage
     }
 
     fn fail_indexed_search_callbacks(&self) {
@@ -1259,29 +1386,7 @@ impl Inner {
                             let _ = append_diagnostic(&ev, DiagnosticFormat::Text);
                             continue;
                         }
-                        let prefix = self.mapping_state.lock().section_prefix.clone();
-                        if !self.map_snapshot_generation(&prefix, payload.generation_id) {
-                            // SAFETY: Reads Win32 error.
-                            let err = unsafe { GetLastError().0 };
-                            let mut ev = DiagnosticEvent::new(
-                                DiagnosticCategory::VolumeStateTransition,
-                                DiagnosticCode::UiSnapshotReadFailed,
-                                "",
-                                "",
-                                "snapshot-generation-remap-failed",
-                                err,
-                                payload.generation_id,
-                            );
-                            ev.outcome = "last-known-good-retained".to_owned();
-                            let _ = append_diagnostic(&ev, DiagnosticFormat::Text);
-                            continue;
-                        }
-                        self.announced_generation
-                            .store(payload.generation_id, Ordering::Release);
-                        let cb = self.on_new_generation.lock().clone();
-                        if let Some(cb) = cb {
-                            cb(payload.generation_id);
-                        }
+                        self.enqueue_snapshot_decode(payload.generation_id);
                     }
                 }
                 UiMessageType::EngineStatus => {
@@ -1634,6 +1739,7 @@ struct ClientThreads {
     mgmt: JoinHandle<()>,
     inv: JoinHandle<()>,
     writer: JoinHandle<()>,
+    decoders: [JoinHandle<()>; 2],
 }
 
 /// Client connection to `FastFilesEngine`'s same-privilege control pipe and
@@ -1707,7 +1813,24 @@ impl EngineClient {
             .spawn(move || i_inner.invalidation_loop())
             .expect("spawn engine invalidation thread");
 
-        *self.threads.lock() = Some(ClientThreads { mgmt, inv, writer });
+        let d0_inner = Arc::clone(&self.inner);
+        let d0 = std::thread::Builder::new()
+            .name("ff-engine-decode-0".to_owned())
+            .spawn(move || d0_inner.decode_worker_loop())
+            .expect("spawn engine decode worker 0");
+
+        let d1_inner = Arc::clone(&self.inner);
+        let d1 = std::thread::Builder::new()
+            .name("ff-engine-decode-1".to_owned())
+            .spawn(move || d1_inner.decode_worker_loop())
+            .expect("spawn engine decode worker 1");
+
+        *self.threads.lock() = Some(ClientThreads {
+            mgmt,
+            inv,
+            writer,
+            decoders: [d0, d1],
+        });
     }
 
     pub fn stop(&self) {
@@ -1715,6 +1838,7 @@ impl EngineClient {
             let _retry_lock = self.inner.retry_state.0.lock();
             let _inv_lock = self.inner.invalidation_state.0.lock();
             let _wq_lock = self.inner.write_queue.0.lock();
+            let _dq_lock = self.inner.decode_queue.0.lock();
             if !self.inner.running.swap(false, Ordering::AcqRel) {
                 return;
             }
@@ -1725,6 +1849,7 @@ impl EngineClient {
         self.inner.retry_state.1.notify_all();
         self.inner.invalidation_state.1.notify_all();
         self.inner.write_queue.1.notify_all();
+        self.inner.decode_queue.1.notify_all();
 
         let (connecting, current) = {
             let ps = self.inner.pipe_state.lock();
@@ -1738,10 +1863,19 @@ impl EngineClient {
         }
 
         self.inner.close_pipe();
-        if let Some(ClientThreads { mgmt, inv, writer }) = self.threads.lock().take() {
+        if let Some(ClientThreads {
+            mgmt,
+            inv,
+            writer,
+            decoders,
+        }) = self.threads.lock().take()
+        {
             let _ = writer.join();
             let _ = mgmt.join();
             let _ = inv.join();
+            for d in decoders {
+                let _ = d.join();
+            }
         }
 
         self.inner.fail_indexed_search_callbacks();
@@ -1763,6 +1897,17 @@ impl EngineClient {
         q.max_frames = max_frames.max(1);
         q.max_bytes = max_bytes.max(FRAME_HEADER_SIZE + 1);
         q.write_timeout = write_timeout;
+    }
+
+    #[doc(hidden)]
+    pub fn set_decode_hook_for_testing(&self, hook: Option<SnapshotDecodeHook>) {
+        *self.inner.decode_hook.lock() = hook;
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn peak_active_decodes_for_testing(&self) -> usize {
+        self.inner.decode_queue.0.lock().peak_active_decodes
     }
 
     #[doc(hidden)]
@@ -2942,6 +3087,297 @@ mod tests {
         let d_missing = ask(999);
         assert_eq!(d_missing.status, FolderAggregateStatus::NotFound);
         assert_eq!(d_missing.allocation_coverage, AllocationCoverage::Unknown);
+
+        client.stop();
+        listener.stop();
+    }
+
+    #[test]
+    fn p4_off_ui_decode_blocked_stale_discard_corrupt_recovery_and_zero_ui_stall() {
+        use std::collections::BTreeMap;
+
+        use ff_ipc::pipe_framing::{
+            read_frame_overlapped_detailed_with_validator, write_frame_overlapped,
+        };
+        use ff_ipc::pipe_listener::{DEFAULT_MAX_CONCURRENT_CONNECTIONS, PipeListener};
+        use ff_protocol::frame::validate_ui_frame;
+        use ff_protocol::snapshot_format::{
+            DirectoryEnumerationStatus, K_SNAPSHOT_FORMAT_VERSION, SnapshotDirectory,
+            SnapshotDirectoryEntry, SnapshotSharedHeader, serialize_snapshot,
+        };
+        use ff_protocol::ui_protocol::{NewGenerationPayload, SubscribeAckPayload};
+        use windows::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile,
+        };
+
+        fn create_mapping_with_raw_payload(
+            prefix: &str,
+            generation: u64,
+            payload: &[u8],
+        ) -> Win32OwnedHandle {
+            let name = format!("{prefix}.{generation}");
+            let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+            let total_size = (SnapshotSharedHeader::WIRE_SIZE + payload.len()) as u32;
+            // SAFETY: Creating test-owned shared-memory mapping.
+            let raw = unsafe {
+                CreateFileMappingW(
+                    INVALID_HANDLE_VALUE,
+                    None,
+                    PAGE_READWRITE,
+                    0,
+                    total_size,
+                    PCWSTR(wide.as_ptr()),
+                )
+            }
+            .expect("CreateFileMappingW");
+            let handle = Win32OwnedHandle::from_raw(raw).expect("valid handle");
+            // SAFETY: Writing header and payload into freshly created mapping.
+            unsafe {
+                let view = MapViewOfFile(raw, FILE_MAP_WRITE, 0, 0, total_size as usize);
+                assert!(!view.Value.is_null());
+                let hdr = SnapshotSharedHeader {
+                    format_version: K_SNAPSHOT_FORMAT_VERSION,
+                    reserved: 0,
+                    generation,
+                    payload_size_bytes: payload.len() as u64,
+                };
+                let hdr_bytes = hdr.to_le_bytes();
+                std::ptr::copy_nonoverlapping(
+                    hdr_bytes.as_ptr(),
+                    view.Value.cast::<u8>(),
+                    SnapshotSharedHeader::WIRE_SIZE,
+                );
+                std::ptr::copy_nonoverlapping(
+                    payload.as_ptr(),
+                    view.Value.cast::<u8>().add(SnapshotSharedHeader::WIRE_SIZE),
+                    payload.len(),
+                );
+                let _ = UnmapViewOfFile(view);
+            }
+            handle
+        }
+
+        fn make_valid_payload(file_name: &str) -> Vec<u8> {
+            let mut dirs = BTreeMap::new();
+            dirs.insert(
+                r"C:\P4Dir".encode_utf16().collect(),
+                SnapshotDirectory {
+                    status: DirectoryEnumerationStatus::Success,
+                    entries: vec![SnapshotDirectoryEntry {
+                        name: file_name.encode_utf16().collect(),
+                        size_bytes: 123,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            );
+            serialize_snapshot(&dirs).expect("serialize snapshot")
+        }
+
+        let tok = format!(
+            "{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        );
+        let pipe_name = format!(r"\\.\pipe\FastFiles.P4Decode.{tok}");
+        let section_prefix = format!(r"Local\FastFiles.P4Snap.{tok}");
+
+        let _m1 =
+            create_mapping_with_raw_payload(&section_prefix, 1, &make_valid_payload("g1.txt"));
+        let _m2 = create_mapping_with_raw_payload(
+            &section_prefix,
+            2,
+            &make_valid_payload("g2_stale.txt"),
+        );
+        let _m3 = create_mapping_with_raw_payload(
+            &section_prefix,
+            3,
+            &make_valid_payload("g3_newer.txt"),
+        );
+        // Corrupt payload bytes for generation 4 (invalid dir_count / truncated data).
+        let _m4 =
+            create_mapping_with_raw_payload(&section_prefix, 4, &[0xFF, 0xFF, 0xFF, 0x7F, 0x01]);
+        let _m5 = create_mapping_with_raw_payload(
+            &section_prefix,
+            5,
+            &make_valid_payload("g5_recovered.txt"),
+        );
+
+        let (gen_tx, gen_rx) = std::sync::mpsc::channel::<u64>();
+        let gen_rx = Arc::new(Mutex::new(gen_rx));
+
+        let listener = PipeListener::new();
+        let sec_srv = section_prefix.clone();
+        let gen_rx_srv = Arc::clone(&gen_rx);
+        listener
+            .start_with_shutdown(
+                &pipe_name,
+                None,
+                DEFAULT_MAX_CONCURRENT_CONNECTIONS,
+                move |pipe, shutdown| {
+                    let deadline = Some(Instant::now() + Duration::from_secs(10));
+                    let (_st, frame_opt) = read_frame_overlapped_detailed_with_validator(
+                        &pipe,
+                        Some(shutdown.as_ref()),
+                        deadline,
+                        validate_ui_frame,
+                    );
+                    let Some(frame) = frame_opt else {
+                        return;
+                    };
+                    if UiMessageType::from_u16(frame.header.message_type)
+                        != Some(UiMessageType::Subscribe)
+                    {
+                        return;
+                    }
+                    let ack = SubscribeAckPayload {
+                        generation_id: 1,
+                        section_name: sec_srv.encode_utf16().collect(),
+                    }
+                    .encode()
+                    .unwrap();
+                    assert!(write_frame_overlapped(
+                        &pipe,
+                        UiMessageType::SubscribeAck.to_u16(),
+                        &ack,
+                        Some(shutdown.as_ref()),
+                        deadline,
+                    ));
+                    loop {
+                        if shutdown.wait(0) == 0 {
+                            break;
+                        }
+                        match gen_rx_srv.lock().recv_timeout(Duration::from_millis(20)) {
+                            Ok(g) => {
+                                let p = NewGenerationPayload { generation_id: g }.to_le_bytes();
+                                if !write_frame_overlapped(
+                                    &pipe,
+                                    UiMessageType::NewGeneration.to_u16(),
+                                    &p,
+                                    Some(shutdown.as_ref()),
+                                    Some(Instant::now() + Duration::from_secs(5)),
+                                ) {
+                                    break;
+                                }
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        }
+                    }
+                },
+            )
+            .expect("start listener");
+
+        let gen2_entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let gen2_release = Arc::new((Mutex::new(false), Condvar::new()));
+        struct ReleaseGuard(Arc<(Mutex<bool>, Condvar)>);
+        impl Drop for ReleaseGuard {
+            fn drop(&mut self) {
+                *self.0.0.lock() = true;
+                self.0.1.notify_all();
+            }
+        }
+
+        let client = EngineClient::new();
+        // Declare `_release_guard` AFTER `client` so on any panic/unwind it releases
+        // the blocked decode worker BEFORE `client`'s Drop joins the decode threads!
+        let _release_guard = ReleaseGuard(Arc::clone(&gen2_release));
+        {
+            let entered = Arc::clone(&gen2_entered);
+            let release = Arc::clone(&gen2_release);
+            let fired = Arc::new(AtomicBool::new(false));
+            client.set_decode_hook_for_testing(Some(Arc::new(move |g| {
+                if g == 2 && !fired.swap(true, Ordering::AcqRel) {
+                    *entered.0.lock() = true;
+                    entered.1.notify_all();
+                    let mut guard = release.0.lock();
+                    while !*guard {
+                        release.1.wait(&mut guard);
+                    }
+                }
+            })));
+        }
+
+        let last_announced = Arc::new(AtomicU64::new(0));
+        let last_announced_cb = Arc::clone(&last_announced);
+        client.start(
+            Arc::new(move |g| {
+                last_announced_cb.store(g, Ordering::Release);
+            }),
+            Arc::new(|_, _| {}),
+            Arc::new(|_, _| {}),
+            Some(&pipe_name),
+        );
+
+        let wait_gen = |target: u64| {
+            let d = Instant::now() + Duration::from_secs(5);
+            while last_announced.load(Ordering::Acquire) != target && Instant::now() < d {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(last_announced.load(Ordering::Acquire), target);
+        };
+        wait_gen(1);
+
+        // 1) Send gen 2 -> pauses inside background decode worker!
+        gen_tx.send(2).unwrap();
+        {
+            let mut g = gen2_entered.0.lock();
+            while !*g {
+                gen2_entered.1.wait(&mut g);
+            }
+        }
+
+        // While gen 2 is blocked decoding:
+        // (a) Foreground `read_snapshot_cached()` returns immediately (< 5 ms) with gen 1!
+        let t0 = Instant::now();
+        let snap_during_block = client.read_snapshot_cached().expect("cached snap");
+        assert!(t0.elapsed() < Duration::from_millis(25));
+        assert_eq!(snap_during_block.generation, 1);
+
+        // (b) Newer gen 3 arrives -> second decode worker finishes gen 3 and installs it!
+        gen_tx.send(3).unwrap();
+        wait_gen(3);
+        let snap3 = client.read_snapshot_cached().expect("snap3");
+        assert_eq!(snap3.generation, 3);
+        assert_eq!(
+            String::from_utf16_lossy(&snap3.find_directory(r"C:\P4Dir").unwrap().entries[0].name),
+            "g3_newer.txt"
+        );
+
+        // (c) Release blocked gen 2 -> late completion MUST be discarded and CANNOT overwrite gen 3!
+        {
+            *gen2_release.0.lock() = true;
+            gen2_release.1.notify_all();
+        }
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(last_announced.load(Ordering::Acquire), 3);
+        let snap_still_3 = client.read_snapshot_cached().expect("still snap3");
+        assert_eq!(snap_still_3.generation, 3);
+        assert_eq!(
+            String::from_utf16_lossy(
+                &snap_still_3.find_directory(r"C:\P4Dir").unwrap().entries[0].name
+            ),
+            "g3_newer.txt"
+        );
+
+        // 2) Corrupt mapping (gen 4) -> rejected without exposing partial rows; gen 3 retained!
+        gen_tx.send(4).unwrap();
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(client.read_snapshot_cached().unwrap().generation, 3);
+
+        // 3) Later valid mapping (gen 5) -> recovers cleanly!
+        gen_tx.send(5).unwrap();
+        wait_gen(5);
+        let snap5 = client.read_snapshot_cached().expect("snap5");
+        assert_eq!(snap5.generation, 5);
+        assert_eq!(
+            String::from_utf16_lossy(&snap5.find_directory(r"C:\P4Dir").unwrap().entries[0].name),
+            "g5_recovered.txt"
+        );
+        assert!(client.peak_active_decodes_for_testing() <= 2);
 
         client.stop();
         listener.stop();

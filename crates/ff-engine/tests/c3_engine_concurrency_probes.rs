@@ -2571,3 +2571,363 @@ fn g3_batched_nonblocking_aggregate_coalescing_cancel_writer_progress_cycles_and
     publisher.stop();
     pipeline.close();
 }
+
+#[test]
+fn p1_p2_p3_repeated_requests_five_volume_budget_racing_exports_and_oversized_demand() {
+    use std::sync::Barrier;
+
+    use ff_engine::ui_server::UiServerPublishHookPoint;
+    use ff_protocol::records::{K_USN_FIELD_MASK_ALL, UsnDeltaFixedV2, UsnDeltaV2};
+    use ff_protocol::settings::VolumeSetting;
+    use ff_protocol::snapshot_format::{
+        DirectoryEnumerationStatus, PooledSnapshotDirectoryBuilder,
+        serialized_pooled_directory_bytes, serialized_pooled_slice_size,
+    };
+    use ff_protocol::ui_protocol::{
+        DirectoryErrorPayload, DirectoryErrorReason, RequestDirectoryPayload, SubscribeAckPayload,
+    };
+    use ff_protocol::windows_path::windows_path_equal_u16;
+
+    // 0) Real-format sizing check: `serialized_pooled_directory_bytes` matches exact slice size.
+    {
+        let mut b = PooledSnapshotDirectoryBuilder::new();
+        b.set_status(DirectoryEnumerationStatus::Success);
+        let _ = b.add_entry(
+            &to_u16("check.bin"),
+            false,
+            100,
+            4096,
+            true,
+            0x20,
+            1,
+            2,
+            1,
+            10,
+            0,
+            5,
+            0,
+        );
+        let pooled = b.build();
+        let path = to_u16(r"V:\SizingCheck");
+        let entry_bytes = serialized_pooled_directory_bytes(&path, &pooled).unwrap();
+        let full_bytes = serialized_pooled_slice_size(&[(path.as_slice(), &pooled)]);
+        assert_eq!(entry_bytes + 4, full_bytes);
+    }
+
+    let tmp = TempDir::new().expect("tempdir");
+    let db_utf8 = tmp
+        .path()
+        .join("p1_p2_p3.db")
+        .to_string_lossy()
+        .into_owned();
+    let pipeline = Arc::new(IndexPipeline::new());
+    assert!(pipeline.open(&db_utf8, None));
+
+    const DIR_ATTR: u32 = 0x10;
+    const FILE_ATTR: u32 = 0x20;
+
+    // Populate FIVE active volumes (V:, W:, X:, Y:, Z:), each with 160 shallow directories
+    // (800 total directories > 512 global warmup budget) + a deep requested directory on V:.
+    let drive_letters = ['V', 'W', 'X', 'Y', 'Z'];
+    let mut vol_ids = Vec::new();
+    for (idx, &drive) in drive_letters.iter().enumerate() {
+        let key = VolumeKey {
+            volume_guid: [0xA0 + idx as u8; 16],
+            serial_number: 0x5000 + idx as u32,
+        };
+        let vid = pipeline.resolve_volume(&key);
+        assert!(pipeline.set_volume_available(vid, true, 1));
+        pipeline.set_volume_rules(
+            vid,
+            VolumeSetting {
+                key: format!("{drive}:\\"),
+                enabled: true,
+                rules: Vec::new(),
+            },
+        );
+        let mut recs = vec![make_mft_v2(5, 5, &format!("{drive}:"), 0, 0, DIR_ATTR)];
+        for d in 0..160u64 {
+            let d_frn = 100 + d;
+            recs.push(make_mft_v2(
+                d_frn,
+                5,
+                &format!("Dir_{d:03}"),
+                0,
+                0,
+                DIR_ATTR,
+            ));
+            recs.push(make_mft_v2(
+                1000 + d,
+                d_frn,
+                &format!("file_{d:03}.txt"),
+                512,
+                4096,
+                FILE_ATTR,
+            ));
+        }
+        if drive == 'V' {
+            recs.push(make_mft_v2(9001, 100, "DeepA", 0, 0, DIR_ATTR));
+            recs.push(make_mft_v2(9002, 9001, "DeepB", 0, 0, DIR_ATTR));
+            recs.push(make_mft_v2(9003, 9002, "v1_file.txt", 42, 4096, FILE_ATTR));
+        }
+        assert!(pipeline.apply_mft_batch_v2(vid, &recs));
+        vol_ids.push(vid);
+    }
+
+    let sid = current_session_id();
+    let tok = unique_token("p123");
+    let pipe_name = format!(r"\\.\pipe\FastFiles.P123.{tok}");
+    let snap_prefix = format!(r"Local\FastFiles.P123Snap.{tok}");
+
+    let publisher = Arc::new(SnapshotPublisher::new());
+    assert!(publisher.start(sid, Some(&snap_prefix)));
+    let watcher = Arc::new(DirectoryWatcher::new());
+    let conn = Arc::new(PrivilegedConnection::new());
+    let vm = Arc::new(VolumeSessionManager::new(
+        Arc::clone(&conn),
+        Arc::clone(&pipeline),
+    ));
+    let crawler = Arc::new(BackgroundVolumeCrawler::new(
+        Arc::clone(&pipeline),
+        Arc::clone(&vm),
+    ));
+    let server = Arc::new(UiServer::new(
+        Arc::clone(&pipeline),
+        Arc::clone(&publisher),
+        Arc::clone(&watcher),
+        Arc::clone(&vm),
+        Arc::clone(&crawler),
+    ));
+    assert!(server.start(sid, Some(&pipe_name)));
+    server.publish_snapshot();
+
+    // P3: 5 populated volumes MUST share the global 512 warmup allowance (never 5 * 128 = 640!).
+    let stats_5vol = server.publish_stats_for_testing();
+    assert!(
+        stats_5vol.last_warmup_dirs <= 512,
+        "combined warmup across 5 volumes must be <= 512, got {}",
+        stats_5vol.last_warmup_dirs
+    );
+    assert!(
+        stats_5vol.last_warmup_dirs >= 500,
+        "expected warmup to utilize budget across 5 volumes, got {}",
+        stats_5vol.last_warmup_dirs
+    );
+
+    let client = connect_pipe_client(&pipe_name);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    assert!(PipeFraming::write_frame_overlapped(
+        &client,
+        UiMessageType::Subscribe.to_u16(),
+        &[],
+        None,
+        Some(deadline),
+    ));
+    let ack_f = read_ui_frame_timeout(&client, Duration::from_secs(3)).expect("SubscribeAck");
+    let ack = SubscribeAckPayload::decode(&ack_f.payload).expect("decode SubscribeAck");
+    let base_prefix = String::from_utf16_lossy(&ack.section_name);
+
+    // P1: Warm up one deep directory request, then repeat 100 identical requests ->
+    // ZERO redundant full serializations and ZERO redundant volume exports!
+    let deep_v = to_u16(r"V:\Dir_000\DeepA\DeepB");
+    let send_req_dir = |p: &Vec<u16>| {
+        assert!(PipeFraming::write_frame_overlapped(
+            &client,
+            UiMessageType::RequestDirectory.to_u16(),
+            &RequestDirectoryPayload { path: p.clone() }
+                .encode()
+                .unwrap(),
+            None,
+            Some(deadline),
+        ));
+    };
+    send_req_dir(&deep_v);
+    let wait_warm = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < wait_warm {
+        let g = publisher.current_generation();
+        if let Some(snap) = read_mapped_snapshot_section(&format!("{base_prefix}.{g}"), g)
+            && snap.iter().any(|(p, _)| windows_path_equal_u16(p, &deep_v))
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+
+    let stats_before_100 = server.publish_stats_for_testing();
+    let gen_before_100 = publisher.current_generation();
+    for _ in 0..100 {
+        send_req_dir(&deep_v);
+    }
+    thread::sleep(Duration::from_millis(150));
+    let stats_after_100 = server.publish_stats_for_testing();
+    assert_eq!(
+        publisher.current_generation(),
+        gen_before_100,
+        "100 repeated unchanged requests must produce ZERO redundant generations"
+    );
+    assert_eq!(
+        stats_after_100.committed_generations, stats_before_100.committed_generations,
+        "100 repeated unchanged requests must produce ZERO redundant full serializations"
+    );
+    assert_eq!(
+        stats_after_100.volume_export_calls, stats_before_100.volume_export_calls,
+        "100 repeated unchanged requests must produce ZERO redundant volume exports"
+    );
+
+    // P2: Delay an older build before commit while a newer USN revision arrives ->
+    // no later generation may regress and the final generation must deliver the newer name!
+    let race_enter = Arc::new(Barrier::new(2));
+    let race_exit = Arc::new(Barrier::new(2));
+    let hooked = Arc::new(AtomicBool::new(false));
+    {
+        let enter_b = Arc::clone(&race_enter);
+        let exit_b = Arc::clone(&race_exit);
+        let fired = Arc::clone(&hooked);
+        server.set_publish_hook_for_testing(Some(Arc::new(move |pt, _| {
+            if pt == UiServerPublishHookPoint::AfterExportBeforeCommit
+                && !fired.swap(true, Ordering::AcqRel)
+            {
+                enter_b.wait();
+                exit_b.wait();
+            }
+        })));
+    }
+
+    // Commit v2_older.txt and start publish on thread 1 (pauses right before commit).
+    let make_rename = |usn: u64, name: &str| UsnDeltaV2 {
+        fixed: UsnDeltaFixedV2 {
+            usn,
+            file_reference_number: 9003,
+            parent_file_reference_number: 9002,
+            reason: 0x2000,
+            timestamp: usn,
+            creation_time: 1,
+            last_modified_time: usn,
+            last_access_time: usn,
+            size_bytes: 42,
+            file_attributes: FILE_ATTR,
+            field_mask: K_USN_FIELD_MASK_ALL,
+            file_name_length_chars: name.len() as u16,
+        },
+        file_name: to_u16(name),
+    };
+    assert!(pipeline.apply_usn_batch_v2(vol_ids[0], &[make_rename(10, "v2_older.txt")]));
+    let srv_pub1 = Arc::clone(&server);
+    let pub_t1 = thread::spawn(move || srv_pub1.publish_snapshot());
+    race_enter.wait();
+
+    // While build 1 (v2_older.txt) is paused before commit, commit v3_newest.txt and
+    // invoke publish_snapshot concurrently from a second thread (coalesced onto pending_rerun!).
+    assert!(pipeline.apply_usn_batch_v2(vol_ids[0], &[make_rename(11, "v3_newest.txt")]));
+    let srv_pub2 = Arc::clone(&server);
+    let pub_t2 = thread::spawn(move || srv_pub2.publish_snapshot());
+    thread::sleep(Duration::from_millis(20));
+
+    race_exit.wait();
+    pub_t1.join().expect("pub_t1 join");
+    pub_t2.join().expect("pub_t2 join");
+    server.set_publish_hook_for_testing(None);
+
+    let g_final = publisher.current_generation();
+    let snap_final =
+        read_mapped_snapshot_section(&format!("{base_prefix}.{g_final}"), g_final).expect("snap");
+    let deep_dir = snap_final
+        .iter()
+        .find(|(p, _)| windows_path_equal_u16(p, &deep_v))
+        .map(|(_, d)| d)
+        .expect("deep_v present");
+    let final_names: Vec<String> = deep_dir
+        .entries
+        .iter()
+        .map(|e| String::from_utf16_lossy(&e.name))
+        .collect();
+    assert_eq!(
+        final_names,
+        vec!["v3_newest.txt"],
+        "delayed older export must never overwrite or regress newer revision"
+    );
+
+    // P3: Tight byte budget -> single oversized demand fails explicitly with PublishFailed,
+    // while a subsequent smaller directory request STILL succeeds!
+    let oversized_dir = tmp.path().join("oversized_p3");
+    let small_dir = tmp.path().join("small_p3");
+    fs::create_dir_all(&oversized_dir).expect("oversized_dir");
+    fs::create_dir_all(&small_dir).expect("small_dir");
+    for i in 0..40 {
+        fs::write(
+            oversized_dir.join(format!("oversized_entry_{i:02}.txt")),
+            b"x",
+        )
+        .expect("write oversized");
+    }
+    fs::write(small_dir.join("ok.txt"), b"y").expect("write small");
+
+    server.set_publish_budgets_for_testing(64, 1024);
+    publisher.set_limits_for_testing(1024, 4096);
+
+    let oversized_u16 = to_u16(&oversized_dir.to_string_lossy());
+    let small_u16 = to_u16(&small_dir.to_string_lossy());
+    send_req_dir(&oversized_u16);
+
+    let mut got_publish_failed = false;
+    let err_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < err_deadline {
+        if let Some(f) = read_ui_frame_timeout(&client, Duration::from_millis(500))
+            && f.header.message_type == UiMessageType::DirectoryError.to_u16()
+        {
+            let err = DirectoryErrorPayload::decode(&f.payload).unwrap();
+            if err.reason == DirectoryErrorReason::PublishFailed
+                && windows_path_equal_u16(&err.path, &oversized_u16)
+            {
+                got_publish_failed = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        got_publish_failed,
+        "single oversized demand must surface DirectoryError(PublishFailed)"
+    );
+    assert!(
+        server
+            .publish_stats_for_testing()
+            .oversized_demand_rejections
+            >= 1
+    );
+
+    // Subsequent smaller request MUST still succeed and publish cleanly within the 1024 B budget!
+    send_req_dir(&small_u16);
+    let mut small_published = false;
+    let small_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < small_deadline {
+        let g = publisher.current_generation();
+        if let Some(snap) = read_mapped_snapshot_section(&format!("{base_prefix}.{g}"), g)
+            && let Some((_, d)) = snap
+                .iter()
+                .find(|(p, _)| windows_path_equal_u16(p, &small_u16))
+            && d.status == DirectoryEnumerationStatus::Success
+            && d.entries.len() == 1
+        {
+            small_published = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        small_published,
+        "smaller demand after oversized rejection must still succeed"
+    );
+    assert!(
+        server.publish_stats_for_testing().last_encoded_bytes <= 1024,
+        "encoded payload must respect the 1024-byte ceiling"
+    );
+    assert!(
+        publisher.retained_mapping_count() <= 2,
+        "tight retained-bytes budget must trim older retained mappings (keeping current + 1 prior)"
+    );
+
+    drop(client);
+    server.stop();
+    publisher.stop();
+    pipeline.close();
+}

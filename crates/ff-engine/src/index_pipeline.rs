@@ -2303,6 +2303,26 @@ impl IndexPipeline {
     }
 
     #[must_use]
+    pub fn get_all_volumes_metadata(&self) -> Vec<ff_indexstore::store::VolumeMetadata> {
+        self.state
+            .lock()
+            .store
+            .get_all_volumes_without_entry_counts()
+    }
+
+    #[must_use]
+    pub fn volume_rule_drive_letter(&self, volume_id: VolumeRowId) -> Option<u16> {
+        let s = self.state.lock();
+        let setting = s.volume_rules.get(&volume_id)?;
+        let bytes = setting.key.as_bytes();
+        if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+            Some(u16::from(bytes[0].to_ascii_uppercase()))
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
     pub fn is_volume_indexing_enabled(&self, volume_id: VolumeRowId) -> bool {
         let s = self.state.lock();
         s.store.is_open() && s.volume_rules.get(&volume_id).is_none_or(|r| r.enabled)

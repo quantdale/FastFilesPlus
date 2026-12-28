@@ -30,6 +30,10 @@ pub const K_FIRST_GENERATION: u64 = 1;
 /// Maximum retained prior generation mappings across rapid refreshes.
 pub const K_MAX_RETAINED_PREVIOUS_MAPPINGS: usize = 4;
 
+/// Byte cap for retained previous generation mappings (always keeps at least 1 prior
+/// mapping during transitions while bounding retained virtual/commit bytes under churn).
+pub const K_MAX_RETAINED_PREVIOUS_MAPPING_BYTES: usize = 64 * 1024 * 1024;
+
 /// Maximum retained `StorageSnapshot` kernel mappings.
 pub const K_MAX_RETAINED_STORAGE_SNAPSHOT_MAPPINGS: usize = 2;
 
@@ -43,12 +47,15 @@ pub struct PublishTimings {
 struct MappingSlot {
     _view: MappedViewGuard,
     _mapping: RawHandleGuard,
+    total_bytes: usize,
 }
 
 struct PublisherState {
     current: Option<MappingSlot>,
     previous_mappings: VecDeque<MappingSlot>,
     section_prefix: String,
+    max_payload_bytes: usize,
+    max_retained_previous_bytes: usize,
 }
 
 /// Publishes immutable, generation-sized shared-memory snapshots for UI readers.
@@ -77,6 +84,8 @@ impl SnapshotPublisher {
                 current: None,
                 previous_mappings: VecDeque::new(),
                 section_prefix: String::new(),
+                max_payload_bytes: K_SNAPSHOT_MAXIMUM_PAYLOAD_BYTES,
+                max_retained_previous_bytes: K_MAX_RETAINED_PREVIOUS_MAPPING_BYTES,
             }),
             generation: AtomicU64::new(0),
         }
@@ -134,6 +143,31 @@ impl SnapshotPublisher {
         }
         let generation = self.generation.load(Ordering::Acquire);
         format!("{}.{generation}", state.section_prefix)
+    }
+
+    #[must_use]
+    pub fn retained_mapping_count(&self) -> usize {
+        let state = self.state.lock();
+        usize::from(state.current.is_some()) + state.previous_mappings.len()
+    }
+
+    #[must_use]
+    pub fn retained_mapping_bytes(&self) -> usize {
+        let state = self.state.lock();
+        let cur = state.current.as_ref().map_or(0, |s| s.total_bytes);
+        let prev: usize = state.previous_mappings.iter().map(|s| s.total_bytes).sum();
+        cur.saturating_add(prev)
+    }
+
+    #[doc(hidden)]
+    pub fn set_limits_for_testing(
+        &self,
+        max_payload_bytes: usize,
+        max_retained_previous_bytes: usize,
+    ) {
+        let mut state = self.state.lock();
+        state.max_payload_bytes = max_payload_bytes.min(K_SNAPSHOT_MAXIMUM_PAYLOAD_BYTES);
+        state.max_retained_previous_bytes = max_retained_previous_bytes;
     }
 
     #[must_use]
@@ -199,10 +233,7 @@ impl SnapshotPublisher {
             t.copy_and_commit_ms = 0.0;
             t.serialized_bytes = payload_size;
         }
-        if state.current.is_none()
-            || payload_size == 0
-            || payload_size > K_SNAPSHOT_MAXIMUM_PAYLOAD_BYTES
-        {
+        if state.current.is_none() || payload_size == 0 || payload_size > state.max_payload_bytes {
             return 0;
         }
 
@@ -225,6 +256,13 @@ impl SnapshotPublisher {
         self.generation.store(new_generation, Ordering::Release);
 
         while state.previous_mappings.len() > K_MAX_RETAINED_PREVIOUS_MAPPINGS {
+            state.previous_mappings.pop_front();
+        }
+        while state.previous_mappings.len() > 1 {
+            let prev_bytes: usize = state.previous_mappings.iter().map(|s| s.total_bytes).sum();
+            if prev_bytes <= state.max_retained_previous_bytes {
+                break;
+            }
             state.previous_mappings.pop_front();
         }
 
@@ -313,6 +351,7 @@ fn create_generation_mapping(
     Some(MappingSlot {
         _view: view,
         _mapping: mapping,
+        total_bytes: total_size,
     })
 }
 
