@@ -1,6 +1,7 @@
 //! Storage analysis flat-arena tree, cushion treemap, and extension category engine.
 
 pub mod category_engine;
+pub mod ranking;
 pub mod tree;
 pub mod treemap;
 
@@ -8,6 +9,12 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 
 pub use category_engine::{CategoryDefinition, CategoryEngine, CategoryMatch};
+pub use ranking::{
+    K_DEFAULT_RANKING_LIMIT, K_MAX_STORAGE_CATEGORIES, K_RECENT_LARGE_MIN_BYTES,
+    K_THIRTY_DAYS_FILETIME, RankedFolderEntry, StorageCategoryRule, StorageCategoryRuleset,
+    StorageRankingKey, StorageRankingSnapshot, compute_storage_ranking_snapshot,
+    compute_storage_ranking_snapshot_cancellable,
+};
 pub use tree::{
     AllocationCoverage, CategorySummary, ExtensionSummary, K_STORAGE_CATEGORY_APPS,
     K_STORAGE_CATEGORY_ARCHIVES, K_STORAGE_CATEGORY_AUDIO, K_STORAGE_CATEGORY_CODE,
@@ -96,6 +103,19 @@ impl BoundedStorageTreeCache {
         if let Some((_, existing)) = self.entries.iter_mut().find(|(k, _)| k == scope_key) {
             let mut updated = (**existing).clone();
             updated.mark_coverage_status(status);
+            *existing = Arc::new(updated);
+        }
+    }
+
+    /// Reclassifies all cached trees in-memory using `ruleset` without re-scanning the filesystem.
+    pub fn reclassify_with_ruleset(
+        &mut self,
+        ruleset: &StorageCategoryRuleset,
+        use_allocated_for_order: bool,
+    ) {
+        for (_, existing) in &mut self.entries {
+            let mut updated = (**existing).clone();
+            updated.reclassify_with_ruleset(ruleset, use_allocated_for_order);
             *existing = Arc::new(updated);
         }
     }

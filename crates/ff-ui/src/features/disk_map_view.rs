@@ -13,8 +13,8 @@ use ff_ui_core::seams::storage_percentage::compute_storage_percentage;
 use ff_ui_core::seams::treemap_semantics::treemap_format_size;
 use ff_ui_core::storage::{
     CushionTreemap, ExtensionSummary, K_TREEMAP_MAX_DIMENSION, K_TREEMAP_MAX_PIXELS,
-    ScanCoverageStatus, StorageTree, TreemapHitResult, TreemapLayoutOptions,
-    clamp_treemap_dimensions_to_budget, format_node_allocated_label,
+    ScanCoverageStatus, StorageCategoryRuleset, StorageTree, TreemapHitResult,
+    TreemapLayoutOptions, clamp_treemap_dimensions_to_budget, format_node_allocated_label,
     format_summary_allocated_label,
 };
 use ff_ui_core::ui_theme::{ColorF, RectF, UiTheme};
@@ -328,6 +328,7 @@ pub struct DiskMapView {
     cached_drives: Vec<DriveMetadata>,
     tree: Option<Arc<StorageTree>>,
     tree_generation: u64,
+    category_ruleset: Arc<StorageCategoryRuleset>,
     scanning: bool,
     scan_files: u64,
     scan_folders: u64,
@@ -431,6 +432,7 @@ impl DiskMapView {
             cached_drives: Vec::new(),
             tree: None,
             tree_generation: 0,
+            category_ruleset: Arc::new(StorageCategoryRuleset::from_defaults(0)),
             scanning: false,
             scan_files: 0,
             scan_folders: 0,
@@ -495,6 +497,39 @@ impl DiskMapView {
         }
     }
 
+    /// Updates the committed storage category ruleset and reclassifies any attached tree
+    /// in-memory (no filesystem rescan), invalidating the baked treemap so custom category
+    /// colors and legend swatches update immediately (S6).
+    pub fn set_category_ruleset(&mut self, ruleset: Arc<StorageCategoryRuleset>) {
+        if self.category_ruleset.revision() == ruleset.revision()
+            && self.category_ruleset.same_rules_as(&ruleset)
+        {
+            return;
+        }
+        let next_ruleset = if self.category_ruleset.revision() == ruleset.revision() {
+            Arc::new(ruleset.with_revision(ruleset.revision().wrapping_add(1).max(1)))
+        } else {
+            ruleset
+        };
+        self.category_ruleset = next_ruleset;
+        if let Some(existing) = self.tree.as_ref() {
+            let mut updated = (**existing).clone();
+            updated.reclassify_with_ruleset(&self.category_ruleset, self.use_allocated);
+            self.tree = Some(Arc::new(updated));
+            self.tree_generation = self.tree_generation.wrapping_add(1).max(1);
+            self.cancel_pending_bakes();
+            self.baked_key = TreemapBakeKey::default();
+            self.failed_upload_key = None;
+            self.ext_rows_dirty = true;
+            self.notify_repaint();
+        }
+    }
+
+    #[must_use]
+    pub fn category_ruleset(&self) -> &Arc<StorageCategoryRuleset> {
+        &self.category_ruleset
+    }
+
     /// Attaches a new [`StorageTree`] revision.
     ///
     /// - On **same-scope** updates (progressive snapshots or refreshes of the same root path),
@@ -504,13 +539,23 @@ impl DiskMapView {
     /// - On **explicit scope changes** (different root path or `None`), bumps `scope_generation`,
     ///   cancels obsolete background bakes, and resets interaction context cleanly.
     pub fn set_tree(&mut self, tree: Option<Arc<StorageTree>>) {
-        let Some(new_tree) = tree else {
+        let Some(mut new_tree) = tree else {
             self.release_backing_buffers();
             self.rebuild_breadcrumb_layout();
             self.rebuild_header_layout();
             self.notify_repaint();
             return;
         };
+
+        // Defense-in-depth (S6/S7): if an incoming tree was classified under an older
+        // category ruleset revision (e.g., an in-flight scan started before a settings
+        // commit), reclassify it in-memory to match the committed ruleset before display.
+        if new_tree.category_ruleset_revision != self.category_ruleset.revision()
+            && (!self.category_ruleset.is_default() || new_tree.category_ruleset_revision != 0)
+        {
+            Arc::make_mut(&mut new_tree)
+                .reclassify_with_ruleset(&self.category_ruleset, self.use_allocated);
+        }
 
         let same_scope = self.tree.as_ref().is_some_and(|old| {
             !old.root_path.is_empty() && windows_path_equal(&old.root_path, &new_tree.root_path)
@@ -2204,8 +2249,8 @@ impl DiskMapView {
                 tree.extension_of(ext.ext_id),
                 ext.category_index,
                 dark_theme,
-                self.color_by_extension,
                 self.colorblind_safe,
+                self.color_by_extension,
             );
             if let Some(swb) = renderer
                 .solid_brush(to_d2d_color(swatch_col))

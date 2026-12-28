@@ -19,7 +19,8 @@ use std::time::Instant;
 
 use ff_protocol::settings::{
     BrowseViewMode, DensityPreference, Settings, SettingsPatch, ThemePreference,
-    commit_settings_patch, load_legacy_shortcut_settings, load_settings, shortcut_settings_path,
+    commit_settings_patch, load_legacy_shortcut_settings, load_settings,
+    settings_commit_generation, shortcut_settings_path,
 };
 use ff_protocol::snapshot_format::{DirectoryEnumerationStatus, SnapshotDirectory};
 use ff_protocol::ui_protocol::{
@@ -40,7 +41,7 @@ use ff_ui_core::navigation::{
     parse_navigation_path,
 };
 use ff_ui_core::seams::uia_identity::uia_hash_str;
-use ff_ui_core::storage::BoundedStorageTreeCache;
+use ff_ui_core::storage::{BoundedStorageTreeCache, StorageCategoryRuleset};
 use ff_ui_core::ui_theme::{RectF, UiDensityProfile, get_ui_theme};
 use ff_ui_core::uia::{UiaEventKind, UiaEventNotification, UiaOwnerState};
 use ff_ui_win32::d2d_renderer::D2DRenderer;
@@ -841,6 +842,7 @@ pub struct WindowShell {
     scanner: ParallelStorageScanner,
     storage_scan_delivery: Arc<StorageScanDeliverySlot>,
     storage_tree_cache: BoundedStorageTreeCache,
+    committed_category_ruleset: Arc<StorageCategoryRuleset>,
     active_storage_scan_scope: Option<String>,
     active_storage_scan_id: u64,
     displayed_storage_scope: String,
@@ -999,6 +1001,7 @@ impl WindowShell {
             scanner: ParallelStorageScanner::new(),
             storage_scan_delivery: Arc::new(StorageScanDeliverySlot::new()),
             storage_tree_cache: BoundedStorageTreeCache::single_scope(),
+            committed_category_ruleset: Arc::new(StorageCategoryRuleset::from_defaults(0)),
             active_storage_scan_scope: None,
             active_storage_scan_id: 0,
             displayed_storage_scope: String::new(),
@@ -2595,7 +2598,19 @@ impl WindowShell {
                 self.active_storage_scan_scope = None;
             }
         }
-        if let Some(tree) = update.tree {
+        if let Some(mut tree) = update.tree {
+            // Reclassify incoming progressive/final trees from scans started before a
+            // newer category ruleset committed (using `Arc::make_mut` to avoid cloning
+            // when this delivery owns the unique Arc) so cache and Disk Map never revert
+            // to an older category revision (S6/S7).
+            if tree.category_ruleset_revision != self.committed_category_ruleset.revision()
+                && (!self.committed_category_ruleset.is_default()
+                    || tree.category_ruleset_revision != 0)
+            {
+                let use_alloc = self.storage_analysis.use_allocated();
+                Arc::make_mut(&mut tree)
+                    .reclassify_with_ruleset(&self.committed_category_ruleset, use_alloc);
+            }
             self.storage_tree_cache
                 .insert(update.scope_key.clone(), Arc::clone(&tree));
             if scope_matches {
@@ -2709,7 +2724,11 @@ impl WindowShell {
 
         let hwnd_val = self.hwnd.0 as usize;
         let delivery = Arc::clone(&self.storage_scan_delivery);
-        let started = self.scanner.start_scan_events(
+        let scan_opts = ScanOptions {
+            use_allocated_for_order: self.storage_analysis.use_allocated(),
+            ..ScanOptions::default()
+        };
+        let started = self.scanner.start_scan_events_with_categories(
             &target,
             Some(Box::new(move |event| {
                 let _ = delivery.publish(scan_id, &scope_key, event, || {
@@ -2726,7 +2745,8 @@ impl WindowShell {
                     }
                 });
             })),
-            ScanOptions::default(),
+            scan_opts,
+            Some(Arc::clone(&self.committed_category_ruleset)),
         );
         if started {
             self.start_storage_scan_poll_timer();
@@ -4321,6 +4341,36 @@ impl WindowShell {
         if sort_changed {
             self.mark_or_refresh_uia_structure(false);
         }
+        self.sync_committed_storage_categories();
+    }
+
+    fn sync_committed_storage_categories(&mut self) {
+        let candidate = StorageCategoryRuleset::from_settings(
+            &self.settings.storage_categories,
+            settings_commit_generation(),
+        );
+        if self.committed_category_ruleset.same_rules_as(&candidate) {
+            return;
+        }
+        let next = if candidate.revision() == self.committed_category_ruleset.revision() {
+            Arc::new(
+                candidate.with_revision(
+                    self.committed_category_ruleset
+                        .revision()
+                        .wrapping_add(1)
+                        .max(1),
+                ),
+            )
+        } else {
+            Arc::new(candidate)
+        };
+        self.committed_category_ruleset = Arc::clone(&next);
+        let use_alloc = self.storage_analysis.use_allocated();
+        self.storage_tree_cache
+            .reclassify_with_ruleset(&next, use_alloc);
+        self.storage_analysis
+            .set_category_ruleset(Arc::clone(&next));
+        self.disk_map.set_category_ruleset(next);
     }
 
     fn reload_shortcuts_from_disk(&mut self) {
@@ -8211,6 +8261,7 @@ mod tests {
             scanner: ParallelStorageScanner::new(),
             storage_scan_delivery: Arc::new(StorageScanDeliverySlot::new()),
             storage_tree_cache: BoundedStorageTreeCache::single_scope(),
+            committed_category_ruleset: Arc::new(StorageCategoryRuleset::from_defaults(0)),
             active_storage_scan_scope: None,
             active_storage_scan_id: 0,
             displayed_storage_scope: String::new(),
@@ -8520,5 +8571,190 @@ mod tests {
             assert_eq!(pref, choice);
             assert_eq!(terminal_launch_candidates(&pref), expected_candidates);
         }
+    }
+
+    #[test]
+    fn s6_window_shell_syncs_committed_storage_categories_and_ignores_cancelled_drafts() {
+        use std::time::Duration;
+
+        use ff_ui_core::storage::{
+            K_STORAGE_CATEGORY_DOCUMENTS, K_STORAGE_FLAG_ALLOCATED_KNOWN, K_STORAGE_FLAG_DIR,
+            StorageNode, StorageTree,
+        };
+
+        let mut shell = new_headless_shell_for_uia_test();
+        let mut tree = StorageTree::new();
+        tree.root_path = r"C:\ShellCats".to_owned();
+        let (r0, rl0) = tree.append_name("ShellCats");
+        tree.nodes.push(StorageNode {
+            parent_idx: u32::MAX,
+            first_child_idx: 1,
+            child_count: 1,
+            name_offset: r0,
+            name_len: rl0,
+            flags: K_STORAGE_FLAG_DIR | K_STORAGE_FLAG_ALLOCATED_KNOWN,
+            ..Default::default()
+        });
+        let ext_pdf = tree.intern_extension(".pdf");
+        let (f0, fl0) = tree.append_name("paper.pdf");
+        tree.nodes.push(StorageNode {
+            parent_idx: 0,
+            name_offset: f0,
+            name_len: fl0,
+            ext_id: ext_pdf,
+            category_index: K_STORAGE_CATEGORY_DOCUMENTS,
+            flags: K_STORAGE_FLAG_ALLOCATED_KNOWN,
+            logical_bytes: 5_000_000,
+            allocated_bytes: 5_000_000,
+            estimated_allocated_bytes: 5_000_000,
+            ..Default::default()
+        });
+        tree.finalize_rollups_at(false, 134_100_000_000_000_000);
+        let arc_tree = Arc::new(tree);
+
+        shell
+            .storage_tree_cache
+            .insert(r"c:\shellcats".to_owned(), Arc::clone(&arc_tree));
+        shell.storage_analysis.set_tree(Some(Arc::clone(&arc_tree)));
+        shell.disk_map.set_tree(Some(arc_tree));
+        assert!(
+            shell
+                .storage_analysis
+                .wait_for_ranking_ready(Duration::from_secs(5))
+        );
+        let rev_initial = shell.committed_category_ruleset.revision();
+
+        // Unrelated setting change does NOT invalidate category ruleset or ranking cache.
+        shell.settings.preview_enabled = !shell.settings.preview_enabled;
+        shell.sync_committed_storage_categories();
+        assert_eq!(shell.committed_category_ruleset.revision(), rev_initial);
+
+        // Cancelled settings draft (mutated clone never committed to shell.settings) has zero effect.
+        let mut cancelled_draft = shell.settings.clone();
+        cancelled_draft.storage_categories = vec![("Cancelled".to_owned(), ".pdf".to_owned())];
+        drop(cancelled_draft);
+        shell.sync_committed_storage_categories();
+        assert_eq!(shell.committed_category_ruleset.revision(), rev_initial);
+
+        // Committed custom category moves .pdf to "Papers" across cache, Disk Map, and Storage Analysis!
+        shell.settings.storage_categories = vec![("Papers".to_owned(), ".pdf".to_owned())];
+        shell.sync_committed_storage_categories();
+        assert_ne!(shell.committed_category_ruleset.revision(), rev_initial);
+        let papers_idx = shell
+            .committed_category_ruleset
+            .find_category_index("Papers")
+            .expect("Papers category");
+        assert_eq!(
+            shell.storage_tree_cache.get(r"c:\shellcats").unwrap().nodes[1].category_index,
+            papers_idx
+        );
+        assert_eq!(
+            shell.disk_map.tree().unwrap().nodes[1].category_index,
+            papers_idx
+        );
+        shell
+            .storage_analysis
+            .set_active_category_filter(papers_idx as i8);
+        assert!(
+            shell
+                .storage_analysis
+                .wait_for_ranking_ready(Duration::from_secs(5))
+        );
+        assert_eq!(shell.storage_analysis.leaderboard_row_count(), 1);
+        assert_eq!(
+            shell
+                .storage_analysis
+                .leaderboard_row_summary(0)
+                .unwrap()
+                .name,
+            "paper.pdf"
+        );
+
+        // In-flight scan started under older ruleset rev (0) delivers a tree AFTER "Papers" committed:
+        // both `drain_storage_scan_delivery` and `DiskMapView::set_tree` must reclassify it to the
+        // current committed ruleset revision without reverting cache or Disk Map back to rev 0.
+        let mut stale_rev_tree = StorageTree::new();
+        stale_rev_tree.root_path = r"C:\ShellCats".to_owned();
+        let (sr0, srl0) = stale_rev_tree.append_name("ShellCats");
+        stale_rev_tree.nodes.push(StorageNode {
+            parent_idx: u32::MAX,
+            first_child_idx: 1,
+            child_count: 1,
+            name_offset: sr0,
+            name_len: srl0,
+            flags: K_STORAGE_FLAG_DIR | K_STORAGE_FLAG_ALLOCATED_KNOWN,
+            ..Default::default()
+        });
+        let s_ext = stale_rev_tree.intern_extension(".pdf");
+        let (sf0, sfl0) = stale_rev_tree.append_name("inflight_paper.pdf");
+        stale_rev_tree.nodes.push(StorageNode {
+            parent_idx: 0,
+            name_offset: sf0,
+            name_len: sfl0,
+            ext_id: s_ext,
+            category_index: K_STORAGE_CATEGORY_DOCUMENTS,
+            flags: K_STORAGE_FLAG_ALLOCATED_KNOWN,
+            logical_bytes: 7_000_000,
+            allocated_bytes: 7_000_000,
+            estimated_allocated_bytes: 7_000_000,
+            ..Default::default()
+        });
+        stale_rev_tree.finalize_rollups_at(false, 134_100_000_000_000_000);
+        assert_eq!(stale_rev_tree.category_ruleset_revision, 0);
+
+        // 1. Direct DiskMapView::set_tree defense-in-depth check
+        shell
+            .disk_map
+            .set_tree(Some(Arc::new(stale_rev_tree.clone())));
+        assert_eq!(
+            shell.disk_map.tree().unwrap().category_ruleset_revision,
+            shell.committed_category_ruleset.revision()
+        );
+        assert_eq!(
+            shell.disk_map.tree().unwrap().nodes[1].category_index,
+            papers_idx
+        );
+
+        // 2. Full WindowShell::drain_storage_scan_delivery check
+        shell.open_storage_analysis(r"C:\ShellCats");
+        shell.active_storage_scan_id = 42;
+        shell.displayed_storage_scope = r"c:\shellcats".to_owned();
+        shell.storage_scan_delivery.begin_scan(42);
+        let _ = shell.storage_scan_delivery.publish(
+            42,
+            r"c:\shellcats",
+            crate::features::parallel_storage_scanner::ScanEvent::Finished {
+                state: ScanTerminalState::Completed,
+                files: 1,
+                folders: 0,
+                bytes: 7_000_000,
+                tree: Some(Arc::new(stale_rev_tree)),
+            },
+            || true,
+        );
+        assert!(shell.drain_storage_scan_delivery());
+        let cached_after = shell.storage_tree_cache.get(r"c:\shellcats").unwrap();
+        assert_eq!(
+            cached_after.category_ruleset_revision,
+            shell.committed_category_ruleset.revision()
+        );
+        assert_eq!(cached_after.nodes[1].category_index, papers_idx);
+        assert_eq!(
+            shell.disk_map.tree().unwrap().nodes[1].category_index,
+            papers_idx
+        );
+        assert!(
+            shell
+                .storage_analysis
+                .wait_for_ranking_ready(Duration::from_secs(5))
+        );
+        assert_eq!(
+            shell
+                .storage_analysis
+                .leaderboard_row_summary(0)
+                .unwrap()
+                .name,
+            "inflight_paper.pdf"
+        );
     }
 }

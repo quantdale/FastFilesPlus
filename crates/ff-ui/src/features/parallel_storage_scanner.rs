@@ -20,8 +20,8 @@ use crossbeam_deque::{Steal, Stealer, Worker};
 use ff_ui_core::storage::{
     K_STORAGE_CATEGORY_OTHER, K_STORAGE_FLAG_ALLOCATED_KNOWN, K_STORAGE_FLAG_CLOUD_PLACEHOLDER,
     K_STORAGE_FLAG_DIR, K_STORAGE_FLAG_IDENTITY_UNCERTAIN, K_STORAGE_FLAG_PARTIAL,
-    K_STORAGE_FLAG_SPARSE_OR_COMPRESSED, ScanCoverageStatus, StorageFileIdentity, StorageNode,
-    StorageTree,
+    K_STORAGE_FLAG_SPARSE_OR_COMPRESSED, ScanCoverageStatus, StorageCategoryRuleset,
+    StorageFileIdentity, StorageNode, StorageTree,
 };
 use ff_ui_win32::extended_path::{extended_length_path, strip_extended_length_prefix};
 use ff_ui_win32::guards::{
@@ -827,6 +827,7 @@ type FinalRollupHook = Arc<dyn Fn() + Send + Sync>;
 struct Session {
     root_path: String,
     options: ScanOptions,
+    category_ruleset: Option<Arc<StorageCategoryRuleset>>,
     callback: Option<ScanEventCallback>,
     cancelled: AtomicBool,
     failed: AtomicBool,
@@ -1031,9 +1032,10 @@ impl Session {
         } else {
             tree.scan_complete = true;
         }
-        if !tree.finalize_rollups_cancellable(
+        if !tree.finalize_rollups_with_ruleset_cancellable(
             self.options.use_allocated_for_order,
             current_filetime(),
+            self.category_ruleset.as_deref(),
             || self.cancelled.load(Ordering::Relaxed) || self.failed.load(Ordering::Relaxed),
         ) {
             return None;
@@ -1901,10 +1903,29 @@ struct SessionSetup {
     stealers: Arc<[Stealer<WorkItem>]>,
 }
 
+#[cfg(test)]
 fn build_session_and_workers(
     normalized_root: String,
     callback: Option<ScanEventCallback>,
     options: ScanOptions,
+    dir_fault_hook: Option<ScanDirFaultHook>,
+    final_rollup_hook: Option<FinalRollupHook>,
+) -> Option<SessionSetup> {
+    build_session_and_workers_with_categories(
+        normalized_root,
+        callback,
+        options,
+        None,
+        dir_fault_hook,
+        final_rollup_hook,
+    )
+}
+
+fn build_session_and_workers_with_categories(
+    normalized_root: String,
+    callback: Option<ScanEventCallback>,
+    options: ScanOptions,
+    category_ruleset: Option<Arc<StorageCategoryRuleset>>,
     #[cfg(test)] dir_fault_hook: Option<ScanDirFaultHook>,
     #[cfg(test)] final_rollup_hook: Option<FinalRollupHook>,
 ) -> Option<SessionSetup> {
@@ -1912,6 +1933,7 @@ fn build_session_and_workers(
     let session = Arc::new(Session {
         root_path: normalized_root.clone(),
         options,
+        category_ruleset,
         callback,
         cancelled: AtomicBool::new(false),
         failed: AtomicBool::new(false),
@@ -1970,6 +1992,7 @@ struct PendingReplacement {
     normalized_root: String,
     callback: Option<ScanEventCallback>,
     options: ScanOptions,
+    category_ruleset: Option<Arc<StorageCategoryRuleset>>,
     #[cfg(test)]
     dir_fault_hook: Option<ScanDirFaultHook>,
     #[cfg(test)]
@@ -2040,10 +2063,11 @@ impl ScannerRuntime {
             session,
             workers,
             stealers,
-        }) = build_session_and_workers(
+        }) = build_session_and_workers_with_categories(
             req.normalized_root,
             req.callback,
             req.options,
+            req.category_ruleset,
             #[cfg(test)]
             req.dir_fault_hook,
             #[cfg(test)]
@@ -2411,10 +2435,23 @@ impl ParallelStorageScanner {
         callback: Option<ScanEventCallback>,
         options: ScanOptions,
     ) -> bool {
-        self.start_scan_internal(
+        self.start_scan_events_with_categories(root_path, callback, options, None)
+    }
+
+    /// Starts an asynchronous storage scan applying a committed [`StorageCategoryRuleset`]
+    /// during rollup classification (S6).
+    pub fn start_scan_events_with_categories(
+        &self,
+        root_path: &str,
+        callback: Option<ScanEventCallback>,
+        options: ScanOptions,
+        category_ruleset: Option<Arc<StorageCategoryRuleset>>,
+    ) -> bool {
+        self.start_scan_internal_with_categories(
             root_path,
             callback,
             options,
+            category_ruleset,
             #[cfg(test)]
             None,
             #[cfg(test)]
@@ -2422,11 +2459,33 @@ impl ParallelStorageScanner {
         )
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn start_scan_internal(
         &self,
         root_path: &str,
         callback: Option<ScanEventCallback>,
         options: ScanOptions,
+        #[cfg(test)] dir_fault_hook: Option<ScanDirFaultHook>,
+        #[cfg(test)] final_rollup_hook: Option<FinalRollupHook>,
+    ) -> bool {
+        self.start_scan_internal_with_categories(
+            root_path,
+            callback,
+            options,
+            None,
+            #[cfg(test)]
+            dir_fault_hook,
+            #[cfg(test)]
+            final_rollup_hook,
+        )
+    }
+
+    fn start_scan_internal_with_categories(
+        &self,
+        root_path: &str,
+        callback: Option<ScanEventCallback>,
+        options: ScanOptions,
+        category_ruleset: Option<Arc<StorageCategoryRuleset>>,
         #[cfg(test)] dir_fault_hook: Option<ScanDirFaultHook>,
         #[cfg(test)] final_rollup_hook: Option<FinalRollupHook>,
     ) -> bool {
@@ -2467,6 +2526,7 @@ impl ParallelStorageScanner {
                 normalized_root,
                 callback,
                 options,
+                category_ruleset,
                 #[cfg(test)]
                 dir_fault_hook,
                 #[cfg(test)]
@@ -2582,19 +2642,48 @@ impl ParallelStorageScanner {
     /// avoiding per-scan OS thread creation and buffer zero-fill overhead.
     #[must_use]
     pub fn scan_sync(root_path: &str, options: ScanOptions) -> Option<Arc<StorageTree>> {
-        Self::scan_sync_with_pool(
+        Self::scan_sync_with_categories(root_path, options, None)
+    }
+
+    /// Synchronous convenience scan applying a committed [`StorageCategoryRuleset`] (S6).
+    #[must_use]
+    pub fn scan_sync_with_categories(
+        root_path: &str,
+        options: ScanOptions,
+        category_ruleset: Option<Arc<StorageCategoryRuleset>>,
+    ) -> Option<Arc<StorageTree>> {
+        Self::scan_sync_with_pool_and_categories(
             root_path,
             options,
             ScannerWorkerPool::global(),
+            category_ruleset,
             #[cfg(test)]
             None,
         )
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn scan_sync_with_pool(
         root_path: &str,
         options: ScanOptions,
         worker_pool: &Arc<ScannerWorkerPool>,
+        #[cfg(test)] dir_fault_hook: Option<ScanDirFaultHook>,
+    ) -> Option<Arc<StorageTree>> {
+        Self::scan_sync_with_pool_and_categories(
+            root_path,
+            options,
+            worker_pool,
+            None,
+            #[cfg(test)]
+            dir_fault_hook,
+        )
+    }
+
+    fn scan_sync_with_pool_and_categories(
+        root_path: &str,
+        options: ScanOptions,
+        worker_pool: &Arc<ScannerWorkerPool>,
+        category_ruleset: Option<Arc<StorageCategoryRuleset>>,
         #[cfg(test)] dir_fault_hook: Option<ScanDirFaultHook>,
     ) -> Option<Arc<StorageTree>> {
         let normalized_root = normalize_scan_root(root_path);
@@ -2608,10 +2697,11 @@ impl ParallelStorageScanner {
             session,
             workers,
             stealers,
-        } = build_session_and_workers(
+        } = build_session_and_workers_with_categories(
             normalized_root,
             None,
             sync_opts,
+            category_ruleset,
             #[cfg(test)]
             dir_fault_hook,
             #[cfg(test)]

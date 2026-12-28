@@ -7,6 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::seams::treemap_semantics::treemap_format_size;
 
+use super::ranking::{K_MAX_STORAGE_CATEGORIES, StorageCategoryRuleset};
+
 #[derive(Default)]
 struct FastExtHasher(u64);
 
@@ -754,6 +756,14 @@ pub struct StorageTree {
     pub top_largest_files: Vec<u32>,
     pub top_largest_folders: Vec<u32>,
     pub recent_large_files: Vec<u32>,
+    /// 30-day cutoff timestamp (Windows FILETIME) captured during `finalize_rollups`.
+    pub recent_cutoff_ft: u64,
+    /// Revision of the committed [`StorageCategoryRuleset`] used to classify this tree (`0` = defaults).
+    pub category_ruleset_revision: u64,
+    /// `(id, label)` pairs indexed by `category_index`; empty means built-in defaults (`0..10`).
+    pub category_labels: Vec<(String, String)>,
+    /// Cached `ext_id -> category_index` mapping matching the active classification ruleset.
+    pub ext_categories: Vec<u8>,
     pub scan_elapsed_ms: u64,
     pub is_partial: bool,
     pub scan_complete: bool,
@@ -1214,12 +1224,135 @@ impl StorageTree {
         }
     }
 
+    #[must_use]
+    pub fn category_for_ext_id(&self, ext_id: u16) -> u8 {
+        if let Some(&cat) = self.ext_categories.get(usize::from(ext_id)) {
+            return cat;
+        }
+        Self::classify_extension(self.extension_of(ext_id))
+    }
+
+    #[must_use]
+    pub fn category_label_for(&self, cat: u8) -> &str {
+        if let Some((_, label)) = self.category_labels.get(usize::from(cat)) {
+            return label.as_str();
+        }
+        Self::category_label(cat)
+    }
+
+    #[must_use]
+    pub fn category_id_for(&self, cat: u8) -> &str {
+        if let Some((id, _)) = self.category_labels.get(usize::from(cat)) {
+            return id.as_str();
+        }
+        Self::category_id(cat)
+    }
+
+    /// Reclassifies all file nodes, extension summaries, and category totals in-memory
+    /// using `ruleset` without re-enumerating the filesystem (S6).
+    pub fn reclassify_with_ruleset(
+        &mut self,
+        ruleset: &StorageCategoryRuleset,
+        use_allocated_for_order: bool,
+    ) {
+        let ext_cats = ruleset.map_tree_extensions(&self.extensions);
+        let cat_count = ruleset.category_count().clamp(1, K_MAX_STORAGE_CATEGORIES);
+        self.category_ruleset_revision = ruleset.revision();
+        self.category_labels = ruleset.category_labels_table();
+        self.ext_categories = ext_cats;
+
+        for node in &mut self.nodes {
+            if !node.is_dir() {
+                node.category_index = self
+                    .ext_categories
+                    .get(usize::from(node.ext_id))
+                    .copied()
+                    .unwrap_or(K_STORAGE_CATEGORY_OTHER);
+            }
+        }
+
+        let mut cat_totals: Vec<CategorySummary> = (0..cat_count)
+            .map(|c| {
+                let cat = c as u8;
+                CategorySummary {
+                    category_index: cat,
+                    id: ruleset.category_id(cat).to_owned(),
+                    label: ruleset.category_label(cat).to_owned(),
+                    ..Default::default()
+                }
+            })
+            .collect();
+        let mut cat_cov_flags = vec![(false, false); cat_count];
+
+        for ext in &mut self.extension_breakdown {
+            let cat = self
+                .ext_categories
+                .get(usize::from(ext.ext_id))
+                .copied()
+                .unwrap_or(K_STORAGE_CATEGORY_OTHER);
+            ext.category_index = cat;
+            if ext.file_count == 0 {
+                continue;
+            }
+            let ci = usize::from(cat);
+            let cs = &mut cat_totals[ci];
+            cs.logical_bytes = cs.logical_bytes.saturating_add(ext.logical_bytes);
+            cs.allocated_bytes = cs.allocated_bytes.saturating_add(ext.allocated_bytes);
+            cs.estimated_allocated_bytes = cs
+                .estimated_allocated_bytes
+                .saturating_add(ext.effective_allocated_bytes());
+            cs.file_count = cs.file_count.saturating_add(ext.file_count);
+            cs.shared_alias_count = cs.shared_alias_count.saturating_add(ext.shared_alias_count);
+            cs.identity_uncertain |= ext.identity_uncertain;
+            match ext.allocation_coverage {
+                AllocationCoverage::Exact => cat_cov_flags[ci].0 = true,
+                AllocationCoverage::Partial => {
+                    cat_cov_flags[ci].0 = true;
+                    cat_cov_flags[ci].1 = true;
+                }
+                AllocationCoverage::Unknown => cat_cov_flags[ci].1 = true,
+            }
+        }
+
+        for (cs, &(has_known, has_unknown)) in cat_totals.iter_mut().zip(cat_cov_flags.iter()) {
+            if cs.file_count > 0 {
+                cs.allocation_coverage = resolve_coverage(has_known, has_unknown);
+            }
+        }
+
+        self.category_breakdown = cat_totals
+            .into_iter()
+            .filter(|cs| cs.file_count > 0)
+            .collect();
+        self.category_breakdown.sort_by(|a, b| {
+            let ma = if use_allocated_for_order {
+                a.effective_allocated_bytes()
+            } else {
+                a.logical_bytes
+            };
+            let mb = if use_allocated_for_order {
+                b.effective_allocated_bytes()
+            } else {
+                b.logical_bytes
+            };
+            mb.cmp(&ma)
+                .then_with(|| b.logical_bytes.cmp(&a.logical_bytes))
+                .then_with(|| b.file_count.cmp(&a.file_count))
+                .then_with(|| a.category_index.cmp(&b.category_index))
+        });
+    }
+
     pub fn finalize_rollups(&mut self, use_allocated_for_order: bool) {
         self.finalize_rollups_at(use_allocated_for_order, current_utc_filetime());
     }
 
     pub fn finalize_rollups_at(&mut self, use_allocated_for_order: bool, now_ft: u64) {
-        let _ = self.finalize_rollups_cancellable(use_allocated_for_order, now_ft, || false);
+        let _ = self.finalize_rollups_with_ruleset_cancellable(
+            use_allocated_for_order,
+            now_ft,
+            None,
+            || false,
+        );
     }
 
     /// Runs full storage tree deduplication, bottom-up rollups, sibling sorting, and top-K
@@ -1230,6 +1363,23 @@ impl StorageTree {
         &mut self,
         use_allocated_for_order: bool,
         now_ft: u64,
+        is_cancelled: impl Fn() -> bool,
+    ) -> bool {
+        self.finalize_rollups_with_ruleset_cancellable(
+            use_allocated_for_order,
+            now_ft,
+            None,
+            is_cancelled,
+        )
+    }
+
+    /// Variant of [`Self::finalize_rollups_cancellable`] that applies a committed
+    /// [`StorageCategoryRuleset`] (when `Some`) during pass 3 without requiring a second walk.
+    pub fn finalize_rollups_with_ruleset_cancellable(
+        &mut self,
+        use_allocated_for_order: bool,
+        now_ft: u64,
+        ruleset: Option<&StorageCategoryRuleset>,
         is_cancelled: impl Fn() -> bool,
     ) -> bool {
         self.extension_breakdown.clear();
@@ -1579,19 +1729,46 @@ impl StorageTree {
 
         // Pass 3: Extension breakdown, category breakdown, and top-K min-heaps,
         // keeping measured bytes and estimated totals distinct.
+        let cat_count = if let Some(rs) = ruleset {
+            self.category_ruleset_revision = rs.revision();
+            self.category_labels = rs.category_labels_table();
+            self.ext_categories = rs.map_tree_extensions(&self.extensions);
+            rs.category_count().clamp(1, K_MAX_STORAGE_CATEGORIES)
+        } else {
+            self.ext_categories = self
+                .extensions
+                .iter()
+                .enumerate()
+                .map(|(i, ext)| {
+                    if i == 0 || ext.is_empty() {
+                        K_STORAGE_CATEGORY_OTHER
+                    } else {
+                        Self::classify_extension(ext)
+                    }
+                })
+                .collect();
+            if self.category_labels.is_empty() {
+                K_STORAGE_CATEGORY_COUNT
+            } else {
+                self.category_labels
+                    .len()
+                    .clamp(1, K_MAX_STORAGE_CATEGORIES)
+            }
+        };
+
         let mut ext_totals = vec![ExtensionSummary::default(); self.extensions.len()];
         let mut ext_cov_flags = vec![(false, false); self.extensions.len()]; // (has_known, has_unknown)
         for (i, es) in ext_totals.iter_mut().enumerate() {
             es.ext_id = i as u16;
         }
 
-        let mut cat_totals: [CategorySummary; K_STORAGE_CATEGORY_COUNT] =
-            std::array::from_fn(|c| {
+        let mut cat_totals: Vec<CategorySummary> = (0..cat_count)
+            .map(|c| {
                 let cat = c as u8;
                 CategorySummary {
                     category_index: cat,
-                    id: Self::category_id(cat).to_owned(),
-                    label: Self::category_label(cat).to_owned(),
+                    id: self.category_id_for(cat).to_owned(),
+                    label: self.category_label_for(cat).to_owned(),
                     logical_bytes: 0,
                     allocated_bytes: 0,
                     estimated_allocated_bytes: 0,
@@ -1600,8 +1777,9 @@ impl StorageTree {
                     file_count: 0,
                     shared_alias_count: 0,
                 }
-            });
-        let mut cat_cov_flags = [(false, false); K_STORAGE_CATEGORY_COUNT];
+            })
+            .collect();
+        let mut cat_cov_flags = vec![(false, false); cat_count];
 
         const MAX_LARGEST_FILES: usize = 500;
         const MAX_LARGEST_FOLDERS: usize = 200;
@@ -1609,6 +1787,7 @@ impl StorageTree {
         const RECENT_LARGE_MIN_BYTES: u64 = 10 * 1024 * 1024;
         const THIRTY_DAYS_FILETIME: u64 = 30 * 24 * 60 * 60 * 10_000_000;
         let recent_cutoff_ft = now_ft.saturating_sub(THIRTY_DAYS_FILETIME);
+        self.recent_cutoff_ft = recent_cutoff_ft;
 
         let mut largest_file_heap = BinaryHeap::with_capacity(MAX_LARGEST_FILES + 1);
         let mut largest_folder_heap = BinaryHeap::with_capacity(MAX_LARGEST_FOLDERS + 1);
@@ -1617,7 +1796,9 @@ impl StorageTree {
         let mut min_folder_primary = 0u64;
         let mut min_recent_primary = 0u64;
 
-        for (idx, n) in self.nodes.iter().enumerate() {
+        let apply_ruleset_to_nodes = ruleset.is_some();
+
+        for (idx, n) in self.nodes.iter_mut().enumerate() {
             if (idx & 1023) == 0 && is_cancelled() {
                 return false;
             }
@@ -1649,7 +1830,15 @@ impl StorageTree {
                 continue;
             }
 
-            let cat = if usize::from(n.category_index) < K_STORAGE_CATEGORY_COUNT {
+            if apply_ruleset_to_nodes {
+                n.category_index = self
+                    .ext_categories
+                    .get(usize::from(n.ext_id))
+                    .copied()
+                    .unwrap_or(K_STORAGE_CATEGORY_OTHER);
+            }
+
+            let cat = if usize::from(n.category_index) < cat_count {
                 n.category_index
             } else {
                 K_STORAGE_CATEGORY_OTHER

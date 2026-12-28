@@ -1058,3 +1058,228 @@ fn bench_u4_u7_storage_rendering_and_lifetime() {
         peak_retained_bytes as f64 / 1024.0,
     );
 }
+
+/// S4-S7 benchmark: 505 videos + 1 doc cutoff oracle, sparse logical vs allocated reversal,
+/// custom category reclassification, and 1,050,001-node synthetic tree filter-switch / cache /
+/// scratch / unchanged-paint metrics.
+#[test]
+#[ignore]
+fn bench_s4_s7_ranking_accuracy_and_perf() {
+    use std::time::Duration;
+
+    use ff_ui::features::storage_analysis_view::{
+        K_MAX_RANKING_CACHE_VARIANTS, LeaderboardTab, StorageAnalysisView,
+    };
+    use ff_ui::shell_bridge::{BridgeRectF, StorageAnalysisHost};
+    use ff_ui_core::storage::{
+        K_STORAGE_CATEGORY_CODE, K_STORAGE_CATEGORY_DOCUMENTS, K_STORAGE_CATEGORY_VIDEOS,
+        K_STORAGE_FLAG_SPARSE_OR_COMPRESSED, StorageCategoryRuleset,
+    };
+
+    let now_ft = 134_100_000_000_000_000u64;
+
+    // 1. S4, S5, S6 oracle fixture: 505 larger videos + 1 document + sparse logical leader vs physical leader
+    let mut tree = StorageTree::new();
+    tree.root_path = r"C:\Oracle".to_owned();
+    let (r0, rl0) = tree.append_name("Oracle");
+    let total_files = 505 + 1 + 2;
+    tree.nodes.push(StorageNode {
+        parent_idx: u32::MAX,
+        first_child_idx: 1,
+        child_count: total_files as u32,
+        name_offset: r0,
+        name_len: rl0,
+        flags: K_STORAGE_FLAG_DIR | K_STORAGE_FLAG_ALLOCATED_KNOWN,
+        ..Default::default()
+    });
+    let ext_mp4 = tree.intern_extension(".mp4");
+    let ext_pdf = tree.intern_extension(".pdf");
+    let ext_bin = tree.intern_extension(".bin");
+    for i in 0..505u64 {
+        let (o, l) = tree.append_name(&format!("vid_{i:04}.mp4"));
+        let sz = 20_000_000 + i * 4096;
+        tree.nodes.push(StorageNode {
+            parent_idx: 0,
+            name_offset: o,
+            name_len: l,
+            ext_id: ext_mp4,
+            category_index: K_STORAGE_CATEGORY_VIDEOS,
+            flags: K_STORAGE_FLAG_ALLOCATED_KNOWN,
+            logical_bytes: sz,
+            allocated_bytes: sz,
+            estimated_allocated_bytes: sz,
+            modified_time: now_ft,
+            ..Default::default()
+        });
+    }
+    // 1 document smaller than all 505 videos (missed by global top-500 cutoff in baseline!)
+    let (od, ld) = tree.append_name("report.pdf");
+    tree.nodes.push(StorageNode {
+        parent_idx: 0,
+        name_offset: od,
+        name_len: ld,
+        ext_id: ext_pdf,
+        category_index: K_STORAGE_CATEGORY_DOCUMENTS,
+        flags: K_STORAGE_FLAG_ALLOCATED_KNOWN,
+        logical_bytes: 12_000_000,
+        allocated_bytes: 12_000_000,
+        estimated_allocated_bytes: 12_000_000,
+        modified_time: now_ft,
+        ..Default::default()
+    });
+    // Sparse logical leader (200 MB logical, 4 KB allocated) vs allocated leader (80 MB physical)
+    let (osp, lsp) = tree.append_name("sparse_leader.bin");
+    tree.nodes.push(StorageNode {
+        parent_idx: 0,
+        name_offset: osp,
+        name_len: lsp,
+        ext_id: ext_bin,
+        category_index: K_STORAGE_CATEGORY_CODE,
+        flags: K_STORAGE_FLAG_ALLOCATED_KNOWN | K_STORAGE_FLAG_SPARSE_OR_COMPRESSED,
+        logical_bytes: 200_000_000,
+        allocated_bytes: 4_096,
+        estimated_allocated_bytes: 4_096,
+        modified_time: now_ft,
+        ..Default::default()
+    });
+    let (oph, lph) = tree.append_name("physical_leader.bin");
+    tree.nodes.push(StorageNode {
+        parent_idx: 0,
+        name_offset: oph,
+        name_len: lph,
+        ext_id: ext_bin,
+        category_index: K_STORAGE_CATEGORY_CODE,
+        flags: K_STORAGE_FLAG_ALLOCATED_KNOWN,
+        logical_bytes: 80_000_000,
+        allocated_bytes: 80_000_000,
+        estimated_allocated_bytes: 80_000_000,
+        modified_time: now_ft,
+        ..Default::default()
+    });
+    tree.finalize_rollups_at(false, now_ft);
+    let arc_oracle = Arc::new(tree);
+
+    let mut view = StorageAnalysisView::new();
+    view.set_bounds(BridgeRectF {
+        left: 0.0,
+        top: 0.0,
+        right: 1200.0,
+        bottom: 800.0,
+    });
+    view.set_tree(Some(Arc::clone(&arc_oracle)));
+    view.set_active_category_filter(K_STORAGE_CATEGORY_DOCUMENTS as i8);
+    assert!(view.wait_for_ranking_ready(Duration::from_secs(5)));
+    let s4_doc_count = view.leaderboard_row_count();
+    let s4_doc_top = view
+        .leaderboard_row_summary(0)
+        .map(|r| r.name)
+        .unwrap_or_default();
+    assert_eq!(s4_doc_count, 1);
+    assert_eq!(s4_doc_top, "report.pdf");
+
+    view.set_active_category_filter(K_STORAGE_CATEGORY_CODE as i8);
+    assert!(view.wait_for_ranking_ready(Duration::from_secs(5)));
+    let s5_logical_top = view.leaderboard_row_summary(0).unwrap().name;
+    view.set_use_allocated(true);
+    assert!(view.wait_for_ranking_ready(Duration::from_secs(5)));
+    let s5_alloc_top = view.leaderboard_row_summary(0).unwrap().name;
+    assert_eq!(s5_logical_top, "sparse_leader.bin");
+    assert_eq!(s5_alloc_top, "physical_leader.bin");
+
+    let custom_rs = Arc::new(StorageCategoryRuleset::from_settings(
+        &[("Research".to_owned(), ".pdf".to_owned())],
+        1,
+    ));
+    let research_idx = custom_rs.find_category_index("Research").unwrap();
+    view.set_category_ruleset(custom_rs);
+    view.set_active_category_filter(research_idx as i8);
+    assert!(view.wait_for_ranking_ready(Duration::from_secs(5)));
+    let s6_custom_top = view.leaderboard_row_summary(0).unwrap().name;
+    assert_eq!(s6_custom_top, "report.pdf");
+
+    println!("S4_AFTER docs_ranked_under_doc_filter={s4_doc_count} top={s4_doc_top} (baseline=0)");
+    println!(
+        "S5_AFTER logical_top={s5_logical_top} allocated_top={s5_alloc_top} (baseline stayed sparse)"
+    );
+    println!("S6_AFTER custom_research_top={s6_custom_top}");
+
+    // 2. S7 after-fix: 1,050,001-node synthetic tree (50,000 dirs x 20 files)
+    let million_tree = build_synthetic_tree(50_000, 20);
+    let node_count = million_tree.nodes.len();
+    let mut big_view = StorageAnalysisView::new();
+    big_view.set_bounds(BridgeRectF {
+        left: 0.0,
+        top: 0.0,
+        right: 1200.0,
+        bottom: 800.0,
+    });
+    big_view.set_tree(Some(Arc::clone(&million_tree)));
+    big_view.set_active_tab(LeaderboardTab::LargestFolders);
+    assert!(big_view.wait_for_ranking_ready(Duration::from_secs(10)));
+
+    let mut renderer = ff_ui_win32::d2d_renderer::D2DRenderer::new();
+    let theme = ff_ui_core::ui_theme::UiTheme::default();
+
+    // Cold switches (2 uncached categories): measure foreground input delay + total off-thread settle.
+    let mut cold_fg_ms = Vec::new();
+    let mut cold_total_ms = Vec::new();
+    for cat in [
+        K_STORAGE_CATEGORY_CODE as i8,
+        K_STORAGE_CATEGORY_VIDEOS as i8,
+    ] {
+        let t = Instant::now();
+        big_view.set_active_category_filter(cat);
+        big_view.render(&mut renderer, &theme, true);
+        cold_fg_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+        assert!(big_view.wait_for_ranking_ready(Duration::from_secs(10)));
+        big_view.render(&mut renderer, &theme, true);
+        cold_total_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    // Repeat alternating switches (6 cached hits) — zero worker recomputation!
+    let jobs_before_repeats = big_view.ranking_stats().completed_jobs;
+    let mut repeat_switch_ms = Vec::with_capacity(6);
+    for step in 0..6usize {
+        let cat = if step % 2 == 0 {
+            K_STORAGE_CATEGORY_CODE as i8
+        } else {
+            K_STORAGE_CATEGORY_VIDEOS as i8
+        };
+        let t = Instant::now();
+        big_view.set_active_category_filter(cat);
+        big_view.render(&mut renderer, &theme, true);
+        repeat_switch_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+    }
+    let jobs_after_repeats = big_view.ranking_stats().completed_jobs;
+    assert_eq!(
+        jobs_after_repeats, jobs_before_repeats,
+        "cached alternating switches must not trigger full-tree recomputation"
+    );
+
+    // 20 unchanged repaints — zero full-tree passes, zero ranking jobs!
+    let mut unchanged_paint_ms = Vec::with_capacity(20);
+    for _ in 0..20 {
+        let t = Instant::now();
+        big_view.render(&mut renderer, &theme, true);
+        unchanged_paint_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+    }
+    let stats = big_view.ranking_stats();
+    assert_eq!(stats.completed_jobs, jobs_after_repeats);
+    assert_eq!(stats.full_tree_passes_on_paint, 0);
+    assert!(stats.cached_variants <= K_MAX_RANKING_CACHE_VARIANTS);
+
+    let cold_fg_p95 = percentile(&mut cold_fg_ms, 0.95);
+    let cold_total_p95 = percentile(&mut cold_total_ms, 0.95);
+    let repeat_p50 = percentile(&mut repeat_switch_ms.clone(), 0.50);
+    let repeat_p95 = percentile(&mut repeat_switch_ms, 0.95);
+    let unchanged_p95 = percentile(&mut unchanged_paint_ms, 0.95);
+
+    println!(
+        "BENCH_METRIC track=S name=million_node_cat_switch_after nodes={node_count} cold_fg_p95_ms={cold_fg_p95:.3} cold_total_p95_ms={cold_total_p95:.2} repeat_p50_ms={repeat_p50:.3} repeat_p95_ms={repeat_p95:.3} unchanged_paint_p95_ms={unchanged_p95:.3} peak_scratch_mib={:.2} cached_variants={} cached_kib={:.1} paint_full_tree_passes={} cache_hits={}",
+        stats.peak_scratch_bytes as f64 / (1024.0 * 1024.0),
+        stats.cached_variants,
+        stats.cached_bytes as f64 / 1024.0,
+        stats.full_tree_passes_on_paint,
+        stats.cache_hits,
+    );
+}

@@ -715,3 +715,241 @@ fn a4_a5_a6_ntfs_hard_links_alias_removal_scope_change_and_sparse_known_zero() {
             .is_hard_link_alias()
     );
 }
+
+#[test]
+fn s4_s5_s6_s7_end_to_end_scanner_custom_categories_views_and_concurrent_replacement() {
+    use std::time::Duration;
+
+    use ff_ui::features::disk_map_view::DiskMapView;
+    use ff_ui::features::storage_analysis_view::{LeaderboardTab, StorageAnalysisView};
+    use ff_ui::shell_bridge::{BridgeRectF, StorageAnalysisHost};
+    use ff_ui_core::storage::{
+        CushionTreemap, K_STORAGE_CATEGORY_OTHER, StorageCategoryRuleset, TreemapLayoutOptions,
+    };
+    use ff_ui_win32::treemap_simd::render_treemap_into_bgra_bytes;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().join("s4_s7_root");
+    let sparse_dir = root.join("sparse_bucket");
+    let phys_dir = root.join("physical_bucket");
+    let docs_dir = root.join("docs_bucket");
+    fs::create_dir_all(&sparse_dir).expect("mkdir sparse");
+    fs::create_dir_all(&phys_dir).expect("mkdir phys");
+    fs::create_dir_all(&docs_dir).expect("mkdir docs");
+
+    // 1. Real NTFS sparse file (16 MiB logical, 0 B physical) vs physical file (11 MiB logical & physical).
+    let sparse_file = sparse_dir.join("huge_sparse.rs");
+    {
+        let _f = File::create(&sparse_file).expect("create sparse");
+    }
+    let sparse_out = Command::new("fsutil")
+        .args(["sparse", "setflag", &sparse_file.to_string_lossy()])
+        .output()
+        .expect("run fsutil sparse setflag");
+    assert!(
+        sparse_out.status.success(),
+        "fsutil sparse setflag failed: {}",
+        String::from_utf8_lossy(&sparse_out.stderr)
+    );
+    {
+        let f = fs::OpenOptions::new()
+            .write(true)
+            .open(&sparse_file)
+            .expect("open sparse");
+        f.set_len(16 * 1024 * 1024).expect("set_len 16 MiB sparse");
+    }
+
+    let phys_file = phys_dir.join("real_code.rs");
+    fs::write(&phys_file, vec![0x5Au8; 11 * 1024 * 1024]).expect("write 11 MiB physical file");
+
+    // 2. Document + unknown extension (.xyzzy) + duplicate-precedence target (.toml).
+    fs::write(docs_dir.join("spec.pdf"), vec![0x22u8; 12 * 1024 * 1024]).expect("write pdf");
+    fs::write(docs_dir.join("Cargo.toml"), vec![0x33u8; 64 * 1024]).expect("write toml");
+    fs::write(docs_dir.join("blob.xyzzy"), vec![0x44u8; 32 * 1024]).expect("write unknown ext");
+
+    // Committed custom ruleset:
+    // - Duplicate extension `.toml` defined in both "ConfigOld" and "RustCustom" -> last-defined ("RustCustom") wins.
+    // - Unknown `.xyzzy` falls back to Other (0).
+    let committed_rs = Arc::new(StorageCategoryRuleset::from_settings(
+        &[
+            ("ConfigOld".to_owned(), ".toml".to_owned()),
+            ("RustCustom".to_owned(), ".rs;.toml".to_owned()),
+            ("Papers".to_owned(), ".pdf".to_owned()),
+        ],
+        1,
+    ));
+    let rust_idx = committed_rs.find_category_index("RustCustom").unwrap();
+    let papers_idx = committed_rs.find_category_index("Papers").unwrap();
+    assert_eq!(committed_rs.classify_extension(".toml"), rust_idx);
+    assert_eq!(
+        committed_rs.classify_extension(".xyzzy"),
+        K_STORAGE_CATEGORY_OTHER
+    );
+
+    let scanned = ParallelStorageScanner::scan_sync_with_categories(
+        &root.to_string_lossy(),
+        ScanOptions {
+            worker_threads: 2,
+            emit_progressive_snapshots: false,
+            ..Default::default()
+        },
+        Some(Arc::clone(&committed_rs)),
+    )
+    .expect("scan_sync_with_categories");
+
+    // Verify scanned tree carries committed custom categories directly.
+    assert_eq!(scanned.category_ruleset_revision, 1);
+    assert_eq!(
+        find_node(&scanned, "Cargo.toml").unwrap().category_index,
+        rust_idx
+    );
+    assert_eq!(
+        find_node(&scanned, "spec.pdf").unwrap().category_index,
+        papers_idx
+    );
+    assert_eq!(
+        find_node(&scanned, "blob.xyzzy").unwrap().category_index,
+        K_STORAGE_CATEGORY_OTHER
+    );
+
+    // Attach to StorageAnalysisView + DiskMapView.
+    let mut analysis = StorageAnalysisView::new();
+    analysis.set_bounds(BridgeRectF {
+        left: 0.0,
+        top: 0.0,
+        right: 1200.0,
+        bottom: 800.0,
+    });
+    analysis.set_category_ruleset(Arc::clone(&committed_rs));
+    analysis.set_tree(Some(Arc::clone(&scanned)));
+
+    // Under RustCustom + Logical: huge_sparse.rs (16 MiB) leads real_code.rs (11 MiB), sparse_bucket leads physical_bucket.
+    analysis.set_active_category_filter(rust_idx as i8);
+    assert!(analysis.wait_for_ranking_ready(Duration::from_secs(5)));
+    assert_eq!(
+        analysis.leaderboard_row_summary(0).unwrap().name,
+        "huge_sparse.rs"
+    );
+    assert_eq!(
+        analysis.leaderboard_row_summary(1).unwrap().name,
+        "real_code.rs"
+    );
+    analysis.set_active_tab(LeaderboardTab::LargestFolders);
+    assert_eq!(
+        analysis.leaderboard_row_summary(0).unwrap().name,
+        "sparse_bucket"
+    );
+    assert_eq!(
+        analysis.leaderboard_row_summary(1).unwrap().name,
+        "physical_bucket"
+    );
+
+    // Toggle to On Disk (Allocated): real_code.rs (11 MiB physical) overtakes huge_sparse.rs (0 B physical),
+    // physical_bucket overtakes sparse_bucket, and RecentLarge drops huge_sparse.rs (< 10 MiB allocated)!
+    analysis.set_use_allocated(true);
+    assert!(analysis.wait_for_ranking_ready(Duration::from_secs(5)));
+    assert_eq!(
+        analysis.leaderboard_row_summary(0).unwrap().name,
+        "physical_bucket"
+    );
+    analysis.set_active_tab(LeaderboardTab::LargestFiles);
+    assert_eq!(
+        analysis.leaderboard_row_summary(0).unwrap().name,
+        "real_code.rs"
+    );
+    analysis.set_active_tab(LeaderboardTab::RecentLarge);
+    assert_eq!(analysis.leaderboard_row_count(), 1);
+    assert_eq!(
+        analysis.leaderboard_row_summary(0).unwrap().name,
+        "real_code.rs"
+    );
+
+    // Simulate a cancelled settings edit: a draft ruleset is constructed & discarded without committing.
+    let _cancelled_draft = StorageCategoryRuleset::from_settings(
+        &[("DiscardedDraft".to_owned(), ".pdf;.rs;.toml".to_owned())],
+        99,
+    );
+    assert_eq!(analysis.category_ruleset().revision(), 1);
+    assert_eq!(
+        analysis.leaderboard_row_summary(0).unwrap().name,
+        "real_code.rs"
+    );
+
+    // Verify DiskMapView + SIMD treemap rasterizer reflect committed custom category colors
+    // and reclassify in-memory (no filesystem rescan) when a new category revision commits!
+    let mut disk_map = DiskMapView::new();
+    disk_map.set_category_ruleset(Arc::clone(&committed_rs));
+    disk_map.set_tree(Some(Arc::clone(&scanned)));
+
+    let opts = TreemapLayoutOptions {
+        width: 240.0,
+        height: 160.0,
+        ..Default::default()
+    };
+    let mut tm_before = CushionTreemap::new();
+    tm_before.build_layout(disk_map.tree().unwrap(), &opts);
+    let mut bgra_before = Vec::new();
+    render_treemap_into_bgra_bytes(
+        &tm_before,
+        disk_map.tree().unwrap(),
+        &opts,
+        &mut bgra_before,
+    );
+
+    // Commit a new ruleset moving .pdf and .rs into a higher-index custom category (index 11 -> distinct color!).
+    let mut custom_entries: Vec<(String, String)> = (1..=10)
+        .map(|i| (format!("Filler{i}"), format!(".f{i}")))
+        .collect();
+    custom_entries.push(("MovedAll".to_owned(), ".pdf;.rs;.toml".to_owned()));
+    let committed_rs_v2 = Arc::new(StorageCategoryRuleset::from_settings(&custom_entries, 2));
+    let moved_idx = committed_rs_v2.find_category_index("MovedAll").unwrap();
+    assert_eq!(moved_idx, 11);
+
+    // Reclassify BOTH views in-memory with zero rescan.
+    disk_map.set_category_ruleset(Arc::clone(&committed_rs_v2));
+    analysis.set_category_ruleset(Arc::clone(&committed_rs_v2));
+    analysis.set_active_category_filter(moved_idx as i8);
+    analysis.set_active_tab(LeaderboardTab::FileExtensions);
+    assert!(analysis.wait_for_ranking_ready(Duration::from_secs(5)));
+    assert_eq!(analysis.leaderboard_row_count(), 3);
+    assert_eq!(
+        analysis.leaderboard_row_summary(0).unwrap().secondary_text,
+        "MovedAll"
+    );
+
+    let mut tm_after = CushionTreemap::new();
+    tm_after.build_layout(disk_map.tree().unwrap(), &opts);
+    let mut bgra_after = Vec::new();
+    render_treemap_into_bgra_bytes(&tm_after, disk_map.tree().unwrap(), &opts, &mut bgra_after);
+    assert_ne!(
+        bgra_before, bgra_after,
+        "Disk Map SIMD rasterizer must use reclassified custom category colors"
+    );
+
+    // Concurrent tree replacement while rapidly switching filters settles cleanly on the final tree.
+    let sub_tree = ParallelStorageScanner::scan_sync_with_categories(
+        &docs_dir.to_string_lossy(),
+        ScanOptions {
+            worker_threads: 1,
+            emit_progressive_snapshots: false,
+            ..Default::default()
+        },
+        Some(Arc::clone(&committed_rs_v2)),
+    )
+    .expect("scan docs_dir");
+    analysis.set_active_tab(LeaderboardTab::LargestFiles);
+    analysis.set_use_allocated(false);
+    analysis.set_active_category_filter(-1);
+    analysis.set_tree(Some(sub_tree));
+    analysis.set_active_category_filter(moved_idx as i8);
+    assert!(analysis.wait_for_ranking_ready(Duration::from_secs(5)));
+    assert_eq!(analysis.leaderboard_row_count(), 2); // spec.pdf + Cargo.toml (blob.xyzzy is Other!)
+    assert_eq!(
+        analysis.leaderboard_row_summary(0).unwrap().name,
+        "spec.pdf"
+    );
+    assert_eq!(
+        analysis.leaderboard_row_summary(1).unwrap().name,
+        "Cargo.toml"
+    );
+}

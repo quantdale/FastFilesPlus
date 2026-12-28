@@ -3,16 +3,20 @@
 //! interactive category proportion bar + chips, and virtualized leaderboards
 //! with recursive per-category cross-filtering.
 
-use std::cmp::Reverse;
-use std::collections::BinaryHeap;
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use ff_protocol::windows_path::windows_path_equal;
 use ff_ui_core::seams::treemap_semantics::treemap_format_size;
 use ff_ui_core::storage::{
-    AllocationCoverage, CushionTreemap, ScanCoverageStatus, StorageTree,
-    format_node_allocated_label, format_summary_allocated_label,
+    AllocationCoverage, CategorySummary, CushionTreemap, ScanCoverageStatus,
+    StorageCategoryRuleset, StorageRankingKey, StorageRankingSnapshot, StorageTree,
+    compute_storage_ranking_snapshot_cancellable, format_node_allocated_label,
+    format_summary_allocated_label,
 };
 use ff_ui_core::ui_theme::{RectF, UiTheme};
 use ff_ui_win32::d2d_renderer::{D2DRenderer, TextStyle};
@@ -23,9 +27,10 @@ use ff_ui_win32::ui_style::{
     draw_rounded_rect, draw_text_at, draw_text_centered, fill_rounded_rect, to_d2d_color,
     to_d2d_rect,
 };
+use parking_lot::{Condvar, Mutex};
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Direct2D::{ID2D1Brush, ID2D1DeviceContext};
-use windows::Win32::Graphics::Gdi::ClientToScreen;
+use windows::Win32::Graphics::Gdi::{ClientToScreen, InvalidateRect};
 use windows_core::Interface;
 
 use crate::shell_bridge::{
@@ -34,8 +39,62 @@ use crate::shell_bridge::{
 };
 
 const K_MAX_LEADERBOARD_ROWS: usize = 200;
+/// Maximum number of `(tree_generation, ruleset_revision, category_filter, use_allocated)`
+/// ranking snapshots retained in the LRU cache (S7).
+pub const K_MAX_RANKING_CACHE_VARIANTS: usize = 8;
 const K_ROW_HEIGHT: f32 = 34.0;
 const K_HEADER_HEIGHT: f32 = 52.0;
+
+/// Public read-only summary of a materialized leaderboard row for verification & diagnostics.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LeaderboardRowSummary {
+    pub node_idx: u32,
+    pub ext_id: u16,
+    pub is_dir: bool,
+    pub name: String,
+    pub secondary_text: String,
+    pub logical_bytes: u64,
+    pub allocated_bytes: u64,
+    pub estimated_allocated_bytes: u64,
+    pub allocation_coverage: AllocationCoverage,
+    pub bar_ratio: f32,
+    pub size_label: String,
+}
+
+/// Diagnostic metrics for off-paint storage ranking, bounded caching, and scratch memory (S7).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StorageRankingStats {
+    pub completed_jobs: u64,
+    pub cancelled_jobs: u64,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub full_tree_passes_on_paint: u64,
+    pub last_scratch_bytes: usize,
+    pub peak_scratch_bytes: usize,
+    pub cached_variants: usize,
+    pub cached_bytes: usize,
+    pub pending: bool,
+}
+
+struct RankingRequest {
+    key: StorageRankingKey,
+    tree: Arc<StorageTree>,
+    ruleset: Arc<StorageCategoryRuleset>,
+    cancel: Arc<AtomicBool>,
+}
+
+#[derive(Default)]
+struct RankingWorkerShared {
+    pending_request: Option<RankingRequest>,
+    active_cancel: Option<Arc<AtomicBool>>,
+    ready_snapshot: Option<StorageRankingSnapshot>,
+    callbacks: Option<Arc<StorageAnalysisCallbacks>>,
+    stop: bool,
+    completed_jobs: u64,
+    cancelled_jobs: u64,
+    last_scratch_bytes: usize,
+    peak_scratch_bytes: usize,
+}
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -262,14 +321,16 @@ impl ScrollbarState {
 
 /// Fluent 2 Storage Analytics dashboard view.
 pub struct StorageAnalysisView {
-    callbacks: Option<StorageAnalysisCallbacks>,
+    callbacks: Option<Arc<StorageAnalysisCallbacks>>,
     owner_hwnd: BridgeHwnd,
+    owner_hwnd_raw: Arc<AtomicIsize>,
     last_dpi_scale: f32,
 
     drives: Vec<DriveMetadata>,
     scope_path: String,
     tree: Option<Arc<StorageTree>>,
     tree_generation: u64,
+    category_ruleset: Arc<StorageCategoryRuleset>,
 
     scanning: bool,
     scan_files: u64,
@@ -283,9 +344,15 @@ pub struct StorageAnalysisView {
     leaderboard_rows: Vec<LeaderboardRow>,
     tab_counts: [usize; 4],
     largest_folder_node_idx: u32,
-    cached_cat_folders_key: (u64, i8, bool),
-    cached_cat_folders: Vec<(u32, u64)>,
-    data_dirty: bool,
+    ranking_cache: VecDeque<StorageRankingSnapshot>,
+    active_snapshot: Option<StorageRankingSnapshot>,
+    ranking_pending: bool,
+    in_flight_ranking_key: Option<StorageRankingKey>,
+    ranking_sync: Arc<(Mutex<RankingWorkerShared>, Condvar)>,
+    ranking_worker: Option<JoinHandle<()>>,
+    cache_hits: u64,
+    cache_misses: u64,
+    full_tree_passes_on_paint: u64,
 
     bounds: RectF,
     scrollbar: ScrollbarState,
@@ -321,6 +388,26 @@ pub struct StorageAnalysisView {
     selected_row: Option<usize>,
 }
 
+impl Drop for StorageAnalysisView {
+    fn drop(&mut self) {
+        {
+            let (lock, cv) = &*self.ranking_sync;
+            let mut st = lock.lock();
+            st.stop = true;
+            if let Some(cancel) = st.active_cancel.as_ref() {
+                cancel.store(true, Ordering::Release);
+            }
+            st.pending_request = None;
+            st.ready_snapshot = None;
+            st.callbacks = None;
+            cv.notify_all();
+        }
+        if let Some(handle) = self.ranking_worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 impl Default for StorageAnalysisView {
     fn default() -> Self {
         Self::new()
@@ -333,11 +420,13 @@ impl StorageAnalysisView {
         Self {
             callbacks: None,
             owner_hwnd: BridgeHwnd(0),
+            owner_hwnd_raw: Arc::new(AtomicIsize::new(0)),
             last_dpi_scale: 1.0,
             drives: Vec::new(),
             scope_path: String::new(),
             tree: None,
             tree_generation: 0,
+            category_ruleset: Arc::new(StorageCategoryRuleset::from_defaults(0)),
             scanning: false,
             scan_files: 0,
             scan_folders: 0,
@@ -348,9 +437,15 @@ impl StorageAnalysisView {
             leaderboard_rows: Vec::new(),
             tab_counts: [0; 4],
             largest_folder_node_idx: u32::MAX,
-            cached_cat_folders_key: (0, -1, false),
-            cached_cat_folders: Vec::new(),
-            data_dirty: true,
+            ranking_cache: VecDeque::with_capacity(K_MAX_RANKING_CACHE_VARIANTS),
+            active_snapshot: None,
+            ranking_pending: false,
+            in_flight_ranking_key: None,
+            ranking_sync: Arc::new((Mutex::new(RankingWorkerShared::default()), Condvar::new())),
+            ranking_worker: None,
+            cache_hits: 0,
+            cache_misses: 0,
+            full_tree_passes_on_paint: 0,
             bounds: RectF::default(),
             scrollbar: ScrollbarState::default(),
             content_height: 0.0,
@@ -380,23 +475,71 @@ impl StorageAnalysisView {
         }
     }
 
+    /// Updates the committed storage category ruleset without re-scanning the filesystem (S6).
+    ///
+    /// Identical rule definitions are treated as a no-op so unrelated preference commits
+    /// preserve cached rankings. Changed rulesets invalidate derived caches and trigger
+    /// an asynchronous off-paint refresh.
+    pub fn set_category_ruleset(&mut self, ruleset: Arc<StorageCategoryRuleset>) {
+        if self.category_ruleset.revision() == ruleset.revision()
+            && self.category_ruleset.same_rules_as(&ruleset)
+        {
+            return;
+        }
+        let next_ruleset = if self.category_ruleset.revision() == ruleset.revision() {
+            Arc::new(ruleset.with_revision(ruleset.revision().wrapping_add(1).max(1)))
+        } else {
+            ruleset
+        };
+        self.category_ruleset = next_ruleset;
+        if self.active_category_filter >= 0
+            && (self.active_category_filter as usize) >= self.category_ruleset.category_count()
+        {
+            self.active_category_filter = -1;
+        }
+        self.cancel_pending_ranking();
+        self.ranking_cache.clear();
+        self.active_snapshot = None;
+        self.leaderboard_rows.clear();
+        self.tab_counts = [0; 4];
+        self.largest_folder_node_idx = u32::MAX;
+        self.category_layouts.clear();
+        self.selected_row = None;
+        self.layout_dirty = true;
+        self.request_or_apply_ranking();
+        self.notify_repaint();
+    }
+
+    #[must_use]
+    pub fn category_ruleset(&self) -> &Arc<StorageCategoryRuleset> {
+        &self.category_ruleset
+    }
+
     pub fn set_tree(&mut self, tree: Option<Arc<StorageTree>>) {
         if tree.is_none() {
             self.release_backing_buffers();
             self.notify_repaint();
             return;
         }
+        self.cancel_pending_ranking();
         self.tree = tree;
         self.tree_generation = self.tree_generation.wrapping_add(1).max(1);
+        self.ranking_cache.clear();
+        self.active_snapshot = None;
+        self.leaderboard_rows.clear();
+        self.tab_counts = [0; 4];
+        self.largest_folder_node_idx = u32::MAX;
+        self.category_layouts.clear();
         self.selected_row = None;
-        self.data_dirty = true;
         self.layout_dirty = true;
+        self.request_or_apply_ranking();
         self.notify_repaint();
     }
 
     /// Drops the attached `StorageTree` and shrinks cached leaderboard/category buffers
     /// back to zero capacity when navigating away from Storage Analysis.
     pub fn release_backing_buffers(&mut self) {
+        self.cancel_pending_ranking();
         self.tree = None;
         self.tree_generation = self.tree_generation.wrapping_add(1).max(1);
         self.scanning = false;
@@ -408,12 +551,12 @@ impl StorageAnalysisView {
         self.leaderboard_rows.shrink_to_fit();
         self.tab_counts = [0; 4];
         self.largest_folder_node_idx = u32::MAX;
-        self.cached_cat_folders_key = (0, -1, false);
-        self.cached_cat_folders.clear();
-        self.cached_cat_folders.shrink_to_fit();
+        self.ranking_cache.clear();
+        self.ranking_cache.shrink_to_fit();
+        self.active_snapshot = None;
+        self.ranking_pending = false;
         self.category_layouts.clear();
         self.category_layouts.shrink_to_fit();
-        self.data_dirty = true;
         self.layout_dirty = true;
     }
 
@@ -427,6 +570,86 @@ impl StorageAnalysisView {
         self.scanning
     }
 
+    #[must_use]
+    pub fn active_category_filter(&self) -> i8 {
+        self.active_category_filter
+    }
+
+    #[must_use]
+    pub fn active_tab(&self) -> LeaderboardTab {
+        self.active_tab
+    }
+
+    #[must_use]
+    pub fn is_ranking_pending(&self) -> bool {
+        self.ranking_pending
+    }
+
+    #[must_use]
+    pub fn tab_counts(&self) -> [usize; 4] {
+        self.tab_counts
+    }
+
+    #[must_use]
+    pub fn largest_folder_node_idx(&self) -> u32 {
+        self.largest_folder_node_idx
+    }
+
+    #[must_use]
+    pub fn category_breakdown(&self) -> &[CategorySummary] {
+        if let Some(snap) = self.active_snapshot.as_ref() {
+            return &snap.category_breakdown;
+        }
+        &[]
+    }
+
+    #[must_use]
+    pub fn leaderboard_row_count(&self) -> usize {
+        self.leaderboard_rows.len()
+    }
+
+    #[must_use]
+    pub fn leaderboard_row_summary(&self, row_idx: usize) -> Option<LeaderboardRowSummary> {
+        let r = self.leaderboard_rows.get(row_idx)?;
+        Some(LeaderboardRowSummary {
+            node_idx: r.node_idx,
+            ext_id: r.ext_id,
+            is_dir: r.is_dir,
+            name: r.name.clone(),
+            secondary_text: r.secondary_text.clone(),
+            logical_bytes: r.logical_bytes,
+            allocated_bytes: r.allocated_bytes,
+            estimated_allocated_bytes: r.estimated_allocated_bytes,
+            allocation_coverage: r.allocation_coverage,
+            bar_ratio: r.bar_ratio,
+            size_label: r.format_size_label(self.use_allocated),
+        })
+    }
+
+    /// Diagnostic snapshot of off-paint ranking worker activity, cache usage, and scratch bytes.
+    #[must_use]
+    pub fn ranking_stats(&self) -> StorageRankingStats {
+        let (lock, _) = &*self.ranking_sync;
+        let st = lock.lock();
+        let cached_bytes: usize = self
+            .ranking_cache
+            .iter()
+            .map(StorageRankingSnapshot::estimated_heap_bytes)
+            .sum();
+        StorageRankingStats {
+            completed_jobs: st.completed_jobs,
+            cancelled_jobs: st.cancelled_jobs,
+            cache_hits: self.cache_hits,
+            cache_misses: self.cache_misses,
+            full_tree_passes_on_paint: self.full_tree_passes_on_paint,
+            last_scratch_bytes: st.last_scratch_bytes,
+            peak_scratch_bytes: st.peak_scratch_bytes,
+            cached_variants: self.ranking_cache.len(),
+            cached_bytes,
+            pending: self.ranking_pending,
+        }
+    }
+
     /// Marks any displayed tree visibly incomplete when a scan is cancelled or fails
     /// after an intermediate snapshot was already shown.
     pub fn mark_incomplete(&mut self, status: ScanCoverageStatus) {
@@ -434,9 +657,17 @@ impl StorageAnalysisView {
         if let Some(existing) = self.tree.as_ref() {
             let mut updated = (**existing).clone();
             updated.mark_coverage_status(status);
+            self.cancel_pending_ranking();
             self.tree = Some(Arc::new(updated));
+            self.tree_generation = self.tree_generation.wrapping_add(1).max(1);
+            self.ranking_cache.clear();
+            self.active_snapshot = None;
+            self.leaderboard_rows.clear();
+            self.tab_counts = [0; 4];
+            self.largest_folder_node_idx = u32::MAX;
+            self.category_layouts.clear();
+            self.request_or_apply_ranking();
         }
-        self.data_dirty = true;
         self.layout_dirty = true;
         self.notify_repaint();
     }
@@ -490,7 +721,7 @@ impl StorageAnalysisView {
         if self.active_category_filter != category_index {
             self.active_category_filter = category_index;
             self.selected_row = None;
-            self.data_dirty = true;
+            self.request_or_apply_ranking();
             self.layout_dirty = true;
             self.notify_repaint();
         }
@@ -500,17 +731,57 @@ impl StorageAnalysisView {
         if self.active_tab != tab {
             self.active_tab = tab;
             self.selected_row = None;
-            self.data_dirty = true;
+            // Tab switches reuse the cached snapshot with zero full-tree pass (S7).
+            self.materialize_rows_from_active_snapshot();
             self.layout_dirty = true;
             self.notify_repaint();
         }
     }
 
+    /// Applies any completed off-thread ranking matching the current revision and returns
+    /// `true` if the active snapshot was updated.
+    pub fn poll_and_apply_ranking(&mut self) -> bool {
+        let applied = self.poll_ready_ranking();
+        if applied && self.layout_dirty {
+            self.rebuild_layout();
+        }
+        applied
+    }
+
+    /// Waits up to `timeout` for any in-flight off-thread ranking to finish and applies it.
+    /// Intended for deterministic integration tests and benchmarks.
+    pub fn wait_for_ranking_ready(&mut self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let _ = self.poll_and_apply_ranking();
+            if !self.ranking_pending {
+                return true;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            let desired = self.desired_ranking_key();
+            let (lock, cv) = &*self.ranking_sync;
+            let mut st = lock.lock();
+            if st.ready_snapshot.is_some()
+                || (st.pending_request.is_none() && st.active_cancel.is_none())
+            {
+                drop(st);
+                let _ = self.poll_and_apply_ranking();
+                if !self.ranking_pending || desired.is_none() {
+                    return true;
+                }
+                continue;
+            }
+            let _ = cv.wait_for(&mut st, deadline.saturating_duration_since(now));
+        }
+    }
+
     pub fn render(&mut self, renderer: &mut D2DRenderer, theme: &UiTheme, dark_theme: bool) {
         self.last_dpi_scale = renderer.dpi_scale().max(0.5);
-        if self.data_dirty {
-            self.rebuild_leaderboard_data();
-        }
+        // Never perform full-tree ranking on paint; only poll completed off-thread snapshots (S7).
+        let _ = self.poll_ready_ranking();
         if self.layout_dirty {
             self.rebuild_layout();
         }
@@ -541,6 +812,240 @@ impl StorageAnalysisView {
         {
             fill_rounded_rect(&ctx, to_d2d_rect(self.scrollbar.thumb_rect()), &tb, 3.0);
         }
+    }
+
+    fn desired_ranking_key(&self) -> Option<StorageRankingKey> {
+        let tree = self.tree.as_ref()?;
+        if tree.nodes.is_empty() {
+            return None;
+        }
+        Some(StorageRankingKey {
+            tree_generation: self.tree_generation,
+            ruleset_revision: self.category_ruleset.revision(),
+            category_filter: self.active_category_filter,
+            use_allocated: self.use_allocated,
+        })
+    }
+
+    fn ensure_ranking_worker(&mut self) {
+        if self.ranking_worker.is_some() {
+            return;
+        }
+        let sync = Arc::clone(&self.ranking_sync);
+        let hwnd_raw = Arc::clone(&self.owner_hwnd_raw);
+        let handle = thread::Builder::new()
+            .name("ff-storage-ranking".to_owned())
+            .spawn(move || {
+                let (lock, cv) = &*sync;
+                loop {
+                    let req = {
+                        let mut st = lock.lock();
+                        while !st.stop && st.pending_request.is_none() {
+                            cv.wait(&mut st);
+                        }
+                        if st.stop {
+                            return;
+                        }
+                        let Some(r) = st.pending_request.take() else {
+                            continue;
+                        };
+                        st.active_cancel = Some(Arc::clone(&r.cancel));
+                        r
+                    };
+
+                    let RankingRequest {
+                        key,
+                        tree,
+                        ruleset,
+                        cancel,
+                    } = req;
+                    let computed = compute_storage_ranking_snapshot_cancellable(
+                        &tree,
+                        &ruleset,
+                        key.category_filter,
+                        key.use_allocated,
+                        K_MAX_LEADERBOARD_ROWS,
+                        || cancel.load(Ordering::Relaxed),
+                    );
+                    // Drop heavy tree & ruleset references before locking or parking.
+                    drop(tree);
+                    drop(ruleset);
+
+                    let was_cancelled = cancel.load(Ordering::Acquire);
+                    let cb_to_notify = {
+                        let mut st = lock.lock();
+                        st.active_cancel = None;
+                        if let Some(mut snap) = computed
+                            && !was_cancelled
+                            && !st.stop
+                        {
+                            st.completed_jobs = st.completed_jobs.saturating_add(1);
+                            st.last_scratch_bytes = snap.scratch_bytes;
+                            st.peak_scratch_bytes = st.peak_scratch_bytes.max(snap.scratch_bytes);
+                            snap.key = Some(key);
+                            st.ready_snapshot = Some(snap);
+                            cv.notify_all();
+                            st.callbacks.as_ref().map(Arc::clone)
+                        } else {
+                            st.cancelled_jobs = st.cancelled_jobs.saturating_add(1);
+                            cv.notify_all();
+                            None
+                        }
+                    };
+
+                    if let Some(cb) = cb_to_notify {
+                        (cb.on_request_repaint)();
+                    }
+                    let raw = hwnd_raw.load(Ordering::Acquire);
+                    if raw != 0 {
+                        // SAFETY: Waking the owner window asynchronously from the ranking worker.
+                        unsafe {
+                            let _ = InvalidateRect(Some(HWND(raw as *mut c_void)), None, false);
+                        }
+                    }
+                }
+            })
+            .ok();
+        self.ranking_worker = handle;
+    }
+
+    fn cancel_pending_ranking(&mut self) {
+        self.in_flight_ranking_key = None;
+        self.ranking_pending = false;
+        let dropped_req;
+        let dropped_snap;
+        {
+            let (lock, cv) = &*self.ranking_sync;
+            let mut st = lock.lock();
+            if let Some(cancel) = st.active_cancel.as_ref() {
+                cancel.store(true, Ordering::Release);
+            }
+            dropped_req = st.pending_request.take();
+            dropped_snap = st.ready_snapshot.take();
+            cv.notify_all();
+        }
+        drop(dropped_req);
+        drop(dropped_snap);
+    }
+
+    fn lookup_cached_ranking(&mut self, key: StorageRankingKey) -> Option<StorageRankingSnapshot> {
+        let pos = self
+            .ranking_cache
+            .iter()
+            .position(|snap| snap.key == Some(key))?;
+        let snap = self.ranking_cache.remove(pos)?;
+        self.ranking_cache.push_back(snap.clone());
+        Some(snap)
+    }
+
+    fn insert_cached_ranking(&mut self, snap: StorageRankingSnapshot) {
+        if let Some(key) = snap.key
+            && let Some(pos) = self.ranking_cache.iter().position(|s| s.key == Some(key))
+        {
+            self.ranking_cache.remove(pos);
+        }
+        while self.ranking_cache.len() >= K_MAX_RANKING_CACHE_VARIANTS {
+            self.ranking_cache.pop_front();
+        }
+        self.ranking_cache.push_back(snap);
+    }
+
+    fn request_or_apply_ranking(&mut self) {
+        let Some(key) = self.desired_ranking_key() else {
+            self.cancel_pending_ranking();
+            self.active_snapshot = None;
+            self.leaderboard_rows.clear();
+            self.tab_counts = [0; 4];
+            self.largest_folder_node_idx = u32::MAX;
+            return;
+        };
+
+        if self.active_snapshot.as_ref().and_then(|s| s.key) == Some(key) {
+            self.ranking_pending = false;
+            self.materialize_rows_from_active_snapshot();
+            return;
+        }
+
+        if let Some(cached) = self.lookup_cached_ranking(key) {
+            self.cache_hits = self.cache_hits.saturating_add(1);
+            self.cancel_pending_ranking();
+            self.active_snapshot = Some(cached);
+            self.ranking_pending = false;
+            self.materialize_rows_from_active_snapshot();
+            self.layout_dirty = true;
+            return;
+        }
+
+        // Cache miss: clear displayed rows so stale rows from a different filter/tree cannot be
+        // clicked while the off-thread ranking computes the new variant.
+        self.cache_misses = self.cache_misses.saturating_add(1);
+        self.leaderboard_rows.clear();
+        self.selected_row = None;
+        if let Some(active_key) = self.active_snapshot.as_ref().and_then(|s| s.key)
+            && (active_key.tree_generation != key.tree_generation
+                || active_key.ruleset_revision != key.ruleset_revision)
+        {
+            self.active_snapshot = None;
+            self.tab_counts = [0; 4];
+            self.largest_folder_node_idx = u32::MAX;
+            self.category_layouts.clear();
+        }
+        self.ranking_pending = true;
+
+        if self.in_flight_ranking_key == Some(key) {
+            return;
+        }
+        self.ensure_ranking_worker();
+
+        let Some(tree) = self.tree.as_ref().map(Arc::clone) else {
+            return;
+        };
+        let ruleset = Arc::clone(&self.category_ruleset);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let req = RankingRequest {
+            key,
+            tree,
+            ruleset,
+            cancel,
+        };
+        self.in_flight_ranking_key = Some(key);
+        let dropped_old;
+        {
+            let (lock, cv) = &*self.ranking_sync;
+            let mut st = lock.lock();
+            if let Some(active_cancel) = st.active_cancel.as_ref() {
+                active_cancel.store(true, Ordering::Release);
+            }
+            dropped_old = st.pending_request.replace(req);
+            st.ready_snapshot = None;
+            cv.notify_one();
+        }
+        drop(dropped_old);
+    }
+
+    fn poll_ready_ranking(&mut self) -> bool {
+        let ready = {
+            let (lock, _) = &*self.ranking_sync;
+            let mut st = lock.lock();
+            st.ready_snapshot.take()
+        };
+        let Some(snap) = ready else {
+            return false;
+        };
+        let Some(desired) = self.desired_ranking_key() else {
+            return false;
+        };
+        if snap.key != Some(desired) {
+            // Stale-result rejection: discard results from superseded tree/ruleset/filter/metric.
+            return false;
+        }
+        self.in_flight_ranking_key = None;
+        self.ranking_pending = false;
+        self.insert_cached_ranking(snap.clone());
+        self.active_snapshot = Some(snap);
+        self.materialize_rows_from_active_snapshot();
+        self.layout_dirty = true;
+        true
     }
 
     fn notify_repaint(&self) {
@@ -580,8 +1085,7 @@ impl StorageAnalysisView {
         BridgePoint { x: pt.x, y: pt.y }
     }
 
-    fn rebuild_leaderboard_data(&mut self) {
-        self.data_dirty = false;
+    fn materialize_rows_from_active_snapshot(&mut self) {
         self.leaderboard_rows.clear();
         self.tab_counts = [0; 4];
         self.largest_folder_node_idx = u32::MAX;
@@ -589,95 +1093,43 @@ impl StorageAnalysisView {
         let Some(tree) = self.tree.as_ref() else {
             return;
         };
+        let Some(snap) = self.active_snapshot.as_ref() else {
+            return;
+        };
         if tree.nodes.is_empty() {
             return;
         }
-        self.largest_folder_node_idx = tree
-            .top_largest_folders
-            .first()
-            .copied()
-            .unwrap_or(u32::MAX);
+        if let Some(key) = snap.key
+            && (key.tree_generation != self.tree_generation
+                || key.ruleset_revision != self.category_ruleset.revision())
+        {
+            return;
+        }
 
-        let cat_filter = self.active_category_filter;
+        self.largest_folder_node_idx = snap.largest_folder_node_idx;
         let use_alloc = self.use_allocated;
 
-        let files_filtered: Vec<u32> = tree
-            .top_largest_files
-            .iter()
-            .copied()
-            .filter(|&idx| {
-                cat_filter < 0
-                    || tree
-                        .nodes
-                        .get(idx as usize)
-                        .is_some_and(|n| n.category_index == cat_filter as u8)
-            })
-            .take(K_MAX_LEADERBOARD_ROWS)
-            .collect();
-
-        // Compute top-K per-category folder sums lazily via dir-only BFS + top-200 min-heap,
-        // and cache per `(tree_generation, cat_filter, use_alloc)` so tab switches skip BFS.
-        let folders_filtered: Vec<(u32, u64)> = if cat_filter >= 0 {
-            let cache_key = (self.tree_generation, cat_filter, use_alloc);
-            if self.cached_cat_folders_key != cache_key {
-                self.cached_cat_folders =
-                    compute_top_category_folders(tree, cat_filter as u8, use_alloc);
-                self.cached_cat_folders_key = cache_key;
-            }
-            self.cached_cat_folders.clone()
-        } else {
-            tree.top_largest_folders
-                .iter()
-                .copied()
-                .take(K_MAX_LEADERBOARD_ROWS)
-                .map(|idx| (idx, tree.metric_bytes(idx, use_alloc)))
-                .collect()
-        };
-
-        let recent_filtered: Vec<u32> = tree
-            .recent_large_files
-            .iter()
-            .copied()
-            .filter(|&idx| {
-                cat_filter < 0
-                    || tree
-                        .nodes
-                        .get(idx as usize)
-                        .is_some_and(|n| n.category_index == cat_filter as u8)
-            })
-            .take(K_MAX_LEADERBOARD_ROWS)
-            .collect();
-
-        let mut ext_filtered: Vec<_> = tree
-            .extension_breakdown
-            .iter()
-            .filter(|e| cat_filter < 0 || e.category_index == cat_filter as u8)
-            .cloned()
-            .collect();
-        if use_alloc {
-            ext_filtered.sort_by_key(|e| std::cmp::Reverse(e.effective_allocated_bytes()));
-        }
-        ext_filtered.truncate(K_MAX_LEADERBOARD_ROWS);
-
         self.tab_counts = [
-            files_filtered.len(),
-            folders_filtered.len(),
-            recent_filtered.len(),
-            ext_filtered.len(),
+            snap.largest_files.len(),
+            snap.largest_folders.len(),
+            snap.recent_large_files.len(),
+            snap.extensions.len(),
         ];
 
         match self.active_tab {
             LeaderboardTab::LargestFiles | LeaderboardTab::RecentLarge => {
                 let list = if self.active_tab == LeaderboardTab::LargestFiles {
-                    &files_filtered
+                    &snap.largest_files
                 } else {
-                    &recent_filtered
+                    &snap.recent_large_files
                 };
                 let max_b = list
                     .first()
                     .map_or(1, |&idx| tree.metric_bytes(idx, use_alloc).max(1));
                 for &idx in list {
-                    let node = &tree.nodes[idx as usize];
+                    let Some(node) = tree.nodes.get(idx as usize) else {
+                        continue;
+                    };
                     let bytes = tree.metric_bytes(idx, use_alloc);
                     let parent_path = if node.parent_idx != u32::MAX {
                         tree.full_path_of(node.parent_idx)
@@ -693,7 +1145,7 @@ impl StorageAnalysisView {
                         is_partial: node.is_partial(),
                         is_hard_link_alias: node.is_hard_link_alias(),
                         is_identity_uncertain: node.is_identity_uncertain(),
-                        name: tree.name_of(idx).to_owned(),
+                        name: tree.name_of(idx),
                         secondary_text: parent_path,
                         logical_bytes: node.logical_bytes,
                         allocated_bytes: node.allocated_bytes,
@@ -706,49 +1158,43 @@ impl StorageAnalysisView {
                 }
             }
             LeaderboardTab::LargestFolders => {
-                let max_b = folders_filtered.first().map_or(1, |&(_, b)| b.max(1));
-                for (idx, bytes) in folders_filtered {
-                    let node = &tree.nodes[idx as usize];
+                let max_b = snap
+                    .largest_folders
+                    .first()
+                    .map_or(1, |f| f.metric_bytes(use_alloc).max(1));
+                for entry in &snap.largest_folders {
+                    let Some(node) = tree.nodes.get(entry.node_idx as usize) else {
+                        continue;
+                    };
+                    let bytes = entry.metric_bytes(use_alloc);
                     let parent_path = if node.parent_idx != u32::MAX {
                         tree.full_path_of(node.parent_idx)
                     } else {
                         String::new()
                     };
                     self.leaderboard_rows.push(LeaderboardRow {
-                        node_idx: idx,
+                        node_idx: entry.node_idx,
                         ext_id: 0,
                         is_dir: true,
                         is_cloud_placeholder: node.is_cloud_placeholder(),
                         is_sparse_or_compressed: node.is_sparse_or_compressed(),
-                        is_partial: node.is_partial(),
+                        is_partial: entry.is_partial,
                         is_hard_link_alias: false,
-                        is_identity_uncertain: node.is_identity_uncertain(),
-                        name: tree.name_of(idx).to_owned(),
+                        is_identity_uncertain: entry.identity_uncertain,
+                        name: tree.name_of(entry.node_idx),
                         secondary_text: parent_path,
-                        logical_bytes: if cat_filter >= 0 {
-                            bytes
-                        } else {
-                            node.logical_bytes
-                        },
-                        allocated_bytes: if cat_filter >= 0 {
-                            bytes
-                        } else {
-                            node.allocated_bytes
-                        },
-                        estimated_allocated_bytes: if cat_filter >= 0 {
-                            bytes
-                        } else {
-                            node.effective_allocated_bytes()
-                        },
-                        allocated_known: node.is_allocated_known(),
-                        allocation_coverage: node.allocation_coverage(),
+                        logical_bytes: entry.logical_bytes,
+                        allocated_bytes: entry.allocated_bytes,
+                        estimated_allocated_bytes: entry.estimated_allocated_bytes,
+                        allocated_known: entry.allocation_coverage == AllocationCoverage::Exact,
+                        allocation_coverage: entry.allocation_coverage,
                         modified_time: node.modified_time,
                         bar_ratio: (bytes as f32 / max_b as f32).clamp(0.0, 1.0),
                     });
                 }
             }
             LeaderboardTab::FileExtensions => {
-                let max_b = ext_filtered.first().map_or(1, |e| {
+                let max_b = snap.extensions.first().map_or(1, |e| {
                     (if use_alloc {
                         e.effective_allocated_bytes()
                     } else {
@@ -756,7 +1202,7 @@ impl StorageAnalysisView {
                     })
                     .max(1)
                 });
-                for ext in ext_filtered {
+                for ext in &snap.extensions {
                     let bytes = if use_alloc {
                         ext.effective_allocated_bytes()
                     } else {
@@ -772,7 +1218,10 @@ impl StorageAnalysisView {
                         is_hard_link_alias: false,
                         is_identity_uncertain: ext.identity_uncertain,
                         name: tree.extension_of(ext.ext_id).to_owned(),
-                        secondary_text: StorageTree::category_label(ext.category_index).to_owned(),
+                        secondary_text: self
+                            .category_ruleset
+                            .category_label(ext.category_index)
+                            .to_owned(),
                         logical_bytes: ext.logical_bytes,
                         allocated_bytes: ext.allocated_bytes,
                         estimated_allocated_bytes: ext.effective_allocated_bytes(),
@@ -864,9 +1313,13 @@ impl StorageAnalysisView {
         let mut chip_x = left;
         let mut chip_y = y;
         let chip_h = 26.0;
-        if let Some(tree) = self.tree.as_ref() {
-            let total_bytes: u64 = tree
-                .category_breakdown
+        let breakdown: &[CategorySummary] = if let Some(snap) = self.active_snapshot.as_ref() {
+            &snap.category_breakdown
+        } else {
+            &[]
+        };
+        if !breakdown.is_empty() {
+            let total_bytes: u64 = breakdown
                 .iter()
                 .map(|c| {
                     if self.use_allocated {
@@ -876,7 +1329,7 @@ impl StorageAnalysisView {
                     }
                 })
                 .sum();
-            for cat in &tree.category_breakdown {
+            for cat in breakdown {
                 let bytes = if self.use_allocated {
                     cat.effective_allocated_bytes()
                 } else {
@@ -1694,7 +2147,7 @@ impl StorageAnalysisView {
             }
             let lbl = format!(
                 "{} {:.0}%",
-                StorageTree::category_label(seg.category_index),
+                self.category_ruleset.category_label(seg.category_index),
                 seg.percent
             );
             if let Some(tb) = renderer
@@ -1749,6 +2202,8 @@ impl StorageAnalysisView {
         if self.leaderboard_rows.is_empty() {
             let msg = if self.scanning {
                 "Scanning storage\u{2026}"
+            } else if self.ranking_pending {
+                "Updating rankings\u{2026}"
             } else if self.tree.is_none() {
                 "Select a drive above and click Analyze to inspect storage usage."
             } else {
@@ -1837,11 +2292,15 @@ impl StorageAnalysisView {
 
 impl StorageAnalysisHost for StorageAnalysisView {
     fn set_callbacks(&mut self, callbacks: StorageAnalysisCallbacks) {
-        self.callbacks = Some(callbacks);
+        let cb = Arc::new(callbacks);
+        self.callbacks = Some(Arc::clone(&cb));
+        let (lock, _) = &*self.ranking_sync;
+        lock.lock().callbacks = Some(cb);
     }
 
     fn set_owner_hwnd(&mut self, hwnd: BridgeHwnd) {
         self.owner_hwnd = hwnd;
+        self.owner_hwnd_raw.store(hwnd.0, Ordering::Release);
     }
 
     fn refresh_drives(&mut self) {
@@ -1894,7 +2353,7 @@ impl StorageAnalysisHost for StorageAnalysisView {
     fn set_use_allocated(&mut self, use_allocated: bool) {
         if self.use_allocated != use_allocated {
             self.use_allocated = use_allocated;
-            self.data_dirty = true;
+            self.request_or_apply_ranking();
             self.layout_dirty = true;
             self.notify_repaint();
         }
@@ -2043,94 +2502,12 @@ impl StorageAnalysisHost for StorageAnalysisView {
     }
 }
 
-/// Computes the top `K_MAX_LEADERBOARD_ROWS` folders with non-zero bytes in `target_cat`
-/// using a directory-only BFS and a bounded min-heap (avoiding full O(D log D) sort).
-fn compute_top_category_folders(
-    tree: &StorageTree,
-    target_cat: u8,
-    use_alloc: bool,
-) -> Vec<(u32, u64)> {
-    let node_count = tree.nodes.len();
-    if node_count <= 1 || !tree.nodes[0].is_dir() {
-        return Vec::new();
-    }
-    let mut bfs_dirs = Vec::with_capacity((node_count / 8).max(16));
-    bfs_dirs.push(0u32);
-    let mut cursor = 0usize;
-    while cursor < bfs_dirs.len() {
-        let u = bfs_dirs[cursor] as usize;
-        cursor += 1;
-        let node = &tree.nodes[u];
-        if node.child_count == 0 {
-            continue;
-        }
-        let s = node.first_child_idx as usize;
-        let e = s.saturating_add(node.child_count as usize).min(node_count);
-        for c in s..e {
-            if tree.nodes[c].is_dir() {
-                bfs_dirs.push(c as u32);
-            }
-        }
-    }
-
-    let mut dir_sums = vec![0u64; node_count];
-    // Min-heap keeping top K by (bytes desc, node_idx asc):
-    // BinaryHeap is a max-heap, so `(Reverse(bytes), node_idx)` pops smallest bytes / largest idx first.
-    let mut heap: BinaryHeap<(Reverse<u64>, u32)> =
-        BinaryHeap::with_capacity(K_MAX_LEADERBOARD_ROWS + 1);
-    let mut min_top_bytes = 0u64;
-
-    for &idx in bfs_dirs.iter().rev() {
-        let node = &tree.nodes[idx as usize];
-        let mut total = 0u64;
-        if node.child_count > 0 {
-            let s = node.first_child_idx as usize;
-            let e = s.saturating_add(node.child_count as usize).min(node_count);
-            for (c, &child_dir_sum) in dir_sums.iter().enumerate().take(e).skip(s) {
-                let child = &tree.nodes[c];
-                if child.is_dir() {
-                    total = total.saturating_add(child_dir_sum);
-                } else if child.category_index == target_cat {
-                    total = total.saturating_add(tree.metric_bytes(c as u32, use_alloc));
-                }
-            }
-        }
-        dir_sums[idx as usize] = total;
-        if idx != 0 && total > 0 {
-            if heap.len() < K_MAX_LEADERBOARD_ROWS {
-                heap.push((Reverse(total), idx));
-                if heap.len() == K_MAX_LEADERBOARD_ROWS
-                    && let Some(&(Reverse(b), _)) = heap.peek()
-                {
-                    min_top_bytes = b;
-                }
-            } else if total >= min_top_bytes {
-                let candidate = (Reverse(total), idx);
-                let mut replaced = false;
-                if let Some(mut top) = heap.peek_mut()
-                    && candidate < *top
-                {
-                    *top = candidate;
-                    replaced = true;
-                }
-                if replaced && let Some(&(Reverse(b), _)) = heap.peek() {
-                    min_top_bytes = b;
-                }
-            }
-        }
-    }
-
-    let mut out: Vec<(u32, u64)> = heap.into_iter().map(|(Reverse(b), idx)| (idx, b)).collect();
-    out.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use ff_ui_core::storage::{
         K_STORAGE_CATEGORY_CODE, K_STORAGE_CATEGORY_VIDEOS, K_STORAGE_FLAG_ALLOCATED_KNOWN,
-        K_STORAGE_FLAG_DIR, StorageNode,
+        K_STORAGE_FLAG_DIR, StorageNode, compute_storage_ranking_snapshot,
     };
 
     #[test]
@@ -2179,14 +2556,39 @@ mod tests {
                 category_index: cat,
                 logical_bytes: bytes,
                 allocated_bytes: bytes,
+                estimated_allocated_bytes: bytes,
                 flags: K_STORAGE_FLAG_ALLOCATED_KNOWN,
                 file_count: 1,
                 ..Default::default()
             });
         }
-        let code_top = compute_top_category_folders(&tree, K_STORAGE_CATEGORY_CODE, false);
+        let ruleset = StorageCategoryRuleset::from_defaults(0);
+        let code_snap = compute_storage_ranking_snapshot(
+            &tree,
+            &ruleset,
+            K_STORAGE_CATEGORY_CODE as i8,
+            false,
+            K_MAX_LEADERBOARD_ROWS,
+        );
+        let code_top: Vec<(u32, u64)> = code_snap
+            .largest_folders
+            .iter()
+            .map(|f| (f.node_idx, f.logical_bytes))
+            .collect();
         assert_eq!(code_top, vec![(1, 500), (2, 500)]);
-        let video_top = compute_top_category_folders(&tree, K_STORAGE_CATEGORY_VIDEOS, false);
+
+        let video_snap = compute_storage_ranking_snapshot(
+            &tree,
+            &ruleset,
+            K_STORAGE_CATEGORY_VIDEOS as i8,
+            false,
+            K_MAX_LEADERBOARD_ROWS,
+        );
+        let video_top: Vec<(u32, u64)> = video_snap
+            .largest_folders
+            .iter()
+            .map(|f| (f.node_idx, f.logical_bytes))
+            .collect();
         assert_eq!(video_top, vec![(3, 2000), (1, 900), (2, 100)]);
     }
 
@@ -2222,9 +2624,9 @@ mod tests {
         let weak_tree = Arc::downgrade(&arc_tree);
         let mut view = StorageAnalysisView::new();
         view.set_tree(Some(arc_tree));
-        view.rebuild_leaderboard_data();
-        view.cached_cat_folders = vec![(0, 1_048_576)];
+        assert!(view.wait_for_ranking_ready(Duration::from_secs(5)));
         assert!(!view.leaderboard_rows.is_empty());
+        assert!(!view.ranking_cache.is_empty());
 
         view.release_backing_buffers();
         assert!(view.tree().is_none());
@@ -2233,7 +2635,275 @@ mod tests {
             "StorageAnalysisView must drop its Arc<StorageTree>"
         );
         assert_eq!(view.leaderboard_rows.capacity(), 0);
-        assert_eq!(view.cached_cat_folders.capacity(), 0);
+        assert_eq!(view.ranking_cache.capacity(), 0);
         assert_eq!(view.category_layouts.capacity(), 0);
+    }
+
+    #[test]
+    fn s4_s5_s6_s7_view_oracle_tab_reuse_cache_bounds_and_stale_rejection() {
+        use ff_ui_core::storage::{
+            K_STORAGE_CATEGORY_DOCUMENTS, K_STORAGE_FLAG_PARTIAL,
+            K_STORAGE_FLAG_SPARSE_OR_COMPRESSED, K_THIRTY_DAYS_FILETIME,
+        };
+
+        let now_ft = 134_100_000_000_000_000u64;
+        let cutoff = now_ft - K_THIRTY_DAYS_FILETIME;
+
+        let mut tree = StorageTree::new();
+        tree.root_path = r"C:\ViewOracle".to_owned();
+        let (r0, rl0) = tree.append_name("ViewOracle");
+        tree.nodes.push(StorageNode {
+            parent_idx: u32::MAX,
+            first_child_idx: 1,
+            child_count: 3,
+            name_offset: r0,
+            name_len: rl0,
+            flags: K_STORAGE_FLAG_DIR | K_STORAGE_FLAG_ALLOCATED_KNOWN,
+            ..Default::default()
+        });
+        let ext_mp4 = tree.intern_extension(".mp4");
+        let ext_pdf = tree.intern_extension(".pdf");
+        let ext_bin = tree.intern_extension(".bin");
+        let ext_rs = tree.intern_extension(".rs");
+
+        // 3 folders: VideosDir (505 videos), DocsDir (1 doc + 1 unknown-alloc doc), MixedDir (sparse + phys)
+        for (name, start, count, extra) in [
+            ("VideosDir", 4u32, 505u32, 0u8),
+            ("DocsDir", 509, 2, K_STORAGE_FLAG_PARTIAL),
+            ("MixedDir", 511, 2, 0),
+        ] {
+            let (o, l) = tree.append_name(name);
+            tree.nodes.push(StorageNode {
+                parent_idx: 0,
+                first_child_idx: start,
+                child_count: count,
+                name_offset: o,
+                name_len: l,
+                flags: K_STORAGE_FLAG_DIR | K_STORAGE_FLAG_ALLOCATED_KNOWN | extra,
+                ..Default::default()
+            });
+        }
+        for i in 0..505u64 {
+            let (o, l) = tree.append_name(&format!("vid_{i:04}.mp4"));
+            let sz = 30_000_000 + i * 4096;
+            tree.nodes.push(StorageNode {
+                parent_idx: 1,
+                name_offset: o,
+                name_len: l,
+                ext_id: ext_mp4,
+                category_index: K_STORAGE_CATEGORY_VIDEOS,
+                flags: K_STORAGE_FLAG_ALLOCATED_KNOWN,
+                logical_bytes: sz,
+                allocated_bytes: sz,
+                estimated_allocated_bytes: sz,
+                modified_time: now_ft,
+                ..Default::default()
+            });
+        }
+        // DocsDir files
+        let (o, l) = tree.append_name("report.pdf");
+        tree.nodes.push(StorageNode {
+            parent_idx: 2,
+            name_offset: o,
+            name_len: l,
+            ext_id: ext_pdf,
+            category_index: K_STORAGE_CATEGORY_DOCUMENTS,
+            flags: K_STORAGE_FLAG_ALLOCATED_KNOWN,
+            logical_bytes: 14_000_000,
+            allocated_bytes: 14_000_000,
+            estimated_allocated_bytes: 14_000_000,
+            modified_time: cutoff,
+            ..Default::default()
+        });
+        let (o, l) = tree.append_name("old_unknown.pdf");
+        tree.nodes.push(StorageNode {
+            parent_idx: 2,
+            name_offset: o,
+            name_len: l,
+            ext_id: ext_pdf,
+            category_index: K_STORAGE_CATEGORY_DOCUMENTS,
+            flags: 0, // unknown allocation
+            logical_bytes: 12_000_000,
+            allocated_bytes: 0,
+            estimated_allocated_bytes: 12_000_000,
+            modified_time: cutoff - 1,
+            ..Default::default()
+        });
+        // MixedDir: sparse logical leader vs physical leader
+        let (o, l) = tree.append_name("sparse_leader.bin");
+        tree.nodes.push(StorageNode {
+            parent_idx: 3,
+            name_offset: o,
+            name_len: l,
+            ext_id: ext_bin,
+            category_index: K_STORAGE_CATEGORY_CODE,
+            flags: K_STORAGE_FLAG_ALLOCATED_KNOWN | K_STORAGE_FLAG_SPARSE_OR_COMPRESSED,
+            logical_bytes: 200_000_000,
+            allocated_bytes: 4_096,
+            estimated_allocated_bytes: 4_096,
+            modified_time: now_ft,
+            ..Default::default()
+        });
+        let (o, l) = tree.append_name("physical_leader.rs");
+        tree.nodes.push(StorageNode {
+            parent_idx: 3,
+            name_offset: o,
+            name_len: l,
+            ext_id: ext_rs,
+            category_index: K_STORAGE_CATEGORY_CODE,
+            flags: K_STORAGE_FLAG_ALLOCATED_KNOWN,
+            logical_bytes: 80_000_000,
+            allocated_bytes: 80_000_000,
+            estimated_allocated_bytes: 80_000_000,
+            modified_time: now_ft,
+            ..Default::default()
+        });
+        tree.finalize_rollups_at(false, now_ft);
+        let arc_tree = Arc::new(tree);
+
+        let mut view = StorageAnalysisView::new();
+        view.set_bounds(BridgeRectF {
+            left: 0.0,
+            top: 0.0,
+            right: 1200.0,
+            bottom: 800.0,
+        });
+        view.set_tree(Some(Arc::clone(&arc_tree)));
+        assert!(view.wait_for_ranking_ready(Duration::from_secs(5)));
+
+        // S4: Documents filter finds both PDFs even though 505 larger videos exist.
+        view.set_active_category_filter(K_STORAGE_CATEGORY_DOCUMENTS as i8);
+        assert!(view.wait_for_ranking_ready(Duration::from_secs(5)));
+        assert_eq!(view.tab_counts(), [2, 1, 1, 1]);
+        assert_eq!(view.leaderboard_row_summary(0).unwrap().name, "report.pdf");
+        assert!((view.leaderboard_row_summary(0).unwrap().bar_ratio - 1.0).abs() < 1e-4);
+
+        // S7: Switching through all 4 tabs reuses the cached snapshot with zero new worker jobs!
+        let jobs_before_tabs = view.ranking_stats().completed_jobs;
+        for tab in [
+            LeaderboardTab::LargestFolders,
+            LeaderboardTab::RecentLarge,
+            LeaderboardTab::FileExtensions,
+            LeaderboardTab::LargestFiles,
+        ] {
+            view.set_active_tab(tab);
+        }
+        assert_eq!(
+            view.ranking_stats().completed_jobs,
+            jobs_before_tabs,
+            "tab switches must reuse cached snapshot without full-tree recomputation"
+        );
+
+        // S5: Category folder preserves independent logical vs measured vs estimated fields!
+        view.set_active_tab(LeaderboardTab::LargestFolders);
+        let folder_row = view.leaderboard_row_summary(0).unwrap();
+        assert_eq!(folder_row.name, "DocsDir");
+        assert_eq!(folder_row.logical_bytes, 26_000_000);
+        assert_eq!(folder_row.allocated_bytes, 14_000_000);
+        assert_eq!(folder_row.estimated_allocated_bytes, 26_000_000);
+        assert_eq!(folder_row.allocation_coverage, AllocationCoverage::Partial);
+
+        // S5: Metric toggle swaps sparse_leader.bin and physical_leader.rs in Code filter!
+        view.set_active_tab(LeaderboardTab::LargestFiles);
+        view.set_active_category_filter(K_STORAGE_CATEGORY_CODE as i8);
+        assert!(view.wait_for_ranking_ready(Duration::from_secs(5)));
+        assert_eq!(
+            view.leaderboard_row_summary(0).unwrap().name,
+            "sparse_leader.bin"
+        );
+        view.set_use_allocated(true);
+        assert!(view.wait_for_ranking_ready(Duration::from_secs(5)));
+        assert_eq!(
+            view.leaderboard_row_summary(0).unwrap().name,
+            "physical_leader.rs"
+        );
+
+        // S6: Committed custom ruleset moves .pdf to "Research" without rescanning.
+        let custom_rs = Arc::new(StorageCategoryRuleset::from_settings(
+            &[
+                ("Videos".to_owned(), ".mp4".to_owned()),
+                ("Research".to_owned(), ".pdf".to_owned()),
+                ("Code".to_owned(), ".rs;.bin".to_owned()),
+            ],
+            1,
+        ));
+        let research_idx = custom_rs.find_category_index("Research").unwrap();
+        view.set_category_ruleset(Arc::clone(&custom_rs));
+        view.set_active_category_filter(research_idx as i8);
+        view.set_active_tab(LeaderboardTab::FileExtensions);
+        assert!(view.wait_for_ranking_ready(Duration::from_secs(5)));
+        assert_eq!(view.leaderboard_row_summary(0).unwrap().name, ".pdf");
+        assert_eq!(
+            view.leaderboard_row_summary(0).unwrap().secondary_text,
+            "Research"
+        );
+
+        // S7: Unchanged repaints perform zero full-tree passes and zero new worker jobs!
+        let jobs_before_paint = view.ranking_stats().completed_jobs;
+        let mut renderer = D2DRenderer::new();
+        let theme = UiTheme::default();
+        for _ in 0..10 {
+            view.render(&mut renderer, &theme, true);
+        }
+        assert_eq!(view.ranking_stats().full_tree_passes_on_paint, 0);
+        assert_eq!(view.ranking_stats().completed_jobs, jobs_before_paint);
+
+        // S7: LRU cache stays strictly bounded to K_MAX_RANKING_CACHE_VARIANTS (8).
+        for cat in -1..=3i8 {
+            for alloc in [false, true] {
+                view.set_use_allocated(alloc);
+                view.set_active_category_filter(cat);
+                assert!(view.wait_for_ranking_ready(Duration::from_secs(5)));
+                assert!(
+                    view.ranking_stats().cached_variants <= K_MAX_RANKING_CACHE_VARIANTS,
+                    "cache exceeded bound"
+                );
+            }
+        }
+
+        // S7: Concurrent tree replacement rejects stale results and displays only the final tree.
+        let mut tree2 = StorageTree::new();
+        tree2.root_path = r"C:\Replacement".to_owned();
+        let (r2, rl2) = tree2.append_name("Replacement");
+        tree2.nodes.push(StorageNode {
+            parent_idx: u32::MAX,
+            first_child_idx: 1,
+            child_count: 1,
+            name_offset: r2,
+            name_len: rl2,
+            flags: K_STORAGE_FLAG_DIR | K_STORAGE_FLAG_ALLOCATED_KNOWN,
+            ..Default::default()
+        });
+        let e2 = tree2.intern_extension(".pdf");
+        let (f2, fl2) = tree2.append_name("final_doc.pdf");
+        tree2.nodes.push(StorageNode {
+            parent_idx: 0,
+            name_offset: f2,
+            name_len: fl2,
+            ext_id: e2,
+            category_index: K_STORAGE_CATEGORY_DOCUMENTS,
+            flags: K_STORAGE_FLAG_ALLOCATED_KNOWN,
+            logical_bytes: 5_000_000,
+            allocated_bytes: 5_000_000,
+            estimated_allocated_bytes: 5_000_000,
+            modified_time: now_ft,
+            ..Default::default()
+        });
+        tree2.finalize_rollups_at(false, now_ft);
+        let arc_tree2 = Arc::new(tree2);
+
+        // Fire rapid filter/metric changes then replace the tree immediately.
+        view.set_active_tab(LeaderboardTab::LargestFiles);
+        view.set_use_allocated(false);
+        view.set_active_category_filter(1);
+        view.set_active_category_filter(2);
+        view.set_tree(Some(arc_tree2));
+        view.set_active_category_filter(research_idx as i8);
+        assert!(view.wait_for_ranking_ready(Duration::from_secs(5)));
+        assert_eq!(view.leaderboard_row_count(), 1);
+        assert_eq!(
+            view.leaderboard_row_summary(0).unwrap().name,
+            "final_doc.pdf"
+        );
     }
 }

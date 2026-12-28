@@ -3,6 +3,7 @@
 
 use crate::ui_theme::{ColorF, RectF};
 
+use super::ranking::K_MAX_STORAGE_CATEGORIES;
 use super::tree::{K_STORAGE_CATEGORY_COUNT, K_STORAGE_CATEGORY_OTHER, StorageTree};
 
 /// Maximum single-axis treemap raster dimension in pixels.
@@ -411,7 +412,7 @@ impl CushionTreemap {
         dark_theme: bool,
         colorblind_safe: bool,
     ) -> ColorF {
-        let idx = if (category_index as usize) < K_STORAGE_CATEGORY_COUNT {
+        let idx = if (category_index as usize) < K_MAX_STORAGE_CATEGORIES {
             category_index as usize
         } else {
             K_STORAGE_CATEGORY_OTHER as usize
@@ -425,10 +426,25 @@ impl CushionTreemap {
                 0x8795A3, 0xD55E00, 0x009E73, 0xE69F00, 0x0072B2, 0xCC79A7, 0xE6D839, 0x56B4E9,
                 0x456990, 0xB05E2E,
             ];
+            if idx < K_STORAGE_CATEGORY_COUNT {
+                return ColorF::from_rgb(if dark_theme {
+                    OKABE_ITO_DARK[idx]
+                } else {
+                    OKABE_ITO_LIGHT[idx]
+                });
+            }
+            // Deterministic colorblind-safe extension slots for custom categories (10..64).
+            const CUSTOM_CB_DARK: [u32; 8] = [
+                0xE07A5F, 0x2A9D8F, 0xF4A261, 0x2B7BBA, 0xD48CB8, 0xC9B93B, 0x6EC4EE, 0x52749E,
+            ];
+            const CUSTOM_CB_LIGHT: [u32; 8] = [
+                0xD6694D, 0x1F8F81, 0xE8924E, 0x1F6DA8, 0xC479A8, 0xB8A82C, 0x4FB0DF, 0x44638A,
+            ];
+            let slot = (idx - K_STORAGE_CATEGORY_COUNT) % CUSTOM_CB_DARK.len();
             return ColorF::from_rgb(if dark_theme {
-                OKABE_ITO_DARK[idx]
+                CUSTOM_CB_DARK[slot]
             } else {
-                OKABE_ITO_LIGHT[idx]
+                CUSTOM_CB_LIGHT[slot]
             });
         }
         const FLUENT_DARK: [u32; K_STORAGE_CATEGORY_COUNT] = [
@@ -439,10 +455,26 @@ impl CushionTreemap {
             0x8B98A8, 0xDE6876, 0x2FA898, 0xDF9B35, 0x4482E0, 0x7E68DE, 0xDE7D45, 0x48A66E,
             0x3A95BD, 0xBD65B3,
         ];
+        if idx < K_STORAGE_CATEGORY_COUNT {
+            return ColorF::from_rgb(if dark_theme {
+                FLUENT_DARK[idx]
+            } else {
+                FLUENT_LIGHT[idx]
+            });
+        }
+        const CUSTOM_FLUENT_DARK: [u32; 12] = [
+            0xE0825B, 0x4EC496, 0x6AA3EB, 0xA885ED, 0xDF9E52, 0x56B8D6, 0xD673A8, 0x7EC26E,
+            0xE37272, 0x46B8B8, 0xC7A652, 0x8C95E6,
+        ];
+        const CUSTOM_FLUENT_LIGHT: [u32; 12] = [
+            0xD47248, 0x3CB084, 0x558FD9, 0x946EE0, 0xD18D3D, 0x42A3C2, 0xC76197, 0x6BB05B,
+            0xD65F5F, 0x35A3A3, 0xB8943E, 0x7882D9,
+        ];
+        let slot = (idx - K_STORAGE_CATEGORY_COUNT) % CUSTOM_FLUENT_DARK.len();
         ColorF::from_rgb(if dark_theme {
-            FLUENT_DARK[idx]
+            CUSTOM_FLUENT_DARK[slot]
         } else {
-            FLUENT_LIGHT[idx]
+            CUSTOM_FLUENT_LIGHT[slot]
         })
     }
 
@@ -1271,7 +1303,7 @@ impl CushionTreemap {
         let spotlight_ext = options.highlight_ext_id != 0;
         let spotlight_cat = !spotlight_ext
             && options.highlight_category >= 0
-            && (options.highlight_category as usize) < K_STORAGE_CATEGORY_COUNT;
+            && (options.highlight_category as usize) < K_MAX_STORAGE_CATEGORIES;
         let spotlight_active = spotlight_ext || spotlight_cat;
 
         let dim_bg_r = if options.dark_theme {
@@ -1303,7 +1335,7 @@ impl CushionTreemap {
             dim_bg_g,
             dim_bg_b,
         );
-        let dir_cat_rgb: [[f32; 3]; K_STORAGE_CATEGORY_COUNT] = std::array::from_fn(|c| {
+        let dir_cat_rgb: [[f32; 3]; K_MAX_STORAGE_CATEGORIES] = std::array::from_fn(|c| {
             let base = Self::category_color(c as u8, options.dark_theme, options.colorblind_safe);
             Self::apply_spotlight_and_scale(
                 base,
@@ -1314,7 +1346,7 @@ impl CushionTreemap {
                 dim_bg_b,
             )
         });
-        let file_no_ext_cat_rgb: [[f32; 3]; K_STORAGE_CATEGORY_COUNT] = std::array::from_fn(|c| {
+        let file_no_ext_cat_rgb: [[f32; 3]; K_MAX_STORAGE_CATEGORIES] = std::array::from_fn(|c| {
             let base = Self::category_color(c as u8, options.dark_theme, options.colorblind_safe);
             let matches = spotlight_cat && c == options.highlight_category as usize;
             Self::apply_spotlight_and_scale(
@@ -1345,7 +1377,7 @@ impl CushionTreemap {
             let [br, bg, bb] = if tile.is_aggregated {
                 agg_rgb
             } else {
-                let cat_idx = if usize::from(tile.category_index) < K_STORAGE_CATEGORY_COUNT {
+                let cat_idx = if usize::from(tile.category_index) < K_MAX_STORAGE_CATEGORIES {
                     usize::from(tile.category_index)
                 } else {
                     usize::from(K_STORAGE_CATEGORY_OTHER)

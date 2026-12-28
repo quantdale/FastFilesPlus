@@ -6,7 +6,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use ff_ui_core::storage::{
-    CushionSurface, CushionTreemap, K_STORAGE_CATEGORY_COUNT, K_STORAGE_CATEGORY_OTHER,
+    CushionSurface, CushionTreemap, K_MAX_STORAGE_CATEGORIES, K_STORAGE_CATEGORY_OTHER,
     K_TREEMAP_MAX_DIMENSION, K_TREEMAP_MAX_PIXELS, StorageTree, TreemapFolderRegion,
     TreemapLayoutOptions, TreemapLeafTile,
 };
@@ -71,8 +71,8 @@ struct RenderContext<'a> {
     dim_bg_g: f32,
     dim_bg_b: f32,
     agg_rgb: [f32; 3],
-    dir_cat_rgb: [[f32; 3]; K_STORAGE_CATEGORY_COUNT],
-    file_no_ext_cat_rgb: [[f32; 3]; K_STORAGE_CATEGORY_COUNT],
+    dir_cat_rgb: [[f32; 3]; K_MAX_STORAGE_CATEGORIES],
+    file_no_ext_cat_rgb: [[f32; 3]; K_MAX_STORAGE_CATEGORIES],
     ext_lut: Vec<(u8, [f32; 3])>,
 }
 
@@ -179,7 +179,7 @@ impl<'a> RenderContext<'a> {
         let spotlight_ext = options.highlight_ext_id != 0;
         let spotlight_cat = !spotlight_ext
             && options.highlight_category >= 0
-            && (options.highlight_category as usize) < K_STORAGE_CATEGORY_COUNT;
+            && (options.highlight_category as usize) < K_MAX_STORAGE_CATEGORIES;
         let spotlight_active = spotlight_ext || spotlight_cat;
 
         let dim_bg_r = if options.dark_theme {
@@ -210,7 +210,7 @@ impl<'a> RenderContext<'a> {
             dim_bg_g,
             dim_bg_b,
         );
-        let dir_cat_rgb: [[f32; 3]; K_STORAGE_CATEGORY_COUNT] = std::array::from_fn(|c| {
+        let dir_cat_rgb: [[f32; 3]; K_MAX_STORAGE_CATEGORIES] = std::array::from_fn(|c| {
             let base = CushionTreemap::category_color(
                 c as u8,
                 options.dark_theme,
@@ -218,7 +218,7 @@ impl<'a> RenderContext<'a> {
             );
             apply_spotlight_and_scale(base, spotlight_active, false, dim_bg_r, dim_bg_g, dim_bg_b)
         });
-        let file_no_ext_cat_rgb: [[f32; 3]; K_STORAGE_CATEGORY_COUNT] = std::array::from_fn(|c| {
+        let file_no_ext_cat_rgb: [[f32; 3]; K_MAX_STORAGE_CATEGORIES] = std::array::from_fn(|c| {
             let base = CushionTreemap::category_color(
                 c as u8,
                 options.dark_theme,
@@ -242,7 +242,7 @@ impl<'a> RenderContext<'a> {
                 if ext_lower.is_empty() {
                     continue;
                 }
-                let cat = StorageTree::classify_extension(ext_lower);
+                let cat = tree.category_for_ext_id(id as u16);
                 let base = CushionTreemap::extension_color(
                     ext_lower,
                     cat,
@@ -306,7 +306,7 @@ impl<'a> RenderContext<'a> {
         if tile.is_aggregated {
             return self.agg_rgb;
         }
-        let cat_idx = if usize::from(tile.category_index) < K_STORAGE_CATEGORY_COUNT {
+        let cat_idx = if usize::from(tile.category_index) < K_MAX_STORAGE_CATEGORIES {
             usize::from(tile.category_index)
         } else {
             usize::from(K_STORAGE_CATEGORY_OTHER)
