@@ -5,7 +5,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use ff_protocol::windows_path::is_same_or_descendant_windows_path;
+use ff_protocol::windows_path::{is_same_or_descendant_windows_path, windows_path_equal};
+use ff_ui_core::explorer_types::ExplorerFileItem;
 use ff_ui_core::preview_model::{
     PreviewState, compute_letterbox_rect, is_cloud_placeholder_attributes,
     resolve_preview_state_presentation,
@@ -13,7 +14,6 @@ use ff_ui_core::preview_model::{
 use ff_ui_core::seams::treemap_semantics::treemap_format_size;
 use ff_ui_core::ui_theme::{RectF, UiTheme, get_ui_theme};
 use ff_ui_win32::d2d_renderer::{resolve_ui_icon_font_family, resolve_ui_text_font_family};
-use ff_ui_win32::extended_path::extended_length_path_wide;
 use ff_ui_win32::native_chrome::apply_immersive_dark_title_bar;
 use ff_ui_win32::owned_message_drain::drain_owned_messages_on_destroy;
 use ff_ui_win32::ui_style::{
@@ -43,10 +43,6 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{InvalidateRect, ValidateRect};
-use windows::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_DIRECTORY, GetFileAttributesExW, GetFileExInfoStandard,
-    WIN32_FILE_ATTRIBUTE_DATA,
-};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VK_DOWN,
@@ -65,7 +61,7 @@ use windows_core::{HSTRING, Interface, PCWSTR};
 const K_WM_MOUSELEAVE: u32 = 0x02A3;
 
 use crate::features::preview_controller::{
-    PreviewController, is_dehydrated_cloud_placeholder_path,
+    PreviewController, PreviewDeliveryMetrics, PreviewDeliverySlot,
 };
 use crate::shell_bridge::{
     BridgeHwnd, BridgePreviewDescriptor, BridgePreviewKind, BridgePreviewResult,
@@ -79,16 +75,270 @@ const K_GUTTER_W: f32 = 52.0;
 const K_LINE_H: f32 = 18.0;
 
 pub type QuickLookPathCallback = Box<dyn Fn(&str) + Send + Sync>;
+pub type QuickLookControllerFactory =
+    Arc<dyn Fn(Arc<PreviewDeliverySlot>) -> PreviewController + Send + Sync>;
+
+/// Single sibling target entry with optional already-known in-memory metadata.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct QuickLookSiblingEntry {
+    pub path: String,
+    pub size_bytes: u64,
+    pub attributes: u32,
+    pub is_directory: bool,
+    pub metadata_known: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SiblingSpan {
+    start: u32,
+    len: u32,
+    size_bytes: u64,
+    attributes: u32,
+    is_directory: bool,
+    metadata_known: bool,
+    uses_common_dir: bool,
+}
+
+/// Compact arena-backed shared sibling view (2 allocations total instead of N+1 `String` clones).
+/// Paths are materialized lazily only for the active navigation target (H5/H7).
+pub struct QuickLookSiblingView {
+    common_dir: String,
+    arena: String,
+    spans: Vec<SiblingSpan>,
+}
+
+impl QuickLookSiblingView {
+    #[must_use]
+    pub fn from_explorer_items(items: &[ExplorerFileItem]) -> Self {
+        let mut non_dir_count = 0usize;
+        let mut first_parent: Option<&str> = None;
+        let mut total_arena_bytes = 0usize;
+
+        for item in items {
+            if item.is_directory {
+                continue;
+            }
+            non_dir_count += 1;
+            let parent = parent_prefix(&item.full_path);
+            if first_parent.is_none() && !parent.is_empty() {
+                first_parent = Some(parent);
+            }
+            if let Some(common) = first_parent
+                && item.full_path.starts_with(common)
+            {
+                total_arena_bytes += item.full_path.len() - common.len();
+            } else {
+                total_arena_bytes += item.full_path.len();
+            }
+        }
+
+        let common_dir = first_parent.unwrap_or("").to_owned();
+        let mut arena = String::with_capacity(total_arena_bytes);
+        let mut spans = Vec::with_capacity(non_dir_count);
+
+        for item in items {
+            if item.is_directory {
+                continue;
+            }
+            let (slice, uses_common_dir) =
+                if !common_dir.is_empty() && item.full_path.starts_with(&common_dir) {
+                    (&item.full_path[common_dir.len()..], true)
+                } else {
+                    (item.full_path.as_str(), false)
+                };
+            let start = arena.len() as u32;
+            arena.push_str(slice);
+            spans.push(SiblingSpan {
+                start,
+                len: slice.len() as u32,
+                size_bytes: item.size_bytes,
+                attributes: item.attributes,
+                is_directory: false,
+                metadata_known: true,
+                uses_common_dir,
+            });
+        }
+
+        Self {
+            common_dir,
+            arena,
+            spans,
+        }
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.spans.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.spans.is_empty()
+    }
+
+    #[must_use]
+    pub fn get_entry(&self, index: usize) -> Option<QuickLookSiblingEntry> {
+        let span = *self.spans.get(index)?;
+        let start = span.start as usize;
+        let end = start + span.len as usize;
+        let tail = &self.arena[start..end];
+        let mut path = String::with_capacity(
+            if span.uses_common_dir {
+                self.common_dir.len()
+            } else {
+                0
+            } + tail.len(),
+        );
+        if span.uses_common_dir {
+            path.push_str(&self.common_dir);
+        }
+        path.push_str(tail);
+        Some(QuickLookSiblingEntry {
+            path,
+            size_bytes: span.size_bytes,
+            attributes: span.attributes,
+            is_directory: span.is_directory,
+            metadata_known: span.metadata_known,
+        })
+    }
+
+    #[must_use]
+    pub fn position_of(&self, target: &str) -> Option<usize> {
+        let mut buf = String::new();
+        for (idx, span) in self.spans.iter().enumerate() {
+            let start = span.start as usize;
+            let end = start + span.len as usize;
+            let tail = &self.arena[start..end];
+            if span.uses_common_dir {
+                buf.clear();
+                buf.push_str(&self.common_dir);
+                buf.push_str(tail);
+                if windows_path_equal(&buf, target) {
+                    return Some(idx);
+                }
+            } else if windows_path_equal(tail, target) {
+                return Some(idx);
+            }
+        }
+        None
+    }
+
+    #[must_use]
+    pub fn retained_bytes(&self) -> usize {
+        self.common_dir.capacity()
+            + self.arena.capacity()
+            + self.spans.capacity() * std::mem::size_of::<SiblingSpan>()
+    }
+}
+
+fn parent_prefix(path: &str) -> &str {
+    match path.rfind(['\\', '/']) {
+        Some(pos) => &path[..=pos],
+        None => "",
+    }
+}
+
+/// Resolution outcome for opening Quick Look on a requested target (H5).
+/// Never silently substitutes sibling index 0 when an explicit target is missing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuickLookTargetResolution {
+    /// No target was requested or selected.
+    Empty,
+    /// Target matched the non-directory sibling at `sibling_index`.
+    InSiblings { sibling_index: usize },
+    /// Explicit target was not present in the non-directory sibling list (e.g. removed,
+    /// renamed, or a directory) and must be displayed directly without falling back to index 0.
+    ExplicitStandalone(QuickLookSiblingEntry),
+}
+
+/// Resolves `target` against `items` without allocating a sibling list or falling back to index 0.
+#[must_use]
+pub fn resolve_quick_look_target(
+    items: &[ExplorerFileItem],
+    target: &str,
+) -> QuickLookTargetResolution {
+    if target.is_empty() {
+        return QuickLookTargetResolution::Empty;
+    }
+    let mut non_dir_idx = 0usize;
+    let mut matched_dir: Option<&ExplorerFileItem> = None;
+    for item in items {
+        if item.is_directory {
+            if matched_dir.is_none() && windows_path_equal(&item.full_path, target) {
+                matched_dir = Some(item);
+            }
+            continue;
+        }
+        if windows_path_equal(&item.full_path, target) {
+            return QuickLookTargetResolution::InSiblings {
+                sibling_index: non_dir_idx,
+            };
+        }
+        non_dir_idx += 1;
+    }
+    if let Some(dir_item) = matched_dir {
+        QuickLookTargetResolution::ExplicitStandalone(QuickLookSiblingEntry {
+            path: dir_item.full_path.clone(),
+            size_bytes: 0,
+            attributes: dir_item.attributes,
+            is_directory: true,
+            metadata_known: true,
+        })
+    } else {
+        QuickLookTargetResolution::ExplicitStandalone(QuickLookSiblingEntry {
+            path: target.to_owned(),
+            size_bytes: 0,
+            attributes: 0,
+            is_directory: false,
+            metadata_known: false,
+        })
+    }
+}
+
+enum QuickLookSiblings {
+    Empty,
+    Single(QuickLookSiblingEntry),
+    Shared(Arc<QuickLookSiblingView>),
+    Owned(Vec<QuickLookSiblingEntry>),
+}
+
+impl QuickLookSiblings {
+    fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Single(_) => 1,
+            Self::Shared(v) => v.len(),
+            Self::Owned(v) => v.len(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn get(&self, index: usize) -> Option<QuickLookSiblingEntry> {
+        match self {
+            Self::Empty => None,
+            Self::Single(entry) => (index == 0).then(|| entry.clone()),
+            Self::Shared(v) => v.get_entry(index),
+            Self::Owned(v) => v.get(index).cloned(),
+        }
+    }
+}
 
 struct QuickLookInner {
     hwnd: HWND,
     owner: HWND,
     dark_theme: bool,
     preview_limit_bytes: u64,
-    files: Vec<String>,
+    siblings: QuickLookSiblings,
     current_index: usize,
+    current_target_path: String,
 
+    window_generation: u64,
     preview_controller: Option<PreviewController>,
+    delivery_slot: Arc<PreviewDeliverySlot>,
+    controller_factory: Option<QuickLookControllerFactory>,
     callback_alive: Arc<AtomicBool>,
     current_request_id: u64,
     preview: BridgePreviewResult,
@@ -143,9 +393,13 @@ impl QuickLookWindow {
                 owner: HWND::default(),
                 dark_theme: true,
                 preview_limit_bytes: 4 * 1024 * 1024,
-                files: Vec::new(),
+                siblings: QuickLookSiblings::Empty,
                 current_index: 0,
+                current_target_path: String::new(),
+                window_generation: 0,
                 preview_controller: None,
+                delivery_slot: Arc::new(PreviewDeliverySlot::new_closed()),
+                controller_factory: None,
                 callback_alive: Arc::new(AtomicBool::new(false)),
                 current_request_id: 0,
                 preview: BridgePreviewResult::default(),
@@ -185,6 +439,12 @@ impl QuickLookWindow {
         self.inner.copy_path_cb = Some(cb);
     }
 
+    /// Installs a custom [`PreviewController`] factory bound to each live window's
+    /// [`PreviewDeliverySlot`] (used by tests with fake slow providers).
+    pub fn set_preview_controller_factory(&mut self, factory: Option<QuickLookControllerFactory>) {
+        self.inner.controller_factory = factory;
+    }
+
     pub fn show(
         &mut self,
         owner: HWND,
@@ -196,13 +456,115 @@ impl QuickLookWindow {
         if sibling_files.is_empty() {
             return false;
         }
+        let entries = sibling_files
+            .into_iter()
+            .map(|path| QuickLookSiblingEntry {
+                path,
+                size_bytes: 0,
+                attributes: 0,
+                is_directory: false,
+                metadata_known: false,
+            })
+            .collect();
+        self.show_internal(
+            owner,
+            QuickLookSiblings::Owned(entries),
+            initial_index,
+            dark_theme,
+            preview_limit_bytes,
+        )
+    }
+
+    /// Opens Quick Look backed by a compact shared sibling view (zero per-item string clones).
+    pub fn show_shared(
+        &mut self,
+        owner: HWND,
+        siblings: Arc<QuickLookSiblingView>,
+        initial_index: usize,
+        dark_theme: bool,
+        preview_limit_bytes: u64,
+    ) -> bool {
+        if siblings.is_empty() {
+            return false;
+        }
+        self.show_internal(
+            owner,
+            QuickLookSiblings::Shared(siblings),
+            initial_index,
+            dark_theme,
+            preview_limit_bytes,
+        )
+    }
+
+    /// Opens Quick Look on a single explicit target (used when target is outside sibling list).
+    pub fn show_single(
+        &mut self,
+        owner: HWND,
+        entry: QuickLookSiblingEntry,
+        dark_theme: bool,
+        preview_limit_bytes: u64,
+    ) -> bool {
+        if entry.path.is_empty() {
+            return false;
+        }
+        self.show_internal(
+            owner,
+            QuickLookSiblings::Single(entry),
+            0,
+            dark_theme,
+            preview_limit_bytes,
+        )
+    }
+
+    /// Opens Quick Look with explicit entries carrying optional in-memory metadata.
+    pub fn show_entries(
+        &mut self,
+        owner: HWND,
+        entries: Vec<QuickLookSiblingEntry>,
+        initial_index: usize,
+        dark_theme: bool,
+        preview_limit_bytes: u64,
+    ) -> bool {
+        if entries.is_empty() {
+            return false;
+        }
+        self.show_internal(
+            owner,
+            QuickLookSiblings::Owned(entries),
+            initial_index,
+            dark_theme,
+            preview_limit_bytes,
+        )
+    }
+
+    fn show_internal(
+        &mut self,
+        owner: HWND,
+        siblings: QuickLookSiblings,
+        initial_index: usize,
+        dark_theme: bool,
+        preview_limit_bytes: u64,
+    ) -> bool {
+        if siblings.is_empty() {
+            return false;
+        }
+        let clamped_index = initial_index.min(siblings.len() - 1);
+
+        // SAFETY: Querying Win32 validity of existing Quick Look HWND before deciding to reuse.
+        let live_window =
+            !self.inner.hwnd.0.is_null() && unsafe { IsWindow(Some(self.inner.hwnd)).as_bool() };
+        if !live_window {
+            // Ensure any remnants from an external destruction route are fully retired first.
+            self.inner.retire_window();
+        }
+
         self.inner.owner = owner;
         self.inner.dark_theme = dark_theme;
         self.inner.preview_limit_bytes = preview_limit_bytes;
-        self.inner.files = sibling_files;
-        self.inner.current_index = initial_index.min(self.inner.files.len() - 1);
+        self.inner.siblings = siblings;
+        self.inner.current_index = clamped_index;
 
-        if self.inner.hwnd.0.is_null() {
+        if !live_window {
             let class_name = to_wide_null("FastFilesQuickLookWindow");
             // SAFETY: Registering Quick Look window class once per process.
             let instance: HINSTANCE = unsafe { GetModuleHandleW(None).unwrap_or_default().into() };
@@ -261,19 +623,28 @@ impl QuickLookWindow {
                 .unwrap_or_default()
             };
             if hwnd.0.is_null() {
+                self.inner.retire_window();
                 return false;
             }
             self.inner.hwnd = hwnd;
+
+            // Bind a fresh generation, delivery slot, and controller to the new HWND (H4).
+            self.inner.window_generation = self.inner.window_generation.wrapping_add(1).max(1);
+            let slot = Arc::new(PreviewDeliverySlot::new_open(
+                BridgeHwnd(hwnd.0 as isize),
+                K_MSG_PREVIEW_READY,
+                self.inner.window_generation,
+            ));
+            let controller = match self.inner.controller_factory.as_ref() {
+                Some(factory) => factory(Arc::clone(&slot)),
+                None => PreviewController::with_delivery_slot(Arc::clone(&slot)),
+            };
+            self.inner.delivery_slot = slot;
+            self.inner.preview_controller = Some(controller);
         }
 
         self.inner.apply_window_chrome();
         self.inner.callback_alive.store(true, Ordering::Release);
-        if self.inner.preview_controller.is_none() {
-            self.inner.preview_controller = Some(PreviewController::new(
-                BridgeHwnd(self.inner.hwnd.0 as isize),
-                K_MSG_PREVIEW_READY,
-            ));
-        }
         self.inner.load_current_file();
 
         // SAFETY: Showing and focusing the Quick Look popup window.
@@ -286,22 +657,18 @@ impl QuickLookWindow {
     }
 
     pub fn close(&mut self) {
-        self.inner.callback_alive.store(false, Ordering::Release);
-        if let Some(ctrl) = self.inner.preview_controller.as_ref() {
-            ctrl.clear();
-        }
-        self.inner.preview_controller = None;
-        if !self.inner.hwnd.0.is_null() {
-            let hwnd = self.inner.hwnd;
-            // SAFETY: Destroying Quick Look window (which drains pending messages in `WM_DESTROY`).
+        let hwnd = self.inner.hwnd;
+        let owner = self.inner.owner;
+        if !hwnd.0.is_null() {
+            // SAFETY: Destroying Quick Look window triggers `WM_DESTROY` -> `retire_window()`.
             unsafe {
                 if IsWindow(Some(hwnd)).as_bool() {
                     let _ = DestroyWindow(hwnd);
                 }
             }
-            self.inner.hwnd = HWND::default();
         }
-        let owner = self.inner.owner;
+        // Idempotent retirement ensures state/controller/slot are released even if HWND was null.
+        self.inner.retire_window();
         if !owner.0.is_null() {
             // SAFETY: Restoring focus to owner window when valid.
             unsafe {
@@ -311,6 +678,70 @@ impl QuickLookWindow {
                 }
             }
         }
+    }
+
+    pub fn step_file(&mut self, delta: isize) {
+        self.inner.step_file(delta);
+    }
+
+    #[must_use]
+    pub fn delivery_slot(&self) -> Arc<PreviewDeliverySlot> {
+        Arc::clone(&self.inner.delivery_slot)
+    }
+
+    #[must_use]
+    pub fn delivery_metrics(&self) -> PreviewDeliveryMetrics {
+        self.inner.delivery_slot.metrics()
+    }
+
+    #[must_use]
+    pub const fn window_generation(&self) -> u64 {
+        self.inner.window_generation
+    }
+
+    #[must_use]
+    pub const fn is_loading(&self) -> bool {
+        self.inner.loading
+    }
+
+    #[must_use]
+    pub const fn preview_state(&self) -> BridgePreviewState {
+        self.inner.preview.state
+    }
+
+    #[must_use]
+    pub const fn preview_kind(&self) -> BridgePreviewKind {
+        self.inner.preview.kind
+    }
+
+    #[must_use]
+    pub fn preview_text(&self) -> &str {
+        &self.inner.preview.text
+    }
+
+    #[must_use]
+    pub fn retained_preview_bytes(&self) -> usize {
+        self.inner.preview.pixels_bgra.len()
+            + self.inner.preview.text.len()
+            + self.inner.text_lines.iter().map(String::len).sum::<usize>()
+    }
+
+    #[must_use]
+    pub fn retained_sibling_count(&self) -> usize {
+        self.inner.siblings.len()
+    }
+
+    #[must_use]
+    pub fn has_active_controller(&self) -> bool {
+        self.inner.preview_controller.is_some()
+    }
+
+    #[must_use]
+    pub fn provider_invocations(&self) -> u64 {
+        self.inner
+            .preview_controller
+            .as_ref()
+            .map_or(0, PreviewController::provider_invocations)
     }
 
     pub fn close_if_matching_paths(&mut self, target_paths: &[String]) -> bool {
@@ -345,10 +776,13 @@ impl QuickLookWindow {
 
     #[must_use]
     pub fn current_file_path(&self) -> String {
+        if !self.inner.current_target_path.is_empty() {
+            return self.inner.current_target_path.clone();
+        }
         self.inner
-            .files
+            .siblings
             .get(self.inner.current_index)
-            .cloned()
+            .map(|e| e.path)
             .unwrap_or_default()
     }
 
@@ -388,7 +822,39 @@ impl QuickLookInner {
         }
     }
 
+    fn retire_window(&mut self) {
+        self.callback_alive.store(false, Ordering::Release);
+        // Close receiver admission BEFORE draining or tearing down worker state (H4/H6).
+        self.delivery_slot.close();
+        if let Some(ctrl) = self.preview_controller.take() {
+            ctrl.retire_nonblocking();
+        }
+        self.current_request_id = 0;
+        self.current_target_path.clear();
+        self.current_target_path.shrink_to_fit();
+        self.loading = false;
+        self.preview = BridgePreviewResult::default();
+        self.preview_bitmap = None;
+        self.text_lines.clear();
+        self.text_lines.shrink_to_fit();
+        self.siblings = QuickLookSiblings::Empty;
+        self.current_index = 0;
+        self.current_file_size = 0;
+        self.current_is_dir = false;
+        self.discard_d2d_resources();
+        self.hwnd = HWND::default();
+    }
+
     fn load_current_file(&mut self) {
+        // Revoke old request identity and cancel/drop any in-flight or queued result
+        // BEFORE any early target rejection (H5).
+        self.current_request_id = 0;
+        self.current_target_path.clear();
+        self.delivery_slot.invalidate_request();
+        if let Some(ctrl) = self.preview_controller.as_ref() {
+            ctrl.clear();
+        }
+
         self.preview = BridgePreviewResult::default();
         self.preview_bitmap = None;
         self.text_lines.clear();
@@ -401,56 +867,56 @@ impl QuickLookInner {
         self.current_file_size = 0;
         self.current_is_dir = false;
 
-        let Some(path) = self.files.get(self.current_index).cloned() else {
+        let Some(entry) = self.siblings.get(self.current_index) else {
+            self.invalidate();
             return;
         };
+        if entry.path.is_empty() {
+            self.invalidate();
+            return;
+        }
+        self.current_target_path = entry.path.clone();
 
-        let ext_w = extended_length_path_wide(&path);
-        let mut attr_data = WIN32_FILE_ATTRIBUTE_DATA::default();
-        // SAFETY: Reading basic attributes without opening file stream.
-        let got_attr = unsafe {
-            GetFileAttributesExW(
-                PCWSTR(ext_w.as_ptr()),
-                GetFileExInfoStandard,
-                (&raw mut attr_data).cast::<c_void>(),
-            )
-            .is_ok()
-        };
-        let attrs = if got_attr {
-            attr_data.dwFileAttributes
-        } else {
-            0
-        };
-        if got_attr {
-            self.current_is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
-            self.current_file_size =
-                (u64::from(attr_data.nFileSizeHigh) << 32) | u64::from(attr_data.nFileSizeLow);
-        }
-
-        if self.current_is_dir {
-            self.preview.state = BridgePreviewState::Unsupported;
-            self.invalidate();
-            return;
-        }
-        if is_cloud_placeholder_attributes(attrs) || is_dehydrated_cloud_placeholder_path(&path) {
-            self.preview.state = BridgePreviewState::CloudPlaceholder;
-            self.invalidate();
-            return;
-        }
-        if self.preview_limit_bytes > 0 && self.current_file_size > self.preview_limit_bytes {
-            self.preview.state = BridgePreviewState::TooLarge;
-            self.invalidate();
-            return;
+        // Fast zero-I/O rejection ONLY when caller already supplied in-memory metadata (H7).
+        // Slow path-dependent filesystem checks (GetFileAttributesExW / CfGetPlaceholderState)
+        // run off the UI thread inside PreviewController.
+        if entry.metadata_known {
+            self.current_is_dir = entry.is_directory;
+            self.current_file_size = entry.size_bytes;
+            if entry.is_directory {
+                self.preview.state = BridgePreviewState::Unsupported;
+                self.invalidate();
+                return;
+            }
+            if is_cloud_placeholder_attributes(entry.attributes) {
+                self.preview.state = BridgePreviewState::CloudPlaceholder;
+                self.invalidate();
+                return;
+            }
+            if self.preview_limit_bytes > 0 && entry.size_bytes > self.preview_limit_bytes {
+                self.preview.state = BridgePreviewState::TooLarge;
+                self.invalidate();
+                return;
+            }
         }
 
         if let Some(ctrl) = self.preview_controller.as_ref() {
             self.loading = true;
             self.current_request_id = ctrl.request(BridgePreviewDescriptor {
-                path,
-                size_bytes: self.current_file_size,
+                path: entry.path,
+                size_bytes: if entry.metadata_known {
+                    entry.size_bytes
+                } else {
+                    0
+                },
                 max_bytes: self.preview_limit_bytes,
-                attributes: attrs,
-                is_directory: self.current_is_dir,
+                enforce_max_bytes: true,
+                attributes: if entry.metadata_known {
+                    entry.attributes
+                } else {
+                    0
+                },
+                is_directory: entry.metadata_known && entry.is_directory,
                 ..Default::default()
             });
         }
@@ -458,10 +924,10 @@ impl QuickLookInner {
     }
 
     fn step_file(&mut self, delta: isize) {
-        if self.files.is_empty() {
+        if self.siblings.is_empty() {
             return;
         }
-        let len = self.files.len() as isize;
+        let len = self.siblings.len() as isize;
         let next = (self.current_index as isize + delta).rem_euclid(len) as usize;
         if next != self.current_index {
             self.current_index = next;
@@ -690,11 +1156,7 @@ impl QuickLookInner {
             }
         }
 
-        let file_path = self
-            .files
-            .get(self.current_index)
-            .cloned()
-            .unwrap_or_default();
+        let file_path = self.current_target_path.clone();
         let file_name = Path::new(&file_path)
             .file_name()
             .and_then(|s| s.to_str())
@@ -703,7 +1165,7 @@ impl QuickLookInner {
             "{file_name}  \u{2022}  {}  ({} / {})",
             treemap_format_size(self.current_file_size),
             self.current_index + 1,
-            self.files.len().max(1)
+            self.siblings.len().max(1)
         );
         if let (Some(fmt), Some(tb)) = (
             self.title_format.clone(),
@@ -1045,13 +1507,18 @@ unsafe extern "system" fn quick_look_wnd_proc(
                 LRESULT(0)
             }
             x if x == K_MSG_PREVIEW_READY => {
-                let payload = Box::from_raw(lparam.0 as *mut (u64, BridgePreviewResult));
-                let (req_id, res) = *payload;
                 if inner.callback_alive.load(Ordering::Acquire)
-                    && req_id == inner.current_request_id
+                    && let Some(delivery) = inner.delivery_slot.take_ready(
+                        inner.window_generation,
+                        inner.current_request_id,
+                        &inner.current_target_path,
+                    )
                 {
                     inner.loading = false;
-                    inner.preview = res;
+                    if delivery.result.file_size_bytes > 0 {
+                        inner.current_file_size = delivery.result.file_size_bytes;
+                    }
+                    inner.preview = delivery.result;
                     inner.preview_bitmap = None;
                     if inner.preview.kind == BridgePreviewKind::Text {
                         inner.rebuild_lines();
@@ -1114,19 +1581,17 @@ unsafe extern "system" fn quick_look_wnd_proc(
                         0 => inner.step_file(-1),
                         1 => inner.step_file(1),
                         2 => {
-                            if let (Some(cb), Some(path)) = (
-                                inner.open_file_cb.as_ref(),
-                                inner.files.get(inner.current_index),
-                            ) {
-                                cb(path);
+                            if let Some(cb) = inner.open_file_cb.as_ref()
+                                && !inner.current_target_path.is_empty()
+                            {
+                                cb(&inner.current_target_path);
                             }
                         }
                         3 => {
-                            if let (Some(cb), Some(path)) = (
-                                inner.copy_path_cb.as_ref(),
-                                inner.files.get(inner.current_index),
-                            ) {
-                                cb(path);
+                            if let Some(cb) = inner.copy_path_cb.as_ref()
+                                && !inner.current_target_path.is_empty()
+                            {
+                                cb(&inner.current_target_path);
                             }
                         }
                         4 => {
@@ -1212,14 +1677,8 @@ unsafe extern "system" fn quick_look_wnd_proc(
                 LRESULT(0)
             }
             WM_DESTROY => {
-                inner.callback_alive.store(false, Ordering::Release);
-                drain_owned_messages_on_destroy(hwnd, K_MSG_PREVIEW_READY, |pending| {
-                    let payload =
-                        Box::from_raw(pending.lParam.0 as *mut (u64, BridgePreviewResult));
-                    drop(payload);
-                });
-                inner.discard_d2d_resources();
-                inner.hwnd = HWND::default();
+                inner.retire_window();
+                drain_owned_messages_on_destroy(hwnd, K_MSG_PREVIEW_READY, |_| {});
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),

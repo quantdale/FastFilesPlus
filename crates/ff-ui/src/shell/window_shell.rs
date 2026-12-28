@@ -119,18 +119,20 @@ use crate::features::parallel_storage_scanner::{
     ParallelStorageScanner, ScanOptions, ScanTerminalState, StorageScanDeliverySlot,
 };
 use crate::features::quick_actions::{QuickActions, set_quick_actions_dark_theme};
-use crate::features::quick_look_window::QuickLookWindow;
+use crate::features::quick_look_window::{
+    QuickLookSiblingView, QuickLookTargetResolution, QuickLookWindow, resolve_quick_look_target,
+};
 use crate::features::shell_context_menu::ShellContextMenu;
 use crate::features::storage_analysis_view::StorageAnalysisView;
 use crate::features::{
-    create_command_palette_host, create_preview_host, create_settings_dialog_host,
+    PreviewDeliverySlot, create_command_palette_host, create_preview_host_with_slot,
+    create_settings_dialog_host,
 };
 use crate::shell_bridge::{
     BridgeCommandContext, BridgeDriveMetadata, BridgeFileOpEventKind, BridgeFileOpKind,
     BridgeFileOpRequest, BridgeHwnd, BridgePoint, BridgePreMutationHook, BridgePreviewDescriptor,
-    BridgePreviewResult, BridgeRectF, CommandPaletteHost, DiskMapCallbacks, DiskMapHost,
-    EngineControlBridge, FileOpsHost, PreviewHost, SettingsDialogHost, StorageAnalysisCallbacks,
-    StorageAnalysisHost,
+    BridgeRectF, CommandPaletteHost, DiskMapCallbacks, DiskMapHost, EngineControlBridge,
+    FileOpsHost, PreviewHost, SettingsDialogHost, StorageAnalysisCallbacks, StorageAnalysisHost,
 };
 
 use super::engine_client::{EngineClient, FolderAggregateDelivery, ScopeCoverage};
@@ -692,10 +694,18 @@ pub struct WindowShell {
     displayed_storage_scope: String,
     archive_worker: ArchiveWorker,
     file_ops: Arc<FileOperations>,
+    preview_delivery: Arc<PreviewDeliverySlot>,
+    preview_window_gen: u64,
     preview_host: Arc<dyn PreviewHost>,
     command_palette: Option<Box<dyn CommandPaletteHost>>,
     settings_dialog: Option<Box<dyn SettingsDialogHost>>,
     quick_look: QuickLookWindow,
+    quick_look_sibling_cache: [(
+        u64,
+        ExplorerSortField,
+        bool,
+        std::sync::Weak<QuickLookSiblingView>,
+    ); 2],
 
     // Status & transient notices
     transient_status: String,
@@ -790,7 +800,8 @@ impl WindowShell {
         }
 
         let file_ops = Arc::new(FileOperations::new());
-        let preview_host = create_preview_host(BridgeHwnd(0), K_WM_APP_PREVIEW_READY);
+        let preview_delivery = Arc::new(PreviewDeliverySlot::new_closed());
+        let preview_host = create_preview_host_with_slot(Arc::clone(&preview_delivery));
 
         let shell = Box::new(Self {
             hwnd: HWND::default(),
@@ -840,10 +851,16 @@ impl WindowShell {
             displayed_storage_scope: String::new(),
             archive_worker: ArchiveWorker::new(),
             file_ops,
+            preview_delivery,
+            preview_window_gen: 0,
             preview_host,
             command_palette: None,
             settings_dialog: None,
             quick_look: QuickLookWindow::new(),
+            quick_look_sibling_cache: [
+                (0, ExplorerSortField::Name, true, std::sync::Weak::new()),
+                (0, ExplorerSortField::Name, true, std::sync::Weak::new()),
+            ],
             transient_status: String::new(),
             active_preview_req_id: 0,
             active_preview_path: String::new(),
@@ -1139,9 +1156,13 @@ impl WindowShell {
             self.drop_target = Some(dt);
         }
 
-        // Recreate preview host targeting this live HWND and wire FileOperations pre-mutation hook.
+        // Bind receiver-owned preview slot to this live HWND (existing `preview_host` already
+        // targets `self.preview_delivery`, avoiding a redundant worker-pool recreation and
+        // ensuring `Drop` of a temporary controller never closes the bound slot).
         let bridge_hwnd = BridgeHwnd(hwnd.0 as isize);
-        self.preview_host = create_preview_host(bridge_hwnd, K_WM_APP_PREVIEW_READY);
+        self.preview_window_gen = self.preview_window_gen.wrapping_add(1).max(1);
+        self.preview_delivery
+            .bind(bridge_hwnd, K_WM_APP_PREVIEW_READY, self.preview_window_gen);
         let q_exec = Arc::clone(&self.actions);
         let wake_hwnd = hwnd.0 as usize;
         self.command_palette = Some(create_command_palette_host(
@@ -3614,31 +3635,57 @@ impl WindowShell {
 
     fn open_quick_look_for_path(&mut self, override_path: Option<&str>) {
         let pane_idx = self.workspace.active_pane_index().min(1);
-        let items = self.panes[pane_idx].file_list.items();
-        let files: Vec<String> = items
-            .iter()
-            .filter(|i| !i.is_directory)
-            .map(|i| i.full_path.clone())
-            .collect();
-        let target = override_path
-            .map(ToOwned::to_owned)
-            .or_else(|| self.active_selected_paths().into_iter().next())
-            .unwrap_or_default();
-        let list = if files.is_empty() && !target.is_empty() {
-            vec![target.clone()]
-        } else {
-            files
+        let target = match override_path {
+            Some(p) => p.to_owned(),
+            None => self.panes[pane_idx]
+                .file_list
+                .single_selected_item()
+                .map(|i| i.full_path.clone())
+                .or_else(|| self.active_selected_paths().into_iter().next())
+                .unwrap_or_default(),
         };
-        if list.is_empty() {
+        if target.is_empty() {
             return;
         }
-        let initial_idx = list
-            .iter()
-            .position(|p| windows_path_equal(p, &target))
-            .unwrap_or(0);
         let limit = self.settings.max_auto_preview_bytes.max(1024 * 1024);
-        self.quick_look
-            .show(self.hwnd, list, initial_idx, self.dark_theme, limit);
+        let file_list = &self.panes[pane_idx].file_list;
+        match resolve_quick_look_target(file_list.items(), &target) {
+            QuickLookTargetResolution::Empty => {}
+            QuickLookTargetResolution::ExplicitStandalone(entry) => {
+                // Explicit target is absent from non-directory siblings: never substitute index 0 (H5).
+                self.quick_look
+                    .show_single(self.hwnd, entry, self.dark_theme, limit);
+            }
+            QuickLookTargetResolution::InSiblings { sibling_index } => {
+                let rev = file_list.replacement_count();
+                let sort_field = file_list.sort_field();
+                let sort_asc = file_list.sort_ascending();
+                let shared = {
+                    let (cached_rev, cached_field, cached_asc, ref weak) =
+                        self.quick_look_sibling_cache[pane_idx];
+                    if cached_rev == rev
+                        && cached_field == sort_field
+                        && cached_asc == sort_asc
+                        && let Some(existing) = weak.upgrade()
+                    {
+                        existing
+                    } else {
+                        let built =
+                            Arc::new(QuickLookSiblingView::from_explorer_items(file_list.items()));
+                        self.quick_look_sibling_cache[pane_idx] =
+                            (rev, sort_field, sort_asc, Arc::downgrade(&built));
+                        built
+                    }
+                };
+                self.quick_look.show_shared(
+                    self.hwnd,
+                    shared,
+                    sibling_index,
+                    self.dark_theme,
+                    limit,
+                );
+            }
+        }
     }
 
     fn open_settings(&mut self) {
@@ -3779,9 +3826,10 @@ impl WindowShell {
         }
 
         if self.inspector_mode != InspectorPaneMode::Preview || preview_candidate.is_none() {
-            if !self.active_preview_path.is_empty() {
+            if !self.active_preview_path.is_empty() || self.active_preview_req_id != 0 {
                 self.active_preview_path.clear();
                 self.active_preview_req_id = 0;
+                self.preview_delivery.invalidate_request();
                 self.preview_host.clear();
             }
         } else if let Some(item) = preview_candidate
@@ -3795,6 +3843,7 @@ impl WindowShell {
                 allocated_size_bytes: item.allocated_size_bytes,
                 allocated_size_known: item.allocated_size_known,
                 max_bytes: limit,
+                enforce_max_bytes: false,
                 attributes: item.attributes,
                 is_directory: item.is_directory,
                 file_id_low: item.frn,
@@ -5005,7 +5054,11 @@ impl WindowShell {
         }
         self.marquee_timer_active = false;
         self.drop_target = None;
+        self.preview_delivery.close();
+        self.active_preview_req_id = 0;
+        self.active_preview_path.clear();
         self.preview_host.clear();
+        self.quick_look.close();
         self.storage_scan_delivery.destroy();
         self.scanner.cancel_and_wait();
         self.archive_worker.cancel_and_join();
@@ -5048,14 +5101,7 @@ impl WindowShell {
         disconnect_uia_provider(&self.uia_owner_state, self.uia_root_simple.as_ref());
         self.uia_channel.clear();
 
-        drain_owned_messages_on_destroy(self.hwnd, K_WM_APP_PREVIEW_READY, |m| {
-            if m.lParam.0 != 0 {
-                // SAFETY: `PreviewController` boxed `(u64, BridgePreviewResult)` into `LPARAM`.
-                unsafe {
-                    drop(Box::from_raw(m.lParam.0 as *mut (u64, BridgePreviewResult)));
-                }
-            }
-        });
+        drain_owned_messages_on_destroy(self.hwnd, K_WM_APP_PREVIEW_READY, |_| {});
         drain_owned_messages_on_destroy(self.hwnd, K_WM_APP_FILE_OPERATION_EVENT, |m| {
             if m.lParam.0 != 0 {
                 // SAFETY: `FileOperations` boxed `FileOpPostedEvent` into `LPARAM`.
@@ -6614,15 +6660,13 @@ impl WindowShell {
                 LRESULT(0)
             }
             K_WM_APP_PREVIEW_READY => {
-                if lparam.0 != 0 {
-                    // SAFETY: Reclaiming boxed `(u64, BridgePreviewResult)` from `PreviewController`.
-                    let boxed =
-                        unsafe { Box::from_raw(lparam.0 as *mut (u64, BridgePreviewResult)) };
-                    let (req_id, res) = *boxed;
-                    if req_id == self.active_preview_req_id {
-                        self.inspector.set_preview_result(res);
-                        self.request_repaint();
-                    }
+                if let Some(delivery) = self.preview_delivery.take_ready(
+                    self.preview_window_gen,
+                    self.active_preview_req_id,
+                    &self.active_preview_path,
+                ) {
+                    self.inspector.set_preview_result(delivery.result);
+                    self.request_repaint();
                 }
                 LRESULT(0)
             }

@@ -41,11 +41,17 @@ pub use parallel_storage_scanner::{
     ScanEventCallback, ScanOptions, ScanProgressCallback, ScanTerminalState,
     StorageScanDeliverySlot,
 };
-pub use preview_controller::PreviewController;
+pub use preview_controller::{
+    PreviewController, PreviewDelivery, PreviewDeliveryMetrics, PreviewDeliverySlot,
+    PreviewProvider,
+};
 pub use quick_actions::{ProcessLaunchSpec, QuickActions};
-pub use quick_look_window::QuickLookWindow;
+pub use quick_look_window::{
+    QuickLookControllerFactory, QuickLookSiblingEntry, QuickLookSiblingView,
+    QuickLookTargetResolution, QuickLookWindow, resolve_quick_look_target,
+};
 pub use restart_manager::{LockAttributionResult, LockHolderProcess, RestartManagerAttribution};
-pub use settings_dialog::SettingsDialog;
+pub use settings_dialog::{SettingsDialog, VolumeStatusDeliveryMetrics, VolumeStatusDeliverySlot};
 pub use shell_context_menu::ShellContextMenu;
 pub use storage_analysis_view::StorageAnalysisView;
 
@@ -67,6 +73,11 @@ pub fn create_file_ops_host() -> Arc<dyn FileOpsHost> {
 #[must_use]
 pub fn create_preview_host(notify_hwnd: BridgeHwnd, notify_msg: u32) -> Arc<dyn PreviewHost> {
     Arc::new(PreviewController::new(notify_hwnd, notify_msg))
+}
+
+#[must_use]
+pub fn create_preview_host_with_slot(slot: Arc<PreviewDeliverySlot>) -> Arc<dyn PreviewHost> {
+    Arc::new(PreviewController::with_delivery_slot(slot))
 }
 
 #[must_use]

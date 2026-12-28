@@ -15,17 +15,25 @@ use ff_ui::features::file_operations::{
     FileOpPostedEvent, FileOperations, K_WM_APP_FILE_OPERATION_CONFLICT,
     K_WM_APP_FILE_OPERATION_EVENT, format_file_op_terminal_status,
 };
-use ff_ui::features::{NewFileWriter, PreviewController};
-use ff_ui::shell_bridge::{
-    BridgeFileOpEvent, BridgeFileOpEventKind, BridgeFileOpKind, BridgeFileOpRequest, BridgeHwnd,
-    BridgePreviewDescriptor, BridgePreviewKind, BridgePreviewState, FileOpsHost, PreviewHost,
+use ff_ui::features::{
+    NewFileWriter, PreviewController, PreviewDeliverySlot, PreviewProvider, QuickLookSiblingEntry,
+    QuickLookSiblingView, QuickLookTargetResolution, QuickLookWindow, SettingsDialog,
+    resolve_quick_look_target,
 };
+use ff_ui::shell_bridge::{
+    BridgeConnectionState, BridgeFileOpEvent, BridgeFileOpEventKind, BridgeFileOpKind,
+    BridgeFileOpRequest, BridgeForgetVolumeResult, BridgeHwnd, BridgePreviewDescriptor,
+    BridgePreviewKind, BridgePreviewState, BridgeUnavailableVolume, BridgeVolumeStatusRecord,
+    EngineControlBridge, FileOpsHost, PreviewHost, SettingsDialogHost,
+};
+use ff_ui_core::explorer_types::ExplorerFileItem;
 use ff_ui_core::file_ops::{
     ConflictChoice, ConflictDecision, HistoryItemOutcome, HistoryRootOutcome, ReversibleOperation,
     ReversibleOperationKind, ReversiblePath,
 };
 use ff_ui_core::preview_model::{
     FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
+    MatchResult, PreviewKind, PreviewResult, PreviewState,
 };
 use ff_ui_win32::extended_path::extended_length_path;
 use ff_ui_win32::guards::OwnedHwnd;
@@ -59,6 +67,7 @@ struct TestHostWindow {
 
 struct TestHostState {
     file_op_events: Mutex<VecDeque<FileOpPostedEvent>>,
+    preview_slot: Arc<PreviewDeliverySlot>,
     preview_events: Mutex<VecDeque<(u64, ff_ui::shell_bridge::BridgePreviewResult)>>,
     conflict_choice: ConflictChoice,
 }
@@ -88,10 +97,12 @@ unsafe extern "system" fn test_host_wnd_proc(
                 });
                 return LRESULT(0);
             }
-            if msg == K_WM_APP_TEST_PREVIEW_READY && lparam.0 != 0 {
-                let boxed =
-                    Box::from_raw(lparam.0 as *mut (u64, ff_ui::shell_bridge::BridgePreviewResult));
-                st.preview_events.lock().push_back(*boxed);
+            if msg == K_WM_APP_TEST_PREVIEW_READY {
+                if let Some(delivery) = st.preview_slot.take_latest() {
+                    st.preview_events
+                        .lock()
+                        .push_back((delivery.request_id, delivery.result));
+                }
                 return LRESULT(0);
             }
         }
@@ -134,8 +145,14 @@ impl TestHostWindow {
             )
             .expect("CreateWindowExW HWND_MESSAGE")
         };
+        let preview_slot = Arc::new(PreviewDeliverySlot::new_open(
+            BridgeHwnd(raw_hwnd.0 as isize),
+            K_WM_APP_TEST_PREVIEW_READY,
+            1,
+        ));
         let state = Box::new(TestHostState {
             file_op_events: Mutex::new(VecDeque::new()),
+            preview_slot,
             preview_events: Mutex::new(VecDeque::new()),
             conflict_choice,
         });
@@ -152,6 +169,10 @@ impl TestHostWindow {
 
     fn bridge_hwnd(&self) -> BridgeHwnd {
         BridgeHwnd(self.hwnd.as_raw().0 as isize)
+    }
+
+    fn preview_slot(&self) -> Arc<PreviewDeliverySlot> {
+        Arc::clone(&self.state.preview_slot)
     }
 
     fn pump_once(&self) {
@@ -230,6 +251,7 @@ impl TestHostWindow {
 
 impl Drop for TestHostWindow {
     fn drop(&mut self) {
+        self.state.preview_slot.close();
         // Destroy HWND before clearing/dropping `state` so no `WndProc` touches freed memory.
         self.hwnd.destroy();
     }
@@ -906,7 +928,7 @@ fn preview_controller_text_archive_image_and_cloud_placeholder_safety() {
     }
 
     let host = TestHostWindow::new(ConflictChoice::Cancel);
-    let ctrl = PreviewController::new(host.bridge_hwnd(), K_WM_APP_TEST_PREVIEW_READY);
+    let ctrl = PreviewController::with_delivery_slot(host.preview_slot());
 
     let txt_res = ctrl.evaluate_sync(&BridgePreviewDescriptor {
         path: txt_path.to_string_lossy().into_owned(),
@@ -1540,4 +1562,604 @@ fn sta_long_path_fallback_replacement_named_streams_and_history_integrity() {
     assert_eq!(count_fallback_stage_files(&ext_src_dir), 0);
     assert_eq!(count_fallback_stage_files(&ext_dst_dir), 0);
     ops_rep.stop();
+}
+
+struct GateSlowProvider {
+    slow_tag: String,
+    started_tx: crossbeam_channel::Sender<String>,
+    release_rx: Mutex<crossbeam_channel::Receiver<()>>,
+    calls: Arc<std::sync::atomic::AtomicU64>,
+    per_call_sleep: Duration,
+    ignore_cancel_on_slow: bool,
+}
+
+impl PreviewProvider for GateSlowProvider {
+    fn check_priority(
+        &self,
+        desc: &BridgePreviewDescriptor,
+        _cancelled: &AtomicBool,
+    ) -> MatchResult {
+        if desc.path.is_empty() {
+            MatchResult::NoMatch
+        } else {
+            MatchResult::ExtensionMatch
+        }
+    }
+
+    fn create_preview(
+        &self,
+        desc: &BridgePreviewDescriptor,
+        cancelled: &AtomicBool,
+    ) -> PreviewResult {
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        let _ = self.started_tx.send(desc.path.clone());
+        if !self.slow_tag.is_empty() && desc.path.contains(&self.slow_tag) {
+            let rx = self.release_rx.lock();
+            let _ = rx.recv_timeout(Duration::from_secs(5));
+            if !self.ignore_cancel_on_slow && cancelled.load(Ordering::Acquire) {
+                return PreviewResult::default();
+            }
+        } else if !self.per_call_sleep.is_zero() {
+            let step = Duration::from_millis(2);
+            let deadline = Instant::now() + self.per_call_sleep;
+            while Instant::now() < deadline {
+                if cancelled.load(Ordering::Acquire) {
+                    return PreviewResult::default();
+                }
+                std::thread::sleep(step);
+            }
+        }
+        PreviewResult {
+            kind: PreviewKind::Text,
+            state: PreviewState::Ready,
+            text: format!("PREVIEW_FOR:{}", desc.path),
+            pixels: vec![0xAB; 4096],
+            width: 0,
+            height: 0,
+            source_width: 0,
+            source_height: 0,
+            truncated: false,
+            is_archive_listing: false,
+        }
+    }
+}
+
+fn pump_thread_messages_brief() {
+    let mut msg = MSG::default();
+    // SAFETY: Pumping all queued messages on the current test thread.
+    unsafe {
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        pump_thread_messages_brief();
+        if pred() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    pump_thread_messages_brief();
+    pred()
+}
+
+struct StubSettingsVolumeBridge {
+    records: Vec<BridgeVolumeStatusRecord>,
+    sent_tx: crossbeam_channel::Sender<()>,
+}
+
+impl EngineControlBridge for StubSettingsVolumeBridge {
+    fn connection_state(&self) -> BridgeConnectionState {
+        BridgeConnectionState::Connected
+    }
+    fn is_privileged_path_active(&self) -> bool {
+        false
+    }
+    fn reload_indexing_config(&self) {}
+    fn set_indexing_paused(&self, _scope: u8, _paused: bool) {}
+    fn request_volume_status(
+        &self,
+        callback: Box<dyn FnOnce(Vec<BridgeVolumeStatusRecord>) + Send>,
+    ) {
+        let records = self.records.clone();
+        let tx = self.sent_tx.clone();
+        std::thread::spawn(move || {
+            callback(records);
+            let _ = tx.send(());
+        });
+    }
+    fn request_unavailable_volumes(
+        &self,
+        _callback: Box<dyn FnOnce(Vec<BridgeUnavailableVolume>) + Send>,
+    ) {
+    }
+    fn forget_unavailable_volume(
+        &self,
+        _volume_row_id: i64,
+        _callback: Box<dyn FnOnce(BridgeForgetVolumeResult) + Send>,
+    ) {
+    }
+    fn request_directory(&self, _path: &str) {}
+    fn release_directory_watches(&self, _paths: &[String], _timeout_ms: u32) -> u32 {
+        0
+    }
+}
+
+#[test]
+fn quick_look_lifetime_reopen_targets_and_coalesced_burst_h4_h7() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_SPACE};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DestroyWindow, SendMessageW, WM_CLOSE, WM_KEYDOWN,
+    };
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let slow_a = dir.path().join("slow_a.txt");
+    let fast_b = dir.path().join("fast_b.txt");
+    let big_c = dir.path().join("oversized_c.txt");
+    let cloud_d = dir.path().join("cloud_d.txt");
+    let folder_e = dir.path().join("folder_e");
+    fs::write(&slow_a, "slow_a_body").expect("write a");
+    fs::write(&fast_b, "fast_b_body").expect("write b");
+    fs::write(&big_c, vec![b'Z'; 4096]).expect("write big");
+    fs::write(&cloud_d, b"MUST_NEVER_BE_READ").expect("write cloud");
+    fs::create_dir_all(&folder_e).expect("mkdir folder");
+
+    let cloud_w = to_wide_null(&cloud_d.to_string_lossy());
+    // SAFETY: Marking temp file offline to verify no hydration/provider invocation.
+    unsafe {
+        SetFileAttributesW(
+            PCWSTR(cloud_w.as_ptr()),
+            FILE_FLAGS_AND_ATTRIBUTES(FILE_ATTRIBUTE_OFFLINE),
+        )
+        .expect("set offline");
+    }
+
+    let slow_a_str = slow_a.to_string_lossy().into_owned();
+    let fast_b_str = fast_b.to_string_lossy().into_owned();
+    let big_c_str = big_c.to_string_lossy().into_owned();
+    let cloud_d_str = cloud_d.to_string_lossy().into_owned();
+    let folder_e_str = folder_e.to_string_lossy().into_owned();
+
+    // 1. H4: Reopen Quick Look after EVERY destruction route (Escape, Space, WM_CLOSE,
+    // DestroyWindow, close()) while slow_a is actively decoding; force slow_a to finish LAST.
+    enum CloseRoute {
+        Escape,
+        Space,
+        WmClose,
+        DirectDestroy,
+        ExplicitClose,
+    }
+    let mut ql = QuickLookWindow::new();
+    for route in [
+        CloseRoute::Escape,
+        CloseRoute::Space,
+        CloseRoute::WmClose,
+        CloseRoute::DirectDestroy,
+        CloseRoute::ExplicitClose,
+    ] {
+        let (started_tx, started_rx) = crossbeam_channel::unbounded();
+        let (release_tx, release_rx) = crossbeam_channel::unbounded();
+        let calls = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let calls_ref = Arc::clone(&calls);
+
+        ql.set_preview_controller_factory(Some(Arc::new(move |slot| {
+            let provider = GateSlowProvider {
+                slow_tag: "slow_a.txt".to_owned(),
+                started_tx: started_tx.clone(),
+                release_rx: Mutex::new(release_rx.clone()),
+                calls: Arc::clone(&calls_ref),
+                per_call_sleep: Duration::ZERO,
+                ignore_cancel_on_slow: true,
+            };
+            PreviewController::with_providers_and_slot(
+                vec![Box::new(provider)],
+                slot,
+                Duration::from_millis(1),
+            )
+        })));
+
+        assert!(ql.show(
+            HWND::default(),
+            vec![slow_a_str.clone(), fast_b_str.clone()],
+            0,
+            true,
+            1024,
+        ));
+        let gen1 = ql.window_generation();
+        let slot1 = ql.delivery_slot();
+        let started = started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("slow_a worker started");
+        assert!(started.contains("slow_a.txt"));
+
+        // Destroy Quick Look while slow_a is still blocked on the barrier.
+        let t_close = Instant::now();
+        let hwnd1 = ql.hwnd();
+        match route {
+            CloseRoute::Escape => {
+                // SAFETY: Sending synthetic Escape keydown to live Quick Look HWND.
+                unsafe {
+                    let _ = SendMessageW(
+                        hwnd1,
+                        WM_KEYDOWN,
+                        Some(WPARAM(usize::from(VK_ESCAPE.0))),
+                        Some(LPARAM(0)),
+                    );
+                }
+            }
+            CloseRoute::Space => {
+                // SAFETY: Sending synthetic Space keydown to live Quick Look HWND.
+                unsafe {
+                    let _ = SendMessageW(
+                        hwnd1,
+                        WM_KEYDOWN,
+                        Some(WPARAM(usize::from(VK_SPACE.0))),
+                        Some(LPARAM(0)),
+                    );
+                }
+            }
+            CloseRoute::WmClose => {
+                // SAFETY: Sending synthetic WM_CLOSE to live Quick Look HWND.
+                unsafe {
+                    let _ = SendMessageW(hwnd1, WM_CLOSE, Some(WPARAM(0)), Some(LPARAM(0)));
+                }
+            }
+            CloseRoute::DirectDestroy => {
+                // SAFETY: Directly destroying live Quick Look HWND.
+                unsafe {
+                    let _ = DestroyWindow(hwnd1);
+                }
+            }
+            CloseRoute::ExplicitClose => ql.close(),
+        }
+        pump_thread_messages_brief();
+        assert!(
+            t_close.elapsed() < Duration::from_millis(250),
+            "Destroy must not block UI thread on stuck provider"
+        );
+        // Every close route must immediately retire slot, controller, pixels, and siblings.
+        assert!(slot1.is_closed());
+        assert!(!ql.has_active_controller());
+        assert_eq!(ql.retained_sibling_count(), 0);
+        assert_eq!(ql.retained_preview_bytes(), 0);
+
+        // Immediately reopen on fast_b BEFORE slow_a finishes.
+        assert!(ql.show(HWND::default(), vec![fast_b_str.clone()], 0, true, 1024,));
+        assert!(ql.window_generation() > gen1);
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                !ql.is_loading() && ql.preview_text().contains("fast_b.txt")
+            }),
+            "Reopened Quick Look must receive fast_b preview"
+        );
+
+        // Now force slow_a from the retired generation to finish LAST.
+        let _ = release_tx.send(());
+        std::thread::sleep(Duration::from_millis(25));
+        pump_thread_messages_brief();
+        assert!(
+            ql.preview_text().contains("fast_b.txt"),
+            "Retired slow_a must never overwrite reopened window (got {})",
+            ql.preview_text()
+        );
+        assert_eq!(slot1.metrics().current_pending_bytes, 0);
+        ql.close();
+    }
+
+    // 2. H5: Slow A followed by oversized B, cloud placeholder C, directory D, and missing target.
+    {
+        let (started_tx, started_rx) = crossbeam_channel::unbounded();
+        let (release_tx, release_rx) = crossbeam_channel::unbounded();
+        let provider_calls = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let calls_ref = Arc::clone(&provider_calls);
+
+        let mut ql_h5 = QuickLookWindow::new();
+        ql_h5.set_preview_controller_factory(Some(Arc::new(move |slot| {
+            let provider = GateSlowProvider {
+                slow_tag: "slow_a.txt".to_owned(),
+                started_tx: started_tx.clone(),
+                release_rx: Mutex::new(release_rx.clone()),
+                calls: Arc::clone(&calls_ref),
+                per_call_sleep: Duration::ZERO,
+                ignore_cancel_on_slow: true,
+            };
+            PreviewController::with_providers_and_slot(
+                vec![Box::new(provider)],
+                slot,
+                Duration::from_millis(1),
+            )
+        })));
+
+        let entries = vec![
+            QuickLookSiblingEntry {
+                path: slow_a_str.clone(),
+                size_bytes: 11,
+                attributes: 0,
+                is_directory: false,
+                metadata_known: true,
+            },
+            QuickLookSiblingEntry {
+                path: big_c_str.clone(),
+                size_bytes: 4096,
+                attributes: 0,
+                is_directory: false,
+                metadata_known: true,
+            },
+            QuickLookSiblingEntry {
+                path: cloud_d_str.clone(),
+                size_bytes: 18,
+                attributes: FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+                is_directory: false,
+                metadata_known: true,
+            },
+            QuickLookSiblingEntry {
+                path: folder_e_str.clone(),
+                size_bytes: 0,
+                attributes: 0,
+                is_directory: true,
+                metadata_known: true,
+            },
+        ];
+
+        assert!(ql_h5.show_entries(HWND::default(), entries, 0, true, 1024));
+        let _ = started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("slow_a started");
+        let calls_before_early_exits = provider_calls.load(Ordering::Relaxed);
+
+        // Switch to oversized B (early rejection) and force slow_a to complete LAST.
+        ql_h5.step_file(1);
+        assert_eq!(ql_h5.preview_state(), BridgePreviewState::TooLarge);
+        let _ = release_tx.send(());
+        std::thread::sleep(Duration::from_millis(30));
+        pump_thread_messages_brief();
+        assert_eq!(
+            ql_h5.preview_state(),
+            BridgePreviewState::TooLarge,
+            "Late slow_a must never overwrite oversized B"
+        );
+        assert!(ql_h5.preview_text().is_empty());
+
+        // Step to cloud placeholder C -> CloudPlaceholder with zero provider invocation.
+        ql_h5.step_file(1);
+        assert_eq!(ql_h5.preview_state(), BridgePreviewState::CloudPlaceholder);
+        // Step to directory D -> Unsupported with zero provider invocation.
+        ql_h5.step_file(1);
+        assert_eq!(ql_h5.preview_state(), BridgePreviewState::Unsupported);
+        assert_eq!(
+            provider_calls.load(Ordering::Relaxed),
+            calls_before_early_exits,
+            "Early rejections (oversized, cloud placeholder, folder) must not invoke providers"
+        );
+        ql_h5.close();
+
+        // Off-UI disk cloud-placeholder & size check when metadata_known == false (H7):
+        let mut ql_disk = QuickLookWindow::new();
+        let disk_calls = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let disk_calls_ref = Arc::clone(&disk_calls);
+        let (st_tx, _st_rx) = crossbeam_channel::unbounded();
+        let (_rl_tx, rl_rx) = crossbeam_channel::unbounded();
+        ql_disk.set_preview_controller_factory(Some(Arc::new(move |slot| {
+            let provider = GateSlowProvider {
+                slow_tag: String::new(),
+                started_tx: st_tx.clone(),
+                release_rx: Mutex::new(rl_rx.clone()),
+                calls: Arc::clone(&disk_calls_ref),
+                per_call_sleep: Duration::ZERO,
+                ignore_cancel_on_slow: false,
+            };
+            PreviewController::with_providers_and_slot(
+                vec![Box::new(provider)],
+                slot,
+                Duration::from_millis(1),
+            )
+        })));
+        assert!(ql_disk.show(
+            HWND::default(),
+            vec![cloud_d_str.clone(), big_c_str.clone()],
+            0,
+            true,
+            1024,
+        ));
+        assert!(wait_until(Duration::from_secs(2), || !ql_disk.is_loading()));
+        assert_eq!(
+            ql_disk.preview_state(),
+            BridgePreviewState::CloudPlaceholder
+        );
+        ql_disk.step_file(1);
+        assert!(wait_until(Duration::from_secs(2), || !ql_disk.is_loading()));
+        assert_eq!(ql_disk.preview_state(), BridgePreviewState::TooLarge);
+        assert_eq!(
+            disk_calls.load(Ordering::Relaxed),
+            0,
+            "Off-UI metadata precheck must block cloud placeholder and oversized items before providers"
+        );
+        ql_disk.close();
+
+        // Missing explicit target never falls back to sibling 0 (H5).
+        let sibling_items = vec![
+            ExplorerFileItem {
+                name: "first.txt".to_owned(),
+                full_path: fast_b_str.clone(),
+                size_bytes: 11,
+                ..Default::default()
+            },
+            ExplorerFileItem {
+                name: "second.txt".to_owned(),
+                full_path: slow_a_str.clone(),
+                size_bytes: 11,
+                ..Default::default()
+            },
+        ];
+        let missing_path = dir.path().join("deleted_target.txt");
+        let missing_str = missing_path.to_string_lossy().into_owned();
+        let resolved = resolve_quick_look_target(&sibling_items, &missing_str);
+        assert_eq!(
+            resolved,
+            QuickLookTargetResolution::ExplicitStandalone(QuickLookSiblingEntry {
+                path: missing_str.clone(),
+                size_bytes: 0,
+                attributes: 0,
+                is_directory: false,
+                metadata_known: false,
+            })
+        );
+        assert_eq!(
+            resolve_quick_look_target(&sibling_items, ""),
+            QuickLookTargetResolution::Empty
+        );
+    }
+
+    // 3. H6: Pause delivery AFTER successful PostMessageW and destroy receiver BEFORE dispatch
+    // for BOTH QuickLook preview and Settings volume status.
+    {
+        let mut ql_h6 = QuickLookWindow::new();
+        let (post_hit_tx, post_hit_rx) = crossbeam_channel::unbounded();
+        let (resume_tx, resume_rx) = crossbeam_channel::unbounded();
+        ql_h6.set_preview_controller_factory(Some(Arc::new(move |slot| {
+            let p_tx = post_hit_tx.clone();
+            let r_rx = resume_rx.clone();
+            slot.set_post_wake_hook(Some(Arc::new(move |_req_id| {
+                let _ = p_tx.send(());
+                let _ = r_rx.recv_timeout(Duration::from_secs(2));
+            })));
+            PreviewController::with_delivery_slot(slot)
+        })));
+        assert!(ql_h6.show(HWND::default(), vec![fast_b_str.clone()], 0, true, 1024));
+        let slot_h6 = ql_h6.delivery_slot();
+        post_hit_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("preview PostMessageW succeeded");
+        // Destroy Quick Look BEFORE pumping K_MSG_PREVIEW_READY.
+        ql_h6.close();
+        let _ = resume_tx.send(());
+        pump_thread_messages_brief();
+
+        let pm = slot_h6.metrics();
+        assert_eq!(pm.published, 1);
+        assert_eq!(pm.delivered, 0);
+        assert_eq!(pm.dropped_on_close, 1);
+        assert_eq!(pm.current_pending_bytes, 0);
+
+        // Settings dialog volume status: pause after PostMessageW, destroy before dispatch.
+        let mut settings = SettingsDialog::new(BridgeHwnd(0));
+        let vs_slot = settings.volume_status_delivery_slot();
+        let (vs_post_tx, vs_post_rx) = crossbeam_channel::unbounded();
+        let (vs_resume_tx, vs_resume_rx) = crossbeam_channel::unbounded();
+        let (vs_done_tx, vs_done_rx) = crossbeam_channel::unbounded();
+        vs_slot.set_post_wake_hook(Some(Arc::new(move |_gen| {
+            let _ = vs_post_tx.send(());
+            let _ = vs_resume_rx.recv_timeout(Duration::from_secs(2));
+        })));
+        settings.show();
+        settings.set_engine_bridge(Some(Arc::new(StubSettingsVolumeBridge {
+            records: vec![BridgeVolumeStatusRecord {
+                drive_letter: b'C',
+                condition_flags: 0,
+                entry_count: 100,
+                last_usn: 42,
+                is_paused: false,
+                is_scanning: false,
+                last_error: 0,
+            }],
+            sent_tx: vs_done_tx,
+        })));
+        vs_post_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("settings volume status PostMessageW succeeded");
+        // Destroy SettingsDialog BEFORE pumping K_WM_VOLUME_STATUS_READY.
+        drop(settings);
+        let _ = vs_resume_tx.send(());
+        let _ = vs_done_rx.recv_timeout(Duration::from_secs(2));
+        pump_thread_messages_brief();
+
+        let vm = vs_slot.metrics();
+        assert_eq!(vm.published, 1);
+        assert_eq!(vm.delivered, 0);
+        assert_eq!(vm.dropped_on_close, 1);
+        assert!(!vm.has_pending);
+    }
+
+    // 4. H7: Rapid burst of 40 expensive items coalesces before decoding and settles quickly;
+    // shared sibling view packs 2000 items compactly and drops cleanly on close.
+    {
+        let burst_calls = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let burst_calls_ref = Arc::clone(&burst_calls);
+        let (st_tx, _st_rx) = crossbeam_channel::unbounded();
+        let (_rl_tx, rl_rx) = crossbeam_channel::unbounded();
+
+        let mut ql_h7 = QuickLookWindow::new();
+        ql_h7.set_preview_controller_factory(Some(Arc::new(move |slot| {
+            let provider = GateSlowProvider {
+                slow_tag: String::new(),
+                started_tx: st_tx.clone(),
+                release_rx: Mutex::new(rl_rx.clone()),
+                calls: Arc::clone(&burst_calls_ref),
+                per_call_sleep: Duration::from_millis(60),
+                ignore_cancel_on_slow: false,
+            };
+            PreviewController::with_providers_and_slot(
+                vec![Box::new(provider)],
+                slot,
+                Duration::from_millis(16),
+            )
+        })));
+
+        let mut many_items = Vec::with_capacity(2000);
+        for i in 0..2000 {
+            let p = dir.path().join(format!("burst_{i:04}.txt"));
+            many_items.push(ExplorerFileItem {
+                name: format!("burst_{i:04}.txt"),
+                full_path: p.to_string_lossy().into_owned(),
+                size_bytes: 64,
+                ..Default::default()
+            });
+        }
+        let shared = Arc::new(QuickLookSiblingView::from_explorer_items(&many_items));
+        assert_eq!(shared.len(), 2000);
+
+        let t_burst = Instant::now();
+        assert!(ql_h7.show_shared(HWND::default(), Arc::clone(&shared), 0, true, 1024 * 1024));
+        for _ in 0..39 {
+            ql_h7.step_file(1);
+        }
+        let nav_ui_ms = t_burst.elapsed().as_millis();
+        assert!(
+            wait_until(Duration::from_secs(2), || {
+                !ql_h7.is_loading() && ql_h7.preview_text().contains("burst_0039.txt")
+            }),
+            "Final burst target burst_0039.txt must settle promptly"
+        );
+        let total_settle_ms = t_burst.elapsed().as_millis();
+        let invocations = burst_calls.load(Ordering::Relaxed);
+        let slot_metrics = ql_h7.delivery_metrics();
+        eprintln!(
+            "AFTER_H7_burst_40: nav_ui_ms={nav_ui_ms} total_settle_ms={total_settle_ms} provider_invocations={invocations} peak_pending_bytes={} shared_view_bytes={}",
+            slot_metrics.peak_pending_bytes,
+            shared.retained_bytes()
+        );
+        assert!(
+            invocations <= 2,
+            "Pre-decode coalescing must avoid obsolete decodes (got {invocations} invocations for 40 items)"
+        );
+        assert!(
+            total_settle_ms < 600,
+            "Burst of 40x60ms files must settle well below sequential cost (got {total_settle_ms}ms)"
+        );
+        assert!(slot_metrics.peak_pending_bytes <= 8192);
+        ql_h7.close();
+        assert_eq!(ql_h7.retained_sibling_count(), 0);
+        assert_eq!(ql_h7.retained_preview_bytes(), 0);
+    }
+
+    // Clean up offline attribute before tempdir drop.
+    // SAFETY: `cloud_w` is NUL-terminated UTF-16 path.
+    unsafe {
+        let _ = SetFileAttributesW(PCWSTR(cloud_w.as_ptr()), FILE_ATTRIBUTE_NORMAL);
+    }
 }

@@ -8,12 +8,12 @@ use std::ffi::c_void;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::os::windows::io::FromRawHandle;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use ff_protocol::windows_path::is_same_or_descendant_windows_path;
+use ff_protocol::windows_path::{is_same_or_descendant_windows_path, windows_path_equal};
 use ff_ui_core::preview_model::{
     K_MAX_ZIP_CD_BYTES, K_MAX_ZIP_ENTRIES_SHOWN, K_MAX_ZIP_EOCD_TAIL_BYTES, MatchResult,
     PreviewKind, PreviewResult, PreviewState, apply_exif_dimensions, decode_text_preview,
@@ -279,7 +279,7 @@ fn open_read_no_recall(path: &str, sequential: bool) -> Result<OwnedHandle, Prev
     }
 }
 
-trait PreviewProvider: Send + Sync {
+pub trait PreviewProvider: Send + Sync {
     fn check_priority(&self, desc: &BridgePreviewDescriptor, cancelled: &AtomicBool)
     -> MatchResult;
     fn create_preview(
@@ -947,11 +947,312 @@ impl PreviewProvider for ShellThumbnailPreviewProvider {
     }
 }
 
+const K_DEFAULT_COALESCE_DELAY: Duration = Duration::from_millis(16);
+
+/// Single completed preview payload owned by the receiver's [`PreviewDeliverySlot`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewDelivery {
+    pub window_generation: u64,
+    pub request_id: u64,
+    pub target_path: String,
+    pub result: BridgePreviewResult,
+}
+
+/// Counters for verifying bounded, balanced preview payload lifetime (H6/H7).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PreviewDeliveryMetrics {
+    pub published: u64,
+    pub delivered: u64,
+    pub dropped_stale: u64,
+    pub dropped_on_close: u64,
+    pub coalesced_overwrites: u64,
+    pub wake_posts: u64,
+    pub wake_post_failures: u64,
+    pub peak_pending_bytes: usize,
+    pub current_pending_bytes: usize,
+}
+
+type WakePostHook = Arc<dyn Fn(u64) + Send + Sync>;
+
+struct PreviewDeliverySlotInner {
+    hwnd: BridgeHwnd,
+    notify_msg: u32,
+    window_generation: u64,
+    active_request_id: u64,
+    active_target_path: String,
+    closed: bool,
+    wake_posted: bool,
+    pending: Option<PreviewDelivery>,
+    post_wake_hook: Option<WakePostHook>,
+}
+
+/// Receiver-owned single-slot preview result mailbox paired with wake-only Win32 messages.
+///
+/// No heap pointer is ever placed into `LPARAM`: closing admission under the mutex
+/// immediately releases any pending payload even if a wake message was posted just
+/// before `DestroyWindow` or if the `HWND` value is subsequently reused (H4/H6).
+pub struct PreviewDeliverySlot {
+    inner: Mutex<PreviewDeliverySlotInner>,
+    published: AtomicU64,
+    delivered: AtomicU64,
+    dropped_stale: AtomicU64,
+    dropped_on_close: AtomicU64,
+    coalesced_overwrites: AtomicU64,
+    wake_posts: AtomicU64,
+    wake_post_failures: AtomicU64,
+    peak_pending_bytes: AtomicUsize,
+}
+
+impl Default for PreviewDeliverySlot {
+    fn default() -> Self {
+        Self::new_closed()
+    }
+}
+
+impl PreviewDeliverySlot {
+    #[must_use]
+    pub fn new_closed() -> Self {
+        Self {
+            inner: Mutex::new(PreviewDeliverySlotInner {
+                hwnd: BridgeHwnd(0),
+                notify_msg: 0,
+                window_generation: 0,
+                active_request_id: 0,
+                active_target_path: String::new(),
+                closed: true,
+                wake_posted: false,
+                pending: None,
+                post_wake_hook: None,
+            }),
+            published: AtomicU64::new(0),
+            delivered: AtomicU64::new(0),
+            dropped_stale: AtomicU64::new(0),
+            dropped_on_close: AtomicU64::new(0),
+            coalesced_overwrites: AtomicU64::new(0),
+            wake_posts: AtomicU64::new(0),
+            wake_post_failures: AtomicU64::new(0),
+            peak_pending_bytes: AtomicUsize::new(0),
+        }
+    }
+
+    #[must_use]
+    pub fn new_open(hwnd: BridgeHwnd, notify_msg: u32, window_generation: u64) -> Self {
+        let slot = Self::new_closed();
+        slot.bind(hwnd, notify_msg, window_generation);
+        slot
+    }
+
+    /// Rebinds this slot to a live window generation, dropping any stale pending payload.
+    pub fn bind(&self, hwnd: BridgeHwnd, notify_msg: u32, window_generation: u64) {
+        let mut inner = self.inner.lock();
+        if inner.pending.take().is_some() {
+            self.dropped_on_close.fetch_add(1, Ordering::Relaxed);
+        }
+        inner.hwnd = hwnd;
+        inner.notify_msg = notify_msg;
+        inner.window_generation = window_generation;
+        inner.active_request_id = 0;
+        inner.active_target_path.clear();
+        inner.closed = false;
+        inner.wake_posted = false;
+    }
+
+    /// Registers the active request identity and drops any superseded pending payload.
+    pub fn set_active_request(&self, request_id: u64, target_path: &str) {
+        let mut inner = self.inner.lock();
+        if inner.closed {
+            return;
+        }
+        inner.active_request_id = request_id;
+        inner.active_target_path.clear();
+        inner.active_target_path.push_str(target_path);
+        if inner.pending.take().is_some() {
+            self.dropped_stale.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Revokes the active request identity before early exits and drops any pending payload.
+    pub fn invalidate_request(&self) {
+        let mut inner = self.inner.lock();
+        inner.active_request_id = 0;
+        inner.active_target_path.clear();
+        if inner.pending.take().is_some() {
+            self.dropped_stale.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Closes admission permanently for this window generation and releases any pending payload.
+    pub fn close(&self) {
+        let mut inner = self.inner.lock();
+        inner.closed = true;
+        inner.hwnd = BridgeHwnd(0);
+        inner.active_request_id = 0;
+        inner.active_target_path.clear();
+        inner.wake_posted = false;
+        if inner.pending.take().is_some() {
+            self.dropped_on_close.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Installs an optional hook invoked immediately after a successful wake `PostMessageW`
+    /// (used in deterministic race tests to pause delivery before receiver destruction).
+    pub fn set_post_wake_hook(&self, hook: Option<WakePostHook>) {
+        self.inner.lock().post_wake_hook = hook;
+    }
+
+    #[must_use]
+    pub fn window_generation(&self) -> u64 {
+        self.inner.lock().window_generation
+    }
+
+    #[must_use]
+    pub fn is_closed(&self) -> bool {
+        self.inner.lock().closed
+    }
+
+    /// Publishes `delivery` if receiver admission is open and target/request/generation match.
+    pub fn publish(&self, delivery: PreviewDelivery) -> bool {
+        let req_id = delivery.request_id;
+        let payload_bytes = delivery.result.pixels_bgra.len() + delivery.result.text.len();
+
+        let (should_post, hwnd, notify_msg, win_gen, post_hook) = {
+            let mut inner = self.inner.lock();
+            if inner.closed || delivery.window_generation != inner.window_generation {
+                self.dropped_stale.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            if inner.active_request_id != 0
+                && (delivery.request_id != inner.active_request_id
+                    || (!inner.active_target_path.is_empty()
+                        && !windows_path_equal(&delivery.target_path, &inner.active_target_path)))
+            {
+                self.dropped_stale.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+
+            if inner.pending.replace(delivery).is_some() {
+                self.coalesced_overwrites.fetch_add(1, Ordering::Relaxed);
+            }
+            self.published.fetch_add(1, Ordering::Relaxed);
+            self.peak_pending_bytes
+                .fetch_max(payload_bytes, Ordering::Relaxed);
+
+            let should_post = !inner.wake_posted && inner.hwnd.0 != 0 && inner.notify_msg != 0;
+            if should_post {
+                inner.wake_posted = true;
+            }
+            (
+                should_post,
+                inner.hwnd,
+                inner.notify_msg,
+                inner.window_generation,
+                inner.post_wake_hook.clone(),
+            )
+        };
+
+        if should_post {
+            let raw_hwnd = HWND(hwnd.0 as *mut c_void);
+            // SAFETY: Wake-only notification (`LPARAM(0)`); receiver owns payload inside slot.
+            let posted = unsafe {
+                PostMessageW(
+                    Some(raw_hwnd),
+                    notify_msg,
+                    WPARAM(win_gen as usize),
+                    LPARAM(0),
+                )
+                .is_ok()
+            };
+            if !posted {
+                self.wake_post_failures.fetch_add(1, Ordering::Relaxed);
+                let mut inner = self.inner.lock();
+                if inner.window_generation == win_gen {
+                    inner.wake_posted = false;
+                    if inner
+                        .pending
+                        .as_ref()
+                        .is_some_and(|p| p.request_id == req_id)
+                    {
+                        inner.pending = None;
+                        self.dropped_on_close.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                return false;
+            }
+            self.wake_posts.fetch_add(1, Ordering::Relaxed);
+            if let Some(hook) = post_hook {
+                hook(req_id);
+            }
+        }
+        true
+    }
+
+    /// Takes the pending delivery only if open and matching window generation, request id, and target.
+    #[must_use]
+    pub fn take_ready(
+        &self,
+        expected_window_gen: u64,
+        expected_request_id: u64,
+        expected_target_path: &str,
+    ) -> Option<PreviewDelivery> {
+        let mut inner = self.inner.lock();
+        inner.wake_posted = false;
+        let pending = inner.pending.take()?;
+        if inner.closed
+            || pending.window_generation != expected_window_gen
+            || expected_request_id == 0
+            || pending.request_id != expected_request_id
+            || (!expected_target_path.is_empty()
+                && !windows_path_equal(&pending.target_path, expected_target_path))
+        {
+            self.dropped_stale.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        self.delivered.fetch_add(1, Ordering::Relaxed);
+        Some(pending)
+    }
+
+    /// Takes the latest pending delivery without filtering by request id (for simple test hosts).
+    #[must_use]
+    pub fn take_latest(&self) -> Option<PreviewDelivery> {
+        let mut inner = self.inner.lock();
+        inner.wake_posted = false;
+        let pending = inner.pending.take()?;
+        if inner.closed {
+            self.dropped_on_close.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        self.delivered.fetch_add(1, Ordering::Relaxed);
+        Some(pending)
+    }
+
+    #[must_use]
+    pub fn metrics(&self) -> PreviewDeliveryMetrics {
+        let current_pending_bytes = self
+            .inner
+            .lock()
+            .pending
+            .as_ref()
+            .map_or(0, |d| d.result.pixels_bgra.len() + d.result.text.len());
+        PreviewDeliveryMetrics {
+            published: self.published.load(Ordering::Relaxed),
+            delivered: self.delivered.load(Ordering::Relaxed),
+            dropped_stale: self.dropped_stale.load(Ordering::Relaxed),
+            dropped_on_close: self.dropped_on_close.load(Ordering::Relaxed),
+            coalesced_overwrites: self.coalesced_overwrites.load(Ordering::Relaxed),
+            wake_posts: self.wake_posts.load(Ordering::Relaxed),
+            wake_post_failures: self.wake_post_failures.load(Ordering::Relaxed),
+            peak_pending_bytes: self.peak_pending_bytes.load(Ordering::Relaxed),
+            current_pending_bytes,
+        }
+    }
+}
+
 struct PendingWorkItem {
     request_id: u64,
     path: String,
     cancellation: Arc<AtomicBool>,
     descriptor: BridgePreviewDescriptor,
+    ready_at: Instant,
 }
 
 struct InFlightWorkItem {
@@ -962,71 +1263,170 @@ struct InFlightWorkItem {
 
 struct SharedState {
     stopping: bool,
-    pending_work: VecDeque<PendingWorkItem>,
+    pending_work: Option<PendingWorkItem>,
     in_flight: Vec<InFlightWorkItem>,
     active_cancellation: Option<Arc<AtomicBool>>,
     active_path: String,
     request_id: u64,
+    alive_workers: usize,
+}
+
+struct BackgroundReaper {
+    queue: Mutex<VecDeque<JoinHandle<()>>>,
+    running: AtomicBool,
+}
+
+fn background_reaper() -> &'static BackgroundReaper {
+    static REAPER: OnceLock<BackgroundReaper> = OnceLock::new();
+    REAPER.get_or_init(|| BackgroundReaper {
+        queue: Mutex::new(VecDeque::new()),
+        running: AtomicBool::new(false),
+    })
+}
+
+fn enqueue_retired_workers(handles: Vec<JoinHandle<()>>) {
+    if handles.is_empty() {
+        return;
+    }
+    let reaper = background_reaper();
+    {
+        let mut q = reaper.queue.lock();
+        q.extend(handles);
+    }
+    if reaper
+        .running
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        let _ = thread::Builder::new()
+            .name("ff-preview-reaper".to_owned())
+            .spawn(|| {
+                let reaper = background_reaper();
+                loop {
+                    let next = {
+                        let mut q = reaper.queue.lock();
+                        if let Some(h) = q.pop_front() {
+                            Some(h)
+                        } else {
+                            reaper.running.store(false, Ordering::Release);
+                            None
+                        }
+                    };
+                    let Some(handle) = next else {
+                        // Re-check once after clearing `running` to avoid a lost wakeup.
+                        let has_more = !reaper.queue.lock().is_empty();
+                        if has_more
+                            && reaper
+                                .running
+                                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                                .is_ok()
+                        {
+                            continue;
+                        }
+                        return;
+                    };
+                    let _ = handle.join();
+                }
+            });
+    }
 }
 
 /// Asynchronous 2-worker preview controller implementing [`PreviewHost`].
 pub struct PreviewController {
     providers: Arc<Vec<Box<dyn PreviewProvider>>>,
-    completion: PreviewCompletion,
+    delivery_slot: Option<Arc<PreviewDeliverySlot>>,
+    coalesce_delay: Duration,
+    provider_invocations: Arc<AtomicU64>,
     state: Arc<Mutex<SharedState>>,
     work_available: Arc<Condvar>,
     idle_cv: Arc<Condvar>,
     workers: Mutex<Vec<JoinHandle<()>>>,
 }
 
+fn default_providers() -> Vec<Box<dyn PreviewProvider>> {
+    vec![
+        Box::new(ImagePreviewProvider),
+        Box::new(ArchivePreviewProvider),
+        Box::new(TextPreviewProvider),
+        Box::new(ShellThumbnailPreviewProvider),
+    ]
+}
+
 impl PreviewController {
-    /// Creates a `PreviewController` that posts `(request_id, BridgePreviewResult)`
-    /// via `PostMessageW(notify_hwnd, notify_msg, WPARAM(request_id), LPARAM(raw_box))`.
+    /// Creates a `PreviewController` backed by a receiver-owned [`PreviewDeliverySlot`]
+    /// that posts wake-only notifications (`LPARAM(0)`) to `(notify_hwnd, notify_msg)`.
     #[must_use]
     pub fn new(notify_hwnd: BridgeHwnd, notify_msg: u32) -> Self {
-        let completion: PreviewCompletion = Box::new(move |req_id, result| {
-            if notify_hwnd.0 == 0 || notify_msg == 0 {
-                return;
-            }
-            let hwnd = HWND(notify_hwnd.0 as *mut c_void);
-            let boxed = Box::into_raw(Box::new((req_id, result)));
-            // SAFETY: Posting heap-owned `(u64, BridgePreviewResult)` to `notify_hwnd`; freed on failure.
-            if unsafe {
-                PostMessageW(
-                    Some(hwnd),
-                    notify_msg,
-                    WPARAM(req_id as usize),
-                    LPARAM(boxed as isize),
-                )
-                .is_err()
-            } {
-                // SAFETY: Reclaiming payload because `PostMessageW` failed.
-                unsafe {
-                    drop(Box::from_raw(boxed));
-                }
-            }
-        });
-        Self::with_completion(completion)
+        let slot = Arc::new(PreviewDeliverySlot::new_open(notify_hwnd, notify_msg, 1));
+        Self::with_delivery_slot(slot)
+    }
+
+    /// Creates a `PreviewController` delivering results into a caller-owned [`PreviewDeliverySlot`].
+    #[must_use]
+    pub fn with_delivery_slot(slot: Arc<PreviewDeliverySlot>) -> Self {
+        Self::with_providers_and_slot(default_providers(), slot, K_DEFAULT_COALESCE_DELAY)
+    }
+
+    /// Creates a `PreviewController` with custom providers, a receiver-owned delivery slot,
+    /// and an explicit pre-decode coalescing delay.
+    #[must_use]
+    pub fn with_providers_and_slot(
+        providers: Vec<Box<dyn PreviewProvider>>,
+        slot: Arc<PreviewDeliverySlot>,
+        coalesce_delay: Duration,
+    ) -> Self {
+        let slot_for_worker = Arc::clone(&slot);
+        let completion: Arc<dyn Fn(u64, String, BridgePreviewResult) + Send + Sync> =
+            Arc::new(move |req_id, path, result| {
+                let win_gen = slot_for_worker.window_generation();
+                let _ = slot_for_worker.publish(PreviewDelivery {
+                    window_generation: win_gen,
+                    request_id: req_id,
+                    target_path: path,
+                    result,
+                });
+            });
+        Self::build(providers, Some(slot), completion, coalesce_delay)
     }
 
     /// Creates a `PreviewController` with a custom completion callback.
     #[must_use]
     pub fn with_completion(completion: PreviewCompletion) -> Self {
-        let providers: Arc<Vec<Box<dyn PreviewProvider>>> = Arc::new(vec![
-            Box::new(ImagePreviewProvider),
-            Box::new(ArchivePreviewProvider),
-            Box::new(TextPreviewProvider),
-            Box::new(ShellThumbnailPreviewProvider),
-        ]);
-        let completion_arc: Arc<dyn Fn(u64, BridgePreviewResult) + Send + Sync> =
-            Arc::from(completion);
+        Self::with_providers_and_completion(
+            default_providers(),
+            completion,
+            K_DEFAULT_COALESCE_DELAY,
+        )
+    }
+
+    /// Creates a `PreviewController` with custom providers, callback, and pre-decode coalesce delay.
+    #[must_use]
+    pub fn with_providers_and_completion(
+        providers: Vec<Box<dyn PreviewProvider>>,
+        completion: PreviewCompletion,
+        coalesce_delay: Duration,
+    ) -> Self {
+        let completion_arc: Arc<dyn Fn(u64, String, BridgePreviewResult) + Send + Sync> =
+            Arc::new(move |req_id, _path, result| completion(req_id, result));
+        Self::build(providers, None, completion_arc, coalesce_delay)
+    }
+
+    fn build(
+        providers: Vec<Box<dyn PreviewProvider>>,
+        delivery_slot: Option<Arc<PreviewDeliverySlot>>,
+        completion: Arc<dyn Fn(u64, String, BridgePreviewResult) + Send + Sync>,
+        coalesce_delay: Duration,
+    ) -> Self {
+        let providers = Arc::new(providers);
+        let provider_invocations = Arc::new(AtomicU64::new(0));
         let state = Arc::new(Mutex::new(SharedState {
             stopping: false,
-            pending_work: VecDeque::new(),
+            pending_work: None,
             in_flight: Vec::new(),
             active_cancellation: None,
             active_path: String::new(),
             request_id: 0,
+            alive_workers: 2,
         }));
         let work_available = Arc::new(Condvar::new());
         let idle_cv = Arc::new(Condvar::new());
@@ -1034,16 +1434,19 @@ impl PreviewController {
         let mut handles = Vec::with_capacity(2);
         for _ in 0..2 {
             let p = Arc::clone(&providers);
-            let c = Arc::clone(&completion_arc);
+            let c = Arc::clone(&completion);
             let s = Arc::clone(&state);
             let wa = Arc::clone(&work_available);
             let ic = Arc::clone(&idle_cv);
-            handles.push(thread::spawn(move || worker_loop(p, c, s, wa, ic)));
+            let inv = Arc::clone(&provider_invocations);
+            handles.push(thread::spawn(move || worker_loop(p, c, s, wa, ic, inv)));
         }
 
         Self {
             providers,
-            completion: Box::new(move |id, res| completion_arc(id, res)),
+            delivery_slot,
+            coalesce_delay,
+            provider_invocations,
             state,
             work_available,
             idle_cv,
@@ -1051,16 +1454,79 @@ impl PreviewController {
         }
     }
 
+    /// Returns the receiver-owned [`PreviewDeliverySlot`] when created with slot-based delivery.
+    #[must_use]
+    pub fn delivery_slot(&self) -> Option<Arc<PreviewDeliverySlot>> {
+        self.delivery_slot.clone()
+    }
+
+    /// Number of times providers were actually invoked (excludes coalesced-away requests).
+    #[must_use]
+    pub fn provider_invocations(&self) -> u64 {
+        self.provider_invocations.load(Ordering::Relaxed)
+    }
+
+    /// Retires this controller without blocking the UI thread on stuck providers (H4).
+    ///
+    /// Admission on the delivery slot is closed immediately and all queued/in-flight work is
+    /// cancelled. Idle workers are joined inline within a short grace window so OS thread
+    /// handles return to baseline promptly; any worker still blocked inside a slow provider
+    /// is handed to the bounded background reaper.
+    pub fn retire_nonblocking(self) {
+        if let Some(slot) = self.delivery_slot.as_ref() {
+            slot.close();
+        }
+        let had_in_flight = {
+            let mut st = self.state.lock();
+            st.stopping = true;
+            if let Some(c) = st.active_cancellation.as_ref() {
+                c.store(true, Ordering::Release);
+            }
+            for active in &st.in_flight {
+                active.cancellation.store(true, Ordering::Release);
+            }
+            st.active_path.clear();
+            st.pending_work = None;
+            !st.in_flight.is_empty()
+        };
+        self.work_available.notify_all();
+        self.idle_cv.notify_all();
+
+        let handles: Vec<JoinHandle<()>> = self.workers.lock().drain(..).collect();
+        if handles.is_empty() {
+            return;
+        }
+        if !had_in_flight {
+            let mut st = self.state.lock();
+            let deadline = Instant::now() + Duration::from_millis(25);
+            while st.alive_workers > 0 {
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let _ = self.idle_cv.wait_for(&mut st, deadline - now);
+            }
+            if st.alive_workers == 0 {
+                drop(st);
+                for h in handles {
+                    let _ = h.join();
+                }
+                return;
+            }
+        }
+        enqueue_retired_workers(handles);
+    }
+
     /// Evaluates providers synchronously (useful in unit tests and prechecks).
     #[must_use]
     pub fn evaluate_sync(&self, descriptor: &BridgePreviewDescriptor) -> BridgePreviewResult {
         let cancel = AtomicBool::new(false);
-        let res = run_providers(&self.providers, descriptor, &cancel);
-        to_bridge_result(res)
+        let (res, file_size) = evaluate_with_metadata(&self.providers, descriptor, &cancel, None);
+        to_bridge_result(res, file_size)
     }
 }
 
-fn to_bridge_result(res: PreviewResult) -> BridgePreviewResult {
+fn to_bridge_result(res: PreviewResult, file_size_bytes: u64) -> BridgePreviewResult {
     BridgePreviewResult {
         kind: match res.kind {
             PreviewKind::None => BridgePreviewKind::None,
@@ -1083,9 +1549,98 @@ fn to_bridge_result(res: PreviewResult) -> BridgePreviewResult {
         height: res.height,
         source_width: res.source_width,
         source_height: res.source_height,
+        file_size_bytes,
         truncated: res.truncated,
         is_archive_listing: res.is_archive_listing,
     }
+}
+
+fn evaluate_with_metadata(
+    providers: &[Box<dyn PreviewProvider>],
+    descriptor: &BridgePreviewDescriptor,
+    cancelled: &AtomicBool,
+    invocations: Option<&AtomicU64>,
+) -> (PreviewResult, u64) {
+    if cancelled.load(Ordering::Acquire) {
+        return (PreviewResult::default(), descriptor.size_bytes);
+    }
+
+    let mut effective_size = descriptor.size_bytes;
+    let mut effective_attrs = descriptor.attributes;
+    let mut effective_is_dir = descriptor.is_directory
+        || (effective_attrs != INVALID_FILE_ATTRIBUTES
+            && (effective_attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0);
+
+    // Resolve slow path-dependent metadata off the UI thread when `enforce_max_bytes`
+    // is enabled or attributes/size were not pre-populated (H7). Never opens file streams.
+    if !descriptor.path.is_empty()
+        && (descriptor.enforce_max_bytes || (effective_attrs == 0 && !effective_is_dir))
+    {
+        let ext_w = extended_length_path_wide(&descriptor.path);
+        let mut attr_data = WIN32_FILE_ATTRIBUTE_DATA::default();
+        // SAFETY: Metadata-only Win32 attribute query; never opens or hydrates cloud files.
+        let got_attr = unsafe {
+            GetFileAttributesExW(
+                PCWSTR(ext_w.as_ptr()),
+                GetFileExInfoStandard,
+                (&raw mut attr_data).cast::<c_void>(),
+            )
+            .is_ok()
+        };
+        if got_attr {
+            if effective_attrs == 0 {
+                effective_attrs = attr_data.dwFileAttributes;
+            }
+            if (attr_data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
+                effective_is_dir = true;
+            }
+            if effective_size == 0 {
+                effective_size =
+                    (u64::from(attr_data.nFileSizeHigh) << 32) | u64::from(attr_data.nFileSizeLow);
+            }
+        }
+    }
+
+    if effective_is_dir {
+        return (
+            PreviewResult {
+                state: PreviewState::Unsupported,
+                ..Default::default()
+            },
+            0,
+        );
+    }
+
+    let mut enriched = descriptor.clone();
+    enriched.attributes = effective_attrs;
+    enriched.size_bytes = effective_size;
+    enriched.is_directory = effective_is_dir;
+
+    if is_cloud_placeholder_descriptor(&enriched) {
+        return (
+            PreviewResult {
+                state: PreviewState::CloudPlaceholder,
+                ..Default::default()
+            },
+            effective_size,
+        );
+    }
+
+    if enriched.enforce_max_bytes && enriched.max_bytes > 0 && effective_size > enriched.max_bytes {
+        return (
+            PreviewResult {
+                state: PreviewState::TooLarge,
+                ..Default::default()
+            },
+            effective_size,
+        );
+    }
+
+    if let Some(counter) = invocations {
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+    let result = run_providers(providers, &enriched, cancelled);
+    (result, effective_size)
 }
 
 fn run_providers(
@@ -1129,45 +1684,74 @@ fn run_providers(
     PreviewResult::default()
 }
 
+struct WorkerExitGuard {
+    state: Arc<Mutex<SharedState>>,
+    idle_cv: Arc<Condvar>,
+}
+
+impl Drop for WorkerExitGuard {
+    fn drop(&mut self) {
+        let mut st = self.state.lock();
+        st.alive_workers = st.alive_workers.saturating_sub(1);
+        self.idle_cv.notify_all();
+    }
+}
+
 fn worker_loop(
     providers: Arc<Vec<Box<dyn PreviewProvider>>>,
-    completion: Arc<dyn Fn(u64, BridgePreviewResult) + Send + Sync>,
+    completion: Arc<dyn Fn(u64, String, BridgePreviewResult) + Send + Sync>,
     state: Arc<Mutex<SharedState>>,
     work_available: Arc<Condvar>,
     idle_cv: Arc<Condvar>,
+    provider_invocations: Arc<AtomicU64>,
 ) {
+    let _exit_guard = WorkerExitGuard {
+        state: Arc::clone(&state),
+        idle_cv: Arc::clone(&idle_cv),
+    };
+
     loop {
         let item = {
             let mut st = state.lock();
-            while !st.stopping && st.pending_work.is_empty() {
-                work_available.wait(&mut st);
+            loop {
+                if st.stopping {
+                    return;
+                }
+                let Some(ready_at) = st.pending_work.as_ref().map(|p| p.ready_at) else {
+                    work_available.wait(&mut st);
+                    continue;
+                };
+                // Pre-decode coalescing window (H7): wait until `ready_at` BEFORE popping
+                // and decoding so rapid navigation bursts supersede obsolete targets cheaply.
+                let now = Instant::now();
+                if now < ready_at {
+                    let _ = work_available.wait_for(&mut st, ready_at - now);
+                    continue;
+                }
+                let Some(item) = st.pending_work.take() else {
+                    continue;
+                };
+                if item.cancellation.load(Ordering::Acquire) {
+                    continue;
+                }
+                st.in_flight.push(InFlightWorkItem {
+                    request_id: item.request_id,
+                    path: item.path.clone(),
+                    cancellation: Arc::clone(&item.cancellation),
+                });
+                break item;
             }
-            if st.stopping {
-                return;
-            }
-            let Some(item) = st.pending_work.pop_front() else {
-                continue;
-            };
-            st.in_flight.push(InFlightWorkItem {
-                request_id: item.request_id,
-                path: item.path.clone(),
-                cancellation: Arc::clone(&item.cancellation),
-            });
-            item
         };
 
-        let result = {
+        let (result, file_size) = {
             let _com = CoInitGuard::mta();
-            run_providers(&providers, &item.descriptor, &item.cancellation)
+            evaluate_with_metadata(
+                &providers,
+                &item.descriptor,
+                &item.cancellation,
+                Some(&provider_invocations),
+            )
         };
-
-        // 16 ms coalesce window (early-exit on cancel).
-        for _ in 0..16 {
-            if item.cancellation.load(Ordering::Acquire) {
-                break;
-            }
-            thread::sleep(Duration::from_millis(1));
-        }
 
         let still_current = {
             let mut st = state.lock();
@@ -1183,7 +1767,11 @@ fn worker_loop(
         };
 
         if still_current && !item.cancellation.load(Ordering::Acquire) {
-            completion(item.request_id, to_bridge_result(result));
+            completion(
+                item.request_id,
+                item.path,
+                to_bridge_result(result, file_size),
+            );
         }
     }
 }
@@ -1191,6 +1779,8 @@ fn worker_loop(
 impl PreviewHost for PreviewController {
     fn request(&self, descriptor: BridgePreviewDescriptor) -> u64 {
         let cancellation = Arc::new(AtomicBool::new(false));
+        let ready_at = Instant::now() + self.coalesce_delay;
+        let path_for_slot = descriptor.path.clone();
         let req_id = {
             let mut st = self.state.lock();
             if let Some(prev) = st.active_cancellation.as_ref() {
@@ -1200,13 +1790,19 @@ impl PreviewHost for PreviewController {
             st.active_path = descriptor.path.clone();
             st.request_id = st.request_id.wrapping_add(1).max(1);
             let id = st.request_id;
-            st.pending_work.clear();
-            st.pending_work.push_back(PendingWorkItem {
+            if let Some(old) = st.pending_work.take() {
+                old.cancellation.store(true, Ordering::Release);
+            }
+            st.pending_work = Some(PendingWorkItem {
                 request_id: id,
                 path: descriptor.path.clone(),
                 cancellation,
                 descriptor,
+                ready_at,
             });
+            if let Some(slot) = self.delivery_slot.as_ref() {
+                slot.set_active_request(id, &path_for_slot);
+            }
             id
         };
         self.work_available.notify_one();
@@ -1218,9 +1814,17 @@ impl PreviewHost for PreviewController {
         if let Some(prev) = st.active_cancellation.as_ref() {
             prev.store(true, Ordering::Release);
         }
+        for active in &st.in_flight {
+            active.cancellation.store(true, Ordering::Release);
+        }
         st.active_path.clear();
         st.request_id = st.request_id.wrapping_add(1);
-        st.pending_work.clear();
+        if let Some(old) = st.pending_work.take() {
+            old.cancellation.store(true, Ordering::Release);
+        }
+        if let Some(slot) = self.delivery_slot.as_ref() {
+            slot.invalidate_request();
+        }
     }
 
     fn cancel_and_wait_for_paths(&self, target_paths: &[String], timeout_ms: u32) {
@@ -1243,15 +1847,16 @@ impl PreviewHost for PreviewController {
             }
             st.active_path.clear();
             st.request_id = st.request_id.wrapping_add(1);
-        }
-        st.pending_work.retain(|item| {
-            if matches_any(&item.path) {
-                item.cancellation.store(true, Ordering::Release);
-                false
-            } else {
-                true
+            if let Some(slot) = self.delivery_slot.as_ref() {
+                slot.invalidate_request();
             }
-        });
+        }
+        if let Some(pending) = st.pending_work.as_ref()
+            && matches_any(&pending.path)
+        {
+            pending.cancellation.store(true, Ordering::Release);
+            st.pending_work = None;
+        }
         for active in &st.in_flight {
             if matches_any(&active.path) {
                 active.cancellation.store(true, Ordering::Release);
@@ -1271,14 +1876,20 @@ impl PreviewHost for PreviewController {
 
 impl Drop for PreviewController {
     fn drop(&mut self) {
+        if let Some(slot) = self.delivery_slot.as_ref() {
+            slot.close();
+        }
         {
             let mut st = self.state.lock();
             st.stopping = true;
             if let Some(c) = st.active_cancellation.as_ref() {
                 c.store(true, Ordering::Release);
             }
+            for active in &st.in_flight {
+                active.cancellation.store(true, Ordering::Release);
+            }
             st.active_path.clear();
-            st.pending_work.clear();
+            st.pending_work = None;
         }
         self.work_available.notify_all();
         self.idle_cv.notify_all();
@@ -1286,7 +1897,6 @@ impl Drop for PreviewController {
         for h in handles {
             let _ = h.join();
         }
-        let _ = &self.completion;
     }
 }
 

@@ -355,6 +355,9 @@ pub struct BridgePreviewDescriptor {
     pub allocated_size_bytes: u64,
     pub allocated_size_known: bool,
     pub max_bytes: u64,
+    /// When `true` and `max_bytes > 0`, files exceeding `max_bytes` resolve to
+    /// `BridgePreviewState::TooLarge` off the UI thread before decoding content.
+    pub enforce_max_bytes: bool,
     pub attributes: u32,
     pub is_directory: bool,
     pub file_id_low: u64,
@@ -373,6 +376,7 @@ pub struct BridgePreviewResult {
     pub height: u32,
     pub source_width: u32,
     pub source_height: u32,
+    pub file_size_bytes: u64,
     pub truncated: bool,
     pub is_archive_listing: bool,
 }

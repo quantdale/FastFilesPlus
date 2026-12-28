@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ff_protocol::index_health::{VolumeIndexConditions, derive_index_health, index_health_name};
 use ff_protocol::settings::{
@@ -26,6 +26,7 @@ use ff_ui_win32::guards::{OwnedHbrush, OwnedHfont, SubclassGuard};
 use ff_ui_win32::native_chrome::{
     NativeExplorerTheme, apply_immersive_dark_title_bar, apply_native_explorer_theme,
 };
+use ff_ui_win32::owned_message_drain::drain_owned_messages_on_destroy;
 use ff_ui_win32::ui_style::{system_high_contrast, to_colorref};
 use ff_ui_win32::util::{dpi_scale_for_window, from_wide, to_wide_null};
 use parking_lot::Mutex;
@@ -296,6 +297,172 @@ fn compute_settings_layout(dpi_scale: f32) -> SettingsLayout {
     }
 }
 
+/// Delivery counters for [`VolumeStatusDeliverySlot`] (H6).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VolumeStatusDeliveryMetrics {
+    pub published: u64,
+    pub delivered: u64,
+    pub dropped_stale: u64,
+    pub dropped_on_close: u64,
+    pub wake_posts: u64,
+    pub wake_post_failures: u64,
+    pub has_pending: bool,
+}
+
+type VolumeStatusWakeHook = Arc<dyn Fn(u64) + Send + Sync>;
+
+struct VolumeStatusSlotInner {
+    hwnd: isize,
+    generation: u64,
+    closed: bool,
+    wake_posted: bool,
+    pending: Option<Vec<BridgeVolumeStatusRecord>>,
+    post_wake_hook: Option<VolumeStatusWakeHook>,
+}
+
+/// Receiver-owned single-slot mailbox for Settings volume status responses paired with
+/// wake-only `K_WM_VOLUME_STATUS_READY` messages (`LPARAM(0)`), eliminating boxed-vector
+/// leaks when the dialog destroys before message dispatch (H6).
+pub struct VolumeStatusDeliverySlot {
+    inner: Mutex<VolumeStatusSlotInner>,
+    published: AtomicU64,
+    delivered: AtomicU64,
+    dropped_stale: AtomicU64,
+    dropped_on_close: AtomicU64,
+    wake_posts: AtomicU64,
+    wake_post_failures: AtomicU64,
+}
+
+impl Default for VolumeStatusDeliverySlot {
+    fn default() -> Self {
+        Self::new_closed()
+    }
+}
+
+impl VolumeStatusDeliverySlot {
+    #[must_use]
+    pub fn new_closed() -> Self {
+        Self {
+            inner: Mutex::new(VolumeStatusSlotInner {
+                hwnd: 0,
+                generation: 0,
+                closed: true,
+                wake_posted: false,
+                pending: None,
+                post_wake_hook: None,
+            }),
+            published: AtomicU64::new(0),
+            delivered: AtomicU64::new(0),
+            dropped_stale: AtomicU64::new(0),
+            dropped_on_close: AtomicU64::new(0),
+            wake_posts: AtomicU64::new(0),
+            wake_post_failures: AtomicU64::new(0),
+        }
+    }
+
+    pub fn bind(&self, hwnd: HWND) -> u64 {
+        let mut inner = self.inner.lock();
+        if inner.pending.take().is_some() {
+            self.dropped_on_close.fetch_add(1, Ordering::Relaxed);
+        }
+        inner.generation = inner.generation.wrapping_add(1).max(1);
+        inner.hwnd = hwnd.0 as isize;
+        inner.closed = hwnd.0.is_null();
+        inner.wake_posted = false;
+        inner.generation
+    }
+
+    pub fn close(&self) {
+        let mut inner = self.inner.lock();
+        inner.closed = true;
+        inner.hwnd = 0;
+        inner.wake_posted = false;
+        if inner.pending.take().is_some() {
+            self.dropped_on_close.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub fn set_post_wake_hook(&self, hook: Option<VolumeStatusWakeHook>) {
+        self.inner.lock().post_wake_hook = hook;
+    }
+
+    pub fn publish(&self, expected_gen: u64, records: Vec<BridgeVolumeStatusRecord>) -> bool {
+        let (should_post, raw_hwnd, post_hook) = {
+            let mut inner = self.inner.lock();
+            if inner.closed || inner.generation != expected_gen || inner.hwnd == 0 {
+                self.dropped_stale.fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+            if inner.pending.replace(records).is_some() {
+                self.dropped_stale.fetch_add(1, Ordering::Relaxed);
+            }
+            self.published.fetch_add(1, Ordering::Relaxed);
+            let should_post = !inner.wake_posted;
+            if should_post {
+                inner.wake_posted = true;
+            }
+            (should_post, inner.hwnd, inner.post_wake_hook.clone())
+        };
+
+        if should_post {
+            let dlg = HWND(raw_hwnd as *mut c_void);
+            // SAFETY: Wake-only notification (`LPARAM(0)`); payload remains owned by slot.
+            let posted = unsafe {
+                PostMessageW(
+                    Some(dlg),
+                    K_WM_VOLUME_STATUS_READY,
+                    WPARAM(expected_gen as usize),
+                    LPARAM(0),
+                )
+                .is_ok()
+            };
+            if !posted {
+                self.wake_post_failures.fetch_add(1, Ordering::Relaxed);
+                let mut inner = self.inner.lock();
+                if inner.generation == expected_gen {
+                    inner.wake_posted = false;
+                    if inner.pending.take().is_some() {
+                        self.dropped_on_close.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                return false;
+            }
+            self.wake_posts.fetch_add(1, Ordering::Relaxed);
+            if let Some(hook) = post_hook {
+                hook(expected_gen);
+            }
+        }
+        true
+    }
+
+    #[must_use]
+    pub fn take_ready(&self, expected_gen: u64) -> Option<Vec<BridgeVolumeStatusRecord>> {
+        let mut inner = self.inner.lock();
+        inner.wake_posted = false;
+        let records = inner.pending.take()?;
+        if inner.closed || inner.generation != expected_gen {
+            self.dropped_stale.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        self.delivered.fetch_add(1, Ordering::Relaxed);
+        Some(records)
+    }
+
+    #[must_use]
+    pub fn metrics(&self) -> VolumeStatusDeliveryMetrics {
+        let has_pending = self.inner.lock().pending.is_some();
+        VolumeStatusDeliveryMetrics {
+            published: self.published.load(Ordering::Relaxed),
+            delivered: self.delivered.load(Ordering::Relaxed),
+            dropped_stale: self.dropped_stale.load(Ordering::Relaxed),
+            dropped_on_close: self.dropped_on_close.load(Ordering::Relaxed),
+            wake_posts: self.wake_posts.load(Ordering::Relaxed),
+            wake_post_failures: self.wake_post_failures.load(Ordering::Relaxed),
+            has_pending,
+        }
+    }
+}
+
 struct InlineEditAction {
     accept: bool,
     captured_chord: Option<KeyChord>,
@@ -372,6 +539,8 @@ struct SettingsInner {
     volumes: Vec<VolumeToggle>,
     volume_status_flags: BTreeMap<u8, u8>,
     volume_status_received: bool,
+    volume_status_delivery: Arc<VolumeStatusDeliverySlot>,
+    volume_status_gen: u64,
     updating_volume_list: bool,
 
     // Storage page
@@ -478,6 +647,8 @@ impl SettingsDialog {
                 volumes: Vec::new(),
                 volume_status_flags: BTreeMap::new(),
                 volume_status_received: false,
+                volume_status_delivery: Arc::new(VolumeStatusDeliverySlot::new_closed()),
+                volume_status_gen: 0,
                 updating_volume_list: false,
                 category_list: HWND::default(),
                 add_category_btn: HWND::default(),
@@ -502,11 +673,17 @@ impl SettingsDialog {
     pub fn set_on_changed(&mut self, cb: Box<dyn Fn() + Send + Sync>) {
         self.inner.on_changed = Some(cb);
     }
+
+    #[must_use]
+    pub fn volume_status_delivery_slot(&self) -> Arc<VolumeStatusDeliverySlot> {
+        Arc::clone(&self.inner.volume_status_delivery)
+    }
 }
 
 impl Drop for SettingsDialog {
     fn drop(&mut self) {
         self.inner.alive.store(false, Ordering::Release);
+        self.inner.volume_status_delivery.close();
         self.inner.category_subclass = None;
         self.inner.shortcut_subclass = None;
         if !self.inner.dialog.0.is_null() {
@@ -1556,29 +1733,17 @@ impl SettingsInner {
         let Some(bridge) = self.engine_bridge.clone() else {
             return;
         };
-        let dlg_raw = self.dialog.0 as isize;
+        let expected_gen = self.volume_status_gen;
+        if expected_gen == 0 || self.dialog.0.is_null() {
+            return;
+        }
+        let delivery = Arc::clone(&self.volume_status_delivery);
         let alive = Arc::clone(&self.alive);
         bridge.request_volume_status(Box::new(move |records| {
-            let dlg = HWND(dlg_raw as *mut c_void);
-            if !alive.load(Ordering::Acquire) || dlg.0.is_null() {
+            if !alive.load(Ordering::Acquire) {
                 return;
             }
-            let boxed = Box::into_raw(Box::new(records));
-            // SAFETY: Posting volume status report to settings dialog HWND.
-            if unsafe {
-                windows::Win32::UI::WindowsAndMessaging::PostMessageW(
-                    Some(dlg),
-                    K_WM_VOLUME_STATUS_READY,
-                    WPARAM(0),
-                    LPARAM(boxed as isize),
-                )
-                .is_err()
-            } {
-                // SAFETY: `PostMessageW` failed so we still own `boxed`.
-                unsafe {
-                    drop(Box::from_raw(boxed));
-                }
-            }
+            let _ = delivery.publish(expected_gen, records);
         }));
     }
 
@@ -2184,6 +2349,7 @@ unsafe extern "system" fn settings_wnd_proc(
         match msg {
             WM_CREATE => {
                 inner.dialog = hwnd;
+                inner.volume_status_gen = inner.volume_status_delivery.bind(hwnd);
                 let st = WS_CHILD.0 | WS_VISIBLE.0;
                 let chk = WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | BS_AUTOCHECKBOX as u32;
                 let ed = WS_CHILD.0 | WS_VISIBLE.0 | WS_TABSTOP.0 | ES_AUTOHSCROLL as u32;
@@ -2596,8 +2762,12 @@ unsafe extern "system" fn settings_wnd_proc(
                 LRESULT(0)
             }
             x if x == K_WM_VOLUME_STATUS_READY => {
-                let records = Box::from_raw(lparam.0 as *mut Vec<BridgeVolumeStatusRecord>);
-                inner.apply_volume_statuses(*records);
+                if let Some(records) = inner
+                    .volume_status_delivery
+                    .take_ready(inner.volume_status_gen)
+                {
+                    inner.apply_volume_statuses(records);
+                }
                 LRESULT(0)
             }
             x if x == K_WM_FINISH_CATEGORY_EDIT => {
@@ -2945,8 +3115,11 @@ unsafe extern "system" fn settings_wnd_proc(
             }
             WM_DESTROY => {
                 inner.visible = false;
+                inner.volume_status_delivery.close();
+                drain_owned_messages_on_destroy(hwnd, K_WM_VOLUME_STATUS_READY, |_| {});
                 inner.category_subclass = None;
                 inner.shortcut_subclass = None;
+                inner.dialog = HWND::default();
                 LRESULT(0)
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
