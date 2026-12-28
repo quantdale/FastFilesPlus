@@ -1203,3 +1203,259 @@ fn command_palette_keyboard_navigation_from_focused_edit_subclass() {
     });
     handle.join().expect("palette keyboard nav thread join");
 }
+
+#[test]
+fn uia_t1_t3_linear_bidirectional_traversal_search_focus_and_stale_removal() {
+    use ff_ui::shell::file_list_view::FileListView;
+    use ff_ui_core::explorer_types::ExplorerFileItem;
+    use windows::Win32::UI::Accessibility::UIA_HasKeyboardFocusPropertyId;
+
+    let _win_guard = acquire_ui_test_window_guard();
+    let hwnd_guard = create_positioned_uia_test_hwnd(120, 100, 800, 600);
+    let hwnd = hwnd_guard.as_raw();
+    let owner_state = Arc::new(UiaOwnerState::new());
+    let root_key = UiaNodeKey::root();
+
+    // --- T1: Unified search focus identity & stale removal mid-action ---
+    {
+        let mut flv = FileListView::new();
+        flv.set_search_mode(true, "match", false);
+        flv.set_items(
+            vec![
+                ExplorerFileItem {
+                    name: "match_0.txt".to_owned(),
+                    full_path: r"C:\Work\match_0.txt".to_owned(),
+                    volume_row_id: 1,
+                    frn: 100,
+                    ..Default::default()
+                },
+                ExplorerFileItem {
+                    name: "match_1.txt".to_owned(),
+                    full_path: r"C:\Work\match_1.txt".to_owned(),
+                    volume_row_id: 1,
+                    frn: 101,
+                    ..Default::default()
+                },
+            ],
+            false,
+        );
+        flv.select_index(0, false);
+
+        let mut nodes = Vec::new();
+        let list_key = flv.collect_uia_nodes(root_key, 0, r"C:\Work", &mut nodes);
+        let focus_key = flv.uia_focused_key(0, r"C:\Work");
+        assert!(focus_key.is_some());
+
+        let snap = Arc::new(UiaTreeSnapshot::new(hwnd, Arc::clone(&owner_state), 1.0));
+        let channel = Arc::new(UiaMutationChannel::new(hwnd, K_WM_APP_TEST_UIA_MUTATION));
+        let advised = Arc::new(UiaAdvisedEvents::new());
+        let root_desc = UiaNodeDescriptor {
+            key: root_key,
+            control_type: UIA_WindowControlTypeId.0,
+            name: "FastFiles".to_owned(),
+            children: vec![list_key],
+            ..Default::default()
+        };
+        snap.replace_tree(1.0, root_desc, nodes, focus_key);
+
+        let root_com: IRawElementProviderFragmentRoot = UiaRootProvider::new(
+            Arc::clone(&snap) as Arc<dyn UiaProviderModel>,
+            Arc::clone(&channel),
+            Arc::clone(&advised),
+        )
+        .into();
+
+        // SAFETY: Exercising live COM UIA provider methods on `root_com`.
+        unsafe {
+            let focused = root_com
+                .GetFocus()
+                .expect("T1 search focus must resolve to live search result");
+            let focused_simple: IRawElementProviderSimple = focused.cast().expect("simple");
+            assert_eq!(
+                focused_simple
+                    .GetPropertyValue(UIA_NamePropertyId)
+                    .expect("name")
+                    .to_string(),
+                "match_0.txt"
+            );
+            // Queue an Invoke on match_0.txt BEFORE deleting it.
+            let inv: IInvokeProvider = focused.cast().expect("IInvokeProvider");
+            inv.Invoke().expect("queue invoke");
+            let queued = channel.drain_with_generation();
+            assert_eq!(queued.len(), 1);
+            let (queued_gen, queued_mut) = &queued[0];
+            assert_eq!(*queued_gen, snap.generation());
+
+            // Delete match_0.txt so match_1.txt shifts into index 0.
+            flv.set_items(
+                vec![ExplorerFileItem {
+                    name: "match_1.txt".to_owned(),
+                    full_path: r"C:\Work\match_1.txt".to_owned(),
+                    volume_row_id: 1,
+                    frn: 101,
+                    ..Default::default()
+                }],
+                false,
+            );
+            let mut nodes2 = Vec::new();
+            let list_key2 = flv.collect_uia_nodes(root_key, 0, r"C:\Work", &mut nodes2);
+            let focus_key2 = flv.uia_focused_key(0, r"C:\Work");
+            let root_desc2 = UiaNodeDescriptor {
+                key: root_key,
+                control_type: UIA_WindowControlTypeId.0,
+                name: "FastFiles".to_owned(),
+                children: vec![list_key2],
+                ..Default::default()
+            };
+            snap.replace_tree(1.0, root_desc2, nodes2, focus_key2);
+
+            // Generation bumped, focus cleared, old provider rejected, and queued mutation fails identity + generation check.
+            assert_ne!(*queued_gen, snap.generation());
+            assert!(snap.focus_key().is_none());
+            assert!(root_com.GetFocus().is_err());
+            let stale_err = inv
+                .Invoke()
+                .expect_err("detached search provider must fail safely");
+            assert_eq!(stale_err.code(), K_UIA_E_ELEMENTNOTAVAILABLE);
+            if let UiaQueuedMutation::List { identity, .. } = queued_mut {
+                assert!(
+                    flv.index_for_uia_identity(*identity).is_none(),
+                    "deleted row identity must not resolve onto replacement row at index 0"
+                );
+            } else {
+                panic!("Expected UiaQueuedMutation::List for search result");
+            }
+        }
+        println!("AFTER T1 search_focus_resolves=true stale_removal_rejected=true");
+    }
+
+    // --- T2/T3: Linear bidirectional traversal (including offscreen) + O(1) selection overlay at 1_000..50_000 ---
+    let mut prev_steps = 0u64;
+    for &n in &[1_000usize, 2_000, 10_000, 50_000] {
+        let items: Vec<ExplorerFileItem> = (0..n)
+            .map(|i| ExplorerFileItem {
+                name: format!("file_{i:05}.txt"),
+                full_path: format!(r"C:\Bench\file_{i:05}.txt"),
+                volume_row_id: 1,
+                frn: (i as u64) + 1,
+                ..Default::default()
+            })
+            .collect();
+        let mut list = FileListView::new();
+        list.set_items(items, false);
+        list.select_index(0, false);
+
+        let t_build = Instant::now();
+        let mut nodes = Vec::new();
+        let list_key = list.collect_uia_nodes(root_key, 0, r"C:\Bench", &mut nodes);
+        let built_descs = nodes.len() + 1;
+        let focus_key = list.uia_focused_key(0, r"C:\Bench");
+        let root_desc = UiaNodeDescriptor {
+            key: root_key,
+            control_type: UIA_WindowControlTypeId.0,
+            name: "FastFiles".to_owned(),
+            children: vec![list_key],
+            ..Default::default()
+        };
+        let snap = Arc::new(UiaTreeSnapshot::new(hwnd, Arc::clone(&owner_state), 1.0));
+        snap.replace_tree(1.0, root_desc, nodes, focus_key);
+        let build_ms = t_build.elapsed().as_secs_f64() * 1000.0;
+
+        // Selection-only update: ZERO structural rebuilds, ZERO descriptor builds!
+        let m_before_sel = snap.metrics();
+        let gen_before_sel = snap.generation();
+        let t_sel = Instant::now();
+        list.select_index(n / 2, false);
+        let sel_keys = list.uia_selected_keys(0, r"C:\Bench");
+        let new_focus = list.uia_focused_key(0, r"C:\Bench");
+        assert!(snap.update_selection_and_focus(list_key, &sel_keys, new_focus));
+        let sel_update_ms = t_sel.elapsed().as_secs_f64() * 1000.0;
+        let m_after_sel = snap.metrics();
+        assert_eq!(snap.generation(), gen_before_sel);
+        assert_eq!(m_after_sel.tree_rebuilds, m_before_sel.tree_rebuilds);
+        assert_eq!(
+            m_after_sel.descriptor_builds,
+            m_before_sel.descriptor_builds
+        );
+        assert_eq!(
+            m_after_sel.selection_updates,
+            m_before_sel.selection_updates + 1
+        );
+
+        let channel = Arc::new(UiaMutationChannel::new(hwnd, K_WM_APP_TEST_UIA_MUTATION));
+        let advised = Arc::new(UiaAdvisedEvents::new());
+        let root_com: IRawElementProviderFragmentRoot = UiaRootProvider::new(
+            Arc::clone(&snap) as Arc<dyn UiaProviderModel>,
+            channel,
+            advised,
+        )
+        .into();
+
+        // Full bidirectional traversal across ALL rows including offscreen items!
+        snap.reset_metrics();
+        let t_walk = Instant::now();
+        // SAFETY: Exercising live in-process COM fragment navigation and focus queries.
+        let (fwd_steps, bwd_steps, focused_name, focused_has_kb) = unsafe {
+            let root_frag: IRawElementProviderFragment = root_com.cast().expect("root frag");
+            let list_frag = root_frag
+                .Navigate(NavigateDirection_FirstChild)
+                .expect("list");
+            let mut cur = list_frag
+                .Navigate(NavigateDirection_FirstChild)
+                .expect("first child");
+            let mut fwd = 1usize;
+            while let Ok(next) = cur.Navigate(NavigateDirection_NextSibling) {
+                cur = next;
+                fwd += 1;
+            }
+            let mut bwd = 1usize;
+            while let Ok(prev) = cur.Navigate(NavigateDirection_PreviousSibling) {
+                cur = prev;
+                bwd += 1;
+            }
+            let foc = root_com.GetFocus().expect("GetFocus");
+            let foc_s: IRawElementProviderSimple = foc.cast().expect("simple");
+            let fname = foc_s
+                .GetPropertyValue(UIA_NamePropertyId)
+                .expect("focus name")
+                .to_string();
+            let fkb = bool::try_from(
+                &foc_s
+                    .GetPropertyValue(UIA_HasKeyboardFocusPropertyId)
+                    .expect("has kb focus"),
+            )
+            .expect("bool variant");
+            (fwd, bwd, fname, fkb)
+        };
+        let walk_ms = t_walk.elapsed().as_secs_f64() * 1000.0;
+        let walk_m = snap.metrics();
+        let expected_children = n + 4; // 4 details headers + n rows
+        assert_eq!(fwd_steps, expected_children);
+        assert_eq!(bwd_steps, expected_children);
+        assert_eq!(walk_m.child_id_copies, 0);
+        assert_eq!(walk_m.sibling_comparisons, 0);
+        assert_eq!(walk_m.descriptor_clones, 0);
+        assert_eq!(focused_name, format!("file_{:05}.txt", n / 2));
+        assert!(focused_has_kb);
+        if n == 2_000 {
+            // Confirm linear scaling as N doubles (1_000 -> 2_000).
+            let ratio = walk_m.navigate_steps as f64 / prev_steps.max(1) as f64;
+            assert!(
+                (ratio - 2.0).abs() < 0.05,
+                "Expected linear ~2.0x traversal steps on doubling N, got {ratio:.3}x"
+            );
+        }
+        prev_steps = walk_m.navigate_steps;
+
+        println!(
+            "AFTER N={n} build_ms={build_ms:.2} built_descs={built_descs} sel_update_ms={sel_update_ms:.4} sel_rebuilds=0 walk_fwd={fwd_steps} walk_bwd={bwd_steps} walk_ms={walk_ms:.2} child_id_copies={} sibling_comparisons={} descriptor_clones={} navigate_steps={}",
+            walk_m.child_id_copies,
+            walk_m.sibling_comparisons,
+            walk_m.descriptor_clones,
+            walk_m.navigate_steps,
+        );
+    }
+
+    owner_state.retire();
+    drop(hwnd_guard);
+}

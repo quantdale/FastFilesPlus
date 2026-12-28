@@ -58,6 +58,7 @@ use ff_ui_win32::uia_bridge::{
     UiaActionBinding, UiaAdvisedEvents, UiaMutationChannel, UiaNodeDescriptor, UiaNodeKey,
     UiaNodeMutationKind, UiaProviderModel, UiaQueuedMutation, UiaRootProvider, UiaSurfaceNamespace,
     UiaTreeSnapshot, bind_uia_event_router, disconnect_uia_provider, handle_wm_getobject,
+    is_wm_getobject_uia_root,
 };
 use ff_ui_win32::util::{dpi_scale_for_window, from_wide, to_wide_null};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, POINTL, RECT, WPARAM};
@@ -95,11 +96,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_LEFTALIGN,
     TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenu, WINDOW_EX_STYLE, WM_ACTIVATE, WM_APP, WM_CHAR,
     WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
-    WM_GETOBJECT, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST,
-    WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN,
-    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE, WM_SYSKEYDOWN, WM_THEMECHANGED,
-    WM_TIMER, WNDCLASSEXW, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
+    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN,
+    WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE, WM_SYSKEYDOWN, WM_THEMECHANGED, WM_TIMER,
+    WNDCLASSEXW, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
 };
 use windows_core::{Interface, PCWSTR};
 
@@ -259,6 +260,21 @@ struct DropFeedbackPayload {
     active: bool,
     pt: POINTL,
     effect: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct UiaPublishedSignature {
+    view_kind: u8,
+    pane_idx: usize,
+    pane_epoch: u64,
+    list_revision: u64,
+    search_mode: bool,
+    scope_hash: u64,
+    inspector_mode: u8,
+    tab_count: usize,
+    active_tab: usize,
+    window_w_tenths: i32,
+    window_h_tenths: i32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -702,6 +718,7 @@ pub struct WindowShell {
     uia_router: ff_ui_core::uia::UiaEventRouter,
     uia_client_requested: bool,
     uia_tree_dirty: bool,
+    uia_last_published: Option<UiaPublishedSignature>,
 }
 
 impl WindowShell {
@@ -845,6 +862,7 @@ impl WindowShell {
             uia_router,
             uia_client_requested: false,
             uia_tree_dirty: false,
+            uia_last_published: None,
         });
 
         let title = to_wide_null("FastFiles+");
@@ -2001,8 +2019,12 @@ impl WindowShell {
             ShellAction::PickStorageScope(pt) => self.show_storage_scope_menu(pt),
             ShellAction::SelectionChanged => {
                 self.update_inspector_selection();
-                self.refresh_uia_tree();
+                let prev_focus = self.uia_snapshot.focus_key();
+                self.sync_uia_selection_and_focus();
                 self.notify_uia_event(UiaEventKind::SelectionInvalidated);
+                if self.uia_snapshot.focus_key() != prev_focus {
+                    self.notify_uia_event(UiaEventKind::FocusChanged);
+                }
                 self.request_repaint();
             }
             ShellAction::SortChanged(field, asc) => {
@@ -2016,7 +2038,7 @@ impl WindowShell {
                     }
                 }
                 self.panes[pane_idx].file_list.sort_in_place(field, asc);
-                self.refresh_uia_tree();
+                self.mark_or_refresh_uia_structure(false);
                 self.notify_uia_event(UiaEventKind::StructureChanged);
                 self.request_repaint();
             }
@@ -2546,7 +2568,7 @@ impl WindowShell {
         let display_p = display_path_for_location(&active_loc);
         self.sidebar.set_active_destination(view_kind, &display_p);
         self.update_inspector_selection();
-        self.refresh_uia_tree();
+        self.mark_or_refresh_uia_structure(true);
         self.notify_uia_event(UiaEventKind::StructureChanged);
         self.request_repaint();
     }
@@ -3386,6 +3408,7 @@ impl WindowShell {
             return true;
         }
         if vk == VK_F6.0 {
+            let prev_pane = self.workspace.active_pane_index().min(1);
             self.focus_region = match self.focus_region {
                 FocusRegion::Sidebar => FocusRegion::CenterView,
                 FocusRegion::CenterView => {
@@ -3406,6 +3429,20 @@ impl WindowShell {
                 }
                 FocusRegion::Inspector => FocusRegion::Sidebar,
             };
+            if self.workspace.is_dual_pane() {
+                match self.focus_region {
+                    FocusRegion::CenterView => self.workspace.activate_pane(0),
+                    FocusRegion::SplitRightView => self.workspace.activate_pane(1),
+                    _ => {}
+                }
+            }
+            if self.workspace.active_pane_index().min(1) != prev_pane {
+                self.mark_or_refresh_uia_structure(false);
+                self.notify_uia_event(UiaEventKind::StructureChanged);
+            } else {
+                self.sync_uia_selection_and_focus();
+            }
+            self.notify_uia_event(UiaEventKind::FocusChanged);
             self.request_repaint();
             return true;
         }
@@ -4389,7 +4426,123 @@ impl WindowShell {
         }
     }
 
-    fn refresh_uia_tree(&self) {
+    #[must_use]
+    fn uia_client_active(&self) -> bool {
+        self.uia_client_requested || self.uia_advised.has_any_listeners()
+    }
+
+    #[must_use]
+    fn pane_location_path(&self, pane_idx: usize) -> String {
+        if let Some(ctx) = self.workspace.pane_context(pane_idx) {
+            location_of(ctx).path().to_owned()
+        } else {
+            location_of(self.workspace.active_context())
+                .path()
+                .to_owned()
+        }
+    }
+
+    #[must_use]
+    fn compute_active_file_list_focus_key(
+        &self,
+        pane_idx: usize,
+        container_path: &str,
+    ) -> Option<UiaNodeKey> {
+        let list_focused = match self.focus_region {
+            FocusRegion::CenterView => pane_idx == 0 || !self.workspace.is_dual_pane(),
+            FocusRegion::SplitRightView => self.workspace.is_dual_pane() && pane_idx == 1,
+            FocusRegion::Sidebar | FocusRegion::Inspector => false,
+        };
+        if !list_focused {
+            return None;
+        }
+        self.panes[pane_idx]
+            .file_list
+            .uia_focused_key(pane_idx as i32, container_path)
+    }
+
+    #[must_use]
+    fn current_uia_signature(&self) -> UiaPublishedSignature {
+        let view_kind = self.effective_active_view_kind();
+        let pane_idx = self.workspace.active_pane_index().min(1);
+        let loc_path = self.pane_location_path(pane_idx);
+        let scope_hash = self.panes[pane_idx]
+            .file_list
+            .uia_scope_hash(pane_idx as i32, &loc_path);
+        let view_code = match view_kind {
+            ExplorerViewKind::Home => 0,
+            ExplorerViewKind::ThisPc => 1,
+            ExplorerViewKind::Folder => 2,
+            ExplorerViewKind::Search => 3,
+            ExplorerViewKind::Gallery => 4,
+            ExplorerViewKind::DiskMap => 5,
+            ExplorerViewKind::StorageAnalysis => 6,
+        };
+        let insp_code = match self.inspector_mode {
+            InspectorPaneMode::None => 0,
+            InspectorPaneMode::Details => 1,
+            InspectorPaneMode::Preview => 2,
+        };
+        UiaPublishedSignature {
+            view_kind: view_code,
+            pane_idx,
+            pane_epoch: self.panes[pane_idx].pane_epoch,
+            list_revision: self.panes[pane_idx].file_list.uia_structure_revision(),
+            search_mode: self.panes[pane_idx].search_state.active,
+            scope_hash,
+            inspector_mode: insp_code,
+            tab_count: self.workspace.tab_count(),
+            active_tab: self.workspace.active_tab_index(),
+            window_w_tenths: (self.current_rects.window.width() * 10.0).round() as i32,
+            window_h_tenths: (self.current_rects.window.height() * 10.0).round() as i32,
+        }
+    }
+
+    fn mark_or_refresh_uia_structure(&mut self, force: bool) {
+        if !self.uia_client_active() {
+            self.uia_tree_dirty = true;
+            return;
+        }
+        let sig = self.current_uia_signature();
+        if !force && !self.uia_tree_dirty && self.uia_last_published == Some(sig) {
+            return;
+        }
+        self.refresh_uia_tree();
+    }
+
+    fn sync_uia_selection_and_focus(&mut self) {
+        if !self.uia_client_active() {
+            self.uia_tree_dirty = true;
+            return;
+        }
+        let view_kind = self.effective_active_view_kind();
+        if matches!(
+            view_kind,
+            ExplorerViewKind::Folder | ExplorerViewKind::Search
+        ) {
+            let sig = self.current_uia_signature();
+            if !self.uia_tree_dirty && self.uia_last_published == Some(sig) {
+                let pane_idx = self.workspace.active_pane_index().min(1);
+                let loc_path = self.pane_location_path(pane_idx);
+                let list_key = self.panes[pane_idx]
+                    .file_list
+                    .uia_list_key(pane_idx as i32, &loc_path);
+                let selected_keys = self.panes[pane_idx]
+                    .file_list
+                    .uia_selected_keys(pane_idx as i32, &loc_path);
+                let focus_key = self.compute_active_file_list_focus_key(pane_idx, &loc_path);
+                if self
+                    .uia_snapshot
+                    .update_selection_and_focus(list_key, &selected_keys, focus_key)
+                {
+                    return;
+                }
+            }
+        }
+        self.refresh_uia_tree();
+    }
+
+    fn refresh_uia_tree(&mut self) {
         let dpi_scale = dpi_scale_for_window(self.hwnd);
         let root_key = UiaNodeKey::root();
         let mut nodes = Vec::new();
@@ -4401,9 +4554,9 @@ impl WindowShell {
             .collect_uia_nodes(root_key, &tabs, &status, &mut nodes);
         let sidebar_key = self.sidebar.collect_uia_nodes(root_key, &mut nodes);
 
-        let loc = location_of(self.workspace.active_context());
         let view_kind = self.effective_active_view_kind();
         let pane_idx = self.workspace.active_pane_index().min(1);
+        let loc_path = self.pane_location_path(pane_idx);
         let mut root_children = vec![chrome_key, sidebar_key];
         let mut focus_key = None;
 
@@ -4412,30 +4565,11 @@ impl WindowShell {
                 let list_key = self.panes[pane_idx].file_list.collect_uia_nodes(
                     root_key,
                     pane_idx as i32,
-                    loc.path(),
+                    &loc_path,
                     &mut nodes,
                 );
                 root_children.push(list_key);
-                if let Some(sel) = self.panes[pane_idx].file_list.focused_index()
-                    && let Some(item) = self.panes[pane_idx].file_list.items().get(sel)
-                {
-                    let scope = uia_hash_str(if loc.path().is_empty() {
-                        "folder:list"
-                    } else {
-                        loc.path()
-                    });
-                    let item_hash = ff_ui_core::seams::uia_identity::uia_item_identity_hash(
-                        item.volume_row_id,
-                        item.frn,
-                        0,
-                        &item.full_path,
-                    );
-                    focus_key = Some(UiaNodeKey::new(
-                        UiaSurfaceNamespace::Browse,
-                        scope,
-                        item_hash,
-                    ));
-                }
+                focus_key = self.compute_active_file_list_focus_key(pane_idx, &loc_path);
             }
             ExplorerViewKind::Home | ExplorerViewKind::ThisPc | ExplorerViewKind::Gallery => {
                 let mut surf_nodes = Vec::new();
@@ -4516,10 +4650,12 @@ impl WindowShell {
 
         self.uia_snapshot
             .replace_tree(dpi_scale, root_desc, nodes, focus_key);
+        self.uia_tree_dirty = false;
+        self.uia_last_published = Some(self.current_uia_signature());
     }
 
     fn notify_uia_event(&self, kind: UiaEventKind) {
-        if !self.uia_router.has_sink() {
+        if !self.uia_client_active() || !self.uia_router.has_sink() {
             return;
         }
         let loc = location_of(self.workspace.active_context());
@@ -4544,22 +4680,42 @@ impl WindowShell {
     }
 
     fn process_uia_mutations(&mut self) {
-        let muts = self.uia_channel.drain();
+        let muts = self.uia_channel.drain_with_generation();
         if muts.is_empty() {
             return;
         }
+        let current_gen = self.uia_snapshot.generation();
         let tabs = self.build_tab_infos();
         let mut any_changed = false;
+        let mut structure_changed = false;
         let mut last_event: Option<UiaEventKind> = None;
 
-        for m in muts {
+        for (mutation_gen, m) in muts {
+            if mutation_gen != 0 && mutation_gen != current_gen {
+                continue;
+            }
             match m {
                 UiaQueuedMutation::Browse(req) => {
+                    if req.owner_lifetime.as_ref().is_some_and(|l| !l.is_alive())
+                        || req
+                            .fragment_lifetime
+                            .as_ref()
+                            .is_some_and(|l| !l.is_alive())
+                    {
+                        continue;
+                    }
                     let pane = (req.pane.max(0) as usize).min(1);
+                    let pane_path = self.pane_location_path(pane);
+                    let expected_scope = self.panes[pane]
+                        .file_list
+                        .uia_scope_hash(pane as i32, &pane_path);
+                    if req.path_hash != expected_scope {
+                        continue;
+                    }
+                    // Never fall back to raw row index: a deleted row must never mutate its replacement.
                     let target_idx = self.panes[pane]
                         .file_list
-                        .index_for_uia_identity(req.item_hash)
-                        .or_else(|| (req.row >= 0).then_some(req.row as usize));
+                        .index_for_uia_identity(req.item_hash);
                     if let Some(idx) = target_idx {
                         match req.kind {
                             ff_ui_core::uia::UiaBrowseActionKind::Select => {
@@ -4575,6 +4731,12 @@ impl WindowShell {
                                 last_event = Some(UiaEventKind::ElementRemovedFromSelection);
                             }
                             ff_ui_core::uia::UiaBrowseActionKind::FocusItem => {
+                                if self.workspace.is_dual_pane()
+                                    && self.workspace.active_pane_index().min(1) != pane
+                                {
+                                    self.workspace.activate_pane(pane);
+                                    structure_changed = true;
+                                }
                                 self.focus_region = if pane == 1 {
                                     FocusRegion::SplitRightView
                                 } else {
@@ -4585,14 +4747,22 @@ impl WindowShell {
                             }
                             ff_ui_core::uia::UiaBrowseActionKind::ScrollItem => {
                                 self.panes[pane].file_list.ensure_index_visible(idx);
+                                structure_changed = true;
                             }
                             ff_ui_core::uia::UiaBrowseActionKind::Invoke => {
                                 self.panes[pane].file_list.invoke_index(idx);
                                 last_event = Some(UiaEventKind::Invoked);
+                                structure_changed = true;
                             }
                             ff_ui_core::uia::UiaBrowseActionKind::FocusRoot
                             | ff_ui_core::uia::UiaBrowseActionKind::FocusColumn
                             | ff_ui_core::uia::UiaBrowseActionKind::FocusPane => {
+                                if self.workspace.is_dual_pane()
+                                    && self.workspace.active_pane_index().min(1) != pane
+                                {
+                                    self.workspace.activate_pane(pane);
+                                    structure_changed = true;
+                                }
                                 self.focus_region = if pane == 1 {
                                     FocusRegion::SplitRightView
                                 } else {
@@ -4611,23 +4781,36 @@ impl WindowShell {
                             .invoke_uia_item(req.section_kind, req.index_in_section)
                         {
                             last_event = Some(UiaEventKind::Invoked);
+                            structure_changed = true;
                             any_changed = true;
                         }
                     }
                     ff_ui_core::uia::UiaHomeActionKind::ClearSection => {
+                        structure_changed = true;
                         any_changed = true;
                     }
                 },
                 UiaQueuedMutation::List {
-                    index,
+                    pane,
+                    scope_hash,
+                    index: _,
                     identity,
                     action,
                 } => {
-                    let pane_idx = self.workspace.active_pane_index().min(1);
+                    let pane_idx = (pane.max(0) as usize).min(1);
+                    let pane_path = self.pane_location_path(pane_idx);
+                    let expected_scope = self.panes[pane_idx]
+                        .file_list
+                        .uia_scope_hash(pane_idx as i32, &pane_path);
+                    if scope_hash != expected_scope
+                        || self.workspace.active_pane_index().min(1) != pane_idx
+                    {
+                        continue;
+                    }
+                    // Never fall back to raw index: stale search actions must fail safely.
                     let target = self.panes[pane_idx]
                         .file_list
-                        .index_for_uia_identity(identity)
-                        .or(Some(index));
+                        .index_for_uia_identity(identity);
                     if let Some(idx) = target {
                         match action {
                             0 => {
@@ -4642,10 +4825,14 @@ impl WindowShell {
                                 self.panes[pane_idx].file_list.set_focus_index(idx);
                                 last_event = Some(UiaEventKind::FocusChanged);
                             }
-                            3 => self.panes[pane_idx].file_list.ensure_index_visible(idx),
+                            3 => {
+                                self.panes[pane_idx].file_list.ensure_index_visible(idx);
+                                structure_changed = true;
+                            }
                             _ => {
                                 self.panes[pane_idx].file_list.invoke_index(idx);
                                 last_event = Some(UiaEventKind::Invoked);
+                                structure_changed = true;
                             }
                         }
                         any_changed = true;
@@ -4655,6 +4842,7 @@ impl WindowShell {
                     let pane_idx = self.workspace.active_pane_index().min(1);
                     self.panes[pane_idx].file_list.sort_by_column_index(index);
                     last_event = Some(UiaEventKind::Invoked);
+                    structure_changed = true;
                     any_changed = true;
                 }
                 UiaQueuedMutation::Node { key, kind } => match key.namespace {
@@ -4671,6 +4859,7 @@ impl WindowShell {
                     UiaSurfaceNamespace::Chrome => {
                         if self.chrome.handle_uia_action(key.item_hash, &tabs, kind) {
                             last_event = Some(UiaEventKind::Invoked);
+                            structure_changed = true;
                             any_changed = true;
                         }
                     }
@@ -4687,11 +4876,19 @@ impl WindowShell {
                                 UiaNodeMutationKind::Select => UiaEventKind::SelectionInvalidated,
                                 _ => UiaEventKind::Invoked,
                             });
+                            structure_changed = true;
                             any_changed = true;
                         }
                     }
                     UiaSurfaceNamespace::Browse => {
                         let pane_idx = self.workspace.active_pane_index().min(1);
+                        let pane_path = self.pane_location_path(pane_idx);
+                        let expected_scope = self.panes[pane_idx]
+                            .file_list
+                            .uia_scope_hash(pane_idx as i32, &pane_path);
+                        if key.scope_hash != expected_scope {
+                            continue;
+                        }
                         if let Some(idx) = self.panes[pane_idx]
                             .file_list
                             .index_for_uia_identity(key.item_hash)
@@ -4711,6 +4908,7 @@ impl WindowShell {
                                 }
                                 UiaNodeMutationKind::ScrollIntoView => {
                                     self.panes[pane_idx].file_list.ensure_index_visible(idx);
+                                    structure_changed = true;
                                 }
                                 UiaNodeMutationKind::SetFocus => {
                                     self.panes[pane_idx].file_list.set_focus_index(idx);
@@ -4719,6 +4917,7 @@ impl WindowShell {
                                 UiaNodeMutationKind::Invoke | UiaNodeMutationKind::Expand => {
                                     self.panes[pane_idx].file_list.invoke_index(idx);
                                     last_event = Some(UiaEventKind::Invoked);
+                                    structure_changed = true;
                                 }
                                 UiaNodeMutationKind::Collapse => {}
                             }
@@ -4731,12 +4930,14 @@ impl WindowShell {
                             || self.gallery_view.handle_uia_action(key.scope_hash, kind);
                         if handled {
                             last_event = Some(UiaEventKind::Invoked);
+                            structure_changed = true;
                             any_changed = true;
                         }
                     }
                     UiaSurfaceNamespace::Inspector => {
                         if self.inspector.handle_uia_action(key.scope_hash, kind) {
                             last_event = Some(UiaEventKind::Invoked);
+                            structure_changed = true;
                             any_changed = true;
                         }
                     }
@@ -4752,7 +4953,11 @@ impl WindowShell {
         }
         self.drain_actions();
         if any_changed {
-            self.refresh_uia_tree();
+            if structure_changed {
+                self.mark_or_refresh_uia_structure(true);
+            } else {
+                self.sync_uia_selection_and_focus();
+            }
             if let Some(ev) = last_event {
                 self.notify_uia_event(ev);
             }
@@ -5263,12 +5468,16 @@ impl WindowShell {
     }
 
     fn handle_message(&mut self, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-        if msg == WM_GETOBJECT
+        if is_wm_getobject_uia_root(msg, lparam)
+            && self.uia_owner_state.is_alive()
             && let Some(root) = self.uia_root_simple.clone()
         {
-            if !self.uia_client_requested || self.uia_tree_dirty {
-                self.uia_client_requested = true;
-                self.uia_tree_dirty = false;
+            let first_attach = !self.uia_client_requested;
+            self.uia_client_requested = true;
+            if first_attach
+                || self.uia_tree_dirty
+                || self.uia_last_published != Some(self.current_uia_signature())
+            {
                 self.refresh_uia_tree();
             }
             if let Some(res) =
@@ -5352,12 +5561,7 @@ impl WindowShell {
                 if px_w > 0 && px_h > 0 {
                     self.renderer.resize(px_w, px_h);
                     self.recompute_layout();
-                    if self.uia_client_requested {
-                        self.uia_tree_dirty = false;
-                        self.refresh_uia_tree();
-                    } else {
-                        self.uia_tree_dirty = true;
-                    }
+                    self.mark_or_refresh_uia_structure(false);
                     self.request_repaint();
                 }
                 LRESULT(0)
@@ -5581,6 +5785,8 @@ impl WindowShell {
                 let (x, y) = self.dip_from_lparam(lparam);
                 let ctrl = (wparam.0 & K_MK_CONTROL) != 0;
                 let shift = (wparam.0 & K_MK_SHIFT) != 0;
+                let prev_pane = self.workspace.active_pane_index().min(1);
+                let prev_focus_region = self.focus_region;
                 let handled: bool;
                 if point_in_rect(self.sidebar_splitter_rect, x, y) {
                     self.splitter_dragging = Some(1);
@@ -5667,6 +5873,14 @@ impl WindowShell {
                     }
                 }
                 self.drain_actions();
+                if self.workspace.active_pane_index().min(1) != prev_pane {
+                    self.mark_or_refresh_uia_structure(false);
+                    self.notify_uia_event(UiaEventKind::StructureChanged);
+                    self.notify_uia_event(UiaEventKind::FocusChanged);
+                } else if self.focus_region != prev_focus_region {
+                    self.sync_uia_selection_and_focus();
+                    self.notify_uia_event(UiaEventKind::FocusChanged);
+                }
                 if handled {
                     self.request_repaint();
                 }
@@ -5772,19 +5986,34 @@ impl WindowShell {
                         let _ = self.storage_analysis.on_rbutton_down(x, y);
                     }
                     ExplorerViewKind::Folder | ExplorerViewKind::Search => {
+                        let prev_pane = self.workspace.active_pane_index().min(1);
+                        let prev_focus = self.focus_region;
                         if self.workspace.is_dual_pane()
                             && point_in_rect(self.right_pane_rect, x, y)
                         {
                             self.workspace.activate_pane(1);
+                            self.focus_region = FocusRegion::SplitRightView;
                             let _ =
                                 self.panes[1]
                                     .file_list
                                     .on_rbutton_down(x, y, self.right_pane_rect);
                         } else {
+                            if self.workspace.is_dual_pane() {
+                                self.workspace.activate_pane(0);
+                            }
+                            self.focus_region = FocusRegion::CenterView;
                             let _ =
                                 self.panes[0]
                                     .file_list
                                     .on_rbutton_down(x, y, self.left_pane_rect);
+                        }
+                        if self.workspace.active_pane_index().min(1) != prev_pane {
+                            self.mark_or_refresh_uia_structure(false);
+                            self.notify_uia_event(UiaEventKind::StructureChanged);
+                            self.notify_uia_event(UiaEventKind::FocusChanged);
+                        } else if self.focus_region != prev_focus {
+                            self.sync_uia_selection_and_focus();
+                            self.notify_uia_event(UiaEventKind::FocusChanged);
                         }
                     }
                     _ => {}
@@ -6023,7 +6252,7 @@ impl WindowShell {
                 }
                 if any_changed {
                     self.update_inspector_selection();
-                    self.refresh_uia_tree();
+                    self.mark_or_refresh_uia_structure(false);
                     self.notify_uia_event(UiaEventKind::StructureChanged);
                     if any_selection_changed {
                         self.notify_uia_event(UiaEventKind::SelectionInvalidated);
@@ -6102,7 +6331,7 @@ impl WindowShell {
                                     self.panes[idx].cached_listing = None;
                                 }
                                 self.update_inspector_selection();
-                                self.refresh_uia_tree();
+                                self.mark_or_refresh_uia_structure(false);
                                 self.notify_uia_event(UiaEventKind::StructureChanged);
                                 self.request_repaint();
                             }
@@ -6120,7 +6349,7 @@ impl WindowShell {
                                     .file_list
                                     .replace_items(res.items, ListReplaceMode::Navigation);
                                 self.update_inspector_selection();
-                                self.refresh_uia_tree();
+                                self.mark_or_refresh_uia_structure(false);
                                 self.notify_uia_event(UiaEventKind::StructureChanged);
                                 self.request_repaint();
                             }
@@ -6155,7 +6384,7 @@ impl WindowShell {
                     }
                     if affected {
                         self.update_inspector_selection();
-                        self.refresh_uia_tree();
+                        self.mark_or_refresh_uia_structure(false);
                         self.request_repaint();
                     }
                 }
@@ -6300,7 +6529,7 @@ impl WindowShell {
                             !persistent || resp.truncated || coverage_limited || sort_limited;
                         self.panes[idx].file_list.set_items(items, false);
                         self.update_inspector_selection();
-                        self.refresh_uia_tree();
+                        self.mark_or_refresh_uia_structure(false);
                         self.notify_uia_event(UiaEventKind::StructureChanged);
                         self.request_repaint();
                     }
@@ -6335,7 +6564,7 @@ impl WindowShell {
                         self.panes[idx].is_partial_fallback = true;
                         self.panes[idx].file_list.set_items(msg.items, false);
                         self.update_inspector_selection();
-                        self.refresh_uia_tree();
+                        self.mark_or_refresh_uia_structure(false);
                         self.notify_uia_event(UiaEventKind::StructureChanged);
                         self.request_repaint();
                     }
@@ -7506,5 +7735,223 @@ mod tests {
             0,
             &make_ctx(3, true, ScopeCoverage::Covered),
         ));
+    }
+
+    fn new_headless_shell_for_uia_test() -> WindowShell {
+        let actions = Arc::new(Mutex::new(VecDeque::new()));
+        let uia_owner_state = Arc::new(UiaOwnerState::new());
+        let uia_snapshot = Arc::new(UiaTreeSnapshot::new(
+            HWND::default(),
+            Arc::clone(&uia_owner_state),
+            1.0,
+        ));
+        let uia_channel = Arc::new(UiaMutationChannel::new(
+            HWND::default(),
+            K_WM_APP_UIA_MUTATION,
+        ));
+        let uia_advised = Arc::new(UiaAdvisedEvents::new());
+        let uia_router = ff_ui_core::uia::UiaEventRouter::default();
+        let workspace = NavigationWorkspace::new(r"C:\Work");
+        let file_ops = Arc::new(FileOperations::new());
+        let preview_host = create_preview_host(BridgeHwnd(0), K_WM_APP_PREVIEW_READY);
+
+        WindowShell {
+            hwnd: HWND::default(),
+            actions: Arc::clone(&actions),
+            settings: Settings::default(),
+            dark_theme: false,
+            window_active: true,
+            renderer: D2DRenderer::new(),
+            nc_max_state: NcMaximizeButtonState::default(),
+            tracking_mouse_leave: false,
+            marquee_timer_active: false,
+            shortcuts: ShortcutMap::new(),
+            drop_target: None,
+            engine: Arc::new(EngineClient::new()),
+            engine_state: EngineConnectionState::Starting,
+            engine_privileged_active: false,
+            engine_has_coverage: false,
+            local_search_delivery: Arc::new(LocalSearchDeliverySlot::new()),
+            local_search: None,
+            folder_worker: None,
+            icon_cache: None,
+            thumbnail_cache: None,
+            drives: Vec::new(),
+            workspace,
+            panes: [
+                PaneViewState::new(0, Arc::clone(&actions)),
+                PaneViewState::new(1, Arc::clone(&actions)),
+            ],
+            sidebar_width_dip: 240.0,
+            inspector_width_dip: 310.0,
+            inspector_mode: InspectorPaneMode::None,
+            splitter_dragging: None,
+            focus_region: FocusRegion::CenterView,
+            chrome: ExplorerChrome::new(),
+            sidebar: ExplorerSidebar::new(),
+            home_view: HomeView::new(),
+            this_pc_view: ThisPcView::new(),
+            gallery_view: GalleryView::new(0),
+            inspector: ExplorerInspectorPane::new(),
+            disk_map: DiskMapView::new(),
+            storage_analysis: StorageAnalysisView::new(),
+            scanner: ParallelStorageScanner::new(),
+            storage_scan_delivery: Arc::new(StorageScanDeliverySlot::new()),
+            storage_tree_cache: BoundedStorageTreeCache::single_scope(),
+            active_storage_scan_scope: None,
+            active_storage_scan_id: 0,
+            displayed_storage_scope: String::new(),
+            archive_worker: ArchiveWorker::new(),
+            file_ops,
+            preview_host,
+            command_palette: None,
+            settings_dialog: None,
+            quick_look: QuickLookWindow::new(),
+            transient_status: String::new(),
+            active_preview_req_id: 0,
+            active_preview_path: String::new(),
+            aggregate_tracker: FolderAggregateTracker::default(),
+            current_rects: ExplorerShellRects::default(),
+            content_rect: RectF::new(240.0, 126.0, 1000.0, 700.0),
+            left_pane_rect: RectF::new(240.0, 126.0, 1000.0, 700.0),
+            right_pane_rect: RectF::default(),
+            sidebar_splitter_rect: RectF::default(),
+            inspector_splitter_rect: RectF::default(),
+            uia_owner_state,
+            uia_snapshot,
+            uia_channel,
+            uia_advised,
+            uia_root_simple: None,
+            uia_router,
+            uia_client_requested: false,
+            uia_tree_dirty: false,
+            uia_last_published: None,
+        }
+    }
+
+    #[test]
+    fn uia_t1_t2_shell_lazy_demand_search_focus_selection_overlay_and_pane_switch() {
+        use windows::Win32::UI::Accessibility::{
+            IInvokeProvider, IRawElementProviderFragmentRoot, IScrollItemProvider,
+            ISelectionItemProvider, UIA_NamePropertyId,
+        };
+        use windows_core::Interface;
+
+        let mut shell = new_headless_shell_for_uia_test();
+        let make_item = |name: &str, path: &str, frn: u64| ExplorerFileItem {
+            name: name.to_owned(),
+            full_path: path.to_owned(),
+            volume_row_id: 1,
+            frn,
+            ..Default::default()
+        };
+
+        // Populate search results in pane 0 while NO UIA client is attached.
+        shell.panes[0].search_state.active = true;
+        shell.panes[0]
+            .file_list
+            .set_search_mode(true, "match", false);
+        shell.panes[0].file_list.set_items(
+            vec![
+                make_item("match_0.rs", r"C:\Work\match_0.rs", 10),
+                make_item("match_1.rs", r"C:\Work\match_1.rs", 11),
+                make_item("match_2.rs", r"C:\Work\match_2.rs", 12),
+            ],
+            false,
+        );
+        shell.mark_or_refresh_uia_structure(false);
+        for idx in [0usize, 1, 2, 1, 2] {
+            shell.panes[0].file_list.select_index(idx, false);
+            shell.sync_uia_selection_and_focus();
+        }
+        // Zero tree rebuilds or descriptor builds while no client is attached!
+        let idle_m = shell.uia_snapshot.metrics();
+        assert_eq!(idle_m.tree_rebuilds, 0);
+        assert_eq!(idle_m.descriptor_builds, 0);
+        assert!(shell.uia_tree_dirty);
+
+        // Non-UIA WM_GETOBJECT (OBJID_CLIENT = -4) must NOT trigger UIA materialization.
+        assert!(!is_wm_getobject_uia_root(
+            windows::Win32::UI::WindowsAndMessaging::WM_GETOBJECT,
+            LPARAM(-4)
+        ));
+        assert_eq!(shell.uia_snapshot.metrics().tree_rebuilds, 0);
+
+        // First attachment after keyboard focus already moved to match_2.rs:
+        shell.uia_client_requested = true;
+        shell.refresh_uia_tree();
+        assert_eq!(shell.uia_snapshot.metrics().tree_rebuilds, 1);
+
+        let root_com: IRawElementProviderFragmentRoot = UiaRootProvider::new(
+            Arc::clone(&shell.uia_snapshot) as Arc<dyn UiaProviderModel>,
+            Arc::clone(&shell.uia_channel),
+            Arc::clone(&shell.uia_advised),
+        )
+        .into();
+
+        // SAFETY: Querying live in-process COM provider returned by GetFocus.
+        unsafe {
+            let focused = root_com
+                .GetFocus()
+                .expect("focused search result must resolve on first attachment");
+            let simple: IRawElementProviderSimple = focused.cast().expect("simple");
+            assert_eq!(
+                simple
+                    .GetPropertyValue(UIA_NamePropertyId)
+                    .expect("name")
+                    .to_string(),
+                "match_2.rs"
+            );
+            // Advertised actions must be supported on the focused search result.
+            let sel: ISelectionItemProvider = focused.cast().expect("ISelectionItemProvider");
+            assert!(sel.IsSelected().expect("is selected").as_bool());
+            let _inv: IInvokeProvider = focused.cast().expect("IInvokeProvider");
+            let _scr: IScrollItemProvider = focused.cast().expect("IScrollItemProvider");
+
+            // Repeated selection changes with client attached must NOT rebuild descriptors!
+            let rebuilds_before = shell.uia_snapshot.metrics().tree_rebuilds;
+            let descs_before = shell.uia_snapshot.metrics().descriptor_builds;
+            shell.panes[0].file_list.select_index(0, false);
+            shell.sync_uia_selection_and_focus();
+            shell.panes[0].file_list.select_index(1, false);
+            shell.sync_uia_selection_and_focus();
+            assert_eq!(shell.uia_snapshot.metrics().tree_rebuilds, rebuilds_before);
+            assert_eq!(shell.uia_snapshot.metrics().descriptor_builds, descs_before);
+            let focused_after = root_com.GetFocus().expect("GetFocus match_1.rs");
+            let simple_after: IRawElementProviderSimple = focused_after.cast().expect("simple");
+            assert_eq!(
+                simple_after
+                    .GetPropertyValue(UIA_NamePropertyId)
+                    .expect("name")
+                    .to_string(),
+                "match_1.rs"
+            );
+
+            // Switch to dual pane and focus pane 1 -> focus resolves to pane 1's item.
+            shell.workspace.enable_dual_pane();
+            shell.workspace.activate_pane(1);
+            shell.focus_region = FocusRegion::SplitRightView;
+            shell.panes[1].file_list.set_items(
+                vec![make_item("right_a.txt", r"C:\Work\right_a.txt", 200)],
+                false,
+            );
+            shell.panes[1].file_list.select_index(0, false);
+            shell.mark_or_refresh_uia_structure(false);
+            let focused_p1 = root_com.GetFocus().expect("GetFocus right_a.txt");
+            let simple_p1: IRawElementProviderSimple = focused_p1.cast().expect("simple");
+            assert_eq!(
+                simple_p1
+                    .GetPropertyValue(UIA_NamePropertyId)
+                    .expect("name")
+                    .to_string(),
+                "right_a.txt"
+            );
+
+            // Deleting focused item clears focus cleanly.
+            shell.panes[1].file_list.set_items(Vec::new(), false);
+            shell.mark_or_refresh_uia_structure(false);
+            assert!(shell.uia_snapshot.focus_key().is_none());
+            assert!(root_com.GetFocus().is_err());
+        }
     }
 }

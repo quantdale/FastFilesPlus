@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ff_ui_core::ui_theme::RectF;
 use ff_ui_core::uia::{
@@ -216,6 +216,8 @@ pub enum UiaQueuedMutation {
     Browse(UiaBrowseActionRequest),
     Home(UiaHomeActionRequest),
     List {
+        pane: i32,
+        scope_hash: u64,
         index: usize,
         identity: u64,
         action: u32,
@@ -234,7 +236,7 @@ pub enum UiaQueuedMutation {
 pub struct UiaMutationChannel {
     hwnd: isize,
     wm_app_msg: u32,
-    queue: Mutex<VecDeque<UiaQueuedMutation>>,
+    queue: Mutex<VecDeque<(u64, UiaQueuedMutation)>>,
 }
 
 impl UiaMutationChannel {
@@ -256,8 +258,8 @@ impl UiaMutationChannel {
         HWND(self.hwnd as *mut c_void)
     }
 
-    /// Enqueues `mutation` and wakes the UI thread via `PostMessageW`.
-    pub fn post(&self, mutation: UiaQueuedMutation) -> bool {
+    /// Enqueues `mutation` tagged with `generation` and wakes the UI thread via `PostMessageW`.
+    pub fn post_for_generation(&self, generation: u64, mutation: UiaQueuedMutation) -> bool {
         let hwnd = self.hwnd();
         if hwnd.0.is_null() {
             return false;
@@ -268,14 +270,25 @@ impl UiaMutationChannel {
         }
         {
             let mut q = self.queue.lock();
-            q.push_back(mutation);
+            q.push_back((generation, mutation));
         }
         // SAFETY: `PostMessageW` wakes the UI window procedure with no raw pointer in `LPARAM`.
         unsafe { PostMessageW(Some(hwnd), self.wm_app_msg, WPARAM(0), LPARAM(0)).is_ok() }
     }
 
-    /// Drains all queued mutations on the UI thread.
+    /// Enqueues `mutation` and wakes the UI thread via `PostMessageW`.
+    pub fn post(&self, mutation: UiaQueuedMutation) -> bool {
+        self.post_for_generation(0, mutation)
+    }
+
+    /// Drains all queued mutations on the UI thread (discarding generation tags).
     pub fn drain(&self) -> Vec<UiaQueuedMutation> {
+        let mut q = self.queue.lock();
+        q.drain(..).map(|(_, m)| m).collect()
+    }
+
+    /// Drains all queued mutations along with the snapshot generation at dispatch time.
+    pub fn drain_with_generation(&self) -> Vec<(u64, UiaQueuedMutation)> {
         let mut q = self.queue.lock();
         q.drain(..).collect()
     }
@@ -309,6 +322,8 @@ pub enum UiaActionBinding {
         clear_kind: i32,
     },
     SearchItem {
+        pane: i32,
+        scope_hash: u64,
         index: usize,
         identity: u64,
     },
@@ -384,26 +399,115 @@ impl Default for UiaNodeDescriptor {
     }
 }
 
+/// Shared immutable node reference paired with live dynamic selection/focus state.
+#[derive(Debug, Clone)]
+pub struct UiaResolvedNode {
+    pub desc: Arc<UiaNodeDescriptor>,
+    pub is_selected: bool,
+    pub has_keyboard_focus: bool,
+}
+
+/// Lightweight telemetry counters for UIA snapshot publication and traversal costs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UiaSnapshotMetrics {
+    pub tree_rebuilds: u64,
+    pub descriptor_builds: u64,
+    pub selection_updates: u64,
+    pub descriptor_clones: u64,
+    pub child_id_copies: u64,
+    pub sibling_comparisons: u64,
+    pub navigate_steps: u64,
+}
+
+#[derive(Default)]
+struct AtomicUiaMetrics {
+    tree_rebuilds: AtomicU64,
+    descriptor_builds: AtomicU64,
+    selection_updates: AtomicU64,
+    descriptor_clones: AtomicU64,
+    child_id_copies: AtomicU64,
+    sibling_comparisons: AtomicU64,
+    navigate_steps: AtomicU64,
+}
+
+impl AtomicUiaMetrics {
+    fn snapshot(&self) -> UiaSnapshotMetrics {
+        UiaSnapshotMetrics {
+            tree_rebuilds: self.tree_rebuilds.load(Ordering::Relaxed),
+            descriptor_builds: self.descriptor_builds.load(Ordering::Relaxed),
+            selection_updates: self.selection_updates.load(Ordering::Relaxed),
+            descriptor_clones: self.descriptor_clones.load(Ordering::Relaxed),
+            child_id_copies: self.child_id_copies.load(Ordering::Relaxed),
+            sibling_comparisons: self.sibling_comparisons.load(Ordering::Relaxed),
+            navigate_steps: self.navigate_steps.load(Ordering::Relaxed),
+        }
+    }
+
+    fn reset(&self) {
+        self.tree_rebuilds.store(0, Ordering::Relaxed);
+        self.descriptor_builds.store(0, Ordering::Relaxed);
+        self.selection_updates.store(0, Ordering::Relaxed);
+        self.descriptor_clones.store(0, Ordering::Relaxed);
+        self.child_id_copies.store(0, Ordering::Relaxed);
+        self.sibling_comparisons.store(0, Ordering::Relaxed);
+        self.navigate_steps.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Outcome of an indexed neighbor navigation query against a [`UiaProviderModel`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiaNavigateOutcome {
+    /// The source node is missing or its structural generation is stale.
+    Stale,
+    /// The source node is live, with an optional neighbor in the requested direction
+    /// and the current snapshot structural generation.
+    Live {
+        target: Option<UiaNodeKey>,
+        generation: u64,
+    },
+}
+
 /// Thread-safe backend queried by COM UIA provider objects.
 pub trait UiaProviderModel: Send + Sync {
     fn hwnd(&self) -> HWND;
     fn dpi_scale(&self) -> f32;
     fn owner_state(&self) -> &UiaOwnerStatePtr;
+    fn generation(&self) -> u64;
     fn root_key(&self) -> UiaNodeKey;
     fn focus_key(&self) -> Option<UiaNodeKey>;
-    fn resolve_node(&self, key: UiaNodeKey) -> Option<UiaNodeDescriptor>;
+    fn resolve_node(&self, key: UiaNodeKey) -> Option<Arc<UiaNodeDescriptor>>;
+    fn resolve_node_state(&self, key: UiaNodeKey) -> Option<UiaResolvedNode>;
+    fn navigate_neighbor(
+        &self,
+        key: UiaNodeKey,
+        expected_generation: Option<u64>,
+        direction: NavigateDirection,
+    ) -> UiaNavigateOutcome;
     fn node_from_client_dip(&self, x_dip: f32, y_dip: f32) -> Option<UiaNodeKey>;
     fn selected_children(&self, container_key: UiaNodeKey) -> Vec<UiaNodeKey>;
     fn selection_container(&self, item_key: UiaNodeKey) -> Option<UiaNodeKey>;
 }
 
+#[derive(Debug)]
+struct IndexedNode {
+    desc: Arc<UiaNodeDescriptor>,
+    prev_sibling: Option<UiaNodeKey>,
+    next_sibling: Option<UiaNodeKey>,
+    first_child: Option<UiaNodeKey>,
+    last_child: Option<UiaNodeKey>,
+}
+
 #[derive(Debug, Default)]
 struct UiaTreeData {
+    generation: u64,
     dpi_scale: f32,
     root_key: UiaNodeKey,
     focus_key: Option<UiaNodeKey>,
-    nodes: HashMap<UiaNodeKey, UiaNodeDescriptor>,
+    root_has_keyboard_focus: bool,
+    nodes: HashMap<UiaNodeKey, IndexedNode>,
     order: Vec<UiaNodeKey>,
+    selected_keys: HashSet<UiaNodeKey>,
+    selected_by_container: HashMap<UiaNodeKey, Vec<UiaNodeKey>>,
 }
 
 /// Concrete `RwLock`-backed UIA snapshot model updated by the UI thread and read
@@ -412,6 +516,7 @@ pub struct UiaTreeSnapshot {
     hwnd: isize,
     owner_state: UiaOwnerStatePtr,
     data: RwLock<UiaTreeData>,
+    metrics: AtomicUiaMetrics,
 }
 
 impl UiaTreeSnapshot {
@@ -421,29 +526,51 @@ impl UiaTreeSnapshot {
         let mut nodes = HashMap::new();
         nodes.insert(
             root_key,
-            UiaNodeDescriptor {
-                key: root_key,
-                control_type: UIA_WindowControlTypeId.0,
-                name: "FastFiles".to_owned(),
-                automation_id: "FastFiles.Root".to_owned(),
-                is_keyboard_focusable: true,
-                ..Default::default()
+            IndexedNode {
+                desc: Arc::new(UiaNodeDescriptor {
+                    key: root_key,
+                    control_type: UIA_WindowControlTypeId.0,
+                    name: "FastFiles".to_owned(),
+                    automation_id: "FastFiles.Root".to_owned(),
+                    is_keyboard_focusable: true,
+                    ..Default::default()
+                }),
+                prev_sibling: None,
+                next_sibling: None,
+                first_child: None,
+                last_child: None,
             },
         );
         Self {
             hwnd: hwnd.0 as isize,
             owner_state,
             data: RwLock::new(UiaTreeData {
+                generation: 1,
                 dpi_scale: if dpi_scale > 0.0 { dpi_scale } else { 1.0 },
                 root_key,
                 focus_key: None,
+                root_has_keyboard_focus: false,
                 nodes,
                 order: vec![root_key],
+                selected_keys: HashSet::new(),
+                selected_by_container: HashMap::new(),
             }),
+            metrics: AtomicUiaMetrics::default(),
         }
     }
 
-    /// Replaces the entire UIA tree snapshot atomically.
+    #[must_use]
+    pub fn metrics(&self) -> UiaSnapshotMetrics {
+        self.metrics.snapshot()
+    }
+
+    pub fn reset_metrics(&self) {
+        self.metrics.reset();
+    }
+
+    /// Replaces the entire UIA tree snapshot atomically, pre-indexing direct
+    /// parent/child/sibling links in O(N) so all subsequent navigation is O(1)
+    /// with zero child-list copies and zero descriptor clones.
     pub fn replace_tree(
         &self,
         dpi_scale: f32,
@@ -452,20 +579,151 @@ impl UiaTreeSnapshot {
         focus_key: Option<UiaNodeKey>,
     ) {
         let root_key = root_desc.key;
-        let mut nodes = HashMap::with_capacity(1 + extra_nodes.len());
-        let mut order = Vec::with_capacity(1 + extra_nodes.len());
+        let root_has_keyboard_focus = root_desc.has_keyboard_focus;
+        let total = 1 + extra_nodes.len();
+        let mut nodes: HashMap<UiaNodeKey, IndexedNode> = HashMap::with_capacity(total);
+        let mut order: Vec<UiaNodeKey> = Vec::with_capacity(total);
+        let mut selected_keys: HashSet<UiaNodeKey> = HashSet::new();
+
         order.push(root_key);
-        nodes.insert(root_key, root_desc);
-        for node in extra_nodes {
-            order.push(node.key);
-            nodes.insert(node.key, node);
+        if root_desc.is_selected {
+            selected_keys.insert(root_key);
         }
+        nodes.insert(
+            root_key,
+            IndexedNode {
+                desc: Arc::new(root_desc),
+                prev_sibling: None,
+                next_sibling: None,
+                first_child: None,
+                last_child: None,
+            },
+        );
+
+        for node in extra_nodes {
+            let key = node.key;
+            if node.is_selected {
+                selected_keys.insert(key);
+            }
+            order.push(key);
+            nodes.insert(
+                key,
+                IndexedNode {
+                    desc: Arc::new(node),
+                    prev_sibling: None,
+                    next_sibling: None,
+                    first_child: None,
+                    last_child: None,
+                },
+            );
+        }
+
+        // O(N) neighbor indexing pass over every parent's published child list.
+        let mut selected_by_container: HashMap<UiaNodeKey, Vec<UiaNodeKey>> = HashMap::new();
+        for &parent_key in &order {
+            let Some(parent_desc) = nodes.get(&parent_key).map(|n| Arc::clone(&n.desc)) else {
+                continue;
+            };
+            if parent_desc.children.is_empty() {
+                continue;
+            }
+            let mut first_valid: Option<UiaNodeKey> = None;
+            let mut prev_valid: Option<UiaNodeKey> = None;
+            let parent_supports_sel = parent_desc.supports_selection;
+
+            for &child_key in &parent_desc.children {
+                if !nodes.contains_key(&child_key) || prev_valid == Some(child_key) {
+                    continue;
+                }
+                if first_valid.is_none() {
+                    first_valid = Some(child_key);
+                }
+                if let Some(prev_key) = prev_valid
+                    && let Some(prev_entry) = nodes.get_mut(&prev_key)
+                {
+                    prev_entry.next_sibling = Some(child_key);
+                }
+                if let Some(child_entry) = nodes.get_mut(&child_key) {
+                    child_entry.prev_sibling = prev_valid;
+                }
+                if parent_supports_sel && selected_keys.contains(&child_key) {
+                    selected_by_container
+                        .entry(parent_key)
+                        .or_default()
+                        .push(child_key);
+                }
+                prev_valid = Some(child_key);
+            }
+            if let Some(parent_entry) = nodes.get_mut(&parent_key) {
+                parent_entry.first_child = first_valid;
+                parent_entry.last_child = prev_valid;
+            }
+        }
+
+        // Explicitly clear focus if the target does not exist in the published tree.
+        let validated_focus = focus_key.filter(|k| nodes.contains_key(k));
+
         let mut guard = self.data.write();
+        guard.generation = guard.generation.wrapping_add(1).max(1);
         guard.dpi_scale = if dpi_scale > 0.0 { dpi_scale } else { 1.0 };
         guard.root_key = root_key;
-        guard.focus_key = focus_key;
+        guard.focus_key = validated_focus;
+        guard.root_has_keyboard_focus = root_has_keyboard_focus;
         guard.nodes = nodes;
         guard.order = order;
+        guard.selected_keys = selected_keys;
+        guard.selected_by_container = selected_by_container;
+
+        self.metrics.tree_rebuilds.fetch_add(1, Ordering::Relaxed);
+        self.metrics
+            .descriptor_builds
+            .fetch_add(total as u64, Ordering::Relaxed);
+    }
+
+    /// Updates selection and focus state for `container_key` in place without
+    /// rebuilding unchanged descriptors, child lists, or bumping structural generation.
+    /// Returns `false` if `container_key` is absent and a structural rebuild is required.
+    pub fn update_selection_and_focus(
+        &self,
+        container_key: UiaNodeKey,
+        selected_keys: &[UiaNodeKey],
+        focus_key: Option<UiaNodeKey>,
+    ) -> bool {
+        let mut guard = self.data.write();
+        if !guard.nodes.contains_key(&container_key) {
+            return false;
+        }
+        guard.focus_key = focus_key.filter(|k| guard.nodes.contains_key(k));
+
+        if let Some(prev) = guard.selected_by_container.remove(&container_key) {
+            for k in prev {
+                guard.selected_keys.remove(&k);
+            }
+        }
+        let mut next_selected = Vec::with_capacity(selected_keys.len());
+        for &k in selected_keys {
+            if guard.nodes.contains_key(&k) && guard.selected_keys.insert(k) {
+                next_selected.push(k);
+            }
+        }
+        if !next_selected.is_empty() {
+            guard
+                .selected_by_container
+                .insert(container_key, next_selected);
+        }
+        self.metrics
+            .selection_updates
+            .fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    /// Updates focus in place without rebuilding the tree or bumping structural generation.
+    pub fn update_focus_only(&self, focus_key: Option<UiaNodeKey>) {
+        let mut guard = self.data.write();
+        guard.focus_key = focus_key.filter(|k| guard.nodes.contains_key(k));
+        self.metrics
+            .selection_updates
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// Projects a `ff_ui_core::uia::UiaSurface` (Browse columns, Home items, and
@@ -670,6 +928,8 @@ impl UiaTreeSnapshot {
                     supports_scroll_item: true,
                     parent: Some(list_key),
                     action_binding: UiaActionBinding::SearchItem {
+                        pane: 0,
+                        scope_hash: scope,
                         index: idx,
                         identity: id,
                     },
@@ -719,6 +979,10 @@ impl UiaProviderModel for UiaTreeSnapshot {
         &self.owner_state
     }
 
+    fn generation(&self) -> u64 {
+        self.data.read().generation
+    }
+
     fn root_key(&self) -> UiaNodeKey {
         self.data.read().root_key
     }
@@ -727,19 +991,79 @@ impl UiaProviderModel for UiaTreeSnapshot {
         self.data.read().focus_key
     }
 
-    fn resolve_node(&self, key: UiaNodeKey) -> Option<UiaNodeDescriptor> {
+    fn resolve_node(&self, key: UiaNodeKey) -> Option<Arc<UiaNodeDescriptor>> {
         let guard = self.data.read();
-        let node = guard.nodes.get(&key)?.clone();
-        if node.key == key { Some(node) } else { None }
+        let entry = guard.nodes.get(&key)?;
+        if entry.desc.key == key {
+            Some(Arc::clone(&entry.desc))
+        } else {
+            None
+        }
+    }
+
+    fn resolve_node_state(&self, key: UiaNodeKey) -> Option<UiaResolvedNode> {
+        let guard = self.data.read();
+        let entry = guard.nodes.get(&key)?;
+        if entry.desc.key != key {
+            return None;
+        }
+        let is_selected = guard.selected_keys.contains(&key);
+        let has_keyboard_focus = if key == guard.root_key {
+            guard.focus_key.is_none() && guard.root_has_keyboard_focus
+        } else {
+            guard.focus_key == Some(key)
+        };
+        Some(UiaResolvedNode {
+            desc: Arc::clone(&entry.desc),
+            is_selected,
+            has_keyboard_focus,
+        })
+    }
+
+    fn navigate_neighbor(
+        &self,
+        key: UiaNodeKey,
+        expected_generation: Option<u64>,
+        direction: NavigateDirection,
+    ) -> UiaNavigateOutcome {
+        let guard = self.data.read();
+        if let Some(expected) = expected_generation
+            && guard.generation != expected
+        {
+            return UiaNavigateOutcome::Stale;
+        }
+        let Some(entry) = guard.nodes.get(&key) else {
+            return UiaNavigateOutcome::Stale;
+        };
+        self.metrics.navigate_steps.fetch_add(1, Ordering::Relaxed);
+        let target = if direction == NavigateDirection_Parent {
+            entry.desc.parent
+        } else if direction == NavigateDirection_FirstChild {
+            entry.first_child
+        } else if direction == NavigateDirection_LastChild {
+            entry.last_child
+        } else if direction == NavigateDirection_NextSibling {
+            entry.next_sibling
+        } else if direction == NavigateDirection_PreviousSibling {
+            entry.prev_sibling
+        } else {
+            None
+        };
+        let verified_target = target.filter(|k| guard.nodes.contains_key(k));
+        UiaNavigateOutcome::Live {
+            target: verified_target,
+            generation: guard.generation,
+        }
     }
 
     fn node_from_client_dip(&self, x_dip: f32, y_dip: f32) -> Option<UiaNodeKey> {
         let guard = self.data.read();
         let mut best: Option<(usize, f64, usize, UiaNodeKey)> = None;
         for (idx, &key) in guard.order.iter().enumerate() {
-            let Some(node) = guard.nodes.get(&key) else {
+            let Some(entry) = guard.nodes.get(&key) else {
                 continue;
             };
+            let node = &entry.desc;
             if node.is_offscreen || !node.bounds_dip.contains(x_dip, y_dip) {
                 continue;
             }
@@ -750,7 +1074,7 @@ impl UiaProviderModel for UiaTreeSnapshot {
                     break;
                 }
                 depth += 1;
-                cursor = guard.nodes.get(&parent_key).and_then(|p| p.parent);
+                cursor = guard.nodes.get(&parent_key).and_then(|p| p.desc.parent);
             }
             let area = f64::from(node.bounds_dip.width()) * f64::from(node.bounds_dip.height());
             let is_better = match best {
@@ -774,27 +1098,18 @@ impl UiaProviderModel for UiaTreeSnapshot {
 
     fn selected_children(&self, container_key: UiaNodeKey) -> Vec<UiaNodeKey> {
         let guard = self.data.read();
-        let Some(container) = guard.nodes.get(&container_key) else {
-            return Vec::new();
-        };
-        container
-            .children
-            .iter()
-            .copied()
-            .filter(|child_key| {
-                guard
-                    .nodes
-                    .get(child_key)
-                    .is_some_and(|child| child.is_selected)
-            })
-            .collect()
+        guard
+            .selected_by_container
+            .get(&container_key)
+            .cloned()
+            .unwrap_or_default()
     }
 
     fn selection_container(&self, item_key: UiaNodeKey) -> Option<UiaNodeKey> {
         let guard = self.data.read();
-        let mut cursor = guard.nodes.get(&item_key)?.parent;
+        let mut cursor = guard.nodes.get(&item_key)?.desc.parent;
         while let Some(parent_key) = cursor {
-            let parent = guard.nodes.get(&parent_key)?;
+            let parent = &guard.nodes.get(&parent_key)?.desc;
             if parent.supports_selection {
                 return Some(parent_key);
             }
@@ -887,6 +1202,7 @@ fn read_safearray_i32(psa: *const SAFEARRAY) -> Vec<i32> {
 
 fn make_provider_for_key(
     key: UiaNodeKey,
+    generation: u64,
     model: Arc<dyn UiaProviderModel>,
     channel: Arc<UiaMutationChannel>,
     advised: Arc<UiaAdvisedEvents>,
@@ -902,6 +1218,7 @@ fn make_provider_for_key(
     } else {
         let elem = UiaElementProvider {
             key,
+            generation,
             fragment_lifetime: Arc::new(UiaOwnerState::new()),
             model,
             channel,
@@ -911,7 +1228,8 @@ fn make_provider_for_key(
     }
 }
 
-fn resolve_property_value(desc: &UiaNodeDescriptor, property_id: UIA_PROPERTY_ID) -> VARIANT {
+fn resolve_property_value(node: &UiaResolvedNode, property_id: UIA_PROPERTY_ID) -> VARIANT {
+    let desc = &node.desc;
     if property_id == UIA_ControlTypePropertyId {
         VARIANT::from(desc.control_type)
     } else if property_id == UIA_NamePropertyId {
@@ -933,7 +1251,7 @@ fn resolve_property_value(desc: &UiaNodeDescriptor, property_id: UIA_PROPERTY_ID
     } else if property_id == UIA_IsKeyboardFocusablePropertyId {
         VARIANT::from(desc.is_keyboard_focusable)
     } else if property_id == UIA_HasKeyboardFocusPropertyId {
-        VARIANT::from(desc.has_keyboard_focus)
+        VARIANT::from(node.has_keyboard_focus)
     } else if property_id == UIA_IsControlElementPropertyId {
         VARIANT::from(desc.is_control_element)
     } else if property_id == UIA_IsContentElementPropertyId {
@@ -955,6 +1273,7 @@ fn resolve_property_value(desc: &UiaNodeDescriptor, property_id: UIA_PROPERTY_ID
 
 fn navigate_node(
     key: UiaNodeKey,
+    expected_generation: Option<u64>,
     direction: NavigateDirection,
     model: &Arc<dyn UiaProviderModel>,
     channel: &Arc<UiaMutationChannel>,
@@ -963,51 +1282,25 @@ fn navigate_node(
     if !model.owner_state().is_alive() {
         return err_not_available();
     }
-    let Some(node) = model.resolve_node(key) else {
-        return err_not_available();
-    };
-    let target_key: Option<UiaNodeKey> = if direction == NavigateDirection_Parent {
-        node.parent
-    } else if direction == NavigateDirection_FirstChild {
-        node.children.first().copied()
-    } else if direction == NavigateDirection_LastChild {
-        node.children.last().copied()
-    } else if direction == NavigateDirection_NextSibling {
-        if let Some(parent_key) = node.parent
-            && let Some(parent) = model.resolve_node(parent_key)
-            && let Some(pos) = parent.children.iter().position(|&k| k == key)
-        {
-            parent.children.get(pos + 1).copied()
-        } else {
-            None
-        }
-    } else if direction == NavigateDirection_PreviousSibling {
-        if let Some(parent_key) = node.parent
-            && let Some(parent) = model.resolve_node(parent_key)
-            && let Some(pos) = parent.children.iter().position(|&k| k == key)
-            && pos > 0
-        {
-            parent.children.get(pos - 1).copied()
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    match target_key {
-        Some(k) if model.resolve_node(k).is_some() => Ok(make_provider_for_key(
-            k,
+    match model.navigate_neighbor(key, expected_generation, direction) {
+        UiaNavigateOutcome::Stale => err_not_available(),
+        UiaNavigateOutcome::Live { target: None, .. } => err_ok_null(),
+        UiaNavigateOutcome::Live {
+            target: Some(target_key),
+            generation,
+        } => Ok(make_provider_for_key(
+            target_key,
+            generation,
             Arc::clone(model),
             Arc::clone(channel),
             Arc::clone(advised),
         )),
-        _ => err_ok_null(),
     }
 }
 
 fn dispatch_mutation(
     desc: &UiaNodeDescriptor,
+    generation: u64,
     kind: UiaNodeMutationKind,
     model: &Arc<dyn UiaProviderModel>,
     channel: &Arc<UiaMutationChannel>,
@@ -1084,7 +1377,12 @@ fn dispatch_mutation(
             owner_lifetime,
             fragment_lifetime,
         }),
-        UiaActionBinding::SearchItem { index, identity } => {
+        UiaActionBinding::SearchItem {
+            pane,
+            scope_hash,
+            index,
+            identity,
+        } => {
             let list_action = match kind {
                 UiaNodeMutationKind::Select | UiaNodeMutationKind::AddToSelection => Some(0),
                 UiaNodeMutationKind::RemoveFromSelection => Some(1),
@@ -1095,6 +1393,8 @@ fn dispatch_mutation(
             };
             match list_action {
                 Some(action) => UiaQueuedMutation::List {
+                    pane: *pane,
+                    scope_hash: *scope_hash,
                     index: *index,
                     identity: *identity,
                     action,
@@ -1116,7 +1416,7 @@ fn dispatch_mutation(
             kind,
         },
     };
-    let _ = channel.post(mutation);
+    let _ = channel.post_for_generation(generation, mutation);
     Ok(())
 }
 
@@ -1159,6 +1459,7 @@ impl UiaRootProvider {
         }
         let frag = make_provider_for_key(
             key,
+            self.model.generation(),
             Arc::clone(&self.model),
             Arc::clone(&self.channel),
             Arc::clone(&self.advised),
@@ -1166,13 +1467,13 @@ impl UiaRootProvider {
         frag.cast().ok()
     }
 
-    fn verify_live(&self) -> Result<UiaNodeDescriptor> {
+    fn verify_live(&self) -> Result<UiaResolvedNode> {
         if !self.model.owner_state().is_alive() {
             return err_not_available();
         }
         let root_key = self.model.root_key();
-        match self.model.resolve_node(root_key) {
-            Some(desc) => Ok(desc),
+        match self.model.resolve_node_state(root_key) {
+            Some(node) => Ok(node),
             None => err_not_available(),
         }
     }
@@ -1190,8 +1491,8 @@ impl IRawElementProviderSimple_Impl for UiaRootProvider_Impl {
     }
 
     fn GetPropertyValue(&self, propertyid: UIA_PROPERTY_ID) -> Result<VARIANT> {
-        let desc = self.verify_live()?;
-        Ok(resolve_property_value(&desc, propertyid))
+        let node = self.verify_live()?;
+        Ok(resolve_property_value(&node, propertyid))
     }
 
     fn HostRawElementProvider(&self) -> Result<IRawElementProviderSimple> {
@@ -1212,7 +1513,7 @@ impl IRawElementProviderSimple_Impl for UiaRootProvider_Impl {
 
 impl IRawElementProviderFragment_Impl for UiaRootProvider_Impl {
     fn Navigate(&self, direction: NavigateDirection) -> Result<IRawElementProviderFragment> {
-        let desc = self.verify_live()?;
+        let node = self.verify_live()?;
         if direction == NavigateDirection_Parent
             || direction == NavigateDirection_NextSibling
             || direction == NavigateDirection_PreviousSibling
@@ -1220,7 +1521,8 @@ impl IRawElementProviderFragment_Impl for UiaRootProvider_Impl {
             return err_ok_null();
         }
         navigate_node(
-            desc.key,
+            node.desc.key,
+            None,
             direction,
             &self.model,
             &self.channel,
@@ -1229,15 +1531,15 @@ impl IRawElementProviderFragment_Impl for UiaRootProvider_Impl {
     }
 
     fn GetRuntimeId(&self) -> Result<*mut SAFEARRAY> {
-        let desc = self.verify_live()?;
-        make_runtime_id_safearray(desc.key)
+        let node = self.verify_live()?;
+        make_runtime_id_safearray(node.desc.key)
     }
 
     fn BoundingRectangle(&self) -> Result<UiaRect> {
-        let desc = self.verify_live()?;
+        let node = self.verify_live()?;
         Ok(client_dip_to_screen_uia_rect(
             self.model.hwnd(),
-            desc.bounds_dip,
+            node.desc.bounds_dip,
             self.model.dpi_scale(),
         ))
     }
@@ -1248,9 +1550,10 @@ impl IRawElementProviderFragment_Impl for UiaRootProvider_Impl {
     }
 
     fn SetFocus(&self) -> Result<()> {
-        let desc = self.verify_live()?;
+        let node = self.verify_live()?;
         dispatch_mutation(
-            &desc,
+            &node.desc,
+            self.model.generation(),
             UiaNodeMutationKind::SetFocus,
             &self.model,
             &self.channel,
@@ -1268,7 +1571,7 @@ impl IRawElementProviderFragment_Impl for UiaRootProvider_Impl {
 
 impl IRawElementProviderFragmentRoot_Impl for UiaRootProvider_Impl {
     fn ElementProviderFromPoint(&self, x: f64, y: f64) -> Result<IRawElementProviderFragment> {
-        let desc = self.verify_live()?;
+        let node = self.verify_live()?;
         let hwnd = self.model.hwnd();
         let scale = f64::from(self.model.dpi_scale().max(0.01));
         let mut origin = POINT { x: 0, y: 0 };
@@ -1285,9 +1588,10 @@ impl IRawElementProviderFragmentRoot_Impl for UiaRootProvider_Impl {
         let hit_key = self
             .model
             .node_from_client_dip(x_dip, y_dip)
-            .unwrap_or(desc.key);
+            .unwrap_or(node.desc.key);
         Ok(make_provider_for_key(
             hit_key,
+            self.model.generation(),
             Arc::clone(&self.model),
             Arc::clone(&self.channel),
             Arc::clone(&self.advised),
@@ -1301,6 +1605,7 @@ impl IRawElementProviderFragmentRoot_Impl for UiaRootProvider_Impl {
         {
             return Ok(make_provider_for_key(
                 focus_key,
+                self.model.generation(),
                 Arc::clone(&self.model),
                 Arc::clone(&self.channel),
                 Arc::clone(&self.advised),
@@ -1331,7 +1636,8 @@ impl IRawElementProviderAdviseEvents_Impl for UiaRootProvider_Impl {
 }
 
 /// Child UIA COM fragment/item provider supporting Selection, SelectionItem,
-/// Invoke, ScrollItem, and ExpandCollapse patterns with per-call FNV-1a verification.
+/// Invoke, ScrollItem, and ExpandCollapse patterns with per-call FNV-1a and
+/// structural generation verification.
 #[implement(
     IRawElementProviderSimple,
     IRawElementProviderFragment,
@@ -1343,6 +1649,7 @@ impl IRawElementProviderAdviseEvents_Impl for UiaRootProvider_Impl {
 )]
 pub struct UiaElementProvider {
     key: UiaNodeKey,
+    generation: u64,
     fragment_lifetime: UiaOwnerStatePtr,
     model: Arc<dyn UiaProviderModel>,
     channel: Arc<UiaMutationChannel>,
@@ -1350,17 +1657,20 @@ pub struct UiaElementProvider {
 }
 
 impl UiaElementProvider {
-    fn verify_live(&self) -> Result<UiaNodeDescriptor> {
+    fn verify_live(&self) -> Result<UiaResolvedNode> {
         if !self.model.owner_state().is_alive() || !self.fragment_lifetime.is_alive() {
             return err_not_available();
         }
-        let Some(desc) = self.model.resolve_node(self.key) else {
-            return err_not_available();
-        };
-        if desc.key != self.key {
+        if self.model.generation() != self.generation {
             return err_not_available();
         }
-        Ok(desc)
+        let Some(node) = self.model.resolve_node_state(self.key) else {
+            return err_not_available();
+        };
+        if node.desc.key != self.key {
+            return err_not_available();
+        }
+        Ok(node)
     }
 }
 
@@ -1371,7 +1681,8 @@ impl IRawElementProviderSimple_Impl for UiaElementProvider_Impl {
     }
 
     fn GetPatternProvider(&self, patternid: UIA_PATTERN_ID) -> Result<IUnknown> {
-        let desc = self.verify_live()?;
+        let node = self.verify_live()?;
+        let desc = &node.desc;
         if patternid == UIA_SelectionPatternId && desc.supports_selection {
             let p: ISelectionProvider =
                 (*ComObjectInterface::<ISelectionProvider>::as_interface_ref(self)).clone();
@@ -1398,8 +1709,8 @@ impl IRawElementProviderSimple_Impl for UiaElementProvider_Impl {
     }
 
     fn GetPropertyValue(&self, propertyid: UIA_PROPERTY_ID) -> Result<VARIANT> {
-        let desc = self.verify_live()?;
-        Ok(resolve_property_value(&desc, propertyid))
+        let node = self.verify_live()?;
+        Ok(resolve_property_value(&node, propertyid))
     }
 
     fn HostRawElementProvider(&self) -> Result<IRawElementProviderSimple> {
@@ -1410,9 +1721,12 @@ impl IRawElementProviderSimple_Impl for UiaElementProvider_Impl {
 
 impl IRawElementProviderFragment_Impl for UiaElementProvider_Impl {
     fn Navigate(&self, direction: NavigateDirection) -> Result<IRawElementProviderFragment> {
-        let desc = self.verify_live()?;
+        if !self.fragment_lifetime.is_alive() {
+            return err_not_available();
+        }
         navigate_node(
-            desc.key,
+            self.key,
+            Some(self.generation),
             direction,
             &self.model,
             &self.channel,
@@ -1421,15 +1735,15 @@ impl IRawElementProviderFragment_Impl for UiaElementProvider_Impl {
     }
 
     fn GetRuntimeId(&self) -> Result<*mut SAFEARRAY> {
-        let desc = self.verify_live()?;
-        make_runtime_id_safearray(desc.key)
+        let node = self.verify_live()?;
+        make_runtime_id_safearray(node.desc.key)
     }
 
     fn BoundingRectangle(&self) -> Result<UiaRect> {
-        let desc = self.verify_live()?;
+        let node = self.verify_live()?;
         Ok(client_dip_to_screen_uia_rect(
             self.model.hwnd(),
-            desc.bounds_dip,
+            node.desc.bounds_dip,
             self.model.dpi_scale(),
         ))
     }
@@ -1440,9 +1754,10 @@ impl IRawElementProviderFragment_Impl for UiaElementProvider_Impl {
     }
 
     fn SetFocus(&self) -> Result<()> {
-        let desc = self.verify_live()?;
+        let node = self.verify_live()?;
         dispatch_mutation(
-            &desc,
+            &node.desc,
+            self.generation,
             UiaNodeMutationKind::SetFocus,
             &self.model,
             &self.channel,
@@ -1463,16 +1778,17 @@ impl IRawElementProviderFragment_Impl for UiaElementProvider_Impl {
 
 impl ISelectionProvider_Impl for UiaElementProvider_Impl {
     fn GetSelection(&self) -> Result<*mut SAFEARRAY> {
-        let desc = self.verify_live()?;
-        if !desc.supports_selection {
+        let node = self.verify_live()?;
+        if !node.desc.supports_selection {
             return err_not_available();
         }
-        let selected_keys = self.model.selected_children(desc.key);
+        let selected_keys = self.model.selected_children(node.desc.key);
         let mut providers = Vec::with_capacity(selected_keys.len());
         for child_key in selected_keys {
             if self.model.resolve_node(child_key).is_some() {
                 let frag = make_provider_for_key(
                     child_key,
+                    self.generation,
                     Arc::clone(&self.model),
                     Arc::clone(&self.channel),
                     Arc::clone(&self.advised),
@@ -1486,24 +1802,25 @@ impl ISelectionProvider_Impl for UiaElementProvider_Impl {
     }
 
     fn CanSelectMultiple(&self) -> Result<BOOL> {
-        let desc = self.verify_live()?;
-        Ok(BOOL::from(desc.can_select_multiple))
+        let node = self.verify_live()?;
+        Ok(BOOL::from(node.desc.can_select_multiple))
     }
 
     fn IsSelectionRequired(&self) -> Result<BOOL> {
-        let desc = self.verify_live()?;
-        Ok(BOOL::from(desc.is_selection_required))
+        let node = self.verify_live()?;
+        Ok(BOOL::from(node.desc.is_selection_required))
     }
 }
 
 impl ISelectionItemProvider_Impl for UiaElementProvider_Impl {
     fn Select(&self) -> Result<()> {
-        let desc = self.verify_live()?;
-        if !desc.supports_selection_item {
+        let node = self.verify_live()?;
+        if !node.desc.supports_selection_item {
             return err_not_available();
         }
         dispatch_mutation(
-            &desc,
+            &node.desc,
+            self.generation,
             UiaNodeMutationKind::Select,
             &self.model,
             &self.channel,
@@ -1512,12 +1829,13 @@ impl ISelectionItemProvider_Impl for UiaElementProvider_Impl {
     }
 
     fn AddToSelection(&self) -> Result<()> {
-        let desc = self.verify_live()?;
-        if !desc.supports_selection_item {
+        let node = self.verify_live()?;
+        if !node.desc.supports_selection_item {
             return err_not_available();
         }
         dispatch_mutation(
-            &desc,
+            &node.desc,
+            self.generation,
             UiaNodeMutationKind::AddToSelection,
             &self.model,
             &self.channel,
@@ -1526,12 +1844,13 @@ impl ISelectionItemProvider_Impl for UiaElementProvider_Impl {
     }
 
     fn RemoveFromSelection(&self) -> Result<()> {
-        let desc = self.verify_live()?;
-        if !desc.supports_selection_item {
+        let node = self.verify_live()?;
+        if !node.desc.supports_selection_item {
             return err_not_available();
         }
         dispatch_mutation(
-            &desc,
+            &node.desc,
+            self.generation,
             UiaNodeMutationKind::RemoveFromSelection,
             &self.model,
             &self.channel,
@@ -1540,23 +1859,24 @@ impl ISelectionItemProvider_Impl for UiaElementProvider_Impl {
     }
 
     fn IsSelected(&self) -> Result<BOOL> {
-        let desc = self.verify_live()?;
-        if !desc.supports_selection_item {
+        let node = self.verify_live()?;
+        if !node.desc.supports_selection_item {
             return err_not_available();
         }
-        Ok(BOOL::from(desc.is_selected))
+        Ok(BOOL::from(node.is_selected))
     }
 
     fn SelectionContainer(&self) -> Result<IRawElementProviderSimple> {
-        let desc = self.verify_live()?;
-        if !desc.supports_selection_item {
+        let node = self.verify_live()?;
+        if !node.desc.supports_selection_item {
             return err_not_available();
         }
-        let Some(container_key) = self.model.selection_container(desc.key) else {
+        let Some(container_key) = self.model.selection_container(node.desc.key) else {
             return err_ok_null();
         };
         let frag = make_provider_for_key(
             container_key,
+            self.generation,
             Arc::clone(&self.model),
             Arc::clone(&self.channel),
             Arc::clone(&self.advised),
@@ -1567,12 +1887,13 @@ impl ISelectionItemProvider_Impl for UiaElementProvider_Impl {
 
 impl IInvokeProvider_Impl for UiaElementProvider_Impl {
     fn Invoke(&self) -> Result<()> {
-        let desc = self.verify_live()?;
-        if !desc.supports_invoke {
+        let node = self.verify_live()?;
+        if !node.desc.supports_invoke {
             return err_not_available();
         }
         dispatch_mutation(
-            &desc,
+            &node.desc,
+            self.generation,
             UiaNodeMutationKind::Invoke,
             &self.model,
             &self.channel,
@@ -1583,12 +1904,13 @@ impl IInvokeProvider_Impl for UiaElementProvider_Impl {
 
 impl IScrollItemProvider_Impl for UiaElementProvider_Impl {
     fn ScrollIntoView(&self) -> Result<()> {
-        let desc = self.verify_live()?;
-        if !desc.supports_scroll_item {
+        let node = self.verify_live()?;
+        if !node.desc.supports_scroll_item {
             return err_not_available();
         }
         dispatch_mutation(
-            &desc,
+            &node.desc,
+            self.generation,
             UiaNodeMutationKind::ScrollIntoView,
             &self.model,
             &self.channel,
@@ -1599,12 +1921,13 @@ impl IScrollItemProvider_Impl for UiaElementProvider_Impl {
 
 impl IExpandCollapseProvider_Impl for UiaElementProvider_Impl {
     fn Expand(&self) -> Result<()> {
-        let desc = self.verify_live()?;
-        if !desc.supports_expand_collapse {
+        let node = self.verify_live()?;
+        if !node.desc.supports_expand_collapse {
             return err_not_available();
         }
         dispatch_mutation(
-            &desc,
+            &node.desc,
+            self.generation,
             UiaNodeMutationKind::Expand,
             &self.model,
             &self.channel,
@@ -1613,12 +1936,13 @@ impl IExpandCollapseProvider_Impl for UiaElementProvider_Impl {
     }
 
     fn Collapse(&self) -> Result<()> {
-        let desc = self.verify_live()?;
-        if !desc.supports_expand_collapse {
+        let node = self.verify_live()?;
+        if !node.desc.supports_expand_collapse {
             return err_not_available();
         }
         dispatch_mutation(
-            &desc,
+            &node.desc,
+            self.generation,
             UiaNodeMutationKind::Collapse,
             &self.model,
             &self.channel,
@@ -1627,12 +1951,19 @@ impl IExpandCollapseProvider_Impl for UiaElementProvider_Impl {
     }
 
     fn ExpandCollapseState(&self) -> Result<ExpandCollapseState> {
-        let desc = self.verify_live()?;
-        if !desc.supports_expand_collapse {
+        let node = self.verify_live()?;
+        if !node.desc.supports_expand_collapse {
             return err_not_available();
         }
-        Ok(desc.expand_collapse_state)
+        Ok(node.desc.expand_collapse_state)
     }
+}
+
+/// Returns `true` if `msg`/`lparam` is a genuine UI Automation root provider request
+/// (`WM_GETOBJECT` with `UiaRootObjectId`), ignoring unrelated MSAA/OBJID requests.
+#[must_use]
+pub fn is_wm_getobject_uia_root(msg: u32, lparam: LPARAM) -> bool {
+    msg == WM_GETOBJECT && (lparam.0 as i32) == UiaRootObjectId
 }
 
 /// Handles `WM_GETOBJECT` by returning `Some(LRESULT)` via `UiaReturnRawElementProvider`
@@ -1795,6 +2126,7 @@ pub fn bind_uia_event_router(
             .and_then(|k| {
                 make_provider_for_key(
                     k,
+                    model.generation(),
                     Arc::clone(&model),
                     Arc::clone(&channel),
                     Arc::clone(&advised),
@@ -2017,5 +2349,176 @@ mod tests {
             kind: UiaEventKind::StructureChanged,
             ..Default::default()
         });
+    }
+
+    #[test]
+    fn t1_t3_selection_only_update_linear_traversal_and_generation_staleness() {
+        let owner_state = Arc::new(UiaOwnerState::new());
+        let snapshot = Arc::new(UiaTreeSnapshot::new(
+            HWND::default(),
+            Arc::clone(&owner_state),
+            1.0,
+        ));
+        let channel = Arc::new(UiaMutationChannel::new(HWND::default(), 0x8001));
+        let advised = Arc::new(UiaAdvisedEvents::new());
+
+        let root_key = UiaNodeKey::root();
+        let scope = uia_hash_str("search:results");
+        let list_key = UiaNodeKey::new(UiaSurfaceNamespace::Browse, scope, 0);
+        let n = 100usize;
+        let mut children = Vec::with_capacity(n);
+        let mut extra = Vec::with_capacity(n + 1);
+        for i in 0..n {
+            let k = UiaNodeKey::new(UiaSurfaceNamespace::Browse, scope, (i as u64) + 1);
+            children.push(k);
+            extra.push(UiaNodeDescriptor {
+                key: k,
+                control_type: UIA_ListItemControlTypeId.0,
+                name: format!("row_{i}"),
+                is_offscreen: i >= 10,
+                is_keyboard_focusable: true,
+                has_keyboard_focus: i == 0,
+                supports_selection_item: true,
+                is_selected: i == 0,
+                supports_invoke: true,
+                supports_scroll_item: true,
+                parent: Some(list_key),
+                action_binding: UiaActionBinding::SearchItem {
+                    pane: 0,
+                    scope_hash: scope,
+                    index: i,
+                    identity: (i as u64) + 1,
+                },
+                ..Default::default()
+            });
+        }
+        extra.push(UiaNodeDescriptor {
+            key: list_key,
+            control_type: UIA_ListControlTypeId.0,
+            name: "Search Results".to_owned(),
+            supports_selection: true,
+            can_select_multiple: true,
+            parent: Some(root_key),
+            children: children.clone(),
+            ..Default::default()
+        });
+        let root_desc = UiaNodeDescriptor {
+            key: root_key,
+            control_type: UIA_WindowControlTypeId.0,
+            name: "FastFiles".to_owned(),
+            children: vec![list_key],
+            ..Default::default()
+        };
+        snapshot.replace_tree(1.0, root_desc.clone(), extra, Some(children[0]));
+
+        let root_com: IRawElementProviderFragmentRoot = UiaRootProvider::new(
+            Arc::clone(&snapshot) as Arc<dyn UiaProviderModel>,
+            Arc::clone(&channel),
+            Arc::clone(&advised),
+        )
+        .into();
+
+        // SAFETY: Exercising in-process COM UIA provider methods on `root_com`.
+        unsafe {
+            let root_frag: IRawElementProviderFragment = root_com.cast().expect("frag");
+            let list_frag = root_frag
+                .Navigate(NavigateDirection_FirstChild)
+                .expect("list");
+            let first_row = list_frag
+                .Navigate(NavigateDirection_FirstChild)
+                .expect("row 0");
+            let first_sel: ISelectionItemProvider = first_row.cast().expect("sel item");
+            assert!(first_sel.IsSelected().expect("selected").as_bool());
+
+            // Selection-only update must NOT rebuild tree or invalidate `first_row`!
+            let before_metrics = snapshot.metrics();
+            let gen_before = snapshot.generation();
+            assert!(snapshot.update_selection_and_focus(
+                list_key,
+                &[children[50]],
+                Some(children[50])
+            ));
+            let after_metrics = snapshot.metrics();
+            assert_eq!(snapshot.generation(), gen_before);
+            assert_eq!(after_metrics.tree_rebuilds, before_metrics.tree_rebuilds);
+            assert_eq!(
+                after_metrics.descriptor_builds,
+                before_metrics.descriptor_builds
+            );
+            assert_eq!(
+                after_metrics.selection_updates,
+                before_metrics.selection_updates + 1
+            );
+            assert!(!first_sel.IsSelected().expect("row 0 deselected").as_bool());
+
+            let focused = root_com.GetFocus().expect("GetFocus row 50");
+            let focused_simple: IRawElementProviderSimple = focused.cast().expect("simple");
+            assert_eq!(
+                focused_simple
+                    .GetPropertyValue(UIA_NamePropertyId)
+                    .expect("name")
+                    .to_string(),
+                "row_50"
+            );
+            let has_kb = bool::try_from(
+                &focused_simple
+                    .GetPropertyValue(UIA_HasKeyboardFocusPropertyId)
+                    .expect("has focus"),
+            )
+            .expect("bool variant");
+            assert!(has_kb);
+
+            // Bidirectional full traversal including offscreen items with ZERO child copies/comparisons.
+            snapshot.reset_metrics();
+            let mut cur = list_frag
+                .Navigate(NavigateDirection_FirstChild)
+                .expect("first");
+            let mut fwd = 1usize;
+            while let Ok(next) = cur.Navigate(NavigateDirection_NextSibling) {
+                cur = next;
+                fwd += 1;
+            }
+            let mut bwd = 1usize;
+            while let Ok(prev) = cur.Navigate(NavigateDirection_PreviousSibling) {
+                cur = prev;
+                bwd += 1;
+            }
+            assert_eq!(fwd, n);
+            assert_eq!(bwd, n);
+            let walk_m = snapshot.metrics();
+            assert_eq!(walk_m.child_id_copies, 0);
+            assert_eq!(walk_m.sibling_comparisons, 0);
+            assert_eq!(walk_m.descriptor_clones, 0);
+            assert_eq!(walk_m.navigate_steps, (2 * n + 1) as u64);
+
+            // Structural replacement invalidates old providers even if the same key is re-published!
+            let replacement_extra = vec![
+                UiaNodeDescriptor {
+                    key: children[0],
+                    control_type: UIA_ListItemControlTypeId.0,
+                    name: "reused_key_replacement".to_owned(),
+                    parent: Some(list_key),
+                    supports_invoke: true,
+                    ..Default::default()
+                },
+                UiaNodeDescriptor {
+                    key: list_key,
+                    control_type: UIA_ListControlTypeId.0,
+                    name: "Search Results".to_owned(),
+                    parent: Some(root_key),
+                    children: vec![children[0]],
+                    ..Default::default()
+                },
+            ];
+            // Also pass a missing focus key -> focus must clear explicitly!
+            snapshot.replace_tree(1.0, root_desc, replacement_extra, Some(children[99]));
+            assert!(snapshot.focus_key().is_none());
+            assert!(root_com.GetFocus().is_err());
+
+            let stale_err = first_sel
+                .IsSelected()
+                .expect_err("old provider must be rejected after structural replacement");
+            assert_eq!(stale_err.code(), K_UIA_E_ELEMENTNOTAVAILABLE);
+        }
     }
 }

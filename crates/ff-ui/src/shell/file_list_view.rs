@@ -216,6 +216,7 @@ pub struct FileListView {
     max_folder_size_bytes: u64,
     summary: FileListSummary,
     replacement_count: u64,
+    uia_structure_revision: u64,
 
     display_mode: FileDisplayMode,
     compact_mode: bool,
@@ -319,6 +320,7 @@ impl FileListView {
             max_folder_size_bytes: 0,
             summary: FileListSummary::default(),
             replacement_count: 0,
+            uia_structure_revision: 0,
             display_mode: FileDisplayMode::Details,
             compact_mode: false,
             show_checkboxes: false,
@@ -504,6 +506,7 @@ impl FileListView {
         mode: ListReplaceMode,
     ) -> ListRefreshOutcome {
         self.replacement_count = self.replacement_count.saturating_add(1);
+        self.uia_structure_revision = self.uia_structure_revision.wrapping_add(1);
         let mut outcome = ListRefreshOutcome::default();
 
         let preserve = mode == ListReplaceMode::SameFolderRefresh;
@@ -690,6 +693,7 @@ impl FileListView {
         if len <= 1 {
             return;
         }
+        self.uia_structure_revision = self.uia_structure_revision.wrapping_add(1);
 
         let mut order: Vec<u32> = compute_sort_permutation(&self.items, field, ascending);
         let mut inv = vec![0u32; len];
@@ -734,6 +738,11 @@ impl FileListView {
     #[must_use]
     pub const fn replacement_count(&self) -> u64 {
         self.replacement_count
+    }
+
+    #[must_use]
+    pub const fn uia_structure_revision(&self) -> u64 {
+        self.uia_structure_revision
     }
 
     #[must_use]
@@ -894,6 +903,7 @@ impl FileListView {
             self.cancel_inline_rename();
             self.display_mode = mode;
             self.scroll_y = 0.0;
+            self.uia_structure_revision = self.uia_structure_revision.wrapping_add(1);
         }
     }
 
@@ -903,7 +913,10 @@ impl FileListView {
     }
 
     pub fn set_compact_mode(&mut self, compact: bool) {
-        self.compact_mode = compact;
+        if self.compact_mode != compact {
+            self.compact_mode = compact;
+            self.uia_structure_revision = self.uia_structure_revision.wrapping_add(1);
+        }
     }
 
     pub fn set_show_checkboxes(&mut self, show: bool) {
@@ -1016,6 +1029,9 @@ impl FileListView {
     }
 
     pub fn set_search_mode(&mut self, search_mode: bool, query_text: &str, scope_everywhere: bool) {
+        if self.search_mode != search_mode {
+            self.uia_structure_revision = self.uia_structure_revision.wrapping_add(1);
+        }
         self.search_mode = search_mode;
         self.search_query = query_text.to_owned();
         self.search_scope_everywhere = scope_everywhere;
@@ -2295,6 +2311,72 @@ impl FileListView {
             || self.pending_drag
     }
 
+    /// Canonical UIA scope hash shared by tree publication, focus resolution,
+    /// and action dispatch validation so folder, search, and dual-pane identities
+    /// stay consistent and never collide across panes.
+    #[must_use]
+    pub fn uia_scope_hash(&self, pane_idx: i32, container_path: &str) -> u64 {
+        let base = uia_hash_str(if self.search_mode {
+            "search:results"
+        } else if container_path.is_empty() {
+            "folder:list"
+        } else {
+            container_path
+        });
+        let mixed = base ^ (pane_idx as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        mixed.wrapping_mul(0x0000_0100_0000_01B3)
+    }
+
+    /// Canonical UIA container key for this list view.
+    #[must_use]
+    pub fn uia_list_key(&self, pane_idx: i32, container_path: &str) -> UiaNodeKey {
+        UiaNodeKey::new(
+            UiaSurfaceNamespace::Browse,
+            self.uia_scope_hash(pane_idx, container_path),
+            0,
+        )
+    }
+
+    /// Canonical UIA item key for `item` within this list view.
+    #[must_use]
+    pub fn uia_item_key(
+        &self,
+        pane_idx: i32,
+        container_path: &str,
+        item: &ExplorerFileItem,
+    ) -> UiaNodeKey {
+        let scope = self.uia_scope_hash(pane_idx, container_path);
+        let item_hash = uia_item_identity_hash(item.volume_row_id, item.frn, 0, &item.full_path);
+        UiaNodeKey::new(UiaSurfaceNamespace::Browse, scope, item_hash)
+    }
+
+    /// Canonical UIA key for the currently focused row, or `None` if no valid row is focused.
+    #[must_use]
+    pub fn uia_focused_key(&self, pane_idx: i32, container_path: &str) -> Option<UiaNodeKey> {
+        let idx = self.focused_index?;
+        let item = self.items.get(idx)?;
+        Some(self.uia_item_key(pane_idx, container_path, item))
+    }
+
+    /// Canonical UIA keys for currently selected rows (O(|selected|), never scans the full list).
+    #[must_use]
+    pub fn uia_selected_keys(&self, pane_idx: i32, container_path: &str) -> Vec<UiaNodeKey> {
+        let scope = self.uia_scope_hash(pane_idx, container_path);
+        let mut out = Vec::with_capacity(self.selected.len());
+        for &idx in &self.selected {
+            if let Some(item) = self.items.get(idx) {
+                let item_hash =
+                    uia_item_identity_hash(item.volume_row_id, item.frn, 0, &item.full_path);
+                out.push(UiaNodeKey::new(
+                    UiaSurfaceNamespace::Browse,
+                    scope,
+                    item_hash,
+                ));
+            }
+        }
+        out
+    }
+
     /// Exports UIA descriptors for the active FileListView container and items.
     pub fn collect_uia_nodes(
         &self,
@@ -2303,13 +2385,7 @@ impl FileListView {
         container_path: &str,
         out_nodes: &mut Vec<UiaNodeDescriptor>,
     ) -> UiaNodeKey {
-        let scope = uia_hash_str(if self.search_mode {
-            "search:results"
-        } else if container_path.is_empty() {
-            "folder:list"
-        } else {
-            container_path
-        });
+        let scope = self.uia_scope_hash(pane_idx, container_path);
         let list_key = UiaNodeKey::new(UiaSurfaceNamespace::Browse, scope, 0);
         let mut children = Vec::with_capacity(self.items.len() + 5);
 
@@ -2377,6 +2453,8 @@ impl FileListView {
                 parent: Some(list_key),
                 action_binding: if self.search_mode {
                     UiaActionBinding::SearchItem {
+                        pane: pane_idx,
+                        scope_hash: scope,
                         index: idx,
                         identity: item_hash,
                     }
