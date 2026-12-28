@@ -27,9 +27,9 @@ use ff_ui_win32::extended_path::{
 use ff_ui_win32::guards::{CoInitGuard, OwnedHandle};
 use ff_ui_win32::owned_message_drain::drain_owned_messages_on_destroy;
 use ff_ui_win32::util::{from_wide_null, to_wide_null};
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use windows::Win32::Foundation::{
-    E_ACCESSDENIED, E_FAIL, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_CANCELLED,
+    E_ACCESSDENIED, E_FAIL, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_BUSY, ERROR_CANCELLED,
     ERROR_CANNOT_MAKE, ERROR_DISK_FULL, ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND,
     ERROR_FILENAME_EXCED_RANGE, ERROR_HANDLE_DISK_FULL, ERROR_HANDLE_EOF, ERROR_INVALID_FUNCTION,
     ERROR_INVALID_NAME, ERROR_INVALID_PARAMETER, ERROR_LOCK_VIOLATION, ERROR_MORE_DATA,
@@ -56,7 +56,9 @@ use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, CoCreateInstance, CoTaskMemFree, IPersistStream, IStream,
 };
-use windows::Win32::System::Threading::{GetCurrentProcessId, GetCurrentThreadId};
+use windows::Win32::System::Threading::{
+    CreateEventW, GetCurrentProcessId, GetCurrentThreadId, INFINITE, SetEvent,
+};
 
 const K_FORMAT_MESSAGE_FROM_SYSTEM: u32 = 0x0000_1000;
 const K_FORMAT_MESSAGE_IGNORE_INSERTS: u32 = 0x0000_0200;
@@ -98,8 +100,8 @@ use windows::Win32::UI::Shell::{
     SHGetPathFromIDListEx, SICHINT_CANONICAL, SIGDN_FILESYSPATH, ShellLink,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetMessageW, MSG, PM_NOREMOVE, PeekMessageW, PostMessageW, PostThreadMessageW, WM_APP, WM_QUIT,
-    WM_USER,
+    DispatchMessageW, MSG, MsgWaitForMultipleObjects, PM_NOREMOVE, PM_REMOVE, PeekMessageW,
+    PostMessageW, PostThreadMessageW, QS_ALLINPUT, TranslateMessage, WM_APP, WM_QUIT, WM_USER,
 };
 use windows_core::{BOOL, HRESULT, Interface, PCWSTR, Ref, Result, implement};
 
@@ -118,6 +120,8 @@ pub const K_WM_APP_FILE_OPERATION_CONFLICT: u32 = WM_APP + 8;
 pub const K_WM_APP_FILE_OPERATION_AVAILABILITY: u32 = WM_APP + 14;
 const K_WM_APP_FILE_OPERATION_REQUEST: u32 = WM_APP + 41;
 const K_PROGRESS_POST_INTERVAL: Duration = Duration::from_millis(34);
+const K_DEFAULT_MAX_QUEUED_FILE_OPS: usize = 256;
+const K_WORKER_RETRY_POLL_MS: u32 = 25;
 
 const K_COPYENGINE_E_SHARING_VIOLATION_SRC: i32 = 0x8027_0001u32 as i32;
 const K_COPYENGINE_E_SHARING_VIOLATION_DEST: i32 = 0x8027_0002u32 as i32;
@@ -131,18 +135,40 @@ const fn hresult_from_win32(err: u32) -> i32 {
 }
 
 /// Full event payload posted (`Box::into_raw`) to `event_window` on
-/// `K_WM_APP_FILE_OPERATION_EVENT` (includes `reversible_operation` and
-/// per-root `history_outcomes` for Undo/Redo reconciliation).
+/// `K_WM_APP_FILE_OPERATION_EVENT` (includes `operation_id`, `reversible_operation`,
+/// and per-root `history_outcomes` for idempotent Undo/Redo reconciliation).
 #[derive(Debug, Clone, PartialEq)]
 pub struct FileOpPostedEvent {
+    pub operation_id: u64,
     pub bridge: BridgeFileOpEvent,
     pub reversible_operation: Option<ReversibleOperation>,
     pub history_outcomes: Vec<HistoryRootOutcome>,
 }
 
+#[doc(hidden)]
+pub type BatchRenamePhase1Hook = Arc<dyn Fn(&[(String, String, String)]) + Send + Sync>;
+#[doc(hidden)]
+pub type BatchRenamePhase2Hook = Arc<dyn Fn(usize, &str, &str, &str) + Send + Sync>;
+#[doc(hidden)]
+pub type BatchRenameUncommitHook = Arc<dyn Fn(usize, &str, &str) -> Option<i32> + Send + Sync>;
+
+/// Deterministic fault-injection hooks for `FileOperations` integration & unit tests.
+#[doc(hidden)]
+#[derive(Clone, Default)]
+pub struct FileOpsTestHooks {
+    pub com_init_error: Option<i32>,
+    pub fail_worker_wakes: Option<Arc<AtomicU32>>,
+    pub fail_terminal_posts: Option<Arc<AtomicU32>>,
+    pub max_queued_override: Option<usize>,
+    pub after_batch_rename_phase1: Option<BatchRenamePhase1Hook>,
+    pub after_batch_rename_phase2_commit: Option<BatchRenamePhase2Hook>,
+    pub before_batch_rename_uncommit: Option<BatchRenameUncommitHook>,
+}
+
 /// Internal request queued onto the STA worker.
 #[derive(Debug, Clone)]
 struct QueuedRequest {
+    operation_id: u64,
     bridge: BridgeFileOpRequest,
     transfer_plan: Vec<TransferPlanItem>,
     restore_paths: Vec<ReversiblePath>,
@@ -158,6 +184,7 @@ impl From<BridgeFileOpRequest> for QueuedRequest {
             bridge.sources.len()
         };
         Self {
+            operation_id: 0,
             bridge,
             transfer_plan: Vec::new(),
             restore_paths: Vec::new(),
@@ -2912,6 +2939,7 @@ struct SinkState {
 #[implement(IFileOperationProgressSink)]
 struct ProgressSink {
     event_poster: Arc<EventPoster>,
+    operation_id: u64,
     operation: BridgeFileOpKind,
     cancelled: Arc<AtomicBool>,
     recycle: bool,
@@ -2921,12 +2949,14 @@ struct ProgressSink {
 impl ProgressSink {
     fn new(
         event_poster: Arc<EventPoster>,
+        operation_id: u64,
         operation: BridgeFileOpKind,
         cancelled: Arc<AtomicBool>,
         recycle: bool,
     ) -> Self {
         Self {
             event_poster,
+            operation_id,
             operation,
             cancelled,
             recycle,
@@ -2973,6 +3003,7 @@ impl ProgressSink {
             st.completed
         };
         self.event_poster.post(
+            self.operation_id,
             BridgeFileOpEvent {
                 kind: BridgeFileOpEventKind::Progress,
                 operation: self.operation,
@@ -3245,6 +3276,7 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
             ((100u64 * u64::from(iworksofar)) / u64::from(iworktotal)) as u32
         };
         self.event_poster.post(
+            self.operation_id,
             BridgeFileOpEvent {
                 kind: BridgeFileOpEventKind::Progress,
                 operation: self.operation,
@@ -3286,13 +3318,25 @@ struct ProgressThrottle {
     quantified_posted: bool,
 }
 
+struct PendingTerminal {
+    event: FileOpPostedEvent,
+    dispatched: bool,
+}
+
+struct DeliveryInbox {
+    latest_progress: Option<FileOpPostedEvent>,
+    pending_terminals: VecDeque<PendingTerminal>,
+}
+
 struct EventPoster {
     event_window: Mutex<BridgeHwnd>,
     throttle: Mutex<ProgressThrottle>,
+    inbox: Mutex<DeliveryInbox>,
+    test_hooks: Arc<Mutex<FileOpsTestHooks>>,
 }
 
 impl EventPoster {
-    fn new() -> Self {
+    fn new(test_hooks: Arc<Mutex<FileOpsTestHooks>>) -> Self {
         Self {
             event_window: Mutex::new(BridgeHwnd(0)),
             throttle: Mutex::new(ProgressThrottle {
@@ -3300,6 +3344,11 @@ impl EventPoster {
                 posted: false,
                 quantified_posted: false,
             }),
+            inbox: Mutex::new(DeliveryInbox {
+                latest_progress: None,
+                pending_terminals: VecDeque::new(),
+            }),
+            test_hooks,
         }
     }
 
@@ -3311,20 +3360,68 @@ impl EventPoster {
         HWND(self.event_window.lock().0 as *mut c_void)
     }
 
-    fn post(&self, event: BridgeFileOpEvent, reversible: Option<ReversibleOperation>) {
-        self.post_with_outcomes(event, reversible, Vec::new());
+    fn try_post_to_window(&self, event: &FileOpPostedEvent, is_terminal: bool) -> bool {
+        let target = self.hwnd();
+        if target.0.is_null() {
+            return false;
+        }
+        if is_terminal {
+            let injected_fail = {
+                let hooks = self.test_hooks.lock();
+                hooks.fail_terminal_posts.as_ref().is_some_and(|counter| {
+                    counter
+                        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
+                        .is_ok()
+                })
+            };
+            if injected_fail {
+                return false;
+            }
+        }
+        let payload = Box::new(event.clone());
+        let raw = Box::into_raw(payload);
+        // SAFETY: `raw` ownership transfers to the `target` window handler on success; reclaimed if `PostMessageW` fails.
+        if unsafe {
+            PostMessageW(
+                Some(target),
+                K_WM_APP_FILE_OPERATION_EVENT,
+                WPARAM(0),
+                LPARAM(raw as isize),
+            )
+            .is_err()
+        } {
+            // SAFETY: `PostMessageW` failed so we still own `raw`.
+            unsafe {
+                drop(Box::from_raw(raw));
+            }
+            return false;
+        }
+        true
     }
 
+    fn post(
+        &self,
+        operation_id: u64,
+        event: BridgeFileOpEvent,
+        reversible: Option<ReversibleOperation>,
+    ) {
+        self.post_with_outcomes(operation_id, event, reversible, Vec::new());
+    }
+
+    /// Posts an event and returns `true` when `PostMessageW` delivered it.
+    /// Terminal events are retained durably in `inbox.pending_terminals` until consumed
+    /// or reconciled on teardown; non-terminal progress retains at most one latest snapshot.
     fn post_with_outcomes(
         &self,
+        operation_id: u64,
         event: BridgeFileOpEvent,
         reversible: Option<ReversibleOperation>,
         history_outcomes: Vec<HistoryRootOutcome>,
-    ) {
-        let target = self.hwnd();
-        if target.0.is_null() {
-            return;
-        }
+    ) -> bool {
+        let is_terminal = matches!(
+            event.kind,
+            BridgeFileOpEventKind::Completed | BridgeFileOpEventKind::Cancelled
+        );
         match event.kind {
             BridgeFileOpEventKind::Started => {
                 let mut th = self.throttle.lock();
@@ -3341,7 +3438,7 @@ impl EventPoster {
                         .last_post
                         .is_some_and(|t| now.duration_since(t) < K_PROGRESS_POST_INTERVAL)
                 {
-                    return;
+                    return false;
                 }
                 th.last_post = Some(now);
                 th.posted = true;
@@ -3350,33 +3447,249 @@ impl EventPoster {
             _ => {}
         }
 
-        let payload = Box::new(FileOpPostedEvent {
+        let posted = FileOpPostedEvent {
+            operation_id,
             bridge: event,
             reversible_operation: reversible,
             history_outcomes,
-        });
-        let raw = Box::into_raw(payload);
-        // SAFETY: `raw` ownership transfers to the `target` window handler on success; reclaimed if `PostMessageW` fails.
-        if unsafe {
-            PostMessageW(
-                Some(target),
-                K_WM_APP_FILE_OPERATION_EVENT,
-                WPARAM(0),
-                LPARAM(raw as isize),
-            )
-            .is_err()
-        } {
-            // SAFETY: `PostMessageW` failed so we still own `raw`.
-            unsafe {
-                drop(Box::from_raw(raw));
+        };
+
+        if !is_terminal {
+            // Overwrite any superseded progress snapshot; never accumulate progress backlog.
+            self.inbox.lock().latest_progress = Some(posted.clone());
+            return self.try_post_to_window(&posted, false);
+        }
+
+        // Terminal outcome: drop superseded progress and retain terminal durably until consumed.
+        {
+            let mut inbox = self.inbox.lock();
+            inbox.latest_progress = None;
+            inbox.pending_terminals.push_back(PendingTerminal {
+                event: posted.clone(),
+                dispatched: false,
+            });
+        }
+        let delivered = self.try_post_to_window(&posted, true);
+        if delivered {
+            let mut inbox = self.inbox.lock();
+            if let Some(entry) = inbox
+                .pending_terminals
+                .iter_mut()
+                .rev()
+                .find(|e| e.event.operation_id == operation_id && !e.dispatched)
+            {
+                entry.dispatched = true;
             }
         }
+        delivered
     }
+
+    fn has_undispatched_terminals(&self) -> bool {
+        self.inbox
+            .lock()
+            .pending_terminals
+            .iter()
+            .any(|e| !e.dispatched)
+    }
+
+    fn flush_undispatched(&self) -> usize {
+        let to_retry: Vec<FileOpPostedEvent> = {
+            let inbox = self.inbox.lock();
+            inbox
+                .pending_terminals
+                .iter()
+                .filter(|e| !e.dispatched)
+                .map(|e| e.event.clone())
+                .collect()
+        };
+        let mut sent = 0usize;
+        for ev in to_retry {
+            if self.try_post_to_window(&ev, true) {
+                sent += 1;
+                let mut inbox = self.inbox.lock();
+                if let Some(entry) = inbox
+                    .pending_terminals
+                    .iter_mut()
+                    .find(|e| e.event.operation_id == ev.operation_id && !e.dispatched)
+                {
+                    entry.dispatched = true;
+                }
+            }
+        }
+        sent
+    }
+
+    fn redeliver_pending_terminals(&self) -> usize {
+        let snapshot: Vec<FileOpPostedEvent> = {
+            let inbox = self.inbox.lock();
+            inbox
+                .pending_terminals
+                .iter()
+                .map(|e| e.event.clone())
+                .collect()
+        };
+        let mut sent = 0usize;
+        for ev in snapshot {
+            if self.try_post_to_window(&ev, true) {
+                sent += 1;
+                let mut inbox = self.inbox.lock();
+                if let Some(entry) = inbox
+                    .pending_terminals
+                    .iter_mut()
+                    .find(|e| e.event.operation_id == ev.operation_id)
+                {
+                    entry.dispatched = true;
+                }
+            }
+        }
+        sent
+    }
+
+    fn mark_consumed(&self, event: &FileOpPostedEvent) {
+        let mut inbox = self.inbox.lock();
+        if event.operation_id != 0 {
+            inbox
+                .pending_terminals
+                .retain(|e| e.event.operation_id != event.operation_id);
+        } else if event.bridge.undo_token != 0 {
+            inbox
+                .pending_terminals
+                .retain(|e| e.event.bridge.undo_token != event.bridge.undo_token);
+        }
+    }
+
+    fn drain_all_pending_terminals(&self) -> Vec<FileOpPostedEvent> {
+        let mut inbox = self.inbox.lock();
+        inbox.latest_progress = None;
+        inbox.pending_terminals.drain(..).map(|e| e.event).collect()
+    }
+
+    fn drain_undispatched_terminals(&self) -> Vec<FileOpPostedEvent> {
+        let mut inbox = self.inbox.lock();
+        let mut drained = Vec::new();
+        let mut remaining = VecDeque::new();
+        while let Some(entry) = inbox.pending_terminals.pop_front() {
+            if entry.dispatched {
+                remaining.push_back(entry);
+            } else {
+                drained.push(entry.event);
+            }
+        }
+        inbox.pending_terminals = remaining;
+        drained
+    }
+
+    fn pending_terminal_count(&self) -> usize {
+        self.inbox.lock().pending_terminals.len()
+    }
+
+    fn has_retained_progress(&self) -> bool {
+        self.inbox.lock().latest_progress.is_some()
+    }
+}
+
+struct WorkerWakeEvent(OwnedHandle);
+
+// SAFETY: Win32 Event handles are thread-safe kernel objects (`SetEvent` / `MsgWaitForMultipleObjects`).
+unsafe impl Send for WorkerWakeEvent {}
+// SAFETY: Win32 Event handles are thread-safe kernel objects (`SetEvent` / `MsgWaitForMultipleObjects`).
+unsafe impl Sync for WorkerWakeEvent {}
+
+impl WorkerWakeEvent {
+    fn new() -> Option<Self> {
+        // SAFETY: Creating an unnamed auto-reset kernel event for durable worker wakeup.
+        let raw = unsafe { CreateEventW(None, false, false, None).ok()? };
+        OwnedHandle::from_raw(raw).map(Self)
+    }
+
+    fn signal(&self) {
+        // SAFETY: Signaling owned Win32 Event handle.
+        unsafe {
+            let _ = SetEvent(self.0.as_raw());
+        }
+    }
+
+    fn as_raw(&self) -> HANDLE {
+        self.0.as_raw()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkerLifecycle {
+    NotStarted,
+    Starting,
+    Ready { thread_id: u32 },
+    Failed { hresult: i32 },
+    Stopped,
 }
 
 struct QueueState {
     queue: VecDeque<QueuedRequest>,
     executing: bool,
+    lifecycle: WorkerLifecycle,
+    max_queued: usize,
+    wake_needed: bool,
+}
+
+fn settle_rejected_request(
+    poster: &EventPoster,
+    req: &QueuedRequest,
+    kind: BridgeFileOpEventKind,
+    hresult: i32,
+    details: String,
+) -> (FileOpPostedEvent, bool) {
+    let failures = if kind == BridgeFileOpEventKind::Cancelled {
+        Vec::new()
+    } else if req.bridge.sources.is_empty() {
+        vec![BridgeFileOpFailure {
+            path: req.bridge.destination.clone(),
+            hresult,
+            cleanup_hresult: S_OK.0,
+            details,
+        }]
+    } else {
+        req.bridge
+            .sources
+            .iter()
+            .map(|s| BridgeFileOpFailure {
+                path: s.clone(),
+                hresult,
+                cleanup_hresult: S_OK.0,
+                details: details.clone(),
+            })
+            .collect()
+    };
+    let total = req
+        .history_root_count
+        .max(req.restore_paths.len())
+        .max(req.bridge.batch_rename_pairs.len())
+        .max(req.bridge.sources.len()) as u32;
+    let outcomes = all_retryable_outcomes(req);
+    let ev = BridgeFileOpEvent {
+        kind,
+        operation: req.bridge.kind,
+        current_item: String::new(),
+        completed: 0,
+        total,
+        percent: 0,
+        skipped: 0,
+        failures,
+        affected_paths: Vec::new(),
+        created_paths: Vec::new(),
+        clears_cut_clipboard: false,
+        cut_clipboard_sequence: 0,
+        undo_token: req.bridge.undo_token,
+        destination_directory: String::new(),
+        preserve_prior_failures: false,
+    };
+    let posted_copy = FileOpPostedEvent {
+        operation_id: req.operation_id,
+        bridge: ev.clone(),
+        reversible_operation: None,
+        history_outcomes: outcomes.clone(),
+    };
+    let delivered = poster.post_with_outcomes(req.operation_id, ev, None, outcomes);
+    (posted_copy, delivered)
 }
 
 /// STA COM file operations controller with Undo/Redo history reconciliation.
@@ -3386,9 +3699,13 @@ pub struct FileOperations {
     worker: Mutex<Option<JoinHandle<()>>>,
     pre_mutation_hook: Arc<Mutex<Option<BridgePreMutationHook>>>,
     queue_state: Arc<Mutex<QueueState>>,
+    ready_cv: Arc<Condvar>,
+    wake_event: Arc<Option<WorkerWakeEvent>>,
     stopping: Arc<AtomicBool>,
     cancel_requested: Arc<AtomicBool>,
     history: Mutex<UndoRedoReconciler>,
+    next_operation_id: AtomicU64,
+    test_hooks: Arc<Mutex<FileOpsTestHooks>>,
 }
 
 impl Default for FileOperations {
@@ -3400,19 +3717,61 @@ impl Default for FileOperations {
 impl FileOperations {
     #[must_use]
     pub fn new() -> Self {
+        let test_hooks = Arc::new(Mutex::new(FileOpsTestHooks::default()));
         Self {
-            poster: Arc::new(EventPoster::new()),
+            poster: Arc::new(EventPoster::new(Arc::clone(&test_hooks))),
             worker_thread_id: Arc::new(AtomicU32::new(0)),
             worker: Mutex::new(None),
             pre_mutation_hook: Arc::new(Mutex::new(None)),
             queue_state: Arc::new(Mutex::new(QueueState {
                 queue: VecDeque::new(),
                 executing: false,
+                lifecycle: WorkerLifecycle::NotStarted,
+                max_queued: K_DEFAULT_MAX_QUEUED_FILE_OPS,
+                wake_needed: false,
             })),
+            ready_cv: Arc::new(Condvar::new()),
+            wake_event: Arc::new(WorkerWakeEvent::new()),
             stopping: Arc::new(AtomicBool::new(false)),
             cancel_requested: Arc::new(AtomicBool::new(false)),
             history: Mutex::new(UndoRedoReconciler::new()),
+            next_operation_id: AtomicU64::new(1),
+            test_hooks,
         }
+    }
+
+    #[doc(hidden)]
+    pub fn set_test_hooks(&self, hooks: FileOpsTestHooks) {
+        if let Some(cap) = hooks.max_queued_override {
+            self.queue_state.lock().max_queued = cap;
+        }
+        *self.test_hooks.lock() = hooks;
+    }
+
+    #[must_use]
+    pub fn pending_terminal_count(&self) -> usize {
+        self.poster.pending_terminal_count()
+    }
+
+    #[must_use]
+    pub fn has_retained_progress(&self) -> bool {
+        self.poster.has_retained_progress()
+    }
+
+    #[must_use]
+    pub fn pending_history_token_count(&self) -> usize {
+        self.history.lock().pending_token_count()
+    }
+
+    /// Retries any terminal notifications whose prior `PostMessageW` failed.
+    pub fn retry_pending_notifications(&self) -> usize {
+        self.poster.flush_undispatched()
+    }
+
+    /// Re-dispatches all unconsumed terminal notifications to the UI HWND (idempotent).
+    #[doc(hidden)]
+    pub fn redeliver_pending_terminals(&self) -> usize {
+        self.poster.redeliver_pending_terminals()
     }
 
     pub fn record_completed_event(&self, event: &FileOpPostedEvent) -> HistoryReconcileResult {
@@ -3422,6 +3781,7 @@ impl FileOperations {
         ) {
             return HistoryReconcileResult::default();
         }
+        self.poster.mark_consumed(event);
         let mut hist = self.history.lock();
         if event.bridge.undo_token != 0 {
             let cancelled = event.bridge.kind == BridgeFileOpEventKind::Cancelled;
@@ -3434,7 +3794,7 @@ impl FileOperations {
         if event.bridge.kind == BridgeFileOpEventKind::Completed
             && let Some(op) = &event.reversible_operation
         {
-            hist.record_completed_normal(op.clone());
+            let _ = hist.record_completed_normal_with_id(event.operation_id, op.clone());
         }
         HistoryReconcileResult::default()
     }
@@ -3608,38 +3968,144 @@ impl FileOperations {
         self.history.lock().redo.clone()
     }
 
-    fn enqueue_internal(&self, req: QueuedRequest) {
-        let op_kind = req.bridge.kind;
-        {
-            let mut qs = self.queue_state.lock();
-            qs.queue.push_back(req);
+    fn alloc_operation_id(&self) -> u64 {
+        let id = self.next_operation_id.fetch_add(1, Ordering::Relaxed);
+        if id == 0 {
+            self.next_operation_id.fetch_add(1, Ordering::Relaxed)
+        } else {
+            id
         }
-        self.poster.post(
-            BridgeFileOpEvent {
-                kind: BridgeFileOpEventKind::Queued,
-                operation: op_kind,
-                current_item: String::new(),
-                completed: 0,
-                total: 0,
-                percent: 0,
-                skipped: 0,
-                failures: Vec::new(),
-                affected_paths: Vec::new(),
-                created_paths: Vec::new(),
-                clears_cut_clipboard: false,
-                cut_clipboard_sequence: 0,
-                undo_token: 0,
-                destination_directory: String::new(),
-                preserve_prior_failures: false,
-            },
-            None,
-        );
-        let tid = self.worker_thread_id.load(Ordering::Acquire);
-        if tid != 0 {
+    }
+
+    fn wake_worker(&self, tid: u32) {
+        let injected_wake_fail = {
+            let hooks = self.test_hooks.lock();
+            hooks.fail_worker_wakes.as_ref().is_some_and(|counter| {
+                counter
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1))
+                    .is_ok()
+            })
+        };
+        let post_ok = if injected_wake_fail || tid == 0 {
+            false
+        } else {
             // SAFETY: Waking the STA worker thread's message loop with our custom request ID.
             unsafe {
-                let _ =
-                    PostThreadMessageW(tid, K_WM_APP_FILE_OPERATION_REQUEST, WPARAM(0), LPARAM(0));
+                PostThreadMessageW(tid, K_WM_APP_FILE_OPERATION_REQUEST, WPARAM(0), LPARAM(0))
+                    .is_ok()
+            }
+        };
+        // Always signal durable kernel wake event when `PostThreadMessageW` fails (or as backup).
+        if !post_ok && let Some(ev) = self.wake_event.as_ref() {
+            ev.signal();
+        }
+    }
+
+    fn enqueue_internal(&self, mut req: QueuedRequest) {
+        req.operation_id = self.alloc_operation_id();
+        let op_id = req.operation_id;
+        let op_kind = req.bridge.kind;
+
+        enum Admission {
+            Admitted(Option<u32>),
+            Rejected {
+                kind: BridgeFileOpEventKind,
+                hresult: i32,
+                details: String,
+                worker_absent: bool,
+            },
+        }
+
+        let decision = {
+            let mut qs = self.queue_state.lock();
+            if self.stopping.load(Ordering::Acquire) {
+                Admission::Rejected {
+                    kind: BridgeFileOpEventKind::Cancelled,
+                    hresult: hresult_from_win32(ERROR_CANCELLED.0),
+                    details: "File operations worker is stopping".to_owned(),
+                    worker_absent: true,
+                }
+            } else {
+                match qs.lifecycle {
+                    WorkerLifecycle::Failed { hresult } => Admission::Rejected {
+                        kind: BridgeFileOpEventKind::Completed,
+                        hresult,
+                        details: "File operations worker failed to initialize".to_owned(),
+                        worker_absent: true,
+                    },
+                    WorkerLifecycle::Stopped => Admission::Rejected {
+                        kind: BridgeFileOpEventKind::Cancelled,
+                        hresult: hresult_from_win32(ERROR_CANCELLED.0),
+                        details: "File operations worker is stopped".to_owned(),
+                        worker_absent: true,
+                    },
+                    WorkerLifecycle::NotStarted
+                    | WorkerLifecycle::Starting
+                    | WorkerLifecycle::Ready { .. } => {
+                        if qs.queue.len() >= qs.max_queued {
+                            Admission::Rejected {
+                                kind: BridgeFileOpEventKind::Completed,
+                                hresult: hresult_from_win32(ERROR_BUSY.0),
+                                details: "File operation queue is full".to_owned(),
+                                worker_absent: !matches!(
+                                    qs.lifecycle,
+                                    WorkerLifecycle::Ready { .. }
+                                ),
+                            }
+                        } else {
+                            let tid = match qs.lifecycle {
+                                WorkerLifecycle::Ready { thread_id } => Some(thread_id),
+                                _ => None,
+                            };
+                            qs.queue.push_back(req.clone());
+                            qs.wake_needed = true;
+                            Admission::Admitted(tid)
+                        }
+                    }
+                }
+            }
+        };
+
+        match decision {
+            Admission::Admitted(tid_opt) => {
+                self.poster.post(
+                    op_id,
+                    BridgeFileOpEvent {
+                        kind: BridgeFileOpEventKind::Queued,
+                        operation: op_kind,
+                        current_item: String::new(),
+                        completed: 0,
+                        total: 0,
+                        percent: 0,
+                        skipped: 0,
+                        failures: Vec::new(),
+                        affected_paths: Vec::new(),
+                        created_paths: Vec::new(),
+                        clears_cut_clipboard: false,
+                        cut_clipboard_sequence: 0,
+                        undo_token: 0,
+                        destination_directory: String::new(),
+                        preserve_prior_failures: false,
+                    },
+                    None,
+                );
+                if let Some(tid) = tid_opt {
+                    self.wake_worker(tid);
+                }
+            }
+            Admission::Rejected {
+                kind,
+                hresult,
+                details,
+                worker_absent,
+            } => {
+                let (posted, delivered) =
+                    settle_rejected_request(&self.poster, &req, kind, hresult, details);
+                if !delivered && worker_absent {
+                    // No live worker will retry delivery, so reconcile history immediately
+                    // rather than stranding pending undo/redo tokens.
+                    let _ = self.record_completed_event(&posted);
+                }
             }
         }
     }
@@ -3651,32 +4117,77 @@ impl FileOpsHost for FileOperations {
             return false;
         }
         let mut worker_slot = self.worker.lock();
-        if worker_slot.is_some() {
-            return false;
+        if let Some(existing) = worker_slot.take() {
+            let active = matches!(
+                self.queue_state.lock().lifecycle,
+                WorkerLifecycle::Starting | WorkerLifecycle::Ready { .. }
+            );
+            if active {
+                *worker_slot = Some(existing);
+                return false;
+            }
+            let _ = existing.join();
         }
+
         self.poster.set_hwnd(event_window);
         self.stopping.store(false, Ordering::Release);
         self.cancel_requested.store(false, Ordering::Release);
+        self.worker_thread_id.store(0, Ordering::Release);
+        {
+            let mut qs = self.queue_state.lock();
+            qs.lifecycle = WorkerLifecycle::Starting;
+        }
 
         let poster = Arc::clone(&self.poster);
         let worker_tid = Arc::clone(&self.worker_thread_id);
         let hook = Arc::clone(&self.pre_mutation_hook);
         let queue_state = Arc::clone(&self.queue_state);
+        let ready_cv = Arc::clone(&self.ready_cv);
+        let wake_event = Arc::clone(&self.wake_event);
         let stopping = Arc::clone(&self.stopping);
         let cancel_requested = Arc::clone(&self.cancel_requested);
+        let test_hooks = Arc::clone(&self.test_hooks);
 
         let handle = thread::spawn(move || {
-            worker_main(
+            worker_main(WorkerMainArgs {
                 poster,
                 worker_tid,
-                hook,
+                pre_mutation_hook: hook,
                 queue_state,
+                ready_cv,
+                wake_event,
                 stopping,
                 cancel_requested,
-            );
+                test_hooks,
+            });
         });
-        *worker_slot = Some(handle);
-        true
+
+        let final_state = {
+            let mut qs = self.queue_state.lock();
+            while qs.lifecycle == WorkerLifecycle::Starting {
+                self.ready_cv.wait(&mut qs);
+            }
+            qs.lifecycle
+        };
+
+        match final_state {
+            WorkerLifecycle::Ready { .. } => {
+                *worker_slot = Some(handle);
+                true
+            }
+            WorkerLifecycle::Failed { .. }
+            | WorkerLifecycle::Stopped
+            | WorkerLifecycle::NotStarted
+            | WorkerLifecycle::Starting => {
+                let _ = handle.join();
+                self.worker_thread_id.store(0, Ordering::Release);
+                // Reconcile any undispatched failed-start settlements so no history tokens strand.
+                for ev in self.poster.drain_undispatched_terminals() {
+                    let _ = self.record_completed_event(&ev);
+                }
+                false
+            }
+        }
     }
 
     fn stop(&self) {
@@ -3707,12 +4218,41 @@ impl FileOpsHost for FileOperations {
                 let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
             }
         }
+        if let Some(ev) = self.wake_event.as_ref() {
+            ev.signal();
+        }
 
         let handle = self.worker.lock().take();
         if let Some(h) = handle {
             let _ = h.join();
         }
         self.worker_thread_id.store(0, Ordering::Release);
+
+        // Drain any unexecuted queued requests and mark worker stopped.
+        let leftover: Vec<QueuedRequest> = {
+            let mut qs = self.queue_state.lock();
+            qs.executing = false;
+            qs.wake_needed = false;
+            if !matches!(qs.lifecycle, WorkerLifecycle::Failed { .. }) {
+                qs.lifecycle = WorkerLifecycle::Stopped;
+            }
+            qs.queue.drain(..).collect()
+        };
+        for req in leftover {
+            let _ = settle_rejected_request(
+                &self.poster,
+                &req,
+                BridgeFileOpEventKind::Cancelled,
+                hresult_from_win32(ERROR_CANCELLED.0),
+                String::new(),
+            );
+        }
+
+        // Safely reconcile any unconsumed terminal outcomes on teardown so committed
+        // mutations and undo/redo tokens are never lost even when PostMessageW failed.
+        for ev in self.poster.drain_all_pending_terminals() {
+            let _ = self.record_completed_event(&ev);
+        }
     }
 
     fn set_pre_mutation_hook(&self, hook: Option<BridgePreMutationHook>) {
@@ -3772,6 +4312,7 @@ struct WorkerCtx {
     pre_mutation_hook: Arc<Mutex<Option<BridgePreMutationHook>>>,
     stopping: Arc<AtomicBool>,
     cancel_requested: Arc<AtomicBool>,
+    test_hooks: Arc<Mutex<FileOpsTestHooks>>,
 }
 
 impl WorkerCtx {
@@ -3816,96 +4357,135 @@ impl WorkerCtx {
     }
 }
 
-fn worker_main(
+struct WorkerMainArgs {
     poster: Arc<EventPoster>,
     worker_tid: Arc<AtomicU32>,
     pre_mutation_hook: Arc<Mutex<Option<BridgePreMutationHook>>>,
     queue_state: Arc<Mutex<QueueState>>,
+    ready_cv: Arc<Condvar>,
+    wake_event: Arc<Option<WorkerWakeEvent>>,
     stopping: Arc<AtomicBool>,
     cancel_requested: Arc<AtomicBool>,
-) {
-    let co_guard = CoInitGuard::sta();
-    if !co_guard.is_valid() {
-        let hr = co_guard.hr().0;
-        loop {
-            let req = queue_state.lock().queue.pop_front();
-            let Some(req) = req else {
-                break;
-            };
-            let failures = if req.bridge.sources.is_empty() {
-                vec![BridgeFileOpFailure {
-                    path: req.bridge.destination.clone(),
-                    hresult: hr,
-                    cleanup_hresult: S_OK.0,
-                    details: String::new(),
-                }]
-            } else {
-                req.bridge
-                    .sources
-                    .iter()
-                    .map(|s| BridgeFileOpFailure {
-                        path: s.clone(),
-                        hresult: hr,
-                        cleanup_hresult: S_OK.0,
-                        details: String::new(),
-                    })
-                    .collect()
-            };
-            let outcomes = all_retryable_outcomes(&req);
-            poster.post_with_outcomes(
-                BridgeFileOpEvent {
-                    kind: BridgeFileOpEventKind::Completed,
-                    operation: req.bridge.kind,
-                    current_item: String::new(),
-                    completed: 0,
-                    total: req.bridge.sources.len() as u32,
-                    percent: 0,
-                    skipped: 0,
-                    failures,
-                    affected_paths: Vec::new(),
-                    created_paths: Vec::new(),
-                    clears_cut_clipboard: false,
-                    cut_clipboard_sequence: 0,
-                    undo_token: req.bridge.undo_token,
-                    destination_directory: String::new(),
-                    preserve_prior_failures: false,
-                },
-                None,
-                outcomes,
+    test_hooks: Arc<Mutex<FileOpsTestHooks>>,
+}
+
+fn worker_main(args: WorkerMainArgs) {
+    let WorkerMainArgs {
+        poster,
+        worker_tid,
+        pre_mutation_hook,
+        queue_state,
+        ready_cv,
+        wake_event,
+        stopping,
+        cancel_requested,
+        test_hooks,
+    } = args;
+
+    let injected_com_err = test_hooks.lock().com_init_error;
+    let co_guard = if injected_com_err.is_none() {
+        Some(CoInitGuard::sta())
+    } else {
+        None
+    };
+    let com_failure_hr = if let Some(hr) = injected_com_err {
+        Some(hr)
+    } else if let Some(ref guard) = co_guard
+        && !guard.is_valid()
+    {
+        Some(guard.hr().0)
+    } else {
+        None
+    };
+
+    if let Some(hr) = com_failure_hr {
+        let pre_queued: Vec<QueuedRequest> = {
+            let mut qs = queue_state.lock();
+            qs.lifecycle = WorkerLifecycle::Failed { hresult: hr };
+            qs.wake_needed = false;
+            qs.queue.drain(..).collect()
+        };
+        for req in pre_queued {
+            let _ = settle_rejected_request(
+                &poster,
+                &req,
+                BridgeFileOpEventKind::Completed,
+                hr,
+                "COM STA initialization failed".to_owned(),
             );
         }
+        ready_cv.notify_all();
         return;
     }
 
-    // SAFETY: Querying current OS thread ID and creating its Win32 message queue.
+    // SAFETY: Querying current OS thread ID and creating its Win32 message queue BEFORE publishing Ready.
     let tid = unsafe { GetCurrentThreadId() };
-    worker_tid.store(tid, Ordering::Release);
-    // SAFETY: Ensuring the message queue exists before posting initial request wake.
+    // SAFETY: Ensuring the message queue exists before signalling readiness to `start()`.
     unsafe {
         let mut msg = MSG::default();
         let _ = PeekMessageW(&mut msg, None, WM_USER, WM_USER, PM_NOREMOVE);
-        let _ = PostThreadMessageW(tid, K_WM_APP_FILE_OPERATION_REQUEST, WPARAM(0), LPARAM(0));
     }
+    worker_tid.store(tid, Ordering::Release);
+    {
+        let mut qs = queue_state.lock();
+        qs.lifecycle = WorkerLifecycle::Ready { thread_id: tid };
+        if !qs.queue.is_empty() {
+            qs.wake_needed = true;
+            if let Some(ev) = wake_event.as_ref() {
+                ev.signal();
+            }
+        }
+    }
+    ready_cv.notify_all();
 
     let ctx = WorkerCtx {
         poster: Arc::clone(&poster),
         pre_mutation_hook,
         stopping: Arc::clone(&stopping),
         cancel_requested: Arc::clone(&cancel_requested),
+        test_hooks,
     };
 
-    let mut msg = MSG::default();
-    // SAFETY: Running STA message loop on dedicated worker thread.
-    while unsafe { GetMessageW(&mut msg, None, 0, 0).as_bool() }
-        && !stopping.load(Ordering::Acquire)
-    {
-        if msg.message != K_WM_APP_FILE_OPERATION_REQUEST {
-            continue;
+    let wait_handles: [HANDLE; 1] = match wake_event.as_ref() {
+        Some(ev) => [ev.as_raw()],
+        None => [HANDLE::default()],
+    };
+    let has_wake_handle = wake_event.is_some();
+
+    let mut quit_seen = false;
+    while !stopping.load(Ordering::Acquire) && !quit_seen {
+        // 1. Pump all pending STA/COM messages without blocking.
+        let mut msg = MSG::default();
+        // SAFETY: Draining STA thread message queue via `PeekMessageW`.
+        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() } {
+            if msg.message == WM_QUIT {
+                quit_seen = true;
+                break;
+            }
+            if msg.message != K_WM_APP_FILE_OPERATION_REQUEST {
+                // SAFETY: Dispatching COM STA RPC/window messages on the worker apartment.
+                unsafe {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
         }
+        if stopping.load(Ordering::Acquire) || quit_seen {
+            break;
+        }
+
+        // 2. Retry any previously failed terminal PostMessageW deliveries.
+        let _ = poster.flush_undispatched();
+
+        // 3. Execute all queued file operations in FIFO order.
         loop {
+            if stopping.load(Ordering::Acquire) {
+                break;
+            }
             let next_req = {
                 let mut qs = queue_state.lock();
                 let Some(req) = qs.queue.pop_front() else {
+                    qs.wake_needed = false;
                     cancel_requested.store(false, Ordering::Release);
                     break;
                 };
@@ -3932,7 +4512,30 @@ fn worker_main(
                 cancel_requested.store(false, Ordering::Release);
             }
         }
+
+        if stopping.load(Ordering::Acquire) || quit_seen {
+            break;
+        }
+
+        // 4. Wait durably for either a Win32 message, our kernel wake event, or retry timeout.
+        let needs_retry = poster.has_undispatched_terminals() || queue_state.lock().wake_needed;
+        let timeout_ms = if needs_retry || !has_wake_handle {
+            K_WORKER_RETRY_POLL_MS
+        } else {
+            INFINITE
+        };
+        // SAFETY: Sleeping alertably on both `wake_event` and STA `QS_ALLINPUT` messages.
+        unsafe {
+            let handles = if has_wake_handle {
+                Some(&wait_handles[..])
+            } else {
+                None
+            };
+            let _ = MsgWaitForMultipleObjects(handles, false, timeout_ms, QS_ALLINPUT);
+        }
     }
+
+    drop(co_guard);
 }
 
 fn all_retryable_outcomes(req: &QueuedRequest) -> Vec<HistoryRootOutcome> {
@@ -4044,7 +4647,7 @@ fn execute_request(ctx: &WorkerCtx, mut req: QueuedRequest) {
         ev.total = req.bridge.sources.len().max(1) as u32;
         ev.undo_token = req.bridge.undo_token;
         ctx.poster
-            .post_with_outcomes(ev, None, all_retryable_outcomes(&req));
+            .post_with_outcomes(req.operation_id, ev, None, all_retryable_outcomes(&req));
         return;
     }
 
@@ -4085,7 +4688,7 @@ fn execute_request(ctx: &WorkerCtx, mut req: QueuedRequest) {
             ev.skipped = same_folder_move_noops;
             ev.undo_token = req.bridge.undo_token;
             ctx.poster
-                .post_with_outcomes(ev, None, all_retryable_outcomes(&req));
+                .post_with_outcomes(req.operation_id, ev, None, all_retryable_outcomes(&req));
             return;
         }
         req.bridge.sources = valid_sources;
@@ -4110,7 +4713,7 @@ fn execute_request(ctx: &WorkerCtx, mut req: QueuedRequest) {
             ev.total = req.restore_paths.len().max(1) as u32;
             ev.undo_token = req.bridge.undo_token;
             ctx.poster
-                .post_with_outcomes(ev, None, all_retryable_outcomes(&req));
+                .post_with_outcomes(req.operation_id, ev, None, all_retryable_outcomes(&req));
             return;
         };
         skipped = (req.restore_paths.len() - plan.len()) as u32;
@@ -4126,7 +4729,7 @@ fn execute_request(ctx: &WorkerCtx, mut req: QueuedRequest) {
             ev.skipped = skipped;
             ev.undo_token = req.bridge.undo_token;
             ctx.poster
-                .post_with_outcomes(ev, None, all_retryable_outcomes(&req));
+                .post_with_outcomes(req.operation_id, ev, None, all_retryable_outcomes(&req));
             return;
         }
     } else if matches!(
@@ -4153,7 +4756,7 @@ fn execute_request(ctx: &WorkerCtx, mut req: QueuedRequest) {
         ) else {
             let mut ev = empty_event(BridgeFileOpEventKind::Cancelled, req.bridge.kind);
             ev.total = planned_src_count.max(1) as u32;
-            ctx.poster.post(ev, None);
+            ctx.poster.post(req.operation_id, ev, None);
             return;
         };
         req.bridge.sources = plan.iter().map(|i| i.source.clone()).collect();
@@ -4164,7 +4767,7 @@ fn execute_request(ctx: &WorkerCtx, mut req: QueuedRequest) {
             ev.total = (planned_src_count + same_folder_move_noops as usize) as u32;
             ev.percent = 100;
             ev.skipped = skipped;
-            ctx.poster.post(ev, None);
+            ctx.poster.post(req.operation_id, ev, None);
             return;
         }
     } else if req.bridge.kind == BridgeFileOpKind::Restore {
@@ -4192,7 +4795,7 @@ fn execute_request(ctx: &WorkerCtx, mut req: QueuedRequest) {
             ev.total = req.restore_paths.len().max(1) as u32;
             ev.undo_token = req.bridge.undo_token;
             ctx.poster
-                .post_with_outcomes(ev, None, all_retryable_outcomes(&req));
+                .post_with_outcomes(req.operation_id, ev, None, all_retryable_outcomes(&req));
             return;
         };
         skipped = (req.restore_paths.len() - plan.len()) as u32;
@@ -4208,7 +4811,7 @@ fn execute_request(ctx: &WorkerCtx, mut req: QueuedRequest) {
             ev.skipped = skipped;
             ev.undo_token = req.bridge.undo_token;
             ctx.poster
-                .post_with_outcomes(ev, None, all_retryable_outcomes(&req));
+                .post_with_outcomes(req.operation_id, ev, None, all_retryable_outcomes(&req));
             return;
         }
     } else if req.bridge.kind == BridgeFileOpKind::Link {
@@ -4229,7 +4832,7 @@ fn execute_request(ctx: &WorkerCtx, mut req: QueuedRequest) {
     };
     let mut start_ev = empty_event(BridgeFileOpEventKind::Started, req.bridge.kind);
     start_ev.total = started_total;
-    ctx.poster.post(start_ev, None);
+    ctx.poster.post(req.operation_id, start_ev, None);
 
     match req.bridge.kind {
         BridgeFileOpKind::BatchRename => execute_batch_rename(ctx, &req),
@@ -4249,6 +4852,131 @@ fn execute_request(ctx: &WorkerCtx, mut req: QueuedRequest) {
             skipped,
             rejected_sources,
         ),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileObjectId {
+    volume_serial: u32,
+    file_index_high: u32,
+    file_index_low: u32,
+}
+
+fn query_path_file_id(path: &str) -> Option<FileObjectId> {
+    let w = extended_length_path_wide(path);
+    // SAFETY: Opening path for attribute query only without following reparse points.
+    let raw = unsafe {
+        CreateFileW(
+            PCWSTR(w.as_ptr()),
+            FILE_READ_ATTRIBUTES.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+        .ok()?
+    };
+    let handle = OwnedHandle::from_raw(raw)?;
+    let (info, _) = query_handle_file_info(handle.as_raw()).ok()?;
+    Some(FileObjectId {
+        volume_serial: info.dwVolumeSerialNumber,
+        file_index_high: info.nFileIndexHigh,
+        file_index_low: info.nFileIndexLow,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StagedItemState {
+    Staged,
+    Committed,
+    Restored,
+    StrandedAtStaging { restore_hr: i32 },
+}
+
+struct StagedRename {
+    root_index: usize,
+    source: String,
+    staging: String,
+    target: String,
+    file_id: Option<FileObjectId>,
+    state: StagedItemState,
+}
+
+fn rollback_staged_renames(
+    items: &mut [StagedRename],
+    before_uncommit: Option<&BatchRenameUncommitHook>,
+) {
+    // Pass 1: Attempt restoring every non-committed staged file directly to its original path.
+    let mut any_blocked = false;
+    for item in items.iter_mut().rev() {
+        if item.state == StagedItemState::Staged {
+            let rb_hr = rename_without_replacement(&item.staging, &item.source);
+            if rb_hr >= 0 {
+                item.state = StagedItemState::Restored;
+            } else {
+                item.state = StagedItemState::StrandedAtStaging { restore_hr: rb_hr };
+                any_blocked = true;
+            }
+        }
+    }
+
+    if !any_blocked {
+        return;
+    }
+
+    let has_committed = items
+        .iter()
+        .any(|it| it.state == StagedItemState::Committed);
+    if has_committed {
+        // Pass 2: Uncommit committed items in reverse ONLY when `target` still matches the
+        // file identity we staged, never displacing an external writer's replacement.
+        for (idx, item) in items.iter_mut().enumerate().rev() {
+            if item.state != StagedItemState::Committed {
+                continue;
+            }
+            let identity_ok = match (item.file_id, query_path_file_id(&item.target)) {
+                (Some(expected), Some(actual)) => expected == actual,
+                (None, _) => true,
+                (Some(_), None) => false,
+            };
+            if !identity_ok {
+                continue;
+            }
+            let uncommit_hr = if let Some(hook) = before_uncommit
+                && let Some(injected_hr) = hook(idx, &item.target, &item.staging)
+            {
+                injected_hr
+            } else {
+                rename_without_replacement(&item.target, &item.staging)
+            };
+            if uncommit_hr >= 0 {
+                item.state = StagedItemState::Staged;
+            }
+        }
+
+        // Pass 3: Iteratively restore remaining staged/blocked items until no further progress
+        // can be made (resolves arbitrary-length chains/cycles cleanly without overwriting occupants).
+        loop {
+            let mut progressed = false;
+            for item in items.iter_mut().rev() {
+                if matches!(
+                    item.state,
+                    StagedItemState::Staged | StagedItemState::StrandedAtStaging { .. }
+                ) {
+                    let rb_hr = rename_without_replacement(&item.staging, &item.source);
+                    if rb_hr >= 0 {
+                        item.state = StagedItemState::Restored;
+                        progressed = true;
+                    } else {
+                        item.state = StagedItemState::StrandedAtStaging { restore_hr: rb_hr };
+                    }
+                }
+            }
+            if !progressed {
+                break;
+            }
+        }
     }
 }
 
@@ -4272,7 +5000,7 @@ fn execute_batch_rename(ctx: &WorkerCtx, req: &QueuedRequest) {
         ev.percent = 100;
         ev.undo_token = req.bridge.undo_token;
         ctx.poster
-            .post_with_outcomes(ev, None, all_retryable_outcomes(req));
+            .post_with_outcomes(req.operation_id, ev, None, all_retryable_outcomes(req));
         return;
     }
 
@@ -4281,7 +5009,7 @@ fn execute_batch_rename(ctx: &WorkerCtx, req: &QueuedRequest) {
         ev.total = total;
         ev.undo_token = req.bridge.undo_token;
         ctx.poster
-            .post_with_outcomes(ev, None, all_retryable_outcomes(req));
+            .post_with_outcomes(req.operation_id, ev, None, all_retryable_outcomes(req));
         return;
     }
 
@@ -4304,19 +5032,19 @@ fn execute_batch_rename(ctx: &WorkerCtx, req: &QueuedRequest) {
             ev.total = total;
             ev.undo_token = req.bridge.undo_token;
             ctx.poster
-                .post_with_outcomes(ev, None, all_retryable_outcomes(req));
+                .post_with_outcomes(req.operation_id, ev, None, all_retryable_outcomes(req));
             return;
         }
     }
 
-    struct StagedRename {
-        root_index: usize,
-        source: String,
-        staging: String,
-        target: String,
-        staged: bool,
-        committed: bool,
-    }
+    let (after_phase1_hook, after_phase2_commit_hook, before_uncommit_hook) = {
+        let hooks = ctx.test_hooks.lock();
+        (
+            hooks.after_batch_rename_phase1.clone(),
+            hooks.after_batch_rename_phase2_commit.clone(),
+            hooks.before_batch_rename_uncommit.clone(),
+        )
+    };
 
     let mut items: Vec<StagedRename> = Vec::with_capacity(pairs.len());
     let mut failures: Vec<BridgeFileOpFailure> = Vec::new();
@@ -4325,7 +5053,7 @@ fn execute_batch_rename(ctx: &WorkerCtx, req: &QueuedRequest) {
     // SAFETY: Querying process ID for `.ff_batch_<pid>_<seq>.tmp`.
     let pid = unsafe { GetCurrentProcessId() };
 
-    // Phase 1: Stage each valid source to `.ff_batch_<pid>_<seq>.tmp`.
+    // Phase 1: Stage each valid source to `.ff_batch_<pid>_<seq>.tmp` and capture file identity.
     for (pair_index, (src, new_name)) in pairs.iter().enumerate() {
         if ctx.cancel_requested.load(Ordering::Acquire) {
             break;
@@ -4349,14 +5077,7 @@ fn execute_batch_rename(ctx: &WorkerCtx, req: &QueuedRequest) {
             continue;
         }
 
-        let mut item = StagedRename {
-            root_index: pair_index,
-            source: src.clone(),
-            staging: String::new(),
-            target,
-            staged: false,
-            committed: false,
-        };
+        let mut staging_path = String::new();
         let mut phase1_hr = E_FAIL.0;
         for _ in 0..64 {
             staging_seq += 1;
@@ -4364,8 +5085,7 @@ fn execute_batch_rename(ctx: &WorkerCtx, req: &QueuedRequest) {
             let candidate = join_win32_path(&parent_dir, &temp_name);
             phase1_hr = rename_without_replacement(src, &candidate);
             if phase1_hr >= 0 {
-                item.staging = candidate;
-                item.staged = true;
+                staging_path = candidate;
                 break;
             }
             if phase1_hr != hresult_from_win32(ERROR_ALREADY_EXISTS.0)
@@ -4374,7 +5094,7 @@ fn execute_batch_rename(ctx: &WorkerCtx, req: &QueuedRequest) {
                 break;
             }
         }
-        if !item.staged {
+        if staging_path.is_empty() {
             failures.push(BridgeFileOpFailure {
                 path: src.clone(),
                 hresult: phase1_hr,
@@ -4383,116 +5103,94 @@ fn execute_batch_rename(ctx: &WorkerCtx, req: &QueuedRequest) {
             });
             continue;
         }
-        items.push(item);
+        let file_id = query_path_file_id(&staging_path);
+        items.push(StagedRename {
+            root_index: pair_index,
+            source: src.clone(),
+            staging: staging_path,
+            target,
+            file_id,
+            state: StagedItemState::Staged,
+        });
     }
 
-    if ctx.cancel_requested.load(Ordering::Acquire) {
-        for item in items.iter().rev() {
-            if item.staged && !item.committed {
-                let _ = rename_without_replacement(&item.staging, &item.source);
-            }
-        }
-        let mut ev = empty_event(BridgeFileOpEventKind::Cancelled, req.bridge.kind);
-        ev.total = total;
-        ev.failures = failures;
-        ev.undo_token = req.bridge.undo_token;
-        ctx.poster
-            .post_with_outcomes(ev, None, all_retryable_outcomes(req));
-        return;
+    if let Some(ref hook) = after_phase1_hook {
+        let staged_triples: Vec<(String, String, String)> = items
+            .iter()
+            .map(|it| (it.source.clone(), it.staging.clone(), it.target.clone()))
+            .collect();
+        hook(&staged_triples);
     }
 
-    // Phase 2: Move each staged item to its final target.
-    let mut aborted_phase2 = false;
-    for (i, item) in items.iter_mut().enumerate() {
-        if ctx.cancel_requested.load(Ordering::Acquire) {
-            aborted_phase2 = true;
-            break;
-        }
-        let phase2_hr = rename_without_replacement(&item.staging, &item.target);
-        if phase2_hr >= 0 {
-            item.committed = true;
-            let mut prog = empty_event(BridgeFileOpEventKind::Progress, req.bridge.kind);
-            prog.current_item = item.target.clone();
-            prog.completed = (i + 1) as u32;
-            prog.total = total;
-            prog.percent = ((100u64 * (i as u64 + 1)) / u64::from(total)) as u32;
-            ctx.poster.post(prog, None);
-        } else {
-            failures.push(BridgeFileOpFailure {
-                path: item.target.clone(),
-                hresult: phase2_hr,
-                cleanup_hresult: S_OK.0,
-                details: String::new(),
-            });
-            if is_lock_sharing_error_code(phase2_hr) {
-                extra_locked_paths.push(item.staging.clone());
-                extra_locked_paths.push(item.source.clone());
-            }
-            aborted_phase2 = true;
-            break;
-        }
-    }
+    let mut need_rollback = ctx.cancel_requested.load(Ordering::Acquire);
 
-    if aborted_phase2 {
-        let mut blocked = Vec::new();
+    // Phase 2: Move each staged item to its final target unless cancelled during/after staging.
+    if !need_rollback {
         for (i, item) in items.iter_mut().enumerate() {
-            if item.staged && !item.committed {
-                let rb_hr = rename_without_replacement(&item.staging, &item.source);
-                if rb_hr >= 0 {
-                    item.staged = false;
-                } else {
-                    blocked.push(i);
+            if ctx.cancel_requested.load(Ordering::Acquire) {
+                need_rollback = true;
+                break;
+            }
+            let phase2_hr = rename_without_replacement(&item.staging, &item.target);
+            if phase2_hr >= 0 {
+                item.state = StagedItemState::Committed;
+                if let Some(ref hook) = after_phase2_commit_hook {
+                    hook(i, &item.source, &item.staging, &item.target);
                 }
+                let mut prog = empty_event(BridgeFileOpEventKind::Progress, req.bridge.kind);
+                prog.current_item = item.target.clone();
+                prog.completed = (i + 1) as u32;
+                prog.total = total;
+                prog.percent = ((100u64 * (i as u64 + 1)) / u64::from(total)) as u32;
+                ctx.poster.post(req.operation_id, prog, None);
+            } else {
+                failures.push(BridgeFileOpFailure {
+                    path: item.target.clone(),
+                    hresult: phase2_hr,
+                    cleanup_hresult: S_OK.0,
+                    details: String::new(),
+                });
+                if is_lock_sharing_error_code(phase2_hr) {
+                    extra_locked_paths.push(item.staging.clone());
+                    extra_locked_paths.push(item.source.clone());
+                }
+                need_rollback = true;
+                break;
             }
         }
-        if !blocked.is_empty() {
-            for item in items.iter_mut().rev() {
-                if item.committed && rename_without_replacement(&item.target, &item.staging) >= 0 {
-                    item.committed = false;
-                }
-            }
-            for &idx in &blocked {
-                let retry_hr = rename_without_replacement(&items[idx].staging, &items[idx].source);
-                if retry_hr >= 0 {
-                    items[idx].staged = false;
-                } else {
-                    failures.push(BridgeFileOpFailure {
-                        path: items[idx].source.clone(),
-                        hresult: retry_hr,
-                        cleanup_hresult: S_OK.0,
-                        details: String::new(),
-                    });
-                }
-            }
-            for item in items.iter_mut().rev() {
-                if item.staged && !item.committed {
-                    let restore_hr = rename_without_replacement(&item.staging, &item.source);
-                    if restore_hr >= 0 {
-                        item.staged = false;
-                    } else {
-                        failures.push(BridgeFileOpFailure {
-                            path: item.source.clone(),
-                            hresult: restore_hr,
-                            cleanup_hresult: S_OK.0,
-                            details: String::new(),
-                        });
-                    }
-                }
-            }
-        }
+    }
+
+    if need_rollback {
+        rollback_staged_renames(&mut items, before_uncommit_hook.as_ref());
     }
 
     let mut committed_paths = Vec::new();
     let mut affected = Vec::new();
     for item in &items {
-        if item.committed {
-            committed_paths.push(ReversiblePath {
-                original_path: item.source.clone(),
-                resulting_path: item.target.clone(),
-                shell_item_id: Vec::new(),
-            });
-            affected.push(item.source.clone());
-            affected.push(item.target.clone());
+        match item.state {
+            StagedItemState::Committed => {
+                committed_paths.push(ReversiblePath {
+                    original_path: item.source.clone(),
+                    resulting_path: item.target.clone(),
+                    shell_item_id: Vec::new(),
+                });
+                affected.push(item.source.clone());
+                affected.push(item.target.clone());
+            }
+            StagedItemState::StrandedAtStaging { restore_hr } => {
+                failures.push(BridgeFileOpFailure {
+                    path: item.staging.clone(),
+                    hresult: restore_hr,
+                    cleanup_hresult: restore_hr,
+                    details: format!(
+                        "Rollback of {} was blocked; original file remains recoverable at {}",
+                        item.source, item.staging
+                    ),
+                });
+                affected.push(item.source.clone());
+                affected.push(item.staging.clone());
+            }
+            StagedItemState::Restored | StagedItemState::Staged => {}
         }
     }
     populate_lock_attribution(&mut failures, &extra_locked_paths);
@@ -4533,12 +5231,27 @@ fn execute_batch_rename(ctx: &WorkerCtx, req: &QueuedRequest) {
             })
             .collect();
         for item in &items {
-            if item.committed && item.root_index < outcomes.len() {
-                outcomes[item.root_index].outcome = HistoryItemOutcome::Committed {
-                    resulting_path: item.target.clone(),
-                    shell_item_id: Vec::new(),
-                    replaced_existing: false,
-                };
+            if item.root_index >= outcomes.len() {
+                continue;
+            }
+            match item.state {
+                StagedItemState::Committed => {
+                    outcomes[item.root_index].outcome = HistoryItemOutcome::Committed {
+                        resulting_path: item.target.clone(),
+                        shell_item_id: Vec::new(),
+                        replaced_existing: false,
+                    };
+                }
+                StagedItemState::StrandedAtStaging { .. } => {
+                    // Suppress automatic retry against any replacement occupant at `item.source`.
+                    outcomes[item.root_index].outcome = HistoryItemOutcome::Irreversible {
+                        reason: format!(
+                            "Rollback blocked for {}; original file remains recoverable at {}",
+                            item.source, item.staging
+                        ),
+                    };
+                }
+                StagedItemState::Restored | StagedItemState::Staged => {}
             }
         }
         outcomes
@@ -4546,7 +5259,7 @@ fn execute_batch_rename(ctx: &WorkerCtx, req: &QueuedRequest) {
         Vec::new()
     };
     ctx.poster
-        .post_with_outcomes(ev, reversible, history_outcomes);
+        .post_with_outcomes(req.operation_id, ev, reversible, history_outcomes);
 }
 
 fn execute_single_rename(ctx: &WorkerCtx, req: &QueuedRequest) {
@@ -4561,7 +5274,7 @@ fn execute_single_rename(ctx: &WorkerCtx, req: &QueuedRequest) {
         });
         ev.undo_token = req.bridge.undo_token;
         ctx.poster
-            .post_with_outcomes(ev, None, all_retryable_outcomes(req));
+            .post_with_outcomes(req.operation_id, ev, None, all_retryable_outcomes(req));
         return;
     }
 
@@ -4572,7 +5285,7 @@ fn execute_single_rename(ctx: &WorkerCtx, req: &QueuedRequest) {
         ev.total = 1;
         ev.undo_token = req.bridge.undo_token;
         ctx.poster
-            .post_with_outcomes(ev, None, all_retryable_outcomes(req));
+            .post_with_outcomes(req.operation_id, ev, None, all_retryable_outcomes(req));
         return;
     }
     ctx.invoke_pre_mutation_hook(&[src.clone(), sibling.clone()]);
@@ -4581,7 +5294,7 @@ fn execute_single_rename(ctx: &WorkerCtx, req: &QueuedRequest) {
         ev.total = 1;
         ev.undo_token = req.bridge.undo_token;
         ctx.poster
-            .post_with_outcomes(ev, None, all_retryable_outcomes(req));
+            .post_with_outcomes(req.operation_id, ev, None, all_retryable_outcomes(req));
         return;
     }
 
@@ -4629,7 +5342,7 @@ fn execute_single_rename(ctx: &WorkerCtx, req: &QueuedRequest) {
         (rev, outcomes)
     };
     ctx.poster
-        .post_with_outcomes(ev, reversible, history_outcomes);
+        .post_with_outcomes(req.operation_id, ev, reversible, history_outcomes);
 }
 
 fn execute_create_item(ctx: &WorkerCtx, req: &QueuedRequest) {
@@ -4642,13 +5355,13 @@ fn execute_create_item(ctx: &WorkerCtx, req: &QueuedRequest) {
             cleanup_hresult: S_OK.0,
             details: String::new(),
         });
-        ctx.poster.post(ev, None);
+        ctx.poster.post(req.operation_id, ev, None);
         return;
     }
     if ctx.cancel_requested.load(Ordering::Acquire) {
         let mut ev = empty_event(BridgeFileOpEventKind::Cancelled, req.bridge.kind);
         ev.total = 1;
-        ctx.poster.post(ev, None);
+        ctx.poster.post(req.operation_id, ev, None);
         return;
     }
 
@@ -4689,7 +5402,7 @@ fn execute_create_item(ctx: &WorkerCtx, req: &QueuedRequest) {
         ev.created_paths = vec![output];
         ev.destination_directory = req.bridge.destination.clone();
     }
-    ctx.poster.post(ev, None);
+    ctx.poster.post(req.operation_id, ev, None);
 }
 
 fn execute_link(ctx: &WorkerCtx, req: &QueuedRequest) {
@@ -4766,7 +5479,7 @@ fn execute_link(ctx: &WorkerCtx, req: &QueuedRequest) {
         } else {
             ((100u64 * (index as u64 + 1)) / u64::from(total)) as u32
         };
-        ctx.poster.post(prog, None);
+        ctx.poster.post(req.operation_id, prog, None);
     }
 
     let cancelled = ctx.cancel_requested.load(Ordering::Acquire);
@@ -4787,7 +5500,7 @@ fn execute_link(ctx: &WorkerCtx, req: &QueuedRequest) {
     };
     ev.failures = failures;
     ev.affected_paths = affected;
-    ctx.poster.post(ev, None);
+    ctx.poster.post(req.operation_id, ev, None);
 }
 
 fn execute_shell_file_op(
@@ -4848,6 +5561,7 @@ fn execute_shell_file_op(
 
     let sink_impl = ProgressSink::new(
         Arc::clone(&ctx.poster),
+        req.operation_id,
         req.bridge.kind,
         Arc::clone(&ctx.cancel_requested),
         req.bridge.recycle,
@@ -5220,7 +5934,7 @@ fn execute_shell_file_op(
             prog.completed = cur_done;
             prog.total = total_items;
             prog.percent = ((100u64 * u64::from(cur_done)) / u64::from(total_items)) as u32;
-            ctx.poster.post(prog, None);
+            ctx.poster.post(req.operation_id, prog, None);
 
             let res = match req.bridge.kind {
                 BridgeFileOpKind::Copy => copy_tree_extended(
@@ -5501,7 +6215,7 @@ fn execute_shell_file_op(
     ev.undo_token = req.bridge.undo_token;
     ev.destination_directory = req.bridge.destination.clone();
     ctx.poster
-        .post_with_outcomes(ev, reversible, history_outcomes);
+        .post_with_outcomes(req.operation_id, ev, reversible, history_outcomes);
 }
 
 fn post_setup_failure(ctx: &WorkerCtx, req: &QueuedRequest, skipped: u32, err: i32) {
@@ -5532,7 +6246,7 @@ fn post_setup_failure(ctx: &WorkerCtx, req: &QueuedRequest, skipped: u32, err: i
     ev.affected_paths = req.bridge.sources.clone();
     ev.undo_token = req.bridge.undo_token;
     ctx.poster
-        .post_with_outcomes(ev, None, all_retryable_outcomes(req));
+        .post_with_outcomes(req.operation_id, ev, None, all_retryable_outcomes(req));
 }
 
 #[cfg(test)]
@@ -6720,5 +7434,166 @@ mod tests {
         assert_eq!(allocs, 1);
         assert_eq!(hashed, 0, "move >4MiB must not compute unused checksum");
         assert_eq!(reread, 0, "move >4MiB must not reread file");
+    }
+
+    #[test]
+    fn delivery_o1_o2_readiness_bounded_admission_and_teardown_reconciliation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 1. O1: start() with valid readiness waits until STA thread ID is published.
+        let ops_ok = FileOperations::new();
+        assert!(ops_ok.start(BridgeHwnd(1)));
+        let tid_immediately_after_start = ops_ok.worker_thread_id.load(Ordering::Acquire);
+        assert_ne!(
+            tid_immediately_after_start, 0,
+            "start() must publish STA thread ID before returning"
+        );
+        ops_ok.stop();
+
+        // 2. O1: COM init failure AFTER pre-enqueue drains queue, returns false, leaves 0 outstanding.
+        let pre_src = dir.path().join("pre_fail.txt");
+        std::fs::write(&pre_src, b"PRE_SENTINEL").expect("write pre");
+        let ops_pre_fail = FileOperations::new();
+        ops_pre_fail.set_test_hooks(FileOpsTestHooks {
+            com_init_error: Some(E_FAIL.0),
+            ..Default::default()
+        });
+        ops_pre_fail.enqueue(BridgeFileOpRequest {
+            kind: BridgeFileOpKind::Rename,
+            sources: vec![pre_src.to_string_lossy().into_owned()],
+            destination: String::new(),
+            new_name: "should_not_exist.txt".to_owned(),
+            recycle: false,
+            record_history: true,
+            clears_cut_clipboard: false,
+            cut_clipboard_sequence: 0,
+            undo_token: 0,
+            batch_rename_pairs: Vec::new(),
+        });
+        assert!(
+            !ops_pre_fail.start(BridgeHwnd(1)),
+            "start() must return false on COM init failure"
+        );
+        assert!(!ops_pre_fail.has_outstanding_work());
+        assert_eq!(ops_pre_fail.pending_history_token_count(), 0);
+        assert!(pre_src.is_file());
+        assert!(!dir.path().join("should_not_exist.txt").exists());
+
+        // 3. O1: Enqueue AFTER failed start settles immediately without stranding work.
+        ops_pre_fail.enqueue(BridgeFileOpRequest {
+            kind: BridgeFileOpKind::Rename,
+            sources: vec![pre_src.to_string_lossy().into_owned()],
+            destination: String::new(),
+            new_name: "also_not_created.txt".to_owned(),
+            recycle: false,
+            record_history: true,
+            clears_cut_clipboard: false,
+            cut_clipboard_sequence: 0,
+            undo_token: 0,
+            batch_rename_pairs: Vec::new(),
+        });
+        assert!(!ops_pre_fail.has_outstanding_work());
+        assert_eq!(ops_pre_fail.pending_history_token_count(), 0);
+        assert!(pre_src.is_file());
+
+        // 4. O1: Bounded admission rejects overflow cleanly without stranding.
+        let ops_bound = FileOperations::new();
+        ops_bound.set_test_hooks(FileOpsTestHooks {
+            max_queued_override: Some(1),
+            ..Default::default()
+        });
+        let dummy_req = |name: &str| BridgeFileOpRequest {
+            kind: BridgeFileOpKind::CreateFile,
+            sources: Vec::new(),
+            destination: dir.path().to_string_lossy().into_owned(),
+            new_name: name.to_owned(),
+            recycle: false,
+            record_history: false,
+            clears_cut_clipboard: false,
+            cut_clipboard_sequence: 0,
+            undo_token: 0,
+            batch_rename_pairs: Vec::new(),
+        };
+        ops_bound.enqueue(dummy_req("slot_1.txt"));
+        ops_bound.enqueue(dummy_req("overflow_2.txt"));
+        assert_eq!(ops_bound.queue_state.lock().queue.len(), 1);
+        ops_bound.stop();
+        assert!(!ops_bound.has_outstanding_work());
+
+        // 5. O2: Failed PostMessageW on real mutation preserves terminal outcome and reconciles on teardown.
+        let o2_src = dir.path().join("o2_alpha.txt");
+        let o2_dst = dir.path().join("o2_beta.txt");
+        std::fs::write(&o2_src, b"O2_PAYLOAD").expect("write o2");
+        let ops_o2 = FileOperations::new();
+        assert!(ops_o2.start(BridgeHwnd(1)));
+        ops_o2.enqueue(BridgeFileOpRequest {
+            kind: BridgeFileOpKind::Rename,
+            sources: vec![o2_src.to_string_lossy().into_owned()],
+            destination: String::new(),
+            new_name: "o2_beta.txt".to_owned(),
+            recycle: false,
+            record_history: true,
+            clears_cut_clipboard: false,
+            cut_clipboard_sequence: 0,
+            undo_token: 0,
+            batch_rename_pairs: Vec::new(),
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while ops_o2.has_outstanding_work() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(o2_dst.is_file() && !o2_src.exists());
+        assert_eq!(ops_o2.pending_terminal_count(), 1);
+        assert!(!ops_o2.has_retained_progress());
+        ops_o2.stop();
+        assert!(
+            ops_o2.can_undo(),
+            "teardown must reconcile unconsumed terminal outcome into history"
+        );
+        assert_eq!(ops_o2.undo_history_snapshot().len(), 1);
+        assert_eq!(ops_o2.pending_terminal_count(), 0);
+        assert_eq!(ops_o2.pending_history_token_count(), 0);
+
+        // 6. O2: Duplicate delivery with same operation_id is strictly idempotent.
+        let ops_dup = FileOperations::new();
+        let ev_normal = FileOpPostedEvent {
+            operation_id: 77,
+            bridge: BridgeFileOpEvent {
+                kind: BridgeFileOpEventKind::Completed,
+                operation: BridgeFileOpKind::Rename,
+                current_item: String::new(),
+                completed: 1,
+                total: 1,
+                percent: 100,
+                skipped: 0,
+                failures: Vec::new(),
+                affected_paths: Vec::new(),
+                created_paths: Vec::new(),
+                clears_cut_clipboard: false,
+                cut_clipboard_sequence: 0,
+                undo_token: 0,
+                destination_directory: String::new(),
+                preserve_prior_failures: false,
+            },
+            reversible_operation: Some(ReversibleOperation {
+                kind: ReversibleOperationKind::Rename,
+                paths: vec![ReversiblePath {
+                    original_path: o2_src.to_string_lossy().into_owned(),
+                    resulting_path: o2_dst.to_string_lossy().into_owned(),
+                    shell_item_id: Vec::new(),
+                }],
+            }),
+            history_outcomes: Vec::new(),
+        };
+        ops_dup.record_completed_event(&ev_normal);
+        ops_dup.record_completed_event(&ev_normal);
+        ops_dup.record_completed_event(&ev_normal);
+        assert_eq!(ops_dup.undo_history_snapshot().len(), 1);
+        println!(
+            "AFTER O1_O2 tid_after_start={tid_immediately_after_start} can_undo_after_failed_post={} undo_len_after_teardown={} undo_len_after_3_dup_deliveries={}",
+            ops_o2.can_undo(),
+            ops_o2.undo_history_snapshot().len(),
+            ops_dup.undo_history_snapshot().len()
+        );
     }
 }

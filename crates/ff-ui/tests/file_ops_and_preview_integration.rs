@@ -8,11 +8,11 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use ff_ui::features::file_operations::{
-    FileOpPostedEvent, FileOperations, K_WM_APP_FILE_OPERATION_CONFLICT,
+    FileOpPostedEvent, FileOperations, FileOpsTestHooks, K_WM_APP_FILE_OPERATION_CONFLICT,
     K_WM_APP_FILE_OPERATION_EVENT, format_file_op_terminal_status,
 };
 use ff_ui::features::{
@@ -1236,6 +1236,7 @@ fn sta_file_operations_history_skip_partial_keep_both_and_duplicate_notification
                       rev: Option<ReversibleOperation>,
                       outcomes: Vec<HistoryRootOutcome>| {
         FileOpPostedEvent {
+            operation_id: 0,
             bridge: BridgeFileOpEvent {
                 kind,
                 operation: op,
@@ -2162,4 +2163,343 @@ fn quick_look_lifetime_reopen_targets_and_coalesced_burst_h4_h7() {
     unsafe {
         let _ = SetFileAttributesW(PCWSTR(cloud_w.as_ptr()), FILE_ATTRIBUTE_NORMAL);
     }
+}
+
+#[test]
+fn sta_file_operations_o1_o2_worker_failures_wake_recovery_and_duplicate_delivery() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // 1. O1: COM initialization failure before & after enqueue settles explicitly with 0 stranded state.
+    let host_fail = TestHostWindow::new(ConflictChoice::Cancel);
+    let ops_fail = FileOperations::new();
+    ops_fail.set_test_hooks(FileOpsTestHooks {
+        com_init_error: Some(E_FAIL.0),
+        ..Default::default()
+    });
+    let pre_file = dir.path().join("pre_com_fail.txt");
+    fs::write(&pre_file, b"PRE_COM_SENTINEL").expect("write pre_file");
+    ops_fail.enqueue(BridgeFileOpRequest {
+        kind: BridgeFileOpKind::Rename,
+        sources: vec![pre_file.to_string_lossy().into_owned()],
+        destination: String::new(),
+        new_name: "never_created_1.txt".to_owned(),
+        recycle: false,
+        record_history: true,
+        clears_cut_clipboard: false,
+        cut_clipboard_sequence: 0,
+        undo_token: 0,
+        batch_rename_pairs: Vec::new(),
+    });
+    assert!(
+        !ops_fail.start(host_fail.bridge_hwnd()),
+        "start() must fail explicitly on COM STA init failure"
+    );
+    let ev_pre = host_fail.wait_for_file_op_terminal(&ops_fail, Duration::from_secs(5));
+    assert!(!ev_pre.bridge.failures.is_empty());
+    assert_eq!(ev_pre.bridge.failures[0].hresult, E_FAIL.0);
+    assert!(!ops_fail.has_outstanding_work());
+    assert_eq!(ops_fail.pending_history_token_count(), 0);
+    assert!(pre_file.is_file());
+
+    // Enqueue AFTER failed startup also settles immediately without stranding work.
+    ops_fail.enqueue(BridgeFileOpRequest {
+        kind: BridgeFileOpKind::Rename,
+        sources: vec![pre_file.to_string_lossy().into_owned()],
+        destination: String::new(),
+        new_name: "never_created_2.txt".to_owned(),
+        recycle: false,
+        record_history: true,
+        clears_cut_clipboard: false,
+        cut_clipboard_sequence: 0,
+        undo_token: 0,
+        batch_rename_pairs: Vec::new(),
+    });
+    let ev_post = host_fail.wait_for_file_op_terminal(&ops_fail, Duration::from_secs(5));
+    assert!(!ev_post.bridge.failures.is_empty());
+    assert_eq!(ev_post.bridge.failures[0].hresult, E_FAIL.0);
+    assert!(!ops_fail.has_outstanding_work());
+    assert_eq!(ops_fail.pending_history_token_count(), 0);
+    assert!(pre_file.is_file());
+
+    // 2. O1 + O2: Failed worker wakes (PostThreadMessageW fails) + failed terminal posts
+    //    (PostMessageW fails twice then succeeds) + duplicate delivery convergence.
+    let host_ok = TestHostWindow::new(ConflictChoice::Cancel);
+    let ops_ok = FileOperations::new();
+    let wake_fails = Arc::new(AtomicU32::new(2));
+    let terminal_fails = Arc::new(AtomicU32::new(2));
+    ops_ok.set_test_hooks(FileOpsTestHooks {
+        fail_worker_wakes: Some(Arc::clone(&wake_fails)),
+        fail_terminal_posts: Some(Arc::clone(&terminal_fails)),
+        ..Default::default()
+    });
+    assert!(ops_ok.start(host_ok.bridge_hwnd()));
+
+    let src = dir.path().join("wake_recover_src.txt");
+    let dst = dir.path().join("wake_recover_dst.txt");
+    fs::write(&src, b"RECOVER_PAYLOAD").expect("write src");
+    ops_ok.enqueue(BridgeFileOpRequest {
+        kind: BridgeFileOpKind::Rename,
+        sources: vec![src.to_string_lossy().into_owned()],
+        destination: String::new(),
+        new_name: "wake_recover_dst.txt".to_owned(),
+        recycle: false,
+        record_history: true,
+        clears_cut_clipboard: false,
+        cut_clipboard_sequence: 0,
+        undo_token: 0,
+        batch_rename_pairs: Vec::new(),
+    });
+
+    // Worker recovers from failed PostThreadMessageW via kernel wake event, executes rename ONCE,
+    // retries failed terminal PostMessageW twice, and delivers the terminal outcome to UI.
+    let ev_ren = host_ok.wait_for_file_op_terminal(&ops_ok, Duration::from_secs(10));
+    assert!(
+        ev_ren.bridge.failures.is_empty(),
+        "rename failed: {:?}",
+        ev_ren.bridge.failures
+    );
+    assert_eq!(wake_fails.load(Ordering::SeqCst), 1);
+    assert_eq!(terminal_fails.load(Ordering::SeqCst), 0);
+    assert!(!src.exists() && dst.is_file());
+    assert_eq!(fs::read(&dst).expect("read dst"), b"RECOVER_PAYLOAD");
+    assert!(!ops_ok.has_retained_progress());
+    assert_eq!(ops_ok.pending_terminal_count(), 0);
+    assert_eq!(ops_ok.undo_history_snapshot().len(), 1);
+    assert!(!ops_ok.has_outstanding_work());
+
+    // Duplicate delivery of the exact same terminal event is idempotent and never duplicates history
+    // or re-executes filesystem mutations.
+    ops_ok.record_completed_event(&ev_ren);
+    ops_ok.record_completed_event(&ev_ren);
+    assert_eq!(ops_ok.undo_history_snapshot().len(), 1);
+
+    // Undo also recovers from failed worker wake + failed terminal post and advances redo ONCE.
+    terminal_fails.store(2, Ordering::SeqCst);
+    assert!(ops_ok.execute_undo());
+    let ev_undo = host_ok.wait_for_file_op_terminal(&ops_ok, Duration::from_secs(10));
+    assert!(
+        ev_undo.bridge.failures.is_empty(),
+        "undo failed: {:?}",
+        ev_undo.bridge.failures
+    );
+    assert_eq!(wake_fails.load(Ordering::SeqCst), 0);
+    assert_eq!(terminal_fails.load(Ordering::SeqCst), 0);
+    assert!(src.is_file() && !dst.exists());
+    assert_eq!(
+        fs::read(&src).expect("read restored src"),
+        b"RECOVER_PAYLOAD"
+    );
+    assert!(!ops_ok.can_undo());
+    assert!(ops_ok.can_redo());
+    assert_eq!(ops_ok.redo_history_snapshot().len(), 1);
+    assert_eq!(ops_ok.pending_history_token_count(), 0);
+
+    // Replaying undo terminal event twice has no effect.
+    assert!(!ops_ok.record_completed_event(&ev_undo).consumed);
+    assert!(!ops_ok.record_completed_event(&ev_undo).consumed);
+    assert_eq!(ops_ok.redo_history_snapshot().len(), 1);
+
+    ops_ok.stop();
+}
+
+#[test]
+fn sta_batch_rename_o3_blocked_rollback_and_partial_commit_identity_reporting() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // 1. Blocked rollback: cancel after Phase 1 staging while a new sentinel occupies the
+    //    original path. The sentinel must survive, the real file must remain recoverable at the
+    //    reported `.ff_batch_*.tmp` path, and Undo retry MUST NOT target the occupant.
+    let sub1 = dir.path().join("blocked_cancel");
+    fs::create_dir_all(&sub1).expect("mkdir sub1");
+    let a = sub1.join("a.txt");
+    let b = sub1.join("b.txt");
+    fs::write(&a, b"ORIGINAL_A").expect("write a");
+    fs::write(&b, b"ORIGINAL_B").expect("write b");
+
+    let host1 = TestHostWindow::new(ConflictChoice::Cancel);
+    let ops1 = Arc::new(FileOperations::new());
+    assert!(ops1.start(host1.bridge_hwnd()));
+
+    // First do a clean swap `a <-> b` with history so we can test Undo rollback suppression!
+    ops1.enqueue_batch_rename(
+        vec![
+            (a.to_string_lossy().into_owned(), "b.txt".to_owned()),
+            (b.to_string_lossy().into_owned(), "a.txt".to_owned()),
+        ],
+        true,
+        0,
+    );
+    let ev_swap = host1.wait_for_file_op_terminal(&ops1, Duration::from_secs(10));
+    assert!(ev_swap.bridge.failures.is_empty());
+    assert_eq!(fs::read(&a).expect("a swapped"), b"ORIGINAL_B");
+    assert_eq!(fs::read(&b).expect("b swapped"), b"ORIGINAL_A");
+    assert!(ops1.can_undo());
+
+    // Now install a Phase 1 hook that creates a new external sentinel at `b.txt` (whose real
+    // content `ORIGINAL_A` was just staged) and cancels the Undo operation!
+    let ops1_for_hook = Arc::clone(&ops1);
+    let captured_staging: Arc<Mutex<Vec<(String, String, String)>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let captured_clone = Arc::clone(&captured_staging);
+    let b_for_hook = b.clone();
+    ops1.set_test_hooks(FileOpsTestHooks {
+        after_batch_rename_phase1: Some(Arc::new(move |triples| {
+            *captured_clone.lock() = triples.to_vec();
+            fs::write(&b_for_hook, b"NEW_EXTERNAL_OCCUPANT").expect("write occupant at b");
+            ops1_for_hook.cancel_current();
+        })),
+        ..Default::default()
+    });
+
+    assert!(ops1.execute_undo());
+    let ev_blocked = host1.wait_for_file_op_terminal(&ops1, Duration::from_secs(10));
+    assert_eq!(ev_blocked.bridge.kind, BridgeFileOpEventKind::Cancelled);
+
+    // Find the staging path that held `b.txt` (`ORIGINAL_A`).
+    let staged_b = captured_staging
+        .lock()
+        .iter()
+        .find(|(src, _, _)| src.ends_with("b.txt"))
+        .map(|(_, stg, _)| stg.clone())
+        .expect("b.txt was staged");
+
+    // New occupant at `b.txt` survives untouched; `a.txt` was restored cleanly; original `b.txt`
+    // (`ORIGINAL_A`) remains recoverable at the exact reported staging path!
+    assert_eq!(
+        fs::read(&b).expect("external occupant intact"),
+        b"NEW_EXTERNAL_OCCUPANT"
+    );
+    assert_eq!(fs::read(&a).expect("a restored cleanly"), b"ORIGINAL_B");
+    assert_eq!(
+        fs::read(&staged_b).expect("staged original recoverable"),
+        b"ORIGINAL_A"
+    );
+    assert!(
+        ev_blocked
+            .bridge
+            .failures
+            .iter()
+            .any(|f| f.path == staged_b && f.cleanup_hresult < 0 && f.details.contains(&staged_b)),
+        "failures must report actual recovery staging path and cleanup error: {:?}",
+        ev_blocked.bridge.failures
+    );
+
+    // Undo stack MUST retain ONLY retryable `a.txt` (NOT `b.txt` which is now occupied by an
+    // external writer!), preventing retry against the occupant!
+    assert_eq!(ops1.pending_history_token_count(), 0);
+    let remaining_undo = ops1.undo_history_snapshot();
+    assert_eq!(remaining_undo.len(), 1);
+    assert_eq!(remaining_undo.peek().unwrap().paths.len(), 1);
+    assert!(
+        remaining_undo.peek().unwrap().paths[0]
+            .resulting_path
+            .ends_with("a.txt"),
+        "blocked b.txt must be excluded from retryable undo stack: {:?}",
+        remaining_undo.peek().unwrap().paths
+    );
+    ops1.stop();
+
+    // 2. Partial commit in Phase 2 of a cyclic rename (`x -> y`, `y -> z`, `z -> x`):
+    //    After `x -> y` commits, an external writer occupies `z` (causing `y -> z` to fail) AND
+    //    uncommitting `x -> y` is blocked (`ERROR_SHARING_VIOLATION`), so `x -> y` remains
+    //    committed at `y` while `y`'s original remains recoverable at its `.ff_batch_*.tmp` path
+    //    and `z` restores cleanly to `z`? Wait: `z` is occupied by external sentinel so `z` is
+    //    also stranded at its staging path! Every reported committed & recoverable identity must
+    //    agree 100% with the actual files on disk.
+    let sub2 = dir.path().join("partial_cycle");
+    fs::create_dir_all(&sub2).expect("mkdir sub2");
+    let x = sub2.join("x.txt");
+    let y = sub2.join("y.txt");
+    let z = sub2.join("z.txt");
+    fs::write(&x, b"PAYLOAD_X").expect("write x");
+    fs::write(&y, b"PAYLOAD_Y").expect("write y");
+    fs::write(&z, b"PAYLOAD_Z").expect("write z");
+
+    let host2 = TestHostWindow::new(ConflictChoice::Cancel);
+    let ops2 = FileOperations::new();
+    assert!(ops2.start(host2.bridge_hwnd()));
+
+    let staged_cycle: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+    let staged_cycle_clone = Arc::clone(&staged_cycle);
+    let z_for_hook = z.clone();
+    ops2.set_test_hooks(FileOpsTestHooks {
+        after_batch_rename_phase1: Some(Arc::new(move |triples| {
+            *staged_cycle_clone.lock() = triples.to_vec();
+        })),
+        after_batch_rename_phase2_commit: Some(Arc::new(move |idx, _src, _stg, _tgt| {
+            if idx == 0 {
+                // External writer creates a conflicting file at `z.txt`, causing step 1 (`y -> z`)
+                // to fail AND blocking `z`'s rollback!
+                fs::write(&z_for_hook, b"EXTERNAL_AT_Z").expect("write external z");
+            }
+        })),
+        before_batch_rename_uncommit: Some(Arc::new(|idx, _tgt, _stg| {
+            if idx == 0 {
+                // Simulate external handle locking committed `y.txt` so uncommit fails.
+                Some(E_FAIL.0)
+            } else {
+                None
+            }
+        })),
+        ..Default::default()
+    });
+
+    ops2.enqueue_batch_rename(
+        vec![
+            (x.to_string_lossy().into_owned(), "y.txt".to_owned()),
+            (y.to_string_lossy().into_owned(), "z.txt".to_owned()),
+            (z.to_string_lossy().into_owned(), "x.txt".to_owned()),
+        ],
+        true,
+        0,
+    );
+    let ev_partial = host2.wait_for_file_op_terminal(&ops2, Duration::from_secs(10));
+
+    let triples = staged_cycle.lock().clone();
+    let stg_y = triples[1].1.clone();
+    let stg_z = triples[2].1.clone();
+
+    // Actual files on disk:
+    // - `y.txt` holds `PAYLOAD_X` (committed `x -> y`, uncommit blocked)
+    // - `z.txt` holds `EXTERNAL_AT_Z` (external writer survived!)
+    // - `stg_y` holds `PAYLOAD_Y` (blocked because `y.txt` is occupied by committed `x -> y`)
+    // - `stg_z` holds `PAYLOAD_Z` (blocked because `z.txt` is occupied by external writer)
+    assert_eq!(fs::read(&y).expect("y holds committed x"), b"PAYLOAD_X");
+    assert_eq!(fs::read(&z).expect("z external occupant"), b"EXTERNAL_AT_Z");
+    assert_eq!(fs::read(&stg_y).expect("stg_y holds y"), b"PAYLOAD_Y");
+    assert_eq!(fs::read(&stg_z).expect("stg_z holds z"), b"PAYLOAD_Z");
+    assert!(!x.exists());
+
+    // Reported committed history agrees 100% with the single actually committed file (`x -> y`).
+    assert_eq!(ev_partial.bridge.completed, 1);
+    let undo_partial = ops2
+        .undo_history_snapshot()
+        .peek()
+        .cloned()
+        .expect("committed x->y recorded");
+    assert_eq!(undo_partial.paths.len(), 1);
+    assert_eq!(undo_partial.paths[0].original_path, x.to_string_lossy());
+    assert_eq!(undo_partial.paths[0].resulting_path, y.to_string_lossy());
+
+    // Both stranded files (`stg_y` and `stg_z`) are explicitly reported with recovery paths.
+    assert!(
+        ev_partial
+            .bridge
+            .failures
+            .iter()
+            .any(|f| f.path == stg_y && f.cleanup_hresult < 0),
+        "stg_y missing from failures: {:?}",
+        ev_partial.bridge.failures
+    );
+    assert!(
+        ev_partial
+            .bridge
+            .failures
+            .iter()
+            .any(|f| f.path == stg_z && f.cleanup_hresult < 0),
+        "stg_z missing from failures: {:?}",
+        ev_partial.bridge.failures
+    );
+
+    ops2.stop();
 }

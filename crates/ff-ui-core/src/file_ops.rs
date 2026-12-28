@@ -666,6 +666,7 @@ pub struct UndoRedoReconciler {
     pub redo: OperationHistory,
     pending_undos: BTreeMap<u64, ReversibleOperation>,
     pending_redos: BTreeMap<u64, ReversibleOperation>,
+    reconciled_normal_ops: BTreeSet<u64>,
     next_token: u64,
 }
 
@@ -685,9 +686,28 @@ impl UndoRedoReconciler {
         !self.redo.is_empty()
     }
 
+    #[must_use]
+    pub fn pending_token_count(&self) -> usize {
+        self.pending_undos.len() + self.pending_redos.len()
+    }
+
     pub fn record_completed_normal(&mut self, operation: ReversibleOperation) {
         self.redo = OperationHistory::new();
         self.undo.push(operation);
+    }
+
+    /// Records a completed normal operation at most once per non-zero `operation_id`.
+    /// Returns `true` when the operation advanced history, `false` on duplicate delivery.
+    pub fn record_completed_normal_with_id(
+        &mut self,
+        operation_id: u64,
+        operation: ReversibleOperation,
+    ) -> bool {
+        if operation_id != 0 && !self.reconciled_normal_ops.insert(operation_id) {
+            return false;
+        }
+        self.record_completed_normal(operation);
+        true
     }
 
     fn alloc_token(&mut self) -> u64 {
@@ -2201,5 +2221,42 @@ mod tests {
         );
         assert!(!rec_irrev.can_undo());
         assert!(!rec_irrev.can_redo());
+        assert_eq!(rec_irrev.pending_token_count(), 0);
+
+        // 5. Idempotent normal-operation reconciliation by operation_id (O2) and
+        //    non-retryable blocked rollback suppression (O3).
+        let mut rec_idem = UndoRedoReconciler::new();
+        let op = ReversibleOperation {
+            kind: ReversibleOperationKind::Rename,
+            paths: vec![ReversiblePath {
+                original_path: r"C:\Dir\a.txt".to_owned(),
+                resulting_path: r"C:\Dir\b.txt".to_owned(),
+                shell_item_id: vec![],
+            }],
+        };
+        assert!(rec_idem.record_completed_normal_with_id(42, op.clone()));
+        assert!(!rec_idem.record_completed_normal_with_id(42, op.clone()));
+        assert!(!rec_idem.record_completed_normal_with_id(42, op));
+        assert_eq!(rec_idem.undo.len(), 1);
+
+        let (tok_blk, _) = rec_idem.begin_undo().unwrap();
+        assert_eq!(rec_idem.pending_token_count(), 1);
+        let blk_res = rec_idem.reconcile_terminal_outcomes(
+            tok_blk,
+            true,
+            &[HistoryRootOutcome {
+                root_index: 0,
+                outcome: HistoryItemOutcome::Irreversible {
+                    reason: r"Rollback blocked; file remains at C:\Dir\.ff_batch_1_1.tmp"
+                        .to_owned(),
+                },
+            }],
+        );
+        assert!(blk_res.consumed);
+        assert_eq!(blk_res.retryable_count, 0);
+        assert_eq!(blk_res.irreversible_count, 1);
+        assert_eq!(rec_idem.pending_token_count(), 0);
+        assert!(!rec_idem.can_undo());
+        assert!(!rec_idem.can_redo());
     }
 }
