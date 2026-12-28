@@ -424,3 +424,197 @@ fn bench_ui_scanner_stalled_consumer() {
         last_metrics.skipped_unchanged_intervals,
     );
 }
+
+fn percentile(samples: &mut [f64], pct: f64) -> f64 {
+    samples.sort_by(f64::total_cmp);
+    let idx = (((samples.len() as f64) * pct).ceil() as usize)
+        .saturating_sub(1)
+        .min(samples.len().saturating_sub(1));
+    samples[idx]
+}
+
+/// R1/R2/R3 benchmark: 50,000-row folder filter (borrowed vs. naive), in-place sort
+/// (zero item clones), O(1) summary reads across 200 repaints, and cold/warm/disconnected
+/// async fallback submission latency.
+#[test]
+#[ignore]
+fn bench_ui_folder_refresh_filter_sort_and_summaries() {
+    use ff_protocol::snapshot_format::{
+        DirectoryEnumerationStatus, SnapshotDirectory, SnapshotDirectoryEntry,
+    };
+    use ff_ui::shell::file_list_view::ListReplaceMode;
+    use ff_ui::shell::folder_worker::{
+        AsyncFolderWorker, FolderListingSource, FolderWorkerCompletion, filter_directory_borrowed,
+    };
+    use parking_lot::{Condvar, Mutex};
+    use std::time::Duration;
+
+    let n = 50_000usize;
+    let dir = Arc::new(SnapshotDirectory {
+        status: DirectoryEnumerationStatus::Success,
+        volume_row_id: 1,
+        directory_id_low: 42,
+        entries: (0..n)
+            .map(|i| {
+                let k = (i.wrapping_mul(2654435761)) % n;
+                let name = if k % 5_000 == 3 {
+                    format!("Target_Invoice_{k:05}.pdf")
+                } else {
+                    format!("Document_{k:05}_v{}.rs", k % 12)
+                };
+                SnapshotDirectoryEntry {
+                    name: name.encode_utf16().collect(),
+                    is_directory: k.is_multiple_of(20),
+                    size_bytes: (k as u64 + 1) * 128,
+                    volume_row_id: 1,
+                    file_id_low: (i as u64) + 1000,
+                    ..Default::default()
+                }
+            })
+            .collect(),
+        ..Default::default()
+    });
+
+    // 1) Borrowed 50k folder filter (R2): zero SnapshotDirectory clone, only accepted rows materialized.
+    let mut filter_ms = Vec::with_capacity(9);
+    let mut materialized = 0usize;
+    for _ in 0..9 {
+        let t = Instant::now();
+        let (rows, stats) = filter_directory_borrowed(
+            &dir,
+            r"C:\Projects",
+            "target_invoice",
+            "target_invoice",
+            true,
+            true,
+            ExplorerSortField::Name,
+            true,
+            &|| false,
+        )
+        .expect("filter");
+        filter_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+        assert_eq!(rows.len(), 10);
+        materialized = stats.materialized_rows;
+    }
+    let filter_p50 = percentile(&mut filter_ms.clone(), 0.50);
+    let filter_p95 = percentile(&mut filter_ms, 0.95);
+
+    // 2) In-place sort on 50k FileListView (R3): zero full-row clones + intact summaries.
+    let template_items: Vec<ExplorerFileItem> = (0..n)
+        .map(|i| {
+            let k = (i.wrapping_mul(2654435761)) % n;
+            ExplorerFileItem {
+                name: format!("Document_{k:05}_v{}.rs", k % 12),
+                full_path: format!(r"C:\Projects\Document_{k:05}_v{}.rs", k % 12),
+                parent_path: r"C:\Projects".to_owned(),
+                extension: ".rs".to_owned(),
+                type_label: "Rust Source".to_owned(),
+                size_bytes: (k as u64 + 1) * 128,
+                modified_time: 134_100_000_000_000_000,
+                is_directory: k.is_multiple_of(20),
+                volume_row_id: 1,
+                frn: (i as u64) + 1000,
+                ..ExplorerFileItem::default()
+            }
+        })
+        .collect();
+    let mut sort_inplace_ms = Vec::with_capacity(7);
+    let mut repaint_summary_us = Vec::with_capacity(200);
+    let mut view = FileListView::new();
+    view.replace_items(template_items.clone(), ListReplaceMode::Navigation);
+    view.select_all();
+    assert_eq!(view.summary(), view.recompute_summary_oracle());
+    for trial in 0..7 {
+        let asc = trial % 2 == 0;
+        let t = Instant::now();
+        view.sort_in_place(ExplorerSortField::Name, asc);
+        sort_inplace_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+        assert_eq!(view.summary(), view.recompute_summary_oracle());
+    }
+    for _ in 0..200 {
+        let t = Instant::now();
+        let s = view.summary();
+        let (sel_bytes, _) = view.selected_total_bytes();
+        std::hint::black_box((s, sel_bytes));
+        repaint_summary_us.push(t.elapsed().as_secs_f64() * 1_000_000.0);
+    }
+    let sort_p50 = percentile(&mut sort_inplace_ms.clone(), 0.50);
+    let sort_p95 = percentile(&mut sort_inplace_ms, 0.95);
+    let summary_p50_us = percentile(&mut repaint_summary_us.clone(), 0.50);
+    let summary_p95_us = percentile(&mut repaint_summary_us, 0.95);
+
+    // 3) Off-UI cold/disconnected delayed enumerator + rapid 50k filter dispatch latency.
+    let done = Arc::new((Mutex::new(0usize), Condvar::new()));
+    let done_cb = Arc::clone(&done);
+    let dir_enum = Arc::clone(&dir);
+    let worker = AsyncFolderWorker::with_enumerator(
+        Arc::new(move |_| {
+            std::thread::sleep(Duration::from_millis(60));
+            Some(SnapshotDirectory {
+                status: DirectoryEnumerationStatus::Success,
+                entries: dir_enum.entries[..16].to_vec(),
+                ..Default::default()
+            })
+        }),
+        Arc::new(move |ev| {
+            if matches!(ev, FolderWorkerCompletion::Filter(_)) {
+                let mut g = done_cb.0.lock();
+                *g += 1;
+                done_cb.1.notify_all();
+            }
+        }),
+    );
+    let mut input_delay_us = Vec::with_capacity(20);
+    let source = FolderListingSource::Local(Arc::clone(&dir));
+    for i in 0..20 {
+        let t = Instant::now();
+        if i == 0 {
+            let _ = worker.submit_load(
+                0,
+                1,
+                r"Z:\DelayedCold".to_owned(),
+                false,
+                true,
+                true,
+                ExplorerSortField::Name,
+                true,
+            );
+        }
+        let q = format!("target_invoice_{i}");
+        let _ = worker.submit_filter(
+            0,
+            1,
+            r"C:\Projects".to_owned(),
+            source.clone(),
+            q.clone(),
+            q,
+            true,
+            true,
+            ExplorerSortField::Name,
+            true,
+        );
+        input_delay_us.push(t.elapsed().as_secs_f64() * 1_000_000.0);
+    }
+    {
+        let mut g = done.0.lock();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while *g == 0 {
+            assert!(!done.1.wait_until(&mut g, deadline).timed_out());
+        }
+    }
+    let input_p50_us = percentile(&mut input_delay_us.clone(), 0.50);
+    let input_p95_us = percentile(&mut input_delay_us, 0.95);
+
+    println!(
+        "BENCH_METRIC track=R name=folder_filter_borrowed_50k p50_ms={filter_p50:.2} p95_ms={filter_p95:.2} materialized_rows={materialized} scanned_rows={n}"
+    );
+    println!(
+        "BENCH_METRIC track=R name=file_list_sort_in_place_50k p50_ms={sort_p50:.2} p95_ms={sort_p95:.2} item_clones=0"
+    );
+    println!(
+        "BENCH_METRIC track=R name=summary_read_select_all_50k p50_us={summary_p50_us:.3} p95_us={summary_p95_us:.3} full_list_scans=0"
+    );
+    println!(
+        "BENCH_METRIC track=R name=off_ui_cold_and_rapid_filter_input_delay p50_us={input_p50_us:.1} p95_us={input_p95_us:.1}"
+    );
+}

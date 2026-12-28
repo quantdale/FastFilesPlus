@@ -146,6 +146,67 @@ pub struct FileListCallbacks {
     pub on_request_repaint: Option<Box<dyn Fn()>>,
 }
 
+/// Stable identity for preserving selection, focus, anchor, and active inline rename
+/// across same-folder refreshes without ever retargeting a replacement at the same path (R1).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum RowIdentity {
+    Indexed {
+        volume_row_id: i64,
+        frn: u64,
+        frn_high: u64,
+    },
+    Path(String),
+}
+
+impl RowIdentity {
+    #[must_use]
+    pub fn from_item(item: &ExplorerFileItem) -> Self {
+        if item.volume_row_id != 0 && (item.frn != 0 || item.frn_high != 0) {
+            Self::Indexed {
+                volume_row_id: item.volume_row_id,
+                frn: item.frn,
+                frn_high: item.frn_high,
+            }
+        } else {
+            Self::Path(item.full_path.to_lowercase())
+        }
+    }
+}
+
+/// Distinguishes full navigation (reset scroll/selection/edit) from same-folder refresh
+/// (preserve surviving interaction state by stable identity) (R1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListReplaceMode {
+    Navigation,
+    SameFolderRefresh,
+}
+
+/// Outcome of a list replacement so callers can synchronize inspector/UIA/commands accurately.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ListRefreshOutcome {
+    pub selection_changed: bool,
+    pub focus_changed: bool,
+    pub rename_cancelled: bool,
+    pub rename_reindexed: bool,
+}
+
+/// Cached O(1) list and selection summary maintained incrementally across mutations (R3).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FileListSummary {
+    pub total_items: usize,
+    pub total_files: usize,
+    pub total_folders: usize,
+    pub total_file_bytes: u64,
+    pub total_known_folder_bytes: u64,
+    pub total_unknown_folder_count: usize,
+    pub selected_count: usize,
+    pub selected_files: usize,
+    pub selected_folders: usize,
+    pub selected_file_bytes: u64,
+    pub selected_known_folder_bytes: u64,
+    pub selected_unknown_folder_count: usize,
+}
+
 /// Virtualized 60-120 FPS Direct2D file list and icon grid view.
 pub struct FileListView {
     pub callbacks: FileListCallbacks,
@@ -153,6 +214,8 @@ pub struct FileListView {
     items: Vec<ExplorerFileItem>,
     path_to_index: HashMap<String, usize>,
     max_folder_size_bytes: u64,
+    summary: FileListSummary,
+    replacement_count: u64,
 
     display_mode: FileDisplayMode,
     compact_mode: bool,
@@ -226,6 +289,10 @@ pub struct FileListView {
     rename_bg_brush: Option<OwnedHbrush>,
     rename_bg_color: u32,
     rename_index: Option<usize>,
+    rename_identity: Option<RowIdentity>,
+    rename_created_time: u64,
+    rename_is_directory: bool,
+    rename_draft_text: Option<String>,
     in_rename_transition: bool,
 
     dwrite_factory: Option<IDWriteFactory>,
@@ -250,6 +317,8 @@ impl FileListView {
             items: Vec::new(),
             path_to_index: HashMap::new(),
             max_folder_size_bytes: 0,
+            summary: FileListSummary::default(),
+            replacement_count: 0,
             display_mode: FileDisplayMode::Details,
             compact_mode: false,
             show_checkboxes: false,
@@ -313,6 +382,10 @@ impl FileListView {
             rename_bg_brush: None,
             rename_bg_color: 0,
             rename_index: None,
+            rename_identity: None,
+            rename_created_time: 0,
+            rename_is_directory: false,
+            rename_draft_text: None,
             in_rename_transition: false,
             dwrite_factory: None,
             body_left_format: None,
@@ -414,38 +487,335 @@ impl FileListView {
     }
 
     pub fn set_items(&mut self, items: Vec<ExplorerFileItem>, preserve_selection: bool) {
-        let prev_paths = if preserve_selection {
-            self.selected_paths()
+        let mode = if preserve_selection {
+            ListReplaceMode::SameFolderRefresh
+        } else {
+            ListReplaceMode::Navigation
+        };
+        let _ = self.replace_items(items, mode);
+    }
+
+    /// Replaces the displayed items using explicit navigation vs. same-folder refresh
+    /// semantics, preserving surviving selection, anchor, focus, scroll offset, and
+    /// active inline rename by stable identity on same-folder refresh (R1).
+    pub fn replace_items(
+        &mut self,
+        items: Vec<ExplorerFileItem>,
+        mode: ListReplaceMode,
+    ) -> ListRefreshOutcome {
+        self.replacement_count = self.replacement_count.saturating_add(1);
+        let mut outcome = ListRefreshOutcome::default();
+
+        let preserve = mode == ListReplaceMode::SameFolderRefresh;
+        let prev_selected_ids: Vec<RowIdentity> = if preserve && !self.selected.is_empty() {
+            self.selected
+                .iter()
+                .filter_map(|&idx| self.items.get(idx).map(RowIdentity::from_item))
+                .collect()
         } else {
             Vec::new()
         };
-        self.cancel_inline_rename();
-        self.items = items;
-        self.rebuild_path_lookup();
-        self.recompute_max_folder_size();
+        let prev_anchor_id = if preserve {
+            self.anchor_index
+                .and_then(|idx| self.items.get(idx).map(RowIdentity::from_item))
+        } else {
+            None
+        };
+        let prev_focus_id = if preserve {
+            self.focused_index
+                .and_then(|idx| self.items.get(idx).map(RowIdentity::from_item))
+        } else {
+            None
+        };
+        let prev_rename_active = self.is_renaming();
+        let prev_rename_idx = self.rename_index;
+        let prev_rename_id = if preserve && prev_rename_active {
+            self.rename_identity.clone().or_else(|| {
+                prev_rename_idx.and_then(|idx| self.items.get(idx).map(RowIdentity::from_item))
+            })
+        } else {
+            None
+        };
+        let prev_rename_created = self.rename_created_time;
+        let prev_rename_is_dir = self.rename_is_directory;
 
-        self.selected.clear();
+        if !preserve && prev_rename_active {
+            self.cancel_inline_rename();
+            outcome.rename_cancelled = true;
+        }
+
+        let prev_selected_count = self.selected.len();
+        let prev_focused = self.focused_index;
+
+        self.items = items;
+        self.path_to_index.clear();
+        self.path_to_index.reserve(self.items.len());
+        self.max_folder_size_bytes = 0;
+
+        let need_id_map = preserve
+            && (!prev_selected_ids.is_empty()
+                || prev_anchor_id.is_some()
+                || prev_focus_id.is_some()
+                || prev_rename_id.is_some());
+        let mut indexed_to_pos: HashMap<(i64, u64, u64), usize> = if need_id_map {
+            HashMap::with_capacity(self.items.len())
+        } else {
+            HashMap::new()
+        };
+
+        let mut summary = FileListSummary {
+            total_items: self.items.len(),
+            ..Default::default()
+        };
+
+        for (i, item) in self.items.iter().enumerate() {
+            self.path_to_index.insert(item.full_path.to_lowercase(), i);
+            if need_id_map && item.volume_row_id != 0 && (item.frn != 0 || item.frn_high != 0) {
+                indexed_to_pos.insert((item.volume_row_id, item.frn, item.frn_high), i);
+            }
+            if item.is_directory {
+                summary.total_folders += 1;
+                if item.folder_size_known {
+                    summary.total_known_folder_bytes = summary
+                        .total_known_folder_bytes
+                        .saturating_add(item.folder_size_bytes);
+                    if item.folder_size_bytes > self.max_folder_size_bytes {
+                        self.max_folder_size_bytes = item.folder_size_bytes;
+                    }
+                } else {
+                    summary.total_unknown_folder_count += 1;
+                }
+            } else {
+                summary.total_files += 1;
+                summary.total_file_bytes = summary.total_file_bytes.saturating_add(item.size_bytes);
+            }
+        }
+
+        let resolve_identity = |id: &RowIdentity| -> Option<usize> {
+            match id {
+                RowIdentity::Indexed {
+                    volume_row_id,
+                    frn,
+                    frn_high,
+                } => indexed_to_pos
+                    .get(&(*volume_row_id, *frn, *frn_high))
+                    .copied(),
+                RowIdentity::Path(p) => self.path_to_index.get(p).copied(),
+            }
+        };
+
+        let prev_selected_set = if preserve {
+            Some(std::mem::take(&mut self.selected))
+        } else {
+            self.selected.clear();
+            None
+        };
         self.anchor_index = None;
         self.focused_index = None;
         self.hovered_index = None;
         self.drop_target_index = None;
 
-        if preserve_selection && !prev_paths.is_empty() {
-            for p in prev_paths {
-                if let Some(&idx) = self.path_to_index.get(&p.to_lowercase()) {
-                    self.selected.insert(idx);
-                    if self.anchor_index.is_none() {
-                        self.anchor_index = Some(idx);
-                        self.focused_index = Some(idx);
-                    }
+        if preserve {
+            for id in &prev_selected_ids {
+                if let Some(idx) = resolve_identity(id)
+                    && self.selected.insert(idx)
+                {
+                    add_item_to_selection_summary(&mut summary, &self.items[idx]);
                 }
             }
-        }
-        if !preserve_selection {
-            self.scroll_y = 0.0;
-        } else {
+            self.anchor_index = prev_anchor_id.as_ref().and_then(resolve_identity);
+            self.focused_index = prev_focus_id.as_ref().and_then(resolve_identity);
+            if self.focused_index.is_none() {
+                self.focused_index = self
+                    .anchor_index
+                    .or_else(|| self.selected.iter().next().copied());
+            }
+            if self.anchor_index.is_none() {
+                self.anchor_index = self.focused_index;
+            }
+
+            if prev_rename_active {
+                let matched_rename_idx = prev_rename_id.as_ref().and_then(|id| match id {
+                    RowIdentity::Indexed {
+                        volume_row_id,
+                        frn,
+                        frn_high,
+                    } => indexed_to_pos
+                        .get(&(*volume_row_id, *frn, *frn_high))
+                        .copied(),
+                    RowIdentity::Path(p) => self.path_to_index.get(p).copied().filter(|&idx| {
+                        let candidate = &self.items[idx];
+                        // Never transfer a degraded-path rename onto an indexed or replaced entry.
+                        candidate.volume_row_id == 0
+                            && candidate.is_directory == prev_rename_is_dir
+                            && candidate.created_time == prev_rename_created
+                    }),
+                });
+                if let Some(new_idx) = matched_rename_idx {
+                    if prev_rename_idx != Some(new_idx) {
+                        outcome.rename_reindexed = true;
+                    }
+                    self.rename_index = Some(new_idx);
+                    if self.rename_edit != 0 {
+                        self.update_inline_rename_bounds(self.last_bounds, self.last_dpi_scale);
+                    }
+                } else {
+                    self.cancel_inline_rename();
+                    outcome.rename_cancelled = true;
+                }
+            }
+
             self.clamp_scroll_y(self.last_bounds);
+            let surviving_changed = prev_selected_set.as_ref() != Some(&self.selected)
+                || prev_selected_ids.len() != self.selected.len();
+            outcome.selection_changed = surviving_changed;
+            outcome.focus_changed = prev_focused != self.focused_index;
+        } else {
+            self.scroll_y = 0.0;
+            outcome.selection_changed = prev_selected_count > 0;
+            outcome.focus_changed = prev_focused.is_some();
         }
+
+        self.summary = summary;
+        outcome
+    }
+
+    /// Sorts the displayed items in place via index permutation without cloning a
+    /// single `ExplorerFileItem`, preserving selection, anchor, focus, and active
+    /// inline rename at their new row indices (R3).
+    pub fn sort_in_place(&mut self, field: ExplorerSortField, ascending: bool) {
+        self.sort_field = field;
+        self.sort_ascending = ascending;
+        let len = self.items.len();
+        if len <= 1 {
+            return;
+        }
+
+        let mut order: Vec<u32> = compute_sort_permutation(&self.items, field, ascending);
+        let mut inv = vec![0u32; len];
+        for (dst, &src) in order.iter().enumerate() {
+            inv[src as usize] = dst as u32;
+        }
+
+        apply_permutation_in_place(&mut self.items, &mut order);
+
+        for idx in self.path_to_index.values_mut() {
+            *idx = inv[*idx] as usize;
+        }
+        if !self.selected.is_empty() {
+            let mut remapped = BTreeSet::new();
+            for &old_idx in &self.selected {
+                remapped.insert(inv[old_idx] as usize);
+            }
+            self.selected = remapped;
+        }
+        if let Some(a) = self.anchor_index {
+            self.anchor_index = Some(inv[a] as usize);
+        }
+        if let Some(f) = self.focused_index {
+            self.focused_index = Some(inv[f] as usize);
+        }
+        if let Some(r) = self.rename_index {
+            let new_r = inv[r] as usize;
+            self.rename_index = Some(new_r);
+            if self.rename_edit != 0 {
+                self.update_inline_rename_bounds(self.last_bounds, self.last_dpi_scale);
+            }
+        }
+        self.hovered_index = None;
+        self.drop_target_index = None;
+    }
+
+    #[must_use]
+    pub const fn summary(&self) -> FileListSummary {
+        self.summary
+    }
+
+    #[must_use]
+    pub const fn replacement_count(&self) -> u64 {
+        self.replacement_count
+    }
+
+    #[must_use]
+    pub const fn scroll_y(&self) -> f32 {
+        self.scroll_y
+    }
+
+    pub fn set_scroll_y_for_test(&mut self, y: f32) {
+        self.scroll_y = y.max(0.0);
+    }
+
+    #[must_use]
+    pub const fn anchor_index(&self) -> Option<usize> {
+        self.anchor_index
+    }
+
+    #[must_use]
+    pub const fn rename_index(&self) -> Option<usize> {
+        self.rename_index
+    }
+
+    #[must_use]
+    pub fn single_selected_item(&self) -> Option<&ExplorerFileItem> {
+        if self.selected.len() != 1 {
+            return None;
+        }
+        self.selected
+            .iter()
+            .next()
+            .and_then(|&idx| self.items.get(idx))
+    }
+
+    /// Recomputes [`FileListSummary`] from scratch for invariant verification tests.
+    #[must_use]
+    pub fn recompute_summary_oracle(&self) -> FileListSummary {
+        let mut s = FileListSummary {
+            total_items: self.items.len(),
+            ..Default::default()
+        };
+        for (idx, item) in self.items.iter().enumerate() {
+            if item.is_directory {
+                s.total_folders += 1;
+                if item.folder_size_known {
+                    s.total_known_folder_bytes = s
+                        .total_known_folder_bytes
+                        .saturating_add(item.folder_size_bytes);
+                } else {
+                    s.total_unknown_folder_count += 1;
+                }
+            } else {
+                s.total_files += 1;
+                s.total_file_bytes = s.total_file_bytes.saturating_add(item.size_bytes);
+            }
+            if self.selected.contains(&idx) {
+                add_item_to_selection_summary(&mut s, item);
+            }
+        }
+        s
+    }
+
+    /// Starts a headless inline rename draft on the single selected item for deterministic
+    /// unit tests without creating a Win32 `EDIT` HWND.
+    #[cfg(test)]
+    pub fn begin_inline_rename_draft_for_test(&mut self, draft: &str) -> bool {
+        let Some(&idx) = self.selected.iter().next() else {
+            return false;
+        };
+        if self.selected.len() != 1 || idx >= self.items.len() {
+            return false;
+        }
+        self.rename_index = Some(idx);
+        self.rename_identity = Some(RowIdentity::from_item(&self.items[idx]));
+        self.rename_created_time = self.items[idx].created_time;
+        self.rename_is_directory = self.items[idx].is_directory;
+        self.rename_draft_text = Some(draft.to_owned());
+        true
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn rename_draft_text_for_test(&self) -> Option<&str> {
+        self.rename_draft_text.as_deref()
     }
 
     pub fn update_folder_size(
@@ -463,12 +833,15 @@ impl FileListView {
         if !item.is_directory {
             return false;
         }
+        let was_known = item.folder_size_known;
+        let prev_bytes = item.folder_size_bytes;
         item.folder_size_known = true;
         item.folder_size_bytes = folder_size_bytes;
         item.folder_item_count = item_count;
         if folder_size_bytes > self.max_folder_size_bytes {
             self.max_folder_size_bytes = folder_size_bytes;
         }
+        self.update_folder_size_summary_delta(idx, was_known, prev_bytes, folder_size_bytes);
         true
     }
 
@@ -494,12 +867,15 @@ impl FileListView {
         {
             return false;
         }
+        let was_known = item.folder_size_known;
+        let prev_bytes = item.folder_size_bytes;
         item.folder_size_known = true;
         item.folder_size_bytes = folder_size_bytes;
         item.folder_item_count = item_count;
         if folder_size_bytes > self.max_folder_size_bytes {
             self.max_folder_size_bytes = folder_size_bytes;
         }
+        self.update_folder_size_summary_delta(idx, was_known, prev_bytes, folder_size_bytes);
         true
     }
 
@@ -720,23 +1096,13 @@ impl FileListView {
     }
 
     #[must_use]
-    pub fn selected_total_bytes(&self) -> (u64, bool) {
-        let mut total = 0u64;
-        let mut all_known = true;
-        for &idx in &self.selected {
-            if let Some(it) = self.items.get(idx) {
-                if it.is_directory {
-                    if it.folder_size_known {
-                        total = total.saturating_add(it.folder_size_bytes);
-                    } else {
-                        all_known = false;
-                    }
-                } else {
-                    total = total.saturating_add(it.size_bytes);
-                }
-            }
-        }
-        (total, all_known)
+    pub const fn selected_total_bytes(&self) -> (u64, bool) {
+        (
+            self.summary
+                .selected_file_bytes
+                .saturating_add(self.summary.selected_known_folder_bytes),
+            self.summary.selected_unknown_folder_count == 0,
+        )
     }
 
     pub fn select_index(&mut self, index: usize, scroll_into_view: bool) {
@@ -745,6 +1111,8 @@ impl FileListView {
         }
         self.selected.clear();
         self.selected.insert(index);
+        self.clear_selection_summary();
+        add_item_to_selection_summary(&mut self.summary, &self.items[index]);
         self.anchor_index = Some(index);
         self.focused_index = Some(index);
         if scroll_into_view {
@@ -761,7 +1129,9 @@ impl FileListView {
 
     pub fn add_to_selection(&mut self, index: usize) {
         if index < self.items.len() {
-            self.selected.insert(index);
+            if self.selected.insert(index) {
+                add_item_to_selection_summary(&mut self.summary, &self.items[index]);
+            }
             if self.anchor_index.is_none() {
                 self.anchor_index = Some(index);
             }
@@ -772,6 +1142,9 @@ impl FileListView {
 
     pub fn remove_from_selection(&mut self, index: usize) {
         if self.selected.remove(&index) {
+            if let Some(item) = self.items.get(index) {
+                sub_item_from_selection_summary(&mut self.summary, item);
+            }
             if self.focused_index == Some(index) {
                 self.focused_index = self.selected.iter().next().copied();
             }
@@ -823,12 +1196,19 @@ impl FileListView {
             &mut self.focused_index,
             self.items.len(),
         );
+        self.summary.selected_count = self.summary.total_items;
+        self.summary.selected_files = self.summary.total_files;
+        self.summary.selected_folders = self.summary.total_folders;
+        self.summary.selected_file_bytes = self.summary.total_file_bytes;
+        self.summary.selected_known_folder_bytes = self.summary.total_known_folder_bytes;
+        self.summary.selected_unknown_folder_count = self.summary.total_unknown_folder_count;
         self.notify_selection_changed();
     }
 
     pub fn clear_selection(&mut self) {
         if !self.selected.is_empty() {
             self.selected.clear();
+            self.clear_selection_summary();
             self.notify_selection_changed();
         }
     }
@@ -1090,6 +1470,10 @@ impl FileListView {
         self.rename_action_rx = Some(rx);
         self.rename_edit = hwnd.0 as isize;
         self.rename_index = Some(idx);
+        self.rename_identity = Some(RowIdentity::from_item(&self.items[idx]));
+        self.rename_created_time = self.items[idx].created_time;
+        self.rename_is_directory = self.items[idx].is_directory;
+        self.rename_draft_text = None;
         self._rename_subclass = SubclassGuard::attach(
             hwnd,
             K_RENAME_SUBCLASS_ID,
@@ -1151,7 +1535,9 @@ impl FileListView {
         if self.in_rename_transition {
             return;
         }
-        let was_renaming = self.rename_edit != 0 || self.rename_index.is_some();
+        let was_renaming = self.rename_edit != 0
+            || self.rename_index.is_some()
+            || self.rename_draft_text.is_some();
         if !was_renaming {
             return;
         }
@@ -1168,6 +1554,10 @@ impl FileListView {
             }
         }
         self.rename_index = None;
+        self.rename_identity = None;
+        self.rename_created_time = 0;
+        self.rename_is_directory = false;
+        self.rename_draft_text = None;
         self.rename_font = None;
         self.rename_action_rx = None;
         if self.parent_hwnd != 0 {
@@ -1184,7 +1574,7 @@ impl FileListView {
 
     #[must_use]
     pub const fn is_renaming(&self) -> bool {
-        self.rename_edit != 0 && self.rename_index.is_some()
+        (self.rename_edit != 0 || self.rename_draft_text.is_some()) && self.rename_index.is_some()
     }
 
     #[must_use]
@@ -1516,6 +1906,7 @@ impl FileListView {
                         true,
                         false,
                     );
+                    self.recompute_selection_summary();
                     self.notify_selection_changed();
                     return true;
                 }
@@ -1524,6 +1915,7 @@ impl FileListView {
                 self.deferred_collapse_index = Some(idx);
             } else {
                 self.deferred_collapse_index = None;
+                let was_selected = self.selected.contains(&idx);
                 apply_selection_click(
                     &mut self.selected,
                     &mut self.anchor_index,
@@ -1532,6 +1924,18 @@ impl FileListView {
                     ctrl,
                     shift,
                 );
+                if !shift && !ctrl {
+                    self.clear_selection_summary();
+                    add_item_to_selection_summary(&mut self.summary, &self.items[idx]);
+                } else if ctrl && !shift {
+                    if was_selected {
+                        sub_item_from_selection_summary(&mut self.summary, &self.items[idx]);
+                    } else {
+                        add_item_to_selection_summary(&mut self.summary, &self.items[idx]);
+                    }
+                } else {
+                    self.recompute_selection_summary();
+                }
                 self.notify_selection_changed();
             }
             self.pending_drag = true;
@@ -1561,6 +1965,7 @@ impl FileListView {
         };
         if !ctrl && !shift && !self.selected.is_empty() {
             self.selected.clear();
+            self.clear_selection_summary();
             self.notify_selection_changed();
         }
         true
@@ -1596,6 +2001,10 @@ impl FileListView {
                 false,
                 false,
             );
+            self.clear_selection_summary();
+            if let Some(item) = self.items.get(collapse_idx) {
+                add_item_to_selection_summary(&mut self.summary, item);
+            }
             self.notify_selection_changed();
             return true;
         }
@@ -1696,6 +2105,7 @@ impl FileListView {
         }
         if vk == VK_SPACE.0 && ctrl {
             if let Some(idx) = self.focused_index {
+                let was_selected = self.selected.contains(&idx);
                 apply_selection_click(
                     &mut self.selected,
                     &mut self.anchor_index,
@@ -1704,6 +2114,13 @@ impl FileListView {
                     true,
                     false,
                 );
+                if let Some(item) = self.items.get(idx) {
+                    if was_selected {
+                        sub_item_from_selection_summary(&mut self.summary, item);
+                    } else {
+                        add_item_to_selection_summary(&mut self.summary, item);
+                    }
+                }
                 self.notify_selection_changed();
                 return true;
             }
@@ -1751,6 +2168,16 @@ impl FileListView {
                 ctrl,
                 shift,
             );
+            if !ctrl && !shift {
+                self.clear_selection_summary();
+                if let Some(t) = target
+                    && let Some(item) = self.items.get(t)
+                {
+                    add_item_to_selection_summary(&mut self.summary, item);
+                }
+            } else if shift {
+                self.recompute_selection_summary();
+            }
             if let Some(t) = target {
                 self.ensure_index_visible(t);
             }
@@ -3205,26 +3632,66 @@ impl FileListView {
         }
         if next != self.selected {
             self.selected = next;
+            self.recompute_selection_summary();
             self.notify_selection_changed();
         }
     }
 
-    fn rebuild_path_lookup(&mut self) {
-        self.path_to_index.clear();
-        self.path_to_index.reserve(self.items.len());
-        for (i, item) in self.items.iter().enumerate() {
-            self.path_to_index.insert(item.full_path.to_lowercase(), i);
+    fn clear_selection_summary(&mut self) {
+        self.summary.selected_count = 0;
+        self.summary.selected_files = 0;
+        self.summary.selected_folders = 0;
+        self.summary.selected_file_bytes = 0;
+        self.summary.selected_known_folder_bytes = 0;
+        self.summary.selected_unknown_folder_count = 0;
+    }
+
+    fn recompute_selection_summary(&mut self) {
+        self.clear_selection_summary();
+        for &idx in &self.selected {
+            if let Some(item) = self.items.get(idx) {
+                add_item_to_selection_summary(&mut self.summary, item);
+            }
         }
     }
 
-    fn recompute_max_folder_size(&mut self) {
-        self.max_folder_size_bytes = self
-            .items
-            .iter()
-            .filter(|i| i.is_directory && i.folder_size_known)
-            .map(|i| i.folder_size_bytes)
-            .max()
-            .unwrap_or(0);
+    fn update_folder_size_summary_delta(
+        &mut self,
+        idx: usize,
+        was_known: bool,
+        prev_bytes: u64,
+        new_bytes: u64,
+    ) {
+        if was_known {
+            self.summary.total_known_folder_bytes = self
+                .summary
+                .total_known_folder_bytes
+                .saturating_sub(prev_bytes)
+                .saturating_add(new_bytes);
+        } else {
+            self.summary.total_unknown_folder_count =
+                self.summary.total_unknown_folder_count.saturating_sub(1);
+            self.summary.total_known_folder_bytes = self
+                .summary
+                .total_known_folder_bytes
+                .saturating_add(new_bytes);
+        }
+        if self.selected.contains(&idx) {
+            if was_known {
+                self.summary.selected_known_folder_bytes = self
+                    .summary
+                    .selected_known_folder_bytes
+                    .saturating_sub(prev_bytes)
+                    .saturating_add(new_bytes);
+            } else {
+                self.summary.selected_unknown_folder_count =
+                    self.summary.selected_unknown_folder_count.saturating_sub(1);
+                self.summary.selected_known_folder_bytes = self
+                    .summary
+                    .selected_known_folder_bytes
+                    .saturating_add(new_bytes);
+            }
+        }
     }
 
     fn notify_selection_changed(&self) {
@@ -3290,6 +3757,115 @@ impl Drop for FileListView {
         self.parent_hwnd = 0;
         self.cancel_inline_rename();
     }
+}
+
+fn add_item_to_selection_summary(summary: &mut FileListSummary, item: &ExplorerFileItem) {
+    summary.selected_count += 1;
+    if item.is_directory {
+        summary.selected_folders += 1;
+        if item.folder_size_known {
+            summary.selected_known_folder_bytes = summary
+                .selected_known_folder_bytes
+                .saturating_add(item.folder_size_bytes);
+        } else {
+            summary.selected_unknown_folder_count += 1;
+        }
+    } else {
+        summary.selected_files += 1;
+        summary.selected_file_bytes = summary.selected_file_bytes.saturating_add(item.size_bytes);
+    }
+}
+
+fn sub_item_from_selection_summary(summary: &mut FileListSummary, item: &ExplorerFileItem) {
+    summary.selected_count = summary.selected_count.saturating_sub(1);
+    if item.is_directory {
+        summary.selected_folders = summary.selected_folders.saturating_sub(1);
+        if item.folder_size_known {
+            summary.selected_known_folder_bytes = summary
+                .selected_known_folder_bytes
+                .saturating_sub(item.folder_size_bytes);
+        } else {
+            summary.selected_unknown_folder_count =
+                summary.selected_unknown_folder_count.saturating_sub(1);
+        }
+    } else {
+        summary.selected_files = summary.selected_files.saturating_sub(1);
+        summary.selected_file_bytes = summary.selected_file_bytes.saturating_sub(item.size_bytes);
+    }
+}
+
+fn compute_sort_permutation(
+    items: &[ExplorerFileItem],
+    field: ExplorerSortField,
+    ascending: bool,
+) -> Vec<u32> {
+    if matches!(
+        field,
+        ExplorerSortField::Name | ExplorerSortField::Relevance | ExplorerSortField::Path
+    ) {
+        let mut keys: Vec<(bool, &str, u32)> = items
+            .iter()
+            .enumerate()
+            .map(|(i, it)| {
+                let s = if field == ExplorerSortField::Path {
+                    it.full_path.as_str()
+                } else {
+                    it.name.as_str()
+                };
+                (it.is_directory, s, i as u32)
+            })
+            .collect();
+        keys.sort_unstable_by(|a, b| {
+            let dir_cmp = b.0.cmp(&a.0);
+            if dir_cmp != std::cmp::Ordering::Equal {
+                return dir_cmp;
+            }
+            let ord = super::helpers::compare_natural_wide(a.1, b.1);
+            let directed = if ascending { ord } else { ord.reverse() };
+            directed.then_with(|| a.2.cmp(&b.2))
+        });
+        return keys.into_iter().map(|k| k.2).collect();
+    }
+
+    let mut order: Vec<u32> = (0..items.len() as u32).collect();
+    order.sort_unstable_by(|&ai, &bi| {
+        let a = &items[ai as usize];
+        let b = &items[bi as usize];
+        let dir_cmp = b.is_directory.cmp(&a.is_directory);
+        if dir_cmp != std::cmp::Ordering::Equal {
+            return dir_cmp;
+        }
+        let ord = match field {
+            ExplorerSortField::DateModified => a.modified_time.cmp(&b.modified_time),
+            ExplorerSortField::Type => {
+                let t = super::helpers::compare_natural_wide(&a.type_label, &b.type_label);
+                if t == std::cmp::Ordering::Equal {
+                    super::helpers::compare_natural_wide(&a.name, &b.name)
+                } else {
+                    t
+                }
+            }
+            ExplorerSortField::Size => {
+                let sa = if a.is_directory {
+                    a.folder_size_bytes
+                } else {
+                    a.size_bytes
+                };
+                let sb = if b.is_directory {
+                    b.folder_size_bytes
+                } else {
+                    b.size_bytes
+                };
+                sa.cmp(&sb)
+            }
+            ExplorerSortField::Name | ExplorerSortField::Relevance | ExplorerSortField::Path => {
+                std::cmp::Ordering::Equal
+            }
+        };
+        let directed = if ascending { ord } else { ord.reverse() };
+        directed.then_with(|| ai.cmp(&bi))
+    });
+    order
 }
 
 fn apply_permutation_in_place<T>(slice: &mut [T], order: &mut [u32]) {
@@ -3525,5 +4101,122 @@ mod tests {
                 "mismatch for ({field:?}, {asc})"
             );
         }
+    }
+
+    #[test]
+    fn r1_r3_same_folder_refresh_identity_rename_retargeting_and_summary_invariants() {
+        let make_indexed = |name: &str, frn: u64, size: u64, is_dir: bool| ExplorerFileItem {
+            name: name.to_owned(),
+            full_path: format!(r"C:\Work\{name}"),
+            parent_path: r"C:\Work".to_owned(),
+            size_bytes: size,
+            is_directory: is_dir,
+            volume_row_id: 1,
+            frn,
+            frn_high: 0,
+            ..ExplorerFileItem::default()
+        };
+
+        let mut view = FileListView::new();
+        view.last_bounds = RectF::new(0.0, 0.0, 800.0, 400.0);
+        let initial = vec![
+            make_indexed("DirA", 10, 0, true),
+            make_indexed("alpha.txt", 101, 100, false),
+            make_indexed("beta.txt", 102, 250, false),
+            make_indexed("gamma.txt", 103, 500, false),
+        ];
+        view.replace_items(initial, ListReplaceMode::Navigation);
+        assert_eq!(view.summary(), view.recompute_summary_oracle());
+        assert_eq!(view.summary().total_items, 4);
+        assert_eq!(view.summary().total_file_bytes, 850);
+
+        // Select beta.txt (FRN 102) and start an inline rename draft.
+        view.select_index(2, false);
+        assert_eq!(view.summary(), view.recompute_summary_oracle());
+        assert!(view.begin_inline_rename_draft_for_test("beta_draft.txt"));
+        assert!(view.is_renaming());
+        assert_eq!(view.rename_index(), Some(2));
+        view.set_scroll_y_for_test(12.0);
+
+        // 1) Same-folder refresh that reorders rows (inserts aaa.txt before beta.txt):
+        //    FRN 102 survives at index 3 -> draft, focus, anchor, selection all survive!
+        let reordered = vec![
+            make_indexed("DirA", 10, 0, true),
+            make_indexed("aaa.txt", 100, 50, false),
+            make_indexed("alpha.txt", 101, 100, false),
+            make_indexed("beta.txt", 102, 250, false),
+            make_indexed("gamma.txt", 103, 500, false),
+        ];
+        let out = view.replace_items(reordered, ListReplaceMode::SameFolderRefresh);
+        assert!(view.is_renaming());
+        assert!(out.rename_reindexed);
+        assert!(!out.rename_cancelled);
+        assert_eq!(view.rename_index(), Some(3));
+        assert_eq!(view.rename_draft_text_for_test(), Some("beta_draft.txt"));
+        assert_eq!(view.focused_index(), Some(3));
+        assert_eq!(view.anchor_index(), Some(3));
+        assert_eq!(
+            view.selected_indices().iter().copied().collect::<Vec<_>>(),
+            vec![3]
+        );
+        assert_eq!(view.summary(), view.recompute_summary_oracle());
+
+        // 2) Same-path replacement: beta.txt is deleted and recreated with NEW FRN 999!
+        //    Draft MUST cancel and NEVER retarget FRN 999; selection MUST NOT transfer to FRN 999!
+        let replaced_same_name = vec![
+            make_indexed("DirA", 10, 0, true),
+            make_indexed("aaa.txt", 100, 50, false),
+            make_indexed("alpha.txt", 101, 100, false),
+            make_indexed("beta.txt", 999, 9999, false),
+            make_indexed("gamma.txt", 103, 500, false),
+        ];
+        let out2 = view.replace_items(replaced_same_name, ListReplaceMode::SameFolderRefresh);
+        assert!(
+            !view.is_renaming(),
+            "rename draft must cancel on same-path FRN replacement"
+        );
+        assert!(out2.rename_cancelled);
+        assert!(
+            view.selected_indices().is_empty(),
+            "selection must not transfer to replacement FRN"
+        );
+        assert_eq!(view.summary(), view.recompute_summary_oracle());
+
+        // 3) Multiselect + sort_in_place (zero clones) + folder size update + select_all + clear
+        view.select_index(0, false); // DirA
+        view.add_to_selection(2); // alpha.txt (100)
+        view.add_to_selection(4); // gamma.txt (500)
+        assert_eq!(view.summary(), view.recompute_summary_oracle());
+        assert_eq!(view.summary().selected_count, 3);
+        assert_eq!(view.summary().selected_files, 2);
+        assert_eq!(view.summary().selected_folders, 1);
+        assert_eq!(view.summary().selected_file_bytes, 600);
+
+        let reps_before_sort = view.replacement_count();
+        view.sort_in_place(ExplorerSortField::Size, false);
+        assert_eq!(
+            view.replacement_count(),
+            reps_before_sort,
+            "sort_in_place must NOT rebuild/replace the item list"
+        );
+        assert_eq!(view.summary(), view.recompute_summary_oracle());
+        let selected_frns: BTreeSet<u64> =
+            view.selected_items().into_iter().map(|it| it.frn).collect();
+        assert_eq!(selected_frns, BTreeSet::from([10, 101, 103]));
+
+        assert!(view.update_folder_size_for_identity(r"C:\Work\DirA", 1, 10, 0, 4096, 12));
+        assert_eq!(view.summary(), view.recompute_summary_oracle());
+        assert_eq!(view.selected_total_bytes(), (600 + 4096, true));
+
+        view.select_all();
+        assert_eq!(view.summary(), view.recompute_summary_oracle());
+        assert_eq!(view.summary().selected_count, 5);
+
+        view.remove_from_selection(1);
+        assert_eq!(view.summary(), view.recompute_summary_oracle());
+
+        view.clear_selection();
+        assert_eq!(view.summary(), view.recompute_summary_oracle());
+        assert_eq!(view.summary().selected_count, 0);
     }
 }

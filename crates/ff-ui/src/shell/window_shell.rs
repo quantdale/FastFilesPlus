@@ -141,7 +141,14 @@ use super::explorer_chrome::{
     ScreenPoint, SearchChipCategory,
 };
 use super::explorer_sidebar::{ExplorerSidebar, SidebarItemKind};
-use super::file_list_view::{FileListCallbacks, FileListView, K_WM_APP_RENAME_EDIT_ACTION};
+use super::file_list_view::{
+    FileListCallbacks, FileListView, K_WM_APP_RENAME_EDIT_ACTION, ListRefreshOutcome,
+    ListReplaceMode,
+};
+use super::folder_worker::{
+    AsyncFolderWorker, FolderListingSource, FolderWorkerCompletion,
+    K_ASYNC_FOLDER_FILTER_THRESHOLD, filter_directory_borrowed,
+};
 use super::helpers::{
     UIA_CONTROL_BUTTON, UIA_CONTROL_LIST_ITEM, UiaSurfaceNodeDesc, default_system_drive_root,
     describe_type_label, extract_extension_lower, file_name_of, format_display_name, format_size,
@@ -150,7 +157,9 @@ use super::helpers::{
     system_prefers_dark_mode,
 };
 use super::icon_cache::{IconCache, WM_APP_ICON_READY};
-use super::inspector_pane::{ExplorerInspectorPane, InspectorCallbacks};
+use super::inspector_pane::{
+    ExplorerInspectorPane, InspectorCallbacks, InspectorMultiSelectionSummary,
+};
 use super::special_views::{
     GalleryView, GalleryViewCallbacks, HomeView, HomeViewCallbacks, ThisPcView,
     ThisPcViewCallbacks, WM_APP_GALLERY_ITEMS_READY,
@@ -164,6 +173,7 @@ const K_WM_APP_ENGINE_SEARCH_READY: u32 = WM_APP + 52;
 const K_WM_APP_ENGINE_FOLDER_AGGREGATE: u32 = WM_APP + 53;
 const K_WM_APP_LOCAL_SEARCH_READY: u32 = WM_APP + 54;
 const K_WM_APP_ENGINE_DIRECTORY_ERROR: u32 = WM_APP + 55;
+const K_WM_APP_FOLDER_WORKER_READY: u32 = WM_APP + 56;
 const K_WM_APP_PREVIEW_READY: u32 = WM_APP + 60;
 const K_WM_APP_UIA_MUTATION: u32 = WM_APP + 75;
 const K_WM_APP_SHELL_ACTION: u32 = WM_APP + 76;
@@ -390,6 +400,77 @@ struct DirectoryErrorMsg {
     reason: DirectoryErrorReason,
 }
 
+/// Content + display-setting fingerprint for a rendered directory pane (R1).
+/// Comparing this signature before replacing a pane ensures unrelated snapshot
+/// generations never rebuild an unchanged pane or disrupt its draft/selection/scroll.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DirectoryRenderSignature {
+    path_lower: String,
+    status: DirectoryEnumerationStatus,
+    volume_row_id: i64,
+    directory_id_low: u64,
+    directory_id_high: u64,
+    show_ext: bool,
+    show_hidden: bool,
+    entry_count: usize,
+    content_hash_lo: u64,
+    content_hash_hi: u64,
+}
+
+fn compute_directory_render_signature(
+    dir_path: &str,
+    dir: &SnapshotDirectory,
+    show_ext: bool,
+    show_hidden: bool,
+) -> DirectoryRenderSignature {
+    const FNV_OFFSET_1: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME_1: u64 = 0x0000_0100_0000_01b3;
+    const FNV_OFFSET_2: u64 = 0x8422_2325_cbf2_9ce4;
+    const FNV_PRIME_2: u64 = 0x0000_0100_0000_01c5;
+
+    let mut h1 = FNV_OFFSET_1;
+    let mut h2 = FNV_OFFSET_2;
+    let mix = |h1: &mut u64, h2: &mut u64, v: u64| {
+        *h1 = (*h1 ^ v).wrapping_mul(FNV_PRIME_1);
+        *h2 = (*h2 ^ v.rotate_left(17)).wrapping_mul(FNV_PRIME_2);
+    };
+
+    let mut visible_count = 0usize;
+    for entry in &dir.entries {
+        if !show_hidden && (entry.attributes & FILE_ATTRIBUTE_HIDDEN.0) != 0 {
+            continue;
+        }
+        visible_count += 1;
+        mix(&mut h1, &mut h2, entry.name.len() as u64);
+        for &u in &entry.name {
+            mix(&mut h1, &mut h2, u as u64);
+        }
+        mix(&mut h1, &mut h2, u64::from(entry.is_directory));
+        mix(&mut h1, &mut h2, entry.size_bytes);
+        mix(&mut h1, &mut h2, entry.allocated_size_bytes);
+        mix(&mut h1, &mut h2, u64::from(entry.allocated_size_known));
+        mix(&mut h1, &mut h2, entry.attributes as u64);
+        mix(&mut h1, &mut h2, entry.creation_time);
+        mix(&mut h1, &mut h2, entry.last_modified_time);
+        mix(&mut h1, &mut h2, entry.volume_row_id as u64);
+        mix(&mut h1, &mut h2, entry.file_id_low);
+        mix(&mut h1, &mut h2, entry.file_id_high);
+    }
+
+    DirectoryRenderSignature {
+        path_lower: normalize_folder_path(dir_path).to_lowercase(),
+        status: dir.status,
+        volume_row_id: dir.volume_row_id,
+        directory_id_low: dir.directory_id_low,
+        directory_id_high: dir.directory_id_high,
+        show_ext,
+        show_hidden,
+        entry_count: visible_count,
+        content_hash_lo: h1,
+        content_hash_hi: h2,
+    }
+}
+
 struct PaneViewState {
     file_list: FileListView,
     search_state: ExplorerSearchState,
@@ -398,6 +479,10 @@ struct PaneViewState {
     current_loaded_path: String,
     current_dir_identity: Option<(i64, u64, u64)>,
     current_dir_from_snapshot: bool,
+    cached_listing: Option<FolderListingSource>,
+    last_dir_signature: Option<DirectoryRenderSignature>,
+    latest_load_req_id: u64,
+    latest_filter_req_id: u64,
     pane_epoch: u64,
     is_partial_fallback: bool,
     directory_status: DirectoryEnumerationStatus,
@@ -479,6 +564,10 @@ impl PaneViewState {
             current_loaded_path: String::new(),
             current_dir_identity: None,
             current_dir_from_snapshot: false,
+            cached_listing: None,
+            last_dir_signature: None,
+            latest_load_req_id: 0,
+            latest_filter_req_id: 0,
             pane_epoch: 1,
             is_partial_fallback: false,
             directory_status: DirectoryEnumerationStatus::Success,
@@ -506,6 +595,7 @@ pub struct WindowShell {
     engine_state: EngineConnectionState,
     engine_has_coverage: bool,
     local_search_gen: Arc<AtomicU64>,
+    folder_worker: Option<AsyncFolderWorker>,
     icon_cache: Option<IconCache>,
     thumbnail_cache: Option<ThumbnailCache>,
     drives: Vec<DriveMetadata>,
@@ -653,6 +743,7 @@ impl WindowShell {
             engine_state: EngineConnectionState::Starting,
             engine_has_coverage: false,
             local_search_gen: Arc::new(AtomicU64::new(0)),
+            folder_worker: None,
             icon_cache: None,
             thumbnail_cache: None,
             drives: query_all_drive_metadata(),
@@ -870,6 +961,25 @@ impl WindowShell {
         self.uia_root_simple = Some(root_prov);
 
         // Initialize caches & child windows
+        let worker_hwnd = hwnd.0 as usize;
+        self.folder_worker = Some(AsyncFolderWorker::new(Arc::new(move |completion| {
+            let boxed = Box::into_raw(Box::new(completion));
+            // SAFETY: Posting heap-owned `FolderWorkerCompletion` to live UI window.
+            if unsafe {
+                PostMessageW(
+                    Some(HWND(worker_hwnd as *mut c_void)),
+                    K_WM_APP_FOLDER_WORKER_READY,
+                    WPARAM(0),
+                    LPARAM(boxed as isize),
+                )
+                .is_err()
+            } {
+                // SAFETY: Reclaiming payload on failed `PostMessageW`.
+                unsafe {
+                    drop(Box::from_raw(boxed));
+                }
+            }
+        })));
         self.icon_cache = Some(IconCache::new(hwnd));
         self.thumbnail_cache = Some(ThumbnailCache::new(hwnd));
         self.gallery_view.set_notify_hwnd(hwnd.0 as isize);
@@ -1647,13 +1757,14 @@ impl WindowShell {
                 self.drives = query_all_drive_metadata();
                 self.sidebar.set_drives(self.drives.clone());
                 self.this_pc_view.set_drives(self.drives.clone());
-                self.sync_ui_to_active_context(true);
+                self.sync_ui_to_active_context_with_mode(true, true);
             }
             ShellAction::NavigatePath(raw) => self.navigate_to_input(&raw),
             ShellAction::ShowBreadcrumbMenu(path, pt) => self.show_breadcrumb_popup(&path, pt),
             ShellAction::SelectTab(idx) => {
                 self.clear_active_search();
                 if self.workspace.switch_tab(idx) {
+                    self.invalidate_all_pane_async_work();
                     self.sync_ui_to_active_context(true);
                 }
             }
@@ -1664,6 +1775,7 @@ impl WindowShell {
                 }
                 self.clear_active_search();
                 if self.workspace.close_tab(idx) {
+                    self.invalidate_all_pane_async_work();
                     self.sync_ui_to_active_context(true);
                 }
             }
@@ -1673,6 +1785,7 @@ impl WindowShell {
                     Some(p) if !p.eq_ignore_ascii_case("home") => self.workspace.open_path_tab(p),
                     _ => self.workspace.open_home_tab(),
                 }
+                self.invalidate_all_pane_async_work();
                 self.sync_ui_to_active_context(true);
             }
             ShellAction::ReorderTab(_from, _to) => self.request_repaint(),
@@ -1821,11 +1934,7 @@ impl WindowShell {
             }
             ShellAction::SortChanged(field, asc) => {
                 let pane_idx = self.workspace.active_pane_index().min(1);
-                let mut items: Vec<ExplorerFileItem> =
-                    self.panes[pane_idx].file_list.items().to_vec();
-                FileListView::sort_items(&mut items, field, asc);
-                self.panes[pane_idx].file_list.set_sort(field, asc);
-                self.panes[pane_idx].file_list.set_items(items, true);
+                self.panes[pane_idx].file_list.sort_in_place(field, asc);
                 self.refresh_uia_tree();
                 self.notify_uia_event(UiaEventKind::StructureChanged);
                 self.request_repaint();
@@ -1953,12 +2062,26 @@ impl WindowShell {
                 self.request_repaint();
             }
             ShellAction::InspectorProperties(paths) => {
-                if let Some(first) = paths.first() {
+                let target_paths = if paths.is_empty() {
+                    self.active_selected_paths()
+                } else {
+                    paths
+                };
+                if let Some(first) = target_paths.first() {
                     show_shell_properties(self.hwnd, first);
                 }
             }
             ShellAction::InspectorQuickLook(path) => self.open_quick_look_for_path(Some(&path)),
-            ShellAction::InspectorDelete(paths) => self.delete_paths(paths, true),
+            ShellAction::InspectorDelete(paths) => {
+                let target_paths = if paths.is_empty() {
+                    self.active_selected_paths()
+                } else {
+                    paths
+                };
+                if !target_paths.is_empty() {
+                    self.delete_paths(target_paths, true);
+                }
+            }
             ShellAction::CopyText(text) => {
                 let _ = QuickActions::copy_text_to_clipboard(self.hwnd, &text);
                 self.set_transient_status("Copied to clipboard");
@@ -1978,6 +2101,11 @@ impl WindowShell {
             return;
         }
         self.local_search_gen.fetch_add(1, Ordering::AcqRel);
+        if let Some(worker) = self.folder_worker.as_ref() {
+            worker.invalidate_filter(pane_idx);
+        }
+        self.panes[pane_idx].latest_filter_req_id =
+            self.panes[pane_idx].latest_filter_req_id.wrapping_add(1);
         self.panes[pane_idx].search_state.active = false;
         self.panes[pane_idx].search_state.searching = false;
         self.panes[pane_idx].search_state.scope_everywhere = false;
@@ -2237,7 +2365,34 @@ impl WindowShell {
         }
     }
 
+    fn invalidate_pane_async_work(&mut self, pane_idx: usize) {
+        let idx = pane_idx.min(1);
+        self.panes[idx].pane_epoch = self.panes[idx].pane_epoch.wrapping_add(1).max(1);
+        if let Some(worker) = self.folder_worker.as_ref() {
+            worker.invalidate_pane(idx);
+            self.panes[idx].latest_load_req_id = worker.latest_load_request_id(idx);
+            self.panes[idx].latest_filter_req_id = worker.latest_filter_request_id(idx);
+        } else {
+            self.panes[idx].latest_load_req_id = self.panes[idx].latest_load_req_id.wrapping_add(1);
+            self.panes[idx].latest_filter_req_id =
+                self.panes[idx].latest_filter_req_id.wrapping_add(1);
+        }
+    }
+
+    fn invalidate_all_pane_async_work(&mut self) {
+        self.invalidate_pane_async_work(0);
+        self.invalidate_pane_async_work(1);
+    }
+
     fn sync_ui_to_active_context(&mut self, load_directory: bool) {
+        self.sync_ui_to_active_context_with_mode(load_directory, false);
+    }
+
+    fn sync_ui_to_active_context_with_mode(
+        &mut self,
+        load_directory: bool,
+        preserve_interaction: bool,
+    ) {
         let pane_count = if self.workspace.is_dual_pane() { 2 } else { 1 };
         for pane_idx in 0..pane_count {
             let Some(ctx) = self.workspace.pane_context(pane_idx).cloned() else {
@@ -2249,10 +2404,11 @@ impl WindowShell {
                 ExplorerViewKind::Folder => {
                     if load_directory {
                         let path = loc.path().to_owned();
-                        self.load_directory_into_pane(pane_idx, &path);
+                        self.load_directory_into_pane(pane_idx, &path, preserve_interaction);
                     }
                 }
                 ExplorerViewKind::Home => {
+                    self.invalidate_pane_async_work(pane_idx);
                     let pinned: Vec<String> = self
                         .workspace
                         .state()
@@ -2266,9 +2422,16 @@ impl WindowShell {
                         &[],
                     );
                 }
-                ExplorerViewKind::ThisPc => self.this_pc_view.refresh_drives(),
-                ExplorerViewKind::Gallery => self.gallery_view.start_refresh(),
+                ExplorerViewKind::ThisPc => {
+                    self.invalidate_pane_async_work(pane_idx);
+                    self.this_pc_view.refresh_drives();
+                }
+                ExplorerViewKind::Gallery => {
+                    self.invalidate_pane_async_work(pane_idx);
+                    self.gallery_view.start_refresh();
+                }
                 ExplorerViewKind::DiskMap | ExplorerViewKind::StorageAnalysis => {
+                    self.invalidate_pane_async_work(pane_idx);
                     let target = display_path_for_location(&loc);
                     self.sync_storage_views_for_scope(&target);
                 }
@@ -2297,38 +2460,73 @@ impl WindowShell {
         }
     }
 
-    fn refresh_pane_from_snapshot(&mut self, pane_idx: usize, path: &str) {
+    fn refresh_pane_from_snapshot(
+        &mut self,
+        pane_idx: usize,
+        path: &str,
+    ) -> Option<ListRefreshOutcome> {
         let norm = normalize_folder_path(path);
         if norm.is_empty() || self.panes[pane_idx].search_state.active {
-            return;
+            return None;
         }
         let show_hidden = self.settings.show_hidden_files;
-        if let Some(snap) = self.engine.read_snapshot_cached()
-            && let Some(dir) = snap.find_directory(&norm)
-        {
-            self.panes[pane_idx].current_dir_from_snapshot = true;
-            self.panes[pane_idx].current_dir_identity =
-                if dir.status == DirectoryEnumerationStatus::Success && dir.volume_row_id != 0 {
-                    Some((
-                        dir.volume_row_id,
-                        dir.directory_id_low,
-                        dir.directory_id_high,
-                    ))
-                } else {
-                    None
-                };
-            self.apply_snapshot_directory(pane_idx, &norm, dir, true, show_hidden);
+        let show_ext = true;
+        let snap = self.engine.read_snapshot_cached()?;
+        let dir = snap.find_directory(&norm)?;
+        self.panes[pane_idx].current_dir_from_snapshot = true;
+        self.panes[pane_idx].cached_listing = Some(FolderListingSource::Snapshot {
+            snapshot: Arc::clone(&snap),
+            path: norm.clone(),
+        });
+        let next_identity =
+            if dir.status == DirectoryEnumerationStatus::Success && dir.volume_row_id != 0 {
+                Some((
+                    dir.volume_row_id,
+                    dir.directory_id_low,
+                    dir.directory_id_high,
+                ))
+            } else {
+                None
+            };
+        let identity_changed = self.panes[pane_idx].current_dir_identity != next_identity;
+        self.panes[pane_idx].current_dir_identity = next_identity;
+
+        let outcome = refresh_file_list_from_snapshot_if_changed(
+            &mut self.panes[pane_idx].file_list,
+            &mut self.panes[pane_idx].last_dir_signature,
+            &mut self.panes[pane_idx].directory_status,
+            &mut self.panes[pane_idx].is_partial_fallback,
+            &norm,
+            dir,
+            show_ext,
+            show_hidden,
+        );
+        if outcome.is_some() {
+            self.panes[pane_idx].file_list.set_loading(false);
+            return outcome;
         }
+        if identity_changed {
+            return Some(ListRefreshOutcome::default());
+        }
+        None
     }
 
-    fn load_directory_into_pane(&mut self, pane_idx: usize, path: &str) {
+    fn load_directory_into_pane(
+        &mut self,
+        pane_idx: usize,
+        path: &str,
+        preserve_interaction: bool,
+    ) {
         let norm = normalize_folder_path(path);
         if norm.is_empty() {
             return;
         }
-        if !windows_path_equal(&self.panes[pane_idx].current_loaded_path, &norm) {
-            self.panes[pane_idx].pane_epoch =
-                self.panes[pane_idx].pane_epoch.wrapping_add(1).max(1);
+        let same_path = windows_path_equal(&self.panes[pane_idx].current_loaded_path, &norm);
+        let same_folder_refresh = preserve_interaction && same_path;
+        if !same_folder_refresh {
+            self.invalidate_pane_async_work(pane_idx);
+            self.panes[pane_idx].last_dir_signature = None;
+            self.panes[pane_idx].cached_listing = None;
         }
         self.panes[pane_idx].current_loaded_path = norm.clone();
         self.panes[pane_idx].current_dir_identity = None;
@@ -2340,10 +2538,15 @@ impl WindowShell {
             .set_search_mode(false, "", false);
 
         let show_hidden = self.settings.show_hidden_files;
+        let show_ext = true;
         if let Some(snap) = self.engine.read_snapshot_cached()
             && let Some(dir) = snap.find_directory(&norm)
         {
             self.panes[pane_idx].current_dir_from_snapshot = true;
+            self.panes[pane_idx].cached_listing = Some(FolderListingSource::Snapshot {
+                snapshot: Arc::clone(&snap),
+                path: norm.clone(),
+            });
             if dir.status == DirectoryEnumerationStatus::Success && dir.volume_row_id != 0 {
                 self.panes[pane_idx].current_dir_identity = Some((
                     dir.volume_row_id,
@@ -2351,11 +2554,54 @@ impl WindowShell {
                     dir.directory_id_high,
                 ));
             }
-            self.apply_snapshot_directory(pane_idx, &norm, dir, true, show_hidden);
-        } else if let Some(fallback) = EngineClient::enum_directory_local_fallback(&norm) {
-            self.apply_snapshot_directory(pane_idx, &norm, &fallback, true, show_hidden);
+            self.panes[pane_idx].file_list.set_loading(false);
+            if same_folder_refresh {
+                let _ = refresh_file_list_from_snapshot_if_changed(
+                    &mut self.panes[pane_idx].file_list,
+                    &mut self.panes[pane_idx].last_dir_signature,
+                    &mut self.panes[pane_idx].directory_status,
+                    &mut self.panes[pane_idx].is_partial_fallback,
+                    &norm,
+                    dir,
+                    show_ext,
+                    show_hidden,
+                );
+            } else {
+                let sig = compute_directory_render_signature(&norm, dir, show_ext, show_hidden);
+                self.panes[pane_idx].last_dir_signature = Some(sig);
+                self.apply_snapshot_directory(
+                    pane_idx,
+                    &norm,
+                    dir,
+                    show_ext,
+                    show_hidden,
+                    ListReplaceMode::Navigation,
+                );
+            }
         } else {
-            self.panes[pane_idx].file_list.set_items(Vec::new(), false);
+            // Cold / disconnected cache miss: NEVER enumerate synchronously on the UI thread (R2).
+            if !same_folder_refresh {
+                self.panes[pane_idx]
+                    .file_list
+                    .replace_items(Vec::new(), ListReplaceMode::Navigation);
+            }
+            self.panes[pane_idx].file_list.set_loading(true);
+            let sort_field = self.panes[pane_idx].file_list.sort_field();
+            let sort_asc = self.panes[pane_idx].file_list.sort_ascending();
+            let epoch = self.panes[pane_idx].pane_epoch;
+            if let Some(worker) = self.folder_worker.as_ref() {
+                let req_id = worker.submit_load(
+                    pane_idx,
+                    epoch,
+                    norm.clone(),
+                    same_folder_refresh,
+                    show_ext,
+                    show_hidden,
+                    sort_field,
+                    sort_asc,
+                );
+                self.panes[pane_idx].latest_load_req_id = req_id;
+            }
         }
 
         self.engine.request_directory(&norm);
@@ -2405,13 +2651,15 @@ impl WindowShell {
         dir: &SnapshotDirectory,
         show_ext: bool,
         show_hidden: bool,
+        mode: ListReplaceMode,
     ) {
-        let status = apply_directory_snapshot_to_file_list(
+        let status = apply_directory_snapshot_to_file_list_with_mode(
             &mut self.panes[pane_idx].file_list,
             dir_path,
             dir,
             show_ext,
             show_hidden,
+            mode,
         );
         self.panes[pane_idx].directory_status = status;
         self.panes[pane_idx].is_partial_fallback = status != DirectoryEnumerationStatus::Success;
@@ -2422,6 +2670,8 @@ impl WindowShell {
         apply_terminal_directory_error(&mut self.panes[pane_idx].file_list, status);
         self.panes[pane_idx].directory_status = status;
         self.panes[pane_idx].is_partial_fallback = true;
+        self.panes[pane_idx].last_dir_signature = None;
+        self.panes[pane_idx].cached_listing = None;
     }
 
     fn on_search_query_changed(&mut self, query: &str) {
@@ -2429,6 +2679,11 @@ impl WindowShell {
         let trimmed = query.trim().to_owned();
         if trimmed.is_empty() {
             self.local_search_gen.fetch_add(1, Ordering::AcqRel);
+            if let Some(worker) = self.folder_worker.as_ref() {
+                worker.invalidate_filter(pane_idx);
+                self.panes[pane_idx].latest_filter_req_id =
+                    worker.latest_filter_request_id(pane_idx);
+            }
             self.panes[pane_idx].search_state.active = false;
             self.panes[pane_idx].search_state.searching = false;
             self.panes[pane_idx].search_state.result_count = 0;
@@ -2437,7 +2692,7 @@ impl WindowShell {
             self.panes[pane_idx].file_list.set_loading(false);
             let loc = location_of(self.workspace.active_context());
             if location_to_view_kind(&loc) == ExplorerViewKind::Folder && !loc.path().is_empty() {
-                self.load_directory_into_pane(pane_idx, loc.path());
+                self.load_directory_into_pane(pane_idx, loc.path(), false);
             } else {
                 self.panes[pane_idx].file_list.set_items(Vec::new(), false);
             }
@@ -2500,60 +2755,84 @@ impl WindowShell {
         }
         self.panes[pane_idx].search_started_at = Instant::now();
 
-        // 0ms instant in-memory filter of the current folder (character-1 responsiveness).
+        // Instant borrowed in-memory filter of the current folder without cloning the
+        // directory or constructing rejected display rows; large folders offload to the
+        // bounded latest-request filter worker so typing never stalls (R2).
         if in_folder && !everywhere {
             let norm = normalize_folder_path(loc.path());
-            let dir_opt = self
+            let source_opt = self
                 .engine
                 .read_snapshot_cached()
-                .and_then(|snap| snap.find_directory(&norm).cloned())
-                .or_else(|| EngineClient::enum_directory_local_fallback(&norm));
-            if let Some(dir) = dir_opt {
-                let parsed = ff_search::query::parse_query(
-                    &effective_query,
-                    ff_search::query::FilterRegistry::with_defaults(),
-                );
+                .filter(|snap| snap.find_directory(&norm).is_some())
+                .map(|snap| FolderListingSource::Snapshot {
+                    snapshot: snap,
+                    path: norm.clone(),
+                })
+                .or_else(|| {
+                    if windows_path_equal(&self.panes[pane_idx].current_loaded_path, &norm) {
+                        self.panes[pane_idx].cached_listing.clone()
+                    } else {
+                        None
+                    }
+                });
+
+            if let Some(source) = source_opt {
                 let show_hidden = self.settings.show_hidden_files;
-                let q_lower = trimmed.to_lowercase();
-                let mut instant = Vec::new();
-                for entry in &dir.entries {
-                    if !show_hidden && (entry.attributes & FILE_ATTRIBUTE_HIDDEN.0) != 0 {
-                        continue;
-                    }
-                    let mut item = snapshot_entry_to_explorer_item(&norm, entry, true);
-                    let cand = ff_search::query::Candidate {
-                        name: item.name.clone(),
-                        folder: norm.clone(),
-                        size_bytes: item.size_bytes,
-                        modified_time: item.modified_time,
-                        created_time: item.created_time,
-                        is_directory: item.is_directory,
-                        allocated_size_bytes: item.allocated_size_bytes,
-                        allocated_size_known: item.allocated_size_known,
-                        ..Default::default()
-                    };
-                    if parsed.matches(&cand) {
-                        let name_lower = item.name.to_lowercase();
-                        item.match_tier = if name_lower == q_lower {
-                            SearchMatchTier::Exact
-                        } else if name_lower.starts_with(&q_lower) {
-                            SearchMatchTier::Prefix
-                        } else {
-                            SearchMatchTier::Substring
-                        };
-                        instant.push(item);
-                    }
-                }
                 let sort_field = self.panes[pane_idx].file_list.sort_field();
                 let sort_asc = self.panes[pane_idx].file_list.sort_ascending();
-                FileListView::sort_items(&mut instant, sort_field, sort_asc);
-                self.panes[pane_idx].search_state.result_count = instant.len();
-                self.panes[pane_idx].file_list.set_items(instant, false);
+                if source.entry_count() <= K_ASYNC_FOLDER_FILTER_THRESHOLD {
+                    if let Some(worker) = self.folder_worker.as_ref() {
+                        worker.invalidate_filter(pane_idx);
+                        self.panes[pane_idx].latest_filter_req_id =
+                            worker.latest_filter_request_id(pane_idx);
+                    }
+                    if let Some(dir) = source.directory()
+                        && let Some((instant, _stats)) = filter_directory_borrowed(
+                            dir,
+                            &norm,
+                            &effective_query,
+                            &trimmed,
+                            true,
+                            show_hidden,
+                            sort_field,
+                            sort_asc,
+                            &|| false,
+                        )
+                    {
+                        self.panes[pane_idx].search_state.result_count = instant.len();
+                        self.panes[pane_idx].file_list.set_items(instant, false);
+                    }
+                } else if let Some(worker) = self.folder_worker.as_ref() {
+                    let epoch = self.panes[pane_idx].pane_epoch;
+                    let req_id = worker.submit_filter(
+                        pane_idx,
+                        epoch,
+                        norm,
+                        source,
+                        effective_query.clone(),
+                        trimmed.clone(),
+                        true,
+                        show_hidden,
+                        sort_field,
+                        sort_asc,
+                    );
+                    self.panes[pane_idx].latest_filter_req_id = req_id;
+                }
             } else {
+                if let Some(worker) = self.folder_worker.as_ref() {
+                    worker.invalidate_filter(pane_idx);
+                    self.panes[pane_idx].latest_filter_req_id =
+                        worker.latest_filter_request_id(pane_idx);
+                }
                 self.panes[pane_idx].search_state.result_count = 0;
                 self.panes[pane_idx].file_list.set_items(Vec::new(), false);
             }
         } else {
+            if let Some(worker) = self.folder_worker.as_ref() {
+                worker.invalidate_filter(pane_idx);
+                self.panes[pane_idx].latest_filter_req_id =
+                    worker.latest_filter_request_id(pane_idx);
+            }
             self.panes[pane_idx].search_state.result_count = 0;
             self.panes[pane_idx].file_list.set_items(Vec::new(), false);
         }
@@ -3391,51 +3670,52 @@ impl WindowShell {
     fn update_inspector_selection(&mut self) {
         let loc = location_of(self.workspace.active_context());
         let vk = location_to_view_kind(&loc);
-        let mut selected = Vec::new();
+        let pane_idx = self.workspace.active_pane_index().min(1);
+        let mut single_selected: Option<ExplorerFileItem> = None;
+        let mut multi_selected: Option<InspectorMultiSelectionSummary> = None;
         let mut preview_candidate: Option<ExplorerFileItem> = None;
 
         match vk {
             ExplorerViewKind::Home => {
                 if let Some(item) = self.home_view.selected_item() {
                     preview_candidate = Some(item.clone());
-                    selected.push(item);
+                    single_selected = Some(item);
                 }
             }
             ExplorerViewKind::ThisPc => {
                 if let Some(item) = self.this_pc_view.selected_item() {
-                    selected.push(item);
+                    single_selected = Some(item);
                 }
             }
             ExplorerViewKind::Gallery => {
                 if let Some(item) = self.gallery_view.selected_item() {
                     preview_candidate = Some(item.clone());
-                    selected.push(item);
+                    single_selected = Some(item);
                 }
             }
             ExplorerViewKind::Folder | ExplorerViewKind::Search => {
-                let pane_idx = self.workspace.active_pane_index().min(1);
-                selected = self.panes[pane_idx]
-                    .file_list
-                    .selected_items()
-                    .into_iter()
-                    .cloned()
-                    .collect();
-                if selected.len() == 1 {
-                    preview_candidate = Some(selected[0].clone());
+                let summary = self.panes[pane_idx].file_list.summary();
+                if summary.selected_count == 1 {
+                    if let Some(item) = self.panes[pane_idx].file_list.single_selected_item() {
+                        let cloned = item.clone();
+                        preview_candidate = Some(cloned.clone());
+                        single_selected = Some(cloned);
+                    }
+                } else if summary.selected_count > 1 {
+                    multi_selected = Some(InspectorMultiSelectionSummary {
+                        total_count: summary.selected_count,
+                        file_count: summary.selected_files,
+                        folder_count: summary.selected_folders,
+                        total_file_bytes: summary.selected_file_bytes,
+                    });
                 }
             }
             ExplorerViewKind::DiskMap | ExplorerViewKind::StorageAnalysis => {}
         }
 
-        let pane_idx = self.workspace.active_pane_index().min(1);
-        let total_items = self.panes[pane_idx].file_list.items().len();
-        let total_bytes: u64 = self.panes[pane_idx]
-            .file_list
-            .items()
-            .iter()
-            .filter(|i| !i.is_directory)
-            .map(|i| i.size_bytes)
-            .sum();
+        let summary = self.panes[pane_idx].file_list.summary();
+        let total_items = summary.total_items;
+        let total_bytes = summary.total_file_bytes;
         let title = match vk {
             ExplorerViewKind::Home => "Home".to_owned(),
             ExplorerViewKind::ThisPc => "This PC".to_owned(),
@@ -3446,19 +3726,24 @@ impl WindowShell {
         // Determine the current folder aggregate target (selected child folder OR open folder)
         // for both warm and cold paths.
         let agg_target = if matches!(vk, ExplorerViewKind::Folder | ExplorerViewKind::Search)
-            && selected.len() == 1
-            && selected[0].is_directory
+            && multi_selected.is_none()
+            && single_selected.as_ref().is_some_and(|i| i.is_directory)
         {
+            let dir_item = single_selected.as_ref().expect("checked is_some");
             Some(FolderAggregateTarget {
                 pane_idx,
                 pane_epoch: self.panes[pane_idx].pane_epoch,
-                folder_path: normalize_folder_path(&selected[0].full_path),
-                volume_row_id: selected[0].volume_row_id,
-                frn_low: selected[0].frn,
-                frn_high: selected[0].frn_high,
+                folder_path: normalize_folder_path(&dir_item.full_path),
+                volume_row_id: dir_item.volume_row_id,
+                frn_low: dir_item.frn,
+                frn_high: dir_item.frn_high,
                 is_selected_child: true,
             })
-        } else if vk == ExplorerViewKind::Folder && selected.is_empty() && !loc.path().is_empty() {
+        } else if vk == ExplorerViewKind::Folder
+            && multi_selected.is_none()
+            && single_selected.is_none()
+            && !loc.path().is_empty()
+        {
             let (vol_id, frn_lo, frn_hi) = self.panes[pane_idx]
                 .current_dir_identity
                 .unwrap_or((0, 0, 0));
@@ -3479,8 +3764,15 @@ impl WindowShell {
             && !self.panes[pane_idx].current_dir_from_snapshot
             && self.panes[pane_idx].directory_status == DirectoryEnumerationStatus::Success;
 
-        self.inspector
-            .set_selection(selected, &title, total_items, total_bytes, true, loc.path());
+        self.inspector.set_selection_summary(
+            single_selected,
+            multi_selected,
+            &title,
+            total_items,
+            total_bytes,
+            true,
+            loc.path(),
+        );
 
         match self
             .aggregate_tracker
@@ -3583,13 +3875,17 @@ impl WindowShell {
 
     fn build_command_context(&self) -> BridgeCommandContext {
         let pane_idx = self.workspace.active_pane_index().min(1);
-        let selected = self.panes[pane_idx].file_list.selected_items();
+        let summary = self.panes[pane_idx].file_list.summary();
+        let is_directory = self.panes[pane_idx]
+            .file_list
+            .single_selected_item()
+            .is_some_and(|item| item.is_directory);
         let loc = location_of(self.workspace.active_context());
         let vk = location_to_view_kind(&loc);
         BridgeCommandContext {
-            has_selection: !selected.is_empty(),
-            selection_count: selected.len(),
-            is_directory: selected.len() == 1 && selected[0].is_directory,
+            has_selection: summary.selected_count > 0,
+            selection_count: summary.selected_count,
+            is_directory,
             in_folder_view: vk == ExplorerViewKind::Folder,
             in_search_view: self.panes[pane_idx].search_state.active,
             can_go_back: self.workspace.can_go_back(),
@@ -3671,7 +3967,7 @@ impl WindowShell {
         let pane_idx = self.workspace.active_pane_index().min(1);
         let loc = location_of(self.workspace.active_context());
         if location_to_view_kind(&loc) == ExplorerViewKind::Folder && !loc.path().is_empty() {
-            self.load_directory_into_pane(pane_idx, loc.path());
+            self.load_directory_into_pane(pane_idx, loc.path(), true);
         }
         self.recompute_layout();
         self.request_repaint();
@@ -3849,22 +4145,19 @@ impl WindowShell {
     fn build_status_info(&self) -> ExplorerStatusInfo {
         let pane_idx = self.workspace.active_pane_index().min(1);
         let vk = self.effective_active_view_kind();
+        let summary = self.panes[pane_idx].file_list.summary();
         let item_count = match vk {
             ExplorerViewKind::Home => self.home_view.total_item_count(),
             ExplorerViewKind::ThisPc => self.this_pc_view.drives().len(),
             ExplorerViewKind::Gallery => self.gallery_view.item_count(),
-            _ => self.panes[pane_idx].file_list.items().len(),
+            _ => summary.total_items,
         };
         let (selected_count, selected_bytes, selected_bytes_known) = match vk {
-            ExplorerViewKind::Folder | ExplorerViewKind::Search => {
-                let sel = self.panes[pane_idx].file_list.selected_items();
-                let bytes: u64 = sel
-                    .iter()
-                    .filter(|i| !i.is_directory)
-                    .map(|i| i.size_bytes)
-                    .sum();
-                (sel.len(), bytes, !sel.is_empty())
-            }
+            ExplorerViewKind::Folder | ExplorerViewKind::Search => (
+                summary.selected_count,
+                summary.selected_file_bytes,
+                summary.selected_count > 0,
+            ),
             _ => (0, 0, false),
         };
         let _presentation =
@@ -4571,6 +4864,9 @@ impl WindowShell {
         self.renderer.trim_memory();
         self.renderer = D2DRenderer::new();
         self.local_search_gen.fetch_add(1, Ordering::AcqRel);
+        if let Some(worker) = self.folder_worker.take() {
+            worker.shutdown();
+        }
         self.chrome.shutdown();
         self.file_ops.stop();
         self.engine.stop();
@@ -4644,6 +4940,14 @@ impl WindowShell {
                 // SAFETY: DirectoryError callback boxed `DirectoryErrorMsg` into `LPARAM`.
                 unsafe {
                     drop(Box::from_raw(m.lParam.0 as *mut DirectoryErrorMsg));
+                }
+            }
+        });
+        drain_owned_messages_on_destroy(self.hwnd, K_WM_APP_FOLDER_WORKER_READY, |m| {
+            if m.lParam.0 != 0 {
+                // SAFETY: `AsyncFolderWorker` callback boxed `FolderWorkerCompletion` into `LPARAM`.
+                unsafe {
+                    drop(Box::from_raw(m.lParam.0 as *mut FolderWorkerCompletion));
                 }
             }
         });
@@ -5739,18 +6043,126 @@ impl WindowShell {
             K_WM_APP_ENGINE_SNAPSHOT_CHANGED => {
                 let split_active = self.workspace.is_dual_pane();
                 let pane_count = if split_active { 2 } else { 1 };
+                let mut any_changed = false;
+                let mut any_selection_changed = false;
                 for idx in 0..pane_count {
                     let Some(ctx) = self.workspace.pane_context(idx) else {
                         continue;
                     };
                     let loc = location_of(ctx);
-                    if location_to_view_kind(&loc) == ExplorerViewKind::Folder {
-                        self.refresh_pane_from_snapshot(idx, loc.path());
+                    if location_to_view_kind(&loc) == ExplorerViewKind::Folder
+                        && let Some(outcome) = self.refresh_pane_from_snapshot(idx, loc.path())
+                    {
+                        any_changed = true;
+                        any_selection_changed |= outcome.selection_changed;
                     }
                 }
-                self.update_inspector_selection();
-                self.refresh_uia_tree();
-                self.request_repaint();
+                if any_changed {
+                    self.update_inspector_selection();
+                    self.refresh_uia_tree();
+                    self.notify_uia_event(UiaEventKind::StructureChanged);
+                    if any_selection_changed {
+                        self.notify_uia_event(UiaEventKind::SelectionInvalidated);
+                    }
+                    self.request_repaint();
+                }
+                LRESULT(0)
+            }
+            K_WM_APP_FOLDER_WORKER_READY => {
+                if lparam.0 != 0 {
+                    // SAFETY: Reclaiming boxed `FolderWorkerCompletion` from `AsyncFolderWorker`.
+                    let completion =
+                        unsafe { Box::from_raw(lparam.0 as *mut FolderWorkerCompletion) };
+                    match *completion {
+                        FolderWorkerCompletion::Load(res) => {
+                            let idx = res.pane_idx.min(1);
+                            let pane_in_folder = self
+                                .workspace
+                                .pane_context(idx)
+                                .map(location_of)
+                                .is_some_and(|loc| {
+                                    location_to_view_kind(&loc) == ExplorerViewKind::Folder
+                                        && windows_path_equal(
+                                            &normalize_folder_path(loc.path()),
+                                            &res.path,
+                                        )
+                                });
+                            if pane_in_folder
+                                && res.pane_epoch == self.panes[idx].pane_epoch
+                                && res.request_id == self.panes[idx].latest_load_req_id
+                                && !self.panes[idx].search_state.active
+                                && !self.panes[idx].current_dir_from_snapshot
+                                && windows_path_equal(
+                                    &self.panes[idx].current_loaded_path,
+                                    &res.path,
+                                )
+                            {
+                                self.panes[idx].file_list.set_loading(false);
+                                if let Some(dir) = res.directory {
+                                    let sig = compute_directory_render_signature(
+                                        &res.path,
+                                        &dir,
+                                        res.show_ext,
+                                        res.show_hidden,
+                                    );
+                                    if dir.status != DirectoryEnumerationStatus::Success {
+                                        apply_terminal_directory_error(
+                                            &mut self.panes[idx].file_list,
+                                            dir.status,
+                                        );
+                                        self.panes[idx].directory_status = dir.status;
+                                        self.panes[idx].is_partial_fallback = true;
+                                        self.panes[idx].cached_listing = None;
+                                        self.panes[idx].last_dir_signature = Some(sig);
+                                    } else {
+                                        self.panes[idx].file_list.set_empty_state("", "");
+                                        self.panes[idx].directory_status =
+                                            DirectoryEnumerationStatus::Success;
+                                        self.panes[idx].is_partial_fallback = false;
+                                        self.panes[idx].cached_listing =
+                                            Some(FolderListingSource::Local(Arc::clone(&dir)));
+                                        self.panes[idx].last_dir_signature = Some(sig);
+                                        let mode = if res.preserve_interaction {
+                                            ListReplaceMode::SameFolderRefresh
+                                        } else {
+                                            ListReplaceMode::Navigation
+                                        };
+                                        let _ = self.panes[idx]
+                                            .file_list
+                                            .replace_items(res.items, mode);
+                                    }
+                                } else {
+                                    self.panes[idx]
+                                        .file_list
+                                        .replace_items(Vec::new(), ListReplaceMode::Navigation);
+                                    self.panes[idx].cached_listing = None;
+                                }
+                                self.update_inspector_selection();
+                                self.refresh_uia_tree();
+                                self.notify_uia_event(UiaEventKind::StructureChanged);
+                                self.request_repaint();
+                            }
+                        }
+                        FolderWorkerCompletion::Filter(res) => {
+                            let idx = res.pane_idx.min(1);
+                            if res.pane_epoch == self.panes[idx].pane_epoch
+                                && res.request_id == self.panes[idx].latest_filter_req_id
+                                && self.panes[idx].search_state.active
+                                && self.panes[idx].search_state.query == res.trimmed_query
+                                && self.panes[idx].search_state.searching
+                            {
+                                self.panes[idx].search_state.result_count = res.items.len();
+                                self.panes[idx]
+                                    .file_list
+                                    .replace_items(res.items, ListReplaceMode::Navigation);
+                                self.update_inspector_selection();
+                                self.refresh_uia_tree();
+                                self.notify_uia_event(UiaEventKind::StructureChanged);
+                                self.request_repaint();
+                            }
+                        }
+                    }
+                }
                 LRESULT(0)
             }
             K_WM_APP_ENGINE_DIRECTORY_ERROR => {
@@ -6268,12 +6680,31 @@ fn apply_terminal_directory_error(
     file_list.set_empty_state(directory_error_headline(status), "Retry");
 }
 
+#[cfg(test)]
 fn apply_directory_snapshot_to_file_list(
     file_list: &mut FileListView,
     dir_path: &str,
     dir: &SnapshotDirectory,
     show_ext: bool,
     show_hidden: bool,
+) -> DirectoryEnumerationStatus {
+    apply_directory_snapshot_to_file_list_with_mode(
+        file_list,
+        dir_path,
+        dir,
+        show_ext,
+        show_hidden,
+        ListReplaceMode::Navigation,
+    )
+}
+
+fn apply_directory_snapshot_to_file_list_with_mode(
+    file_list: &mut FileListView,
+    dir_path: &str,
+    dir: &SnapshotDirectory,
+    show_ext: bool,
+    show_hidden: bool,
+    mode: ListReplaceMode,
 ) -> DirectoryEnumerationStatus {
     if dir.status != DirectoryEnumerationStatus::Success {
         apply_terminal_directory_error(file_list, dir.status);
@@ -6291,8 +6722,56 @@ fn apply_directory_snapshot_to_file_list(
     let sort_field = file_list.sort_field();
     let sort_asc = file_list.sort_ascending();
     FileListView::sort_items(&mut items, sort_field, sort_asc);
-    file_list.set_items(items, false);
+    let _ = file_list.replace_items(items, mode);
     DirectoryEnumerationStatus::Success
+}
+
+#[allow(clippy::too_many_arguments)]
+fn refresh_file_list_from_snapshot_if_changed(
+    file_list: &mut FileListView,
+    last_signature: &mut Option<DirectoryRenderSignature>,
+    directory_status: &mut DirectoryEnumerationStatus,
+    is_partial_fallback: &mut bool,
+    dir_path: &str,
+    dir: &SnapshotDirectory,
+    show_ext: bool,
+    show_hidden: bool,
+) -> Option<ListRefreshOutcome> {
+    let sig = compute_directory_render_signature(dir_path, dir, show_ext, show_hidden);
+    if last_signature.as_ref() == Some(&sig) {
+        return None;
+    }
+    *last_signature = Some(sig);
+
+    if dir.status != DirectoryEnumerationStatus::Success {
+        let had_selection = file_list.selected_count() > 0;
+        let had_rename = file_list.is_renaming();
+        apply_terminal_directory_error(file_list, dir.status);
+        *directory_status = dir.status;
+        *is_partial_fallback = true;
+        return Some(ListRefreshOutcome {
+            selection_changed: had_selection,
+            focus_changed: had_selection,
+            rename_cancelled: had_rename,
+            rename_reindexed: false,
+        });
+    }
+
+    file_list.set_empty_state("", "");
+    let mut items = Vec::with_capacity(dir.entries.len());
+    for entry in &dir.entries {
+        if !show_hidden && (entry.attributes & FILE_ATTRIBUTE_HIDDEN.0) != 0 {
+            continue;
+        }
+        items.push(snapshot_entry_to_explorer_item(dir_path, entry, show_ext));
+    }
+    let sort_field = file_list.sort_field();
+    let sort_asc = file_list.sort_ascending();
+    FileListView::sort_items(&mut items, sort_field, sort_asc);
+    let outcome = file_list.replace_items(items, ListReplaceMode::SameFolderRefresh);
+    *directory_status = DirectoryEnumerationStatus::Success;
+    *is_partial_fallback = false;
+    Some(outcome)
 }
 
 fn resolve_dark_theme(settings: &Settings) -> bool {
@@ -6740,5 +7219,188 @@ mod tests {
         assert!(flv.items()[0].folder_size_known);
         assert_eq!(flv.items()[0].folder_size_bytes, 9000);
         assert_eq!(flv.items()[0].folder_item_count, 7);
+    }
+
+    #[test]
+    fn r1_dual_pane_unrelated_generation_causes_zero_resets_and_same_folder_preserves_survivors() {
+        let make_entry = |name: &str, frn: u64, size: u64| SnapshotDirectoryEntry {
+            name: name.encode_utf16().collect(),
+            is_directory: false,
+            size_bytes: size,
+            volume_row_id: 1,
+            file_id_low: frn,
+            ..Default::default()
+        };
+
+        let dir_left_v1 = SnapshotDirectory {
+            status: DirectoryEnumerationStatus::Success,
+            volume_row_id: 1,
+            directory_id_low: 10,
+            entries: vec![
+                make_entry("doc_a.txt", 101, 100),
+                make_entry("doc_b.txt", 102, 200),
+                make_entry("doc_c.txt", 103, 300),
+            ],
+            ..Default::default()
+        };
+        let dir_right_v1 = SnapshotDirectory {
+            status: DirectoryEnumerationStatus::Success,
+            volume_row_id: 1,
+            directory_id_low: 20,
+            entries: vec![
+                make_entry("pic_1.png", 201, 1024),
+                make_entry("pic_2.png", 202, 2048),
+            ],
+            ..Default::default()
+        };
+
+        let mut left_list = FileListView::new();
+        let mut left_sig: Option<DirectoryRenderSignature> = None;
+        let mut left_status = DirectoryEnumerationStatus::Success;
+        let mut left_partial = false;
+
+        let mut right_list = FileListView::new();
+        let mut right_sig: Option<DirectoryRenderSignature> = None;
+        let mut right_status = DirectoryEnumerationStatus::Success;
+        let mut right_partial = false;
+
+        // Initial load of both panes.
+        assert!(
+            refresh_file_list_from_snapshot_if_changed(
+                &mut left_list,
+                &mut left_sig,
+                &mut left_status,
+                &mut left_partial,
+                r"C:\Left",
+                &dir_left_v1,
+                true,
+                true,
+            )
+            .is_some()
+        );
+        assert!(
+            refresh_file_list_from_snapshot_if_changed(
+                &mut right_list,
+                &mut right_sig,
+                &mut right_status,
+                &mut right_partial,
+                r"C:\Right",
+                &dir_right_v1,
+                true,
+                true,
+            )
+            .is_some()
+        );
+
+        // User starts renaming doc_b.txt in left pane, and has multiselect in right pane.
+        left_list.select_index(1, false);
+        assert!(left_list.begin_inline_rename_draft_for_test("doc_b_new.txt"));
+        left_list.set_scroll_y_for_test(48.0);
+        right_list.select_index(0, false);
+        right_list.add_to_selection(1);
+
+        let left_reps_before = left_list.replacement_count();
+
+        // Snapshot generation 2: ONLY right pane changes (pic_3.png added). Left pane is unchanged.
+        let dir_right_v2 = SnapshotDirectory {
+            status: DirectoryEnumerationStatus::Success,
+            volume_row_id: 1,
+            directory_id_low: 20,
+            entries: vec![
+                make_entry("pic_0.png", 200, 512),
+                make_entry("pic_1.png", 201, 1024),
+                make_entry("pic_2.png", 202, 2048),
+            ],
+            ..Default::default()
+        };
+
+        let left_res = refresh_file_list_from_snapshot_if_changed(
+            &mut left_list,
+            &mut left_sig,
+            &mut left_status,
+            &mut left_partial,
+            r"C:\Left",
+            &dir_left_v1,
+            true,
+            true,
+        );
+        let right_res = refresh_file_list_from_snapshot_if_changed(
+            &mut right_list,
+            &mut right_sig,
+            &mut right_status,
+            &mut right_partial,
+            r"C:\Right",
+            &dir_right_v2,
+            true,
+            true,
+        );
+
+        // Left pane MUST have ZERO replacements, intact draft, focus, selection, and scroll!
+        assert!(left_res.is_none());
+        assert_eq!(left_list.replacement_count(), left_reps_before);
+        assert!(left_list.is_renaming());
+        assert_eq!(
+            left_list.rename_draft_text_for_test(),
+            Some("doc_b_new.txt")
+        );
+        assert_eq!(left_list.scroll_y(), 48.0);
+
+        // Right pane refreshed and preserved surviving multiselect (FRN 201 and 202 shifted to 1, 2).
+        assert!(right_res.is_some());
+        let right_sel_frns: Vec<u64> = right_list
+            .selected_items()
+            .into_iter()
+            .map(|i| i.frn)
+            .collect();
+        assert_eq!(right_sel_frns, vec![201, 202]);
+
+        // Snapshot generation 3: left pane changes — doc_b.txt is replaced at same path with FRN 999.
+        let dir_left_v2 = SnapshotDirectory {
+            status: DirectoryEnumerationStatus::Success,
+            volume_row_id: 1,
+            directory_id_low: 10,
+            entries: vec![
+                make_entry("doc_a.txt", 101, 100),
+                make_entry("doc_b.txt", 999, 200),
+                make_entry("doc_c.txt", 103, 300),
+            ],
+            ..Default::default()
+        };
+        let left_res2 = refresh_file_list_from_snapshot_if_changed(
+            &mut left_list,
+            &mut left_sig,
+            &mut left_status,
+            &mut left_partial,
+            r"C:\Left",
+            &dir_left_v2,
+            true,
+            true,
+        )
+        .expect("changed content must refresh");
+        assert!(left_res2.rename_cancelled);
+        assert!(!left_list.is_renaming());
+        assert!(left_list.selected_indices().is_empty());
+
+        // Inspector multi-selection summary handles 50,000 items with ZERO retained item clones.
+        let mut inspector = ExplorerInspectorPane::new();
+        inspector.set_selection_summary(
+            None,
+            Some(InspectorMultiSelectionSummary {
+                total_count: 50_000,
+                file_count: 47_500,
+                folder_count: 2_500,
+                total_file_bytes: 123_456_789,
+            }),
+            "Big",
+            50_000,
+            123_456_789,
+            true,
+            r"C:\Big",
+        );
+        assert_eq!(inspector.retained_item_count(), 0);
+        assert_eq!(
+            inspector.multi_selection_summary().unwrap().total_count,
+            50_000
+        );
     }
 }

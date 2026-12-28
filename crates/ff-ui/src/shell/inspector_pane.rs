@@ -187,9 +187,20 @@ pub enum InspectorFolderAggregateState {
     Unavailable,
 }
 
+/// Lightweight summary for multi-item selection so the inspector never clones
+/// tens of thousands of `ExplorerFileItem` rows on select-all (R3).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InspectorMultiSelectionSummary {
+    pub total_count: usize,
+    pub file_count: usize,
+    pub folder_count: usize,
+    pub total_file_bytes: u64,
+}
+
 pub struct ExplorerInspectorPane {
     pub callbacks: InspectorCallbacks,
     items: Vec<ExplorerFileItem>,
+    multi_selection: Option<InspectorMultiSelectionSummary>,
     folder_summary_title: String,
     folder_summary_path: String,
     folder_item_count: usize,
@@ -227,6 +238,7 @@ impl ExplorerInspectorPane {
         Self {
             callbacks: InspectorCallbacks::default(),
             items: Vec::new(),
+            multi_selection: None,
             folder_summary_title: String::new(),
             folder_summary_path: String::new(),
             folder_item_count: 0,
@@ -262,8 +274,63 @@ impl ExplorerInspectorPane {
         folder_summary_total_bytes_known: bool,
         folder_summary_path: &str,
     ) {
-        let prev_primary = (self.items.len() == 1).then(|| self.items[0].full_path.clone());
-        let next_primary = (items.len() == 1).then(|| items[0].full_path.clone());
+        if items.len() > 1 {
+            let folder_count = items.iter().filter(|i| i.is_directory).count();
+            let file_count = items.len() - folder_count;
+            let total_file_bytes: u64 = items
+                .iter()
+                .filter(|i| !i.is_directory)
+                .map(|i| i.size_bytes)
+                .sum();
+            self.set_selection_summary(
+                None,
+                Some(InspectorMultiSelectionSummary {
+                    total_count: items.len(),
+                    file_count,
+                    folder_count,
+                    total_file_bytes,
+                }),
+                folder_summary_title,
+                folder_item_count,
+                folder_summary_total_bytes,
+                folder_summary_total_bytes_known,
+                folder_summary_path,
+            );
+            // Retain paths only when callers explicitly supplied full `items` directly.
+            self.items = items;
+            return;
+        }
+        let single = items.into_iter().next();
+        self.set_selection_summary(
+            single,
+            None,
+            folder_summary_title,
+            folder_item_count,
+            folder_summary_total_bytes,
+            folder_summary_total_bytes_known,
+            folder_summary_path,
+        );
+    }
+
+    /// Updates inspector selection with O(1) cost for multi-selection (no full-row clones).
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_selection_summary(
+        &mut self,
+        single_item: Option<ExplorerFileItem>,
+        multi_selection: Option<InspectorMultiSelectionSummary>,
+        folder_summary_title: &str,
+        folder_item_count: usize,
+        folder_summary_total_bytes: u64,
+        folder_summary_total_bytes_known: bool,
+        folder_summary_path: &str,
+    ) {
+        let prev_primary = (self.multi_selection.is_none() && self.items.len() == 1)
+            .then(|| self.items[0].full_path.clone());
+        let next_primary = if multi_selection.is_none() {
+            single_item.as_ref().map(|i| i.full_path.clone())
+        } else {
+            None
+        };
         let primary_changed = match (&prev_primary, &next_primary) {
             (Some(a), Some(b)) => !windows_path_equal(a, b),
             (None, None) => false,
@@ -271,9 +338,14 @@ impl ExplorerInspectorPane {
         };
         let summary_path_changed =
             !windows_path_equal(&self.folder_summary_path, folder_summary_path);
-        let prev_was_empty = self.items.is_empty();
-        let next_is_empty = items.is_empty();
-        self.items = items;
+        let prev_was_empty = self.multi_selection.is_none() && self.items.is_empty();
+        let next_is_empty = multi_selection.is_none() && single_item.is_none();
+
+        self.items.clear();
+        if let Some(item) = single_item {
+            self.items.push(item);
+        }
+        self.multi_selection = multi_selection;
         self.folder_summary_title = folder_summary_title.to_owned();
         self.folder_item_count = folder_item_count;
         self.folder_summary_total_bytes = folder_summary_total_bytes;
@@ -285,7 +357,7 @@ impl ExplorerInspectorPane {
         {
             self.folder_agg_state = InspectorFolderAggregateState::Pending;
         }
-        if primary_changed || self.items.len() != 1 {
+        if primary_changed || self.multi_selection.is_some() || self.items.len() != 1 {
             self.preview_result = None;
             self.preview_bitmap = None;
             self.preview_bitmap_generation = 0;
@@ -294,6 +366,16 @@ impl ExplorerInspectorPane {
         self.details_scroll_y = 0.0;
         self.hovered_body_idx = None;
         self.copied_payload = None;
+    }
+
+    #[must_use]
+    pub const fn multi_selection_summary(&self) -> Option<InspectorMultiSelectionSummary> {
+        self.multi_selection
+    }
+
+    #[must_use]
+    pub const fn retained_item_count(&self) -> usize {
+        self.items.len()
     }
 
     pub fn reset_folder_aggregate_pending(&mut self) {
@@ -306,6 +388,9 @@ impl ExplorerInspectorPane {
     }
 
     fn matches_folder_target(&self, folder_path: &str) -> bool {
+        if self.multi_selection.is_some() {
+            return false;
+        }
         let matches_single = self.items.len() == 1
             && self.items[0].is_directory
             && windows_path_equal(&self.items[0].full_path, folder_path);
@@ -767,7 +852,7 @@ impl ExplorerInspectorPane {
         let mut y = viewport.top + 14.0 - self.details_scroll_y;
         let base_y = viewport.top - self.details_scroll_y;
 
-        if self.items.is_empty() {
+        if self.multi_selection.is_none() && self.items.is_empty() {
             let title = if self.folder_summary_title.is_empty() {
                 "Folder Details".to_owned()
             } else {
@@ -894,20 +979,15 @@ impl ExplorerInspectorPane {
             return;
         }
 
-        if self.items.len() > 1 {
-            let folder_count = self.items.iter().filter(|i| i.is_directory).count();
-            let file_count = self.items.len() - folder_count;
-            let total_bytes: u64 = self
-                .items
-                .iter()
-                .filter(|i| !i.is_directory)
-                .map(|i| i.size_bytes)
-                .sum();
+        if let Some(multi) = self.multi_selection {
+            let folder_count = multi.folder_count;
+            let file_count = multi.file_count;
+            let total_bytes = multi.total_file_bytes;
             draw_clipped(
                 ctx,
                 renderer,
                 &title_fmt,
-                &format!("{} items selected", self.items.len()),
+                &format!("{} items selected", multi.total_count),
                 RectF::new(left, y, right, y + 28.0),
                 theme.text,
             );
@@ -1374,7 +1454,7 @@ impl ExplorerInspectorPane {
         let base_y = viewport.top - self.preview_scroll_y;
         let mut y = viewport.top + 14.0 - self.preview_scroll_y;
 
-        if self.items.is_empty() {
+        if self.multi_selection.is_none() && self.items.is_empty() {
             draw_clipped(
                 ctx,
                 renderer,
@@ -1387,7 +1467,7 @@ impl ExplorerInspectorPane {
             return;
         }
 
-        if self.items.len() > 1 {
+        if self.multi_selection.is_some() || self.items.len() > 1 {
             draw_clipped(
                 ctx,
                 renderer,
@@ -1691,7 +1771,7 @@ impl ExplorerInspectorPane {
                     HitKind::ActionProperties => {
                         let paths: Vec<String> =
                             self.items.iter().map(|i| i.full_path.clone()).collect();
-                        if !paths.is_empty()
+                        if (!paths.is_empty() || self.multi_selection.is_some())
                             && let Some(cb) = &self.callbacks.on_properties
                         {
                             cb(&paths);
@@ -1710,7 +1790,7 @@ impl ExplorerInspectorPane {
                     HitKind::ActionDelete => {
                         let paths: Vec<String> =
                             self.items.iter().map(|i| i.full_path.clone()).collect();
-                        if !paths.is_empty()
+                        if (!paths.is_empty() || self.multi_selection.is_some())
                             && let Some(cb) = &self.callbacks.on_delete_items
                         {
                             cb(&paths);
