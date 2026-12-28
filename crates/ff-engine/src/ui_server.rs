@@ -69,6 +69,7 @@ type ActiveClientCountCallback = Arc<dyn Fn(usize) + Send + Sync>;
 
 const K_DIRECTORY_WORKER_COUNT: usize = 4;
 const K_MAX_QUEUED_DIRECTORY_REQUESTS: usize = 32;
+const K_MAX_DIRECTORY_REQUESTERS_PER_PATH: usize = 16;
 const K_MAX_CONCURRENT_ACTIVE_SEARCHES: usize = 2;
 const K_MAX_QUEUED_SEARCHES: usize = 8;
 const K_MAX_CONCURRENT_ACTIVE_AGGREGATES: usize = 2;
@@ -86,6 +87,7 @@ const K_FAIR_DISCRETE_BURST_QUOTA: usize = 4;
 pub enum UiServerWorkerKind {
     Writer,
     Reader,
+    DirectoryWorker,
 }
 
 #[doc(hidden)]
@@ -96,6 +98,7 @@ pub type UiServerSpawnFaultInjector = Arc<dyn Fn(UiServerWorkerKind) -> bool + S
 pub enum UiServerDirectoryHookPoint {
     AfterInsertBeforeWatchRegister,
     BeforeWatchCallbackApply,
+    BeforeReleaseUnwatch,
 }
 
 #[doc(hidden)]
@@ -299,13 +302,14 @@ impl ClientSession {
 
 #[derive(Debug, Clone)]
 struct QueuedDirectoryWork {
-    client_id: u64,
+    requesters: Vec<u64>,
     path_u16: Vec<u16>,
     release_seq_at_enqueue: u64,
 }
 
 struct DirectoryQueueState {
     stopping: bool,
+    workers_available: bool,
     queue: VecDeque<QueuedDirectoryWork>,
     in_queue_keys: HashSet<Vec<u16>>,
 }
@@ -777,6 +781,7 @@ struct WatchedEntry {
 }
 
 struct WorkingSetState {
+    stopping: bool,
     touch_seq: u64,
     revision: u64,
     next_owner_token: u64,
@@ -791,6 +796,7 @@ struct WorkingSetState {
 impl Default for WorkingSetState {
     fn default() -> Self {
         Self {
+            stopping: false,
             touch_seq: 0,
             revision: 0,
             next_owner_token: 1,
@@ -1021,6 +1027,7 @@ impl UiServer {
             client_reader_threads: Mutex::new(Vec::new()),
             dir_queue_state: Mutex::new(DirectoryQueueState {
                 stopping: false,
+                workers_available: false,
                 queue: VecDeque::new(),
                 in_queue_keys: HashSet::new(),
             }),
@@ -1058,6 +1065,32 @@ impl UiServer {
 
     pub fn set_active_client_count_callback(&self, cb: Option<Arc<dyn Fn(usize) + Send + Sync>>) {
         *self.active_client_count_callback.lock() = cb;
+    }
+
+    /// Wires volume-manager and background-crawler callbacks using weak references to
+    /// `UiServer` so the engine graph never forms a retaining strong reference cycle (Z2).
+    pub fn wire_producer_callbacks(self: &Arc<Self>) {
+        let srv_weak = Arc::downgrade(self);
+        self.volume_manager
+            .set_snapshot_publish_callback(Some(Arc::new(move || {
+                if let Some(srv) = srv_weak.upgrade() {
+                    srv.publish_snapshot();
+                }
+            })));
+        let srv_weak = Arc::downgrade(self);
+        self.volume_manager
+            .set_volume_status_change_callback(Some(Arc::new(move |statuses| {
+                if let Some(srv) = srv_weak.upgrade() {
+                    srv.broadcast_volume_status(statuses);
+                }
+            })));
+        let srv_weak = Arc::downgrade(self);
+        self.background_crawler
+            .set_snapshot_publish_callback(Some(Arc::new(move || {
+                if let Some(srv) = srv_weak.upgrade() {
+                    srv.publish_snapshot();
+                }
+            })));
     }
 
     pub fn set_peer_session_verification_for_testing(&self, enabled: bool) {
@@ -1201,15 +1234,28 @@ impl UiServer {
             .store(u64::from(session_id), Ordering::Release);
 
         {
+            let mut ws = self.working_set.lock();
+            ws.stopping = false;
+        }
+        {
             let mut dq = self.dir_queue_state.lock();
             dq.stopping = false;
+            dq.workers_available = false;
             dq.queue.clear();
             dq.in_queue_keys.clear();
         }
-        {
+        let spawned_dir_workers = {
             let mut workers = self.dir_workers.lock();
             workers.clear();
             for idx in 0..K_DIRECTORY_WORKER_COUNT {
+                let dir_fault = self
+                    .spawn_fault_injector
+                    .lock()
+                    .clone()
+                    .is_some_and(|f| f(UiServerWorkerKind::DirectoryWorker));
+                if dir_fault {
+                    continue;
+                }
                 let srv = Arc::clone(self);
                 if let Ok(h) = thread::Builder::new()
                     .name(format!("ff-ui-dir-{idx}"))
@@ -1218,15 +1264,24 @@ impl UiServer {
                     workers.push(h);
                 }
             }
+            workers.len()
+        };
+        if spawned_dir_workers == 0 {
+            // Z4: Never tolerate zero directory workers silently; roll back cleanly.
+            self.stop();
+            return false;
         }
+        self.dir_queue_state.lock().workers_available = true;
 
         self.search_coordinator.start(self);
         self.aggregate_coordinator.start(self);
 
-        let srv_for_evict = Arc::clone(self);
+        let srv_for_evict = Arc::downgrade(self);
         self.watcher
             .set_eviction_callback(Some(Arc::new(move |evicted_path, evicted_token| {
-                srv_for_evict.on_watch_evicted(evicted_path, evicted_token);
+                if let Some(srv) = srv_for_evict.upgrade() {
+                    srv.on_watch_evicted(evicted_path, evicted_token);
+                }
             })));
 
         let pipe_name = match pipe_name_override {
@@ -1257,25 +1312,23 @@ impl UiServer {
             return;
         }
 
+        // 1. Stop admission and invalidate pending registrations BEFORE joining workers (Z1).
         self.listener.stop();
-        self.watcher.set_eviction_callback(None);
-        self.watcher.unwatch_all();
-
         {
             let mut dq = self.dir_queue_state.lock();
             dq.stopping = true;
+            dq.workers_available = false;
             dq.queue.clear();
             dq.in_queue_keys.clear();
             self.dir_queue_cv.notify_all();
         }
-        let dir_handles: Vec<JoinHandle<()>> = std::mem::take(&mut *self.dir_workers.lock());
-        for h in dir_handles {
-            let _ = h.join();
+        {
+            let mut ws = self.working_set.lock();
+            ws.stopping = true;
+            ws.clear_all();
         }
 
-        self.search_coordinator.stop();
-        self.aggregate_coordinator.stop();
-
+        // Cancel all connected clients immediately so reader threads stop admitting work.
         let clients: Vec<Arc<ClientSession>> = {
             let mut guard = self.clients.lock();
             guard.drain().map(|(_, c)| c).collect()
@@ -1287,6 +1340,16 @@ impl UiServer {
                 let _ = CancelIoEx(c.pipe.as_raw(), ptr::null());
             }
         }
+
+        // 2. Quiesce and join ALL workers, coordinators, and client threads BEFORE final watch sweep (Z1).
+        let dir_handles: Vec<JoinHandle<()>> = std::mem::take(&mut *self.dir_workers.lock());
+        for h in dir_handles {
+            let _ = h.join();
+        }
+
+        self.search_coordinator.stop();
+        self.aggregate_coordinator.stop();
+
         for c in clients {
             if let Some(h) = c.writer_thread.lock().take() {
                 let _ = h.join();
@@ -1297,6 +1360,15 @@ impl UiServer {
         for h in reader_handles {
             let _ = h.join();
         }
+
+        // 3. Final watch retirement after all workers have exited + break all callback cycles (Z1, Z2).
+        self.watcher.set_eviction_callback(None);
+        self.watcher.unwatch_all();
+        self.volume_manager.set_snapshot_publish_callback(None);
+        self.volume_manager.set_volume_status_change_callback(None);
+        self.background_crawler.set_snapshot_publish_callback(None);
+        self.set_activity_callback(None);
+        self.set_active_client_count_callback(None);
 
         self.storage_snapshot_publisher.clear();
         self.working_set.lock().clear_all();
@@ -1988,7 +2060,7 @@ impl UiServer {
         let writer_fault = self
             .spawn_fault_injector
             .lock()
-            .as_ref()
+            .clone()
             .is_some_and(|f| f(UiServerWorkerKind::Writer));
         let c_write = Arc::clone(&client);
         let shutdown_write = Arc::clone(&shutdown_event);
@@ -2027,7 +2099,7 @@ impl UiServer {
         let reader_fault = self
             .spawn_fault_injector
             .lock()
-            .as_ref()
+            .clone()
             .is_some_and(|f| f(UiServerWorkerKind::Reader));
         let srv = Arc::clone(self);
         let reader_client = Arc::clone(&client);
@@ -2052,6 +2124,25 @@ impl UiServer {
         client.request_close_and_cancel();
         self.search_coordinator.remove_client(client.id);
         self.aggregate_coordinator.remove_client(client.id);
+        {
+            let mut dq = self.dir_queue_state.lock();
+            let mut i = 0usize;
+            while i < dq.queue.len() {
+                dq.queue[i].requesters.retain(|&cid| cid != client.id);
+                if dq.queue[i].requesters.is_empty() {
+                    if let Some(removed) = dq.queue.remove(i) {
+                        let key: Vec<u16> = removed
+                            .path_u16
+                            .iter()
+                            .map(|&c| fold_ascii_char(c))
+                            .collect();
+                        dq.in_queue_keys.remove(&key);
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        }
         let removed_remaining = {
             let mut guard = self.clients.lock();
             guard.remove(&client.id).map(|_| guard.len())
@@ -2285,41 +2376,56 @@ impl UiServer {
         let key: Vec<u16> = canonical.iter().map(|&c| fold_ascii_char(c)).collect();
         let release_seq = self.working_set.lock().release_seq;
 
-        let mut guard = self.dir_queue_state.lock();
-        if guard.stopping {
-            return;
-        }
-        if guard.in_queue_keys.contains(&key) {
-            // Advance queued item's release sequence so a re-request after an earlier
-            // release is not dropped as stale.
-            for item in &mut guard.queue {
-                let item_key: Vec<u16> =
-                    item.path_u16.iter().map(|&c| fold_ascii_char(c)).collect();
-                if item_key == key {
-                    item.client_id = client_id;
-                    item.release_seq_at_enqueue = release_seq;
-                    break;
-                }
-            }
-            return;
-        }
-        if guard.queue.len() >= K_MAX_QUEUED_DIRECTORY_REQUESTS
-            && let Some(evicted) = guard.queue.pop_front()
+        let mut immediate_error: Option<(Vec<u64>, Vec<u16>)> = None;
         {
-            let evicted_key: Vec<u16> = evicted
-                .path_u16
-                .iter()
-                .map(|&c| fold_ascii_char(c))
-                .collect();
-            guard.in_queue_keys.remove(&evicted_key);
+            let mut guard = self.dir_queue_state.lock();
+            if guard.stopping || !guard.workers_available {
+                immediate_error = Some((vec![client_id], canonical));
+            } else if guard.in_queue_keys.contains(&key) {
+                // Advance queued item's release sequence and track all requesting clients
+                // within a bounded per-path cap so shared failures notify every requester (Z4).
+                for item in &mut guard.queue {
+                    let item_key: Vec<u16> =
+                        item.path_u16.iter().map(|&c| fold_ascii_char(c)).collect();
+                    if item_key == key {
+                        item.release_seq_at_enqueue = release_seq;
+                        if !item.requesters.contains(&client_id) {
+                            if item.requesters.len() < K_MAX_DIRECTORY_REQUESTERS_PER_PATH {
+                                item.requesters.push(client_id);
+                            } else {
+                                immediate_error = Some((vec![client_id], canonical));
+                            }
+                        }
+                        break;
+                    }
+                }
+            } else {
+                if guard.queue.len() >= K_MAX_QUEUED_DIRECTORY_REQUESTS
+                    && let Some(evicted) = guard.queue.pop_front()
+                {
+                    let evicted_key: Vec<u16> = evicted
+                        .path_u16
+                        .iter()
+                        .map(|&c| fold_ascii_char(c))
+                        .collect();
+                    guard.in_queue_keys.remove(&evicted_key);
+                    immediate_error = Some((evicted.requesters, evicted.path_u16));
+                }
+                guard.in_queue_keys.insert(key);
+                guard.queue.push_back(QueuedDirectoryWork {
+                    requesters: vec![client_id],
+                    path_u16: canonical,
+                    release_seq_at_enqueue: release_seq,
+                });
+                self.dir_queue_cv.notify_one();
+            }
         }
-        guard.in_queue_keys.insert(key);
-        guard.queue.push_back(QueuedDirectoryWork {
-            client_id,
-            path_u16: canonical,
-            release_seq_at_enqueue: release_seq,
-        });
-        self.dir_queue_cv.notify_one();
+
+        if let Some((affected_clients, err_path)) = immediate_error {
+            for cid in affected_clients {
+                self.send_directory_error(cid, DirectoryErrorReason::EnumerationFailed, &err_path);
+            }
+        }
     }
 
     fn directory_worker_loop(self: &Arc<Self>) {
@@ -2351,11 +2457,8 @@ impl UiServer {
         &self,
         path_u16: &[u16],
     ) -> (SnapshotDirectory, Option<DirectoryErrorReason>) {
-        let injected = self
-            .dir_enum_fault_injector
-            .lock()
-            .as_ref()
-            .and_then(|f| f(path_u16));
+        let injector = self.dir_enum_fault_injector.lock().clone();
+        let injected = injector.and_then(|f| f(path_u16));
         if let Some(status) = injected {
             let reason = match status {
                 DirectoryEnumerationStatus::AccessDenied => {
@@ -2492,9 +2595,12 @@ impl UiServer {
         };
 
         // Per-path release check before inserting into working set so releasing an
-        // unrelated path never cancels this request, while releasing this path does.
+        // unrelated path never cancels this request, while releasing this path or stopping does.
         let (owner_token, watches_to_retire, content_changed, already_watched) = {
             let mut ws = self.working_set.lock();
+            if ws.stopping || !self.running.load(Ordering::Acquire) {
+                return;
+            }
             if ws.was_path_released_since(&work.path_u16, work.release_seq_at_enqueue) {
                 return;
             }
@@ -2507,7 +2613,9 @@ impl UiServer {
 
         if let Some(reason) = error_reason {
             self.publish_snapshot();
-            self.send_directory_error(work.client_id, reason, &work.path_u16);
+            for cid in &work.requesters {
+                self.send_directory_error(*cid, reason, &work.path_u16);
+            }
             return;
         }
 
@@ -2517,28 +2625,36 @@ impl UiServer {
                 &work.path_u16,
             );
 
-            let srv = Arc::clone(self);
+            if !self.running.load(Ordering::Acquire) {
+                return;
+            }
+
+            let srv_weak = Arc::downgrade(self);
             let watched_path = work.path_u16.clone();
             let installed = self.watcher.watch_with_token(
                 &work.path_u16,
                 owner_token,
                 Arc::new(move |evt| {
-                    srv.on_watched_directory_changed(
-                        &watched_path,
-                        owner_token,
-                        evt.overflow_or_rescan,
-                    );
+                    if let Some(srv) = srv_weak.upgrade() {
+                        srv.on_watched_directory_changed(
+                            &watched_path,
+                            owner_token,
+                            evt.overflow_or_rescan,
+                        );
+                    }
                 }),
                 true,
             );
 
-            // Recheck ownership after registration: if this path was released, evicted,
-            // replaced, or promoted to indexed while registering, unwind our watch
-            // handle outside the working-set lock without recreating ownership.
+            // Recheck ownership after registration: if server is stopping, or this path was
+            // released, evicted, replaced, or promoted to indexed while registering, unwind
+            // ONLY our own watch token outside the working-set lock without touching newer owners.
             let key: Vec<u16> = work.path_u16.iter().map(|&c| fold_ascii_char(c)).collect();
             let still_current_owner = {
                 let mut ws = self.working_set.lock();
-                if let Some(entry) = ws.directories.get_mut(&key)
+                if !ws.stopping
+                    && self.running.load(Ordering::Acquire)
+                    && let Some(entry) = ws.directories.get_mut(&key)
                     && entry.owner_token == owner_token
                     && matches!(entry.source, WatchSource::Degraded { .. })
                 {
@@ -2608,6 +2724,9 @@ impl UiServer {
         expected_owner_token: u64,
         _overflow: bool,
     ) {
+        if !self.running.load(Ordering::Acquire) {
+            return;
+        }
         let canonical = normalize_path_u16(path_u16);
         let key: Vec<u16> = canonical.iter().map(|&c| fold_ascii_char(c)).collect();
 
@@ -2615,10 +2734,11 @@ impl UiServer {
         // before doing any disk enumeration.
         {
             let ws = self.working_set.lock();
-            let valid_owner = ws.directories.get(&key).is_some_and(|e| {
-                e.owner_token == expected_owner_token
-                    && matches!(e.source, WatchSource::Degraded { .. })
-            });
+            let valid_owner = !ws.stopping
+                && ws.directories.get(&key).is_some_and(|e| {
+                    e.owner_token == expected_owner_token
+                        && matches!(e.source, WatchSource::Degraded { .. })
+                });
             if !valid_owner {
                 return;
             }
@@ -2633,6 +2753,9 @@ impl UiServer {
 
         let updated = {
             let mut ws = self.working_set.lock();
+            if ws.stopping || !self.running.load(Ordering::Acquire) {
+                return;
+            }
             let Some(entry) = ws.directories.get_mut(&key) else {
                 return;
             };
@@ -2660,9 +2783,12 @@ impl UiServer {
     fn release_directory_watches(&self, roots: &[Vec<u16>]) -> u32 {
         let normalized_roots: Vec<Vec<u16>> = roots.iter().map(|r| normalize_path_u16(r)).collect();
 
-        let removed_count = {
+        let (removed_count, release_max_token) = {
             let mut ws = self.working_set.lock();
             ws.record_release(normalized_roots.clone());
+            // Capture the highest owner token allocated BEFORE this release so the out-of-lock
+            // watch sweep retires only pre-release tokens and never destroys newer registrations (Z3).
+            let max_token = ws.next_owner_token.saturating_sub(1);
             let before = ws.directories.len();
             let mut removed_indexed = 0usize;
             let mut removed_degraded = 0usize;
@@ -2685,12 +2811,22 @@ impl UiServer {
             if removed > 0 {
                 ws.revision = ws.revision.wrapping_add(1);
             }
-            removed
+            (removed, max_token)
         };
+
+        if let Some(first_root) = normalized_roots.first() {
+            self.invoke_directory_hook(
+                UiServerDirectoryHookPoint::BeforeReleaseUnwatch,
+                first_root,
+            );
+        }
 
         let mut unwatched_total = 0usize;
         for root in &normalized_roots {
-            unwatched_total = unwatched_total.saturating_add(self.watcher.unwatch_subtree(root));
+            unwatched_total = unwatched_total.saturating_add(
+                self.watcher
+                    .unwatch_subtree_if_token_le(root, release_max_token),
+            );
         }
         removed_count.max(unwatched_total).min(u32::MAX as usize) as u32
     }

@@ -538,19 +538,8 @@ fn main() {
         Arc::clone(&background_crawler),
     ));
 
-    // Wire callbacks cleanly across engine subsystems.
-    {
-        let srv = Arc::clone(&ui_server);
-        volume_manager.set_snapshot_publish_callback(Some(Arc::new(move || {
-            srv.publish_snapshot();
-        })));
-    }
-    {
-        let srv = Arc::clone(&ui_server);
-        volume_manager.set_volume_status_change_callback(Some(Arc::new(move |statuses| {
-            srv.broadcast_volume_status(statuses);
-        })));
-    }
+    // Wire callbacks cleanly across engine subsystems using weak server references (Z2).
+    ui_server.wire_producer_callbacks();
     {
         volume_manager.set_maintenance_callback(Some(Arc::new(move |pipe| {
             let s = load_settings(false);
@@ -560,12 +549,6 @@ fn main() {
                 s.vacuum_size_growth_percent,
                 None,
             );
-        })));
-    }
-    {
-        let srv = Arc::clone(&ui_server);
-        background_crawler.set_snapshot_publish_callback(Some(Arc::new(move || {
-            srv.publish_snapshot();
         })));
     }
     {
@@ -592,6 +575,12 @@ fn main() {
 
     // Start IPC server AFTER SnapshotPublisher already published kFirstGeneration = 1.
     if !ui_server.start(session_id, opts.ui_pipe_override.as_deref()) {
+        volume_manager.set_snapshot_publish_callback(None);
+        volume_manager.set_volume_status_change_callback(None);
+        volume_manager.set_maintenance_callback(None);
+        background_crawler.set_snapshot_publish_callback(None);
+        ui_server.set_activity_callback(None);
+        ui_server.set_active_client_count_callback(None);
         snapshot_publisher.stop();
         pipeline.close();
         std::process::exit(1);
@@ -673,7 +662,7 @@ fn main() {
         let conn = Arc::clone(&connection);
         let pipe_maint = Arc::clone(&pipeline);
         let vm_for_idle = Arc::clone(&volume_manager);
-        let srv_for_idle = Arc::clone(&ui_server);
+        let srv_for_idle = Arc::downgrade(&ui_server);
         idle_manager.start(
             Duration::from_secs(10 * 60),
             move || {
@@ -687,7 +676,9 @@ fn main() {
             },
             move || {
                 vm_for_idle.on_idle_drop();
-                srv_for_idle.broadcast_engine_status(PrivilegedPathStatus::Unavailable);
+                if let Some(srv) = srv_for_idle.upgrade() {
+                    srv.broadcast_engine_status(PrivilegedPathStatus::Unavailable);
+                }
             },
             move || {
                 conn.request_reconnect();

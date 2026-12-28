@@ -66,6 +66,8 @@ pub struct DirectoryChangeEvent {
 
 pub type EventCallback = Arc<dyn Fn(&DirectoryChangeEvent) + Send + Sync>;
 pub type WatchEvictionCallback = Arc<dyn Fn(&[u16], u64) + Send + Sync>;
+#[doc(hidden)]
+pub type WatchBeforeCommitHook = Arc<dyn Fn(&[u16], u64) + Send + Sync>;
 
 #[derive(Clone, PartialEq, Eq)]
 struct PathKey(Vec<u16>);
@@ -327,11 +329,14 @@ struct WatcherTables {
     watches: BTreeMap<PathKey, WatchEntry>,
     access_order: VecDeque<Vec<u16>>,
     eviction_callback: Option<WatchEvictionCallback>,
+    next_reservation_id: u64,
+    pending_reservations: BTreeMap<PathKey, (u64, u64)>, // path -> (owner_token, reservation_id)
 }
 
 /// Coalesced per-directory filesystem watcher bounded by [`K_MAX_WATCHED_ROOTS`] LRU.
 pub struct DirectoryWatcher {
     tables: Mutex<WatcherTables>,
+    before_commit_hook: Mutex<Option<WatchBeforeCommitHook>>,
 }
 
 impl Default for DirectoryWatcher {
@@ -354,8 +359,16 @@ impl DirectoryWatcher {
                 watches: BTreeMap::new(),
                 access_order: VecDeque::new(),
                 eviction_callback: None,
+                next_reservation_id: 1,
+                pending_reservations: BTreeMap::new(),
             }),
+            before_commit_hook: Mutex::new(None),
         }
+    }
+
+    #[doc(hidden)]
+    pub fn set_before_commit_hook_for_testing(&self, hook: Option<WatchBeforeCommitHook>) {
+        *self.before_commit_hook.lock() = hook;
     }
 
     pub fn set_eviction_callback(&self, cb: Option<WatchEvictionCallback>) {
@@ -397,19 +410,178 @@ impl DirectoryWatcher {
         on_changed: EventCallback,
         invoke_callback_on_setup_failure: bool,
     ) -> bool {
+        let key = PathKey(path.to_vec());
         let mut to_stop: Vec<WatchEntry> = Vec::new();
-        let mut evicted_notification: Option<(Vec<u16>, u64, WatchEvictionCallback)> = None;
-        let mut startup_state: Option<Arc<WatchStartupState>> = None;
-        let mut watch_installed = false;
-        let mut final_refresh_required = false;
 
-        {
+        // Phase 1: Check live watch / reserve slot under brief table lock.
+        // Never allow a stale token (`owner_token < existing_token`) to overwrite a newer owner (Z3).
+        let reservation_id = {
             let mut tables = self.tables.lock();
-            let key = PathKey(path.to_vec());
             if let Some(existing) = tables.watches.get(&key)
                 && !existing.finished.load(Ordering::Acquire)
             {
-                *existing.owner_slot.lock() = (owner_token, on_changed);
+                let mut slot = existing.owner_slot.lock();
+                if owner_token != 0 && slot.0 > owner_token {
+                    return false;
+                }
+                *slot = (owner_token, on_changed);
+                drop(slot);
+                if let Some(pos) = tables
+                    .access_order
+                    .iter()
+                    .position(|p| windows_path_equal_u16(p, path))
+                    && let Some(item) = tables.access_order.remove(pos)
+                {
+                    tables.access_order.push_back(item);
+                }
+                return true;
+            }
+            if owner_token != 0
+                && tables
+                    .pending_reservations
+                    .get(&key)
+                    .is_some_and(|&(pending_tok, _)| pending_tok > owner_token)
+            {
+                return false;
+            }
+            if let Some(old_dead) = tables.watches.remove(&key) {
+                to_stop.push(old_dead);
+                tables
+                    .access_order
+                    .retain(|p| !windows_path_equal_u16(p, path));
+            }
+            let res_id = tables.next_reservation_id;
+            tables.next_reservation_id = res_id.wrapping_add(1).max(1);
+            tables
+                .pending_reservations
+                .insert(key.clone(), (owner_token, res_id));
+            res_id
+        };
+
+        // Phase 2: Perform slow OS directory open and event creation strictly OUTSIDE `tables` lock.
+        for mut entry in to_stop.drain(..) {
+            entry.stop();
+        }
+
+        let api_path = extended_api_path_u16(path);
+        let wide_api = u16_to_wide_nul(&api_path);
+        // SAFETY: `wide_api` is NUL-terminated UTF-16; `FILE_FLAG_OPEN_NO_RECALL` keeps
+        // cloud placeholders dehydrated.
+        let raw_dir = unsafe {
+            CreateFileW(
+                wide_api.as_ptr(),
+                FILE_LIST_DIRECTORY,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED | FILE_FLAG_OPEN_NO_RECALL,
+                ptr::null_mut(),
+            )
+        };
+        let Some(dir_handle) = RawHandleGuard::from_raw(raw_dir) else {
+            // SAFETY: `GetLastError` reads thread-local last error from `CreateFileW`.
+            let error = unsafe { GetLastError() };
+            let still_reserved = {
+                let mut tables = self.tables.lock();
+                if tables.pending_reservations.get(&key) == Some(&(owner_token, reservation_id)) {
+                    tables.pending_reservations.remove(&key);
+                    true
+                } else {
+                    false
+                }
+            };
+            append_watch_diag(
+                DiagnosticCode::WatchFailed,
+                path,
+                "watch-open-failed",
+                error,
+            );
+            if still_reserved {
+                append_watch_diag(
+                    DiagnosticCode::WatchTerminalRefresh,
+                    path,
+                    "watch-open-final-refresh",
+                    error,
+                );
+                if invoke_callback_on_setup_failure {
+                    let rescan = DirectoryChangeEvent {
+                        directory_path: path.to_vec(),
+                        overflow_or_rescan: true,
+                        ..DirectoryChangeEvent::default()
+                    };
+                    on_changed(&rescan);
+                }
+            }
+            return false;
+        };
+
+        let stop_event = match EventGuard::new_manual_reset(false) {
+            Ok(ev) => Arc::new(ev),
+            Err(error) => {
+                let still_reserved = {
+                    let mut tables = self.tables.lock();
+                    if tables.pending_reservations.get(&key) == Some(&(owner_token, reservation_id))
+                    {
+                        tables.pending_reservations.remove(&key);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                append_watch_diag(
+                    DiagnosticCode::WatchEventCreateFailed,
+                    path,
+                    "watch-stop-event-create-failed",
+                    error,
+                );
+                if still_reserved {
+                    append_watch_diag(
+                        DiagnosticCode::WatchTerminalRefresh,
+                        path,
+                        "watch-stop-event-final-refresh",
+                        error,
+                    );
+                    if invoke_callback_on_setup_failure {
+                        let rescan = DirectoryChangeEvent {
+                            directory_path: path.to_vec(),
+                            overflow_or_rescan: true,
+                            ..DirectoryChangeEvent::default()
+                        };
+                        on_changed(&rescan);
+                    }
+                }
+                return false;
+            }
+        };
+
+        // Optional deterministic test hook after slow open and before reservation commit (ZERO locks held).
+        let commit_hook = self.before_commit_hook.lock().clone();
+        if let Some(hook) = commit_hook {
+            hook(path, owner_token);
+        }
+
+        // Phase 3: Revalidate reservation under brief `tables` lock before installing or transferring.
+        let mut evicted_notification: Option<(Vec<u16>, u64, WatchEvictionCallback)> = None;
+        let mut startup_state: Option<Arc<WatchStartupState>> = None;
+        let mut watch_installed = false;
+
+        {
+            let mut tables = self.tables.lock();
+            if tables.pending_reservations.get(&key) != Some(&(owner_token, reservation_id)) {
+                // Reservation was invalidated by a newer registration, subtree release, or unwatch_all.
+                return false;
+            }
+            tables.pending_reservations.remove(&key);
+
+            if let Some(existing) = tables.watches.get(&key)
+                && !existing.finished.load(Ordering::Acquire)
+            {
+                let mut slot = existing.owner_slot.lock();
+                if owner_token != 0 && slot.0 > owner_token {
+                    return false;
+                }
+                *slot = (owner_token, on_changed);
+                drop(slot);
                 if let Some(pos) = tables
                     .access_order
                     .iter()
@@ -426,52 +598,6 @@ impl DirectoryWatcher {
                     .access_order
                     .retain(|p| !windows_path_equal_u16(p, path));
             }
-
-            let api_path = extended_api_path_u16(path);
-            let wide_api = u16_to_wide_nul(&api_path);
-            // SAFETY: `wide_api` is NUL-terminated UTF-16; `FILE_FLAG_OPEN_NO_RECALL` keeps
-            // cloud placeholders dehydrated.
-            let raw_dir = unsafe {
-                CreateFileW(
-                    wide_api.as_ptr(),
-                    FILE_LIST_DIRECTORY,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                    ptr::null(),
-                    OPEN_EXISTING,
-                    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED | FILE_FLAG_OPEN_NO_RECALL,
-                    ptr::null_mut(),
-                )
-            };
-            let Some(dir_handle) = RawHandleGuard::from_raw(raw_dir) else {
-                // SAFETY: `GetLastError` reads thread-local last error from `CreateFileW`.
-                let error = unsafe { GetLastError() };
-                append_watch_diag(
-                    DiagnosticCode::WatchFailed,
-                    path,
-                    "watch-open-failed",
-                    error,
-                );
-                append_watch_diag(
-                    DiagnosticCode::WatchTerminalRefresh,
-                    path,
-                    "watch-open-final-refresh",
-                    error,
-                );
-                final_refresh_required = true;
-                drop(tables);
-                for mut entry in to_stop {
-                    entry.stop();
-                }
-                if final_refresh_required && invoke_callback_on_setup_failure {
-                    let rescan = DirectoryChangeEvent {
-                        directory_path: path.to_vec(),
-                        overflow_or_rescan: true,
-                        ..DirectoryChangeEvent::default()
-                    };
-                    on_changed(&rescan);
-                }
-                return false;
-            };
 
             if tables.watches.len() >= K_MAX_WATCHED_ROOTS {
                 while let Some(front) = tables.access_order.front() {
@@ -496,41 +622,6 @@ impl DirectoryWatcher {
                     );
                 }
             }
-
-            let stop_event = match EventGuard::new_manual_reset(false) {
-                Ok(ev) => Arc::new(ev),
-                Err(error) => {
-                    append_watch_diag(
-                        DiagnosticCode::WatchEventCreateFailed,
-                        path,
-                        "watch-stop-event-create-failed",
-                        error,
-                    );
-                    append_watch_diag(
-                        DiagnosticCode::WatchTerminalRefresh,
-                        path,
-                        "watch-stop-event-final-refresh",
-                        error,
-                    );
-                    final_refresh_required = true;
-                    drop(tables);
-                    for mut entry in to_stop {
-                        entry.stop();
-                    }
-                    if let Some((victim_path, victim_token, cb)) = evicted_notification {
-                        cb(&victim_path, victim_token);
-                    }
-                    if final_refresh_required && invoke_callback_on_setup_failure {
-                        let rescan = DirectoryChangeEvent {
-                            directory_path: path.to_vec(),
-                            overflow_or_rescan: true,
-                            ..DirectoryChangeEvent::default()
-                        };
-                        on_changed(&rescan);
-                    }
-                    return false;
-                }
-            };
 
             let dir_arc = Arc::new(dir_handle);
             let stop_requested = Arc::new(AtomicBool::new(false));
@@ -564,7 +655,7 @@ impl DirectoryWatcher {
                 })
             {
                 tables.watches.insert(
-                    PathKey(path.to_vec()),
+                    key,
                     WatchEntry {
                         directory_handle: dir_arc,
                         stop_event,
@@ -580,6 +671,7 @@ impl DirectoryWatcher {
             }
         }
 
+        // Phase 4: Blocking teardown, eviction callbacks, and startup wait strictly OUTSIDE `tables` lock.
         for mut entry in to_stop {
             entry.stop();
         }
@@ -593,8 +685,11 @@ impl DirectoryWatcher {
                 let _ = startup.cv.wait_for(&mut guard, Duration::from_secs(1));
             }
             watch_installed = watch_installed && guard.0 && guard.1;
-        }
-        if final_refresh_required && invoke_callback_on_setup_failure {
+            if !watch_installed {
+                drop(guard);
+                let _ = self.unwatch_if_token(path, owner_token);
+            }
+        } else if invoke_callback_on_setup_failure {
             let rescan = DirectoryChangeEvent {
                 directory_path: path.to_vec(),
                 overflow_or_rescan: true,
@@ -609,6 +704,13 @@ impl DirectoryWatcher {
         let removed = {
             let mut tables = self.tables.lock();
             let key = PathKey(path.to_vec());
+            if tables
+                .pending_reservations
+                .get(&key)
+                .is_some_and(|&(tok, _)| tok == expected_token)
+            {
+                tables.pending_reservations.remove(&key);
+            }
             let matches = tables
                 .watches
                 .get(&key)
@@ -636,7 +738,9 @@ impl DirectoryWatcher {
     pub fn unwatch(&self, path: &[u16]) {
         let removed = {
             let mut tables = self.tables.lock();
-            let entry = tables.watches.remove(&PathKey(path.to_vec()));
+            let key = PathKey(path.to_vec());
+            tables.pending_reservations.remove(&key);
+            let entry = tables.watches.remove(&key);
             if entry.is_some() {
                 tables
                     .access_order
@@ -649,12 +753,57 @@ impl DirectoryWatcher {
         }
     }
 
+    /// Removes only watches and pending reservations within `root_path` whose owner token
+    /// is at most `max_token`, preserving any newer post-release registration (Z3).
+    pub fn unwatch_subtree_if_token_le(&self, root_path: &[u16], max_token: u64) -> usize {
+        if root_path.is_empty() {
+            return 0;
+        }
+        let to_stop = {
+            let mut tables = self.tables.lock();
+            tables.pending_reservations.retain(|k, &mut (tok, _)| {
+                !(is_same_or_descendant_windows_path_u16(&k.0, root_path) && tok <= max_token)
+            });
+            let matching_keys: Vec<PathKey> = tables
+                .watches
+                .iter()
+                .filter(|(k, entry)| {
+                    is_same_or_descendant_windows_path_u16(&k.0, root_path)
+                        && entry.current_token() <= max_token
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            let mut entries = Vec::with_capacity(matching_keys.len());
+            for key in &matching_keys {
+                if let Some(entry) = tables.watches.remove(key) {
+                    entries.push(entry);
+                }
+            }
+            if !matching_keys.is_empty() {
+                tables.access_order.retain(|p| {
+                    !matching_keys
+                        .iter()
+                        .any(|k| windows_path_equal_u16(p, &k.0))
+                });
+            }
+            entries
+        };
+        let count = to_stop.len();
+        for mut entry in to_stop {
+            entry.stop();
+        }
+        count
+    }
+
     pub fn unwatch_subtree(&self, root_path: &[u16]) -> usize {
         if root_path.is_empty() {
             return 0;
         }
         let to_stop = {
             let mut tables = self.tables.lock();
+            tables
+                .pending_reservations
+                .retain(|k, _| !is_same_or_descendant_windows_path_u16(&k.0, root_path));
             let matching_keys: Vec<PathKey> = tables
                 .watches
                 .keys()
@@ -683,6 +832,7 @@ impl DirectoryWatcher {
         let to_stop = {
             let mut tables = self.tables.lock();
             tables.access_order.clear();
+            tables.pending_reservations.clear();
             let watches = std::mem::take(&mut tables.watches);
             watches.into_values().collect::<Vec<_>>()
         };
@@ -1147,6 +1297,145 @@ mod tests {
         assert_eq!(watcher.unwatch_subtree(&root_u16), 1);
         watcher.unwatch_all();
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Z3: Stale owner token MUST NOT overwrite a newer owner token or remove it via
+    /// `unwatch_if_token`, and slow open runs outside the shared watch table lock.
+    #[test]
+    fn z3_conditional_owner_transfer_and_reservation_outside_table_lock() {
+        use std::sync::atomic::AtomicUsize;
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root = std::env::temp_dir().join(format!("ff_z3_watch_{}_{nanos}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let root_u16: Vec<u16> = root.to_string_lossy().encode_utf16().collect();
+
+        let watcher = Arc::new(DirectoryWatcher::new());
+        let hits_newer = Arc::new(AtomicUsize::new(0));
+        let hits_stale = Arc::new(AtomicUsize::new(0));
+
+        // 1) Install newer token 2, then arrive late with stale token 1.
+        let hn = Arc::clone(&hits_newer);
+        assert!(watcher.watch_with_token(
+            &root_u16,
+            2,
+            Arc::new(move |_| {
+                hn.fetch_add(1, Ordering::AcqRel);
+            }),
+            false,
+        ));
+        let hs = Arc::clone(&hits_stale);
+        let stale_ok = watcher.watch_with_token(
+            &root_u16,
+            1,
+            Arc::new(move |_| {
+                hs.fetch_add(1, Ordering::AcqRel);
+            }),
+            false,
+        );
+        assert!(
+            !stale_ok,
+            "Z3 violation: stale token 1 must not overwrite newer token 2"
+        );
+        assert!(
+            !watcher.unwatch_if_token(&root_u16, 1),
+            "Z3 violation: stale token 1 removed newer token 2's watch!"
+        );
+        assert!(watcher.is_watching(&root_u16));
+
+        std::fs::write(root.join("after_stale.txt"), b"ok").unwrap();
+        let dl = Instant::now() + Duration::from_secs(3);
+        while hits_newer.load(Ordering::Acquire) == 0 && Instant::now() < dl {
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            hits_newer.load(Ordering::Acquire) >= 1,
+            "newer owner 2 did not receive subsequent change notification"
+        );
+        assert_eq!(hits_stale.load(Ordering::Acquire), 0);
+
+        watcher.unwatch_all();
+
+        // 2) Slow open runs outside `tables` lock: pause token 1 after CreateFileW (BeforeCommit),
+        //    commit token 2 concurrently on the same path, then release token 1 -> token 2 wins!
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        struct Unblock(Arc<(Mutex<bool>, Condvar)>);
+        impl Drop for Unblock {
+            fn drop(&mut self) {
+                *self.0.0.lock() = true;
+                self.0.1.notify_all();
+            }
+        }
+        let _unblock = Unblock(Arc::clone(&release));
+        {
+            let ent = Arc::clone(&entered);
+            let rel = Arc::clone(&release);
+            watcher.set_before_commit_hook_for_testing(Some(Arc::new(move |_p, tok| {
+                if tok == 10 {
+                    *ent.0.lock() = true;
+                    ent.1.notify_all();
+                    let mut g = rel.0.lock();
+                    while !*g {
+                        rel.1.wait(&mut g);
+                    }
+                }
+            })));
+        }
+
+        let w_t1 = Arc::clone(&watcher);
+        let p_t1 = root_u16.clone();
+        let hits_t1 = Arc::new(AtomicUsize::new(0));
+        let h1 = Arc::clone(&hits_t1);
+        let t1 = thread::spawn(move || {
+            w_t1.watch_with_token(
+                &p_t1,
+                10,
+                Arc::new(move |_| {
+                    h1.fetch_add(1, Ordering::AcqRel);
+                }),
+                false,
+            )
+        });
+        {
+            let dl = Instant::now() + Duration::from_secs(3);
+            let mut g = entered.0.lock();
+            while !*g {
+                assert!(!entered.1.wait_until(&mut g, dl).timed_out());
+            }
+        }
+
+        // Token 20 commits WITHOUT blocking on token 10's paused open!
+        let hits_t2 = Arc::new(AtomicUsize::new(0));
+        let h2 = Arc::clone(&hits_t2);
+        assert!(watcher.watch_with_token(
+            &root_u16,
+            20,
+            Arc::new(move |_| {
+                h2.fetch_add(1, Ordering::AcqRel);
+            }),
+            false,
+        ));
+        {
+            *release.0.lock() = true;
+            release.1.notify_all();
+        }
+        assert!(!t1.join().expect("t1"), "stale token 10 must abort commit");
+        assert_eq!(watcher.unwatch_subtree_if_token_le(&root_u16, 10), 0);
+        assert!(watcher.is_watching(&root_u16));
+
+        std::fs::write(root.join("after_commit_race.txt"), b"ok").unwrap();
+        let dl = Instant::now() + Duration::from_secs(3);
+        while hits_t2.load(Ordering::Acquire) == 0 && Instant::now() < dl {
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(hits_t2.load(Ordering::Acquire) >= 1);
+        assert_eq!(hits_t1.load(Ordering::Acquire), 0);
+
+        watcher.unwatch_all();
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -3107,3 +3107,874 @@ fn q1_q3_dual_pane_overlapping_search_supersession_and_501_hidden_size_ordering(
     assert_eq!(r1.candidates.len(), 5);
     assert!(r1.candidates.iter().all(|c| (5000..5005).contains(&c.id)));
 }
+
+fn z_current_process_handle_count() -> u32 {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut core::ffi::c_void;
+        fn GetProcessHandleCount(h_process: *mut core::ffi::c_void, p_count: *mut u32) -> i32;
+    }
+    let mut count = 0u32;
+    // SAFETY: Querying process handle count for current process.
+    unsafe {
+        let _ = GetProcessHandleCount(GetCurrentProcess(), &raw mut count);
+    }
+    count
+}
+
+struct ZReleaseGuard(Arc<(parking_lot::Mutex<bool>, parking_lot::Condvar)>);
+impl Drop for ZReleaseGuard {
+    fn drop(&mut self) {
+        *self.0.0.lock() = true;
+        self.0.1.notify_all();
+    }
+}
+
+/// Z1 & Z2:
+/// - Z1: Late watch registration resuming AFTER `UiServer::stop()` begins MUST NOT leave
+///   a surviving watch or retain `UiServer` via its callback.
+/// - Z2: Complete engine graph with producer callbacks wired starts and stops repeatedly
+///   in-process; dropping external `Arc`s releases EVERY owner (`Weak::upgrade().is_none()`)
+///   and native handle counts return to baseline.
+#[test]
+fn z1_z2_late_watch_during_stop_and_repeated_graph_teardown_release_owners_and_handles() {
+    use ff_engine::ui_server::UiServerDirectoryHookPoint;
+    use ff_protocol::windows_path::windows_path_equal_u16;
+
+    // --- Part A (Z1): Pause directory worker at AfterInsertBeforeWatchRegister, start stop(), resume ---
+    let tmp = TempDir::new().expect("tempdir");
+    let db_path = tmp.path().join("z1_stop.db");
+    let dir_z1 = tmp.path().join("z1_dir");
+    fs::create_dir_all(&dir_z1).expect("dir_z1");
+    fs::write(dir_z1.join("file.txt"), b"hello").expect("file.txt");
+    let dir_z1_u16 = to_u16(&dir_z1.to_string_lossy());
+
+    let sid = current_session_id();
+    let tok = unique_token("z1_stop");
+    let pipe_name = format!(r"\\.\pipe\FastFiles.Z1.{tok}");
+    let snap_prefix = format!(r"Local\FastFiles.Z1Snap.{tok}");
+
+    let pipeline = Arc::new(IndexPipeline::new());
+    assert!(pipeline.open(&db_path.to_string_lossy(), None));
+    let publisher = Arc::new(SnapshotPublisher::new());
+    assert!(publisher.start(sid, Some(&snap_prefix)));
+    let watcher = Arc::new(DirectoryWatcher::new());
+    let conn = Arc::new(PrivilegedConnection::new());
+    let vm = Arc::new(VolumeSessionManager::new(
+        Arc::clone(&conn),
+        Arc::clone(&pipeline),
+    ));
+    let crawler = Arc::new(BackgroundVolumeCrawler::new(
+        Arc::clone(&pipeline),
+        Arc::clone(&vm),
+    ));
+    let server = Arc::new(UiServer::new(
+        Arc::clone(&pipeline),
+        Arc::clone(&publisher),
+        Arc::clone(&watcher),
+        Arc::clone(&vm),
+        Arc::clone(&crawler),
+    ));
+
+    let entered = Arc::new((parking_lot::Mutex::new(false), parking_lot::Condvar::new()));
+    let release = Arc::new((parking_lot::Mutex::new(false), parking_lot::Condvar::new()));
+    // Declare RAII guard AFTER `server` so unwind releases the worker before any teardown!
+    let _rel_guard = ZReleaseGuard(Arc::clone(&release));
+
+    {
+        let match_path = dir_z1_u16.clone();
+        let ent = Arc::clone(&entered);
+        let rel = Arc::clone(&release);
+        let fired = Arc::new(AtomicBool::new(false));
+        server.set_directory_hook_for_testing(Some(Arc::new(move |point, path| {
+            if point == UiServerDirectoryHookPoint::AfterInsertBeforeWatchRegister
+                && windows_path_equal_u16(path, &match_path)
+                && !fired.swap(true, Ordering::AcqRel)
+            {
+                *ent.0.lock() = true;
+                ent.1.notify_all();
+                let mut g = rel.0.lock();
+                while !*g {
+                    rel.1.wait(&mut g);
+                }
+            }
+        })));
+    }
+
+    assert!(server.start(sid, Some(&pipe_name)));
+    server.publish_snapshot();
+
+    let client = connect_pipe_client(&pipe_name);
+    let dl = Instant::now() + Duration::from_secs(5);
+    assert!(PipeFraming::write_frame_overlapped(
+        &client,
+        UiMessageType::Subscribe.to_u16(),
+        &[],
+        None,
+        Some(dl),
+    ));
+    let _ = read_ui_frame_timeout(&client, Duration::from_secs(2)).expect("SubscribeAck");
+    assert!(PipeFraming::write_frame_overlapped(
+        &client,
+        UiMessageType::RequestDirectory.to_u16(),
+        &RequestDirectoryPayload {
+            path: dir_z1_u16.clone(),
+        }
+        .encode()
+        .unwrap(),
+        None,
+        Some(dl),
+    ));
+
+    {
+        let wait_dl = Instant::now() + Duration::from_secs(5);
+        let mut g = entered.0.lock();
+        while !*g {
+            assert!(!entered.1.wait_until(&mut g, wait_dl).timed_out());
+        }
+    }
+
+    // Begin `server.stop()` while directory worker is paused right before watch registration.
+    let srv_stop = Arc::clone(&server);
+    let stop_handle = thread::spawn(move || {
+        srv_stop.stop();
+    });
+    // Give `stop()` time to run `listener.stop()` and reach worker join / watch teardown.
+    thread::sleep(Duration::from_millis(80));
+    drop(client);
+
+    // Resume the paused directory worker!
+    {
+        *release.0.lock() = true;
+        release.1.notify_all();
+    }
+    stop_handle.join().expect("stop thread");
+    assert_eq!(
+        watcher.active_watch_count(),
+        0,
+        "Z1 violation: late directory watch survived UiServer::stop()!"
+    );
+
+    publisher.stop();
+    pipeline.close();
+
+    let weak_server = Arc::downgrade(&server);
+    let weak_watcher = Arc::downgrade(&watcher);
+    let weak_vm = Arc::downgrade(&vm);
+    let weak_crawler = Arc::downgrade(&crawler);
+    drop(server);
+    drop(watcher);
+    drop(vm);
+    drop(crawler);
+    drop(conn);
+    drop(publisher);
+    drop(pipeline);
+
+    assert!(
+        weak_server.upgrade().is_none(),
+        "Z1 violation: UiServer retained after stop()!"
+    );
+    assert!(
+        weak_watcher.upgrade().is_none(),
+        "Z1 violation: DirectoryWatcher retained after stop()!"
+    );
+    assert!(weak_vm.upgrade().is_none());
+    assert!(weak_crawler.upgrade().is_none());
+
+    // --- Part B (Z2): Repeated full-graph start/stop with wired callbacks releases all owners & handles ---
+    let run_full_graph_cycle = |cycle: usize| {
+        let c_tmp = TempDir::new().expect("cycle tempdir");
+        let c_db = c_tmp.path().join("z2.db");
+        let c_dir = c_tmp.path().join("watched");
+        fs::create_dir_all(&c_dir).expect("c_dir");
+        let c_dir_u16 = to_u16(&c_dir.to_string_lossy());
+
+        let c_tok = unique_token(&format!("z2_c{cycle}"));
+        let c_pipe = format!(r"\\.\pipe\FastFiles.Z2.{c_tok}");
+        let c_snap = format!(r"Local\FastFiles.Z2Snap.{c_tok}");
+
+        let p = Arc::new(IndexPipeline::new());
+        assert!(p.open(&c_db.to_string_lossy(), None));
+        let sp = Arc::new(SnapshotPublisher::new());
+        assert!(sp.start(sid, Some(&c_snap)));
+        let w = Arc::new(DirectoryWatcher::new());
+        let cn = Arc::new(PrivilegedConnection::new());
+        let v = Arc::new(VolumeSessionManager::new(Arc::clone(&cn), Arc::clone(&p)));
+        let cr = Arc::new(BackgroundVolumeCrawler::new(Arc::clone(&p), Arc::clone(&v)));
+        let s = Arc::new(UiServer::new(
+            Arc::clone(&p),
+            Arc::clone(&sp),
+            Arc::clone(&w),
+            Arc::clone(&v),
+            Arc::clone(&cr),
+        ));
+
+        // Intentionally wire callbacks mimicking `main.rs` (including strong Arc captures!)
+        // to prove `UiServer::stop()` breaks ALL producer callback cycles deterministically.
+        {
+            let srv_ref = Arc::clone(&s);
+            v.set_snapshot_publish_callback(Some(Arc::new(move || {
+                srv_ref.publish_snapshot();
+            })));
+        }
+        {
+            let srv_ref = Arc::clone(&s);
+            v.set_volume_status_change_callback(Some(Arc::new(move |statuses| {
+                srv_ref.broadcast_volume_status(statuses);
+            })));
+        }
+        {
+            let srv_ref = Arc::clone(&s);
+            cr.set_snapshot_publish_callback(Some(Arc::new(move || {
+                srv_ref.publish_snapshot();
+            })));
+        }
+
+        assert!(s.start(sid, Some(&c_pipe)));
+        s.publish_snapshot();
+
+        // Exercise a real client + directory watch on each cycle.
+        let cli = connect_pipe_client(&c_pipe);
+        let c_dl = Instant::now() + Duration::from_secs(4);
+        assert!(PipeFraming::write_frame_overlapped(
+            &cli,
+            UiMessageType::Subscribe.to_u16(),
+            &[],
+            None,
+            Some(c_dl),
+        ));
+        let _ = read_ui_frame_timeout(&cli, Duration::from_secs(2)).expect("SubscribeAck");
+        assert!(PipeFraming::write_frame_overlapped(
+            &cli,
+            UiMessageType::RequestDirectory.to_u16(),
+            &RequestDirectoryPayload {
+                path: c_dir_u16.clone(),
+            }
+            .encode()
+            .unwrap(),
+            None,
+            Some(c_dl),
+        ));
+        let w_dl = Instant::now() + Duration::from_secs(3);
+        while !w.is_watching(&c_dir_u16) && Instant::now() < w_dl {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(w.is_watching(&c_dir_u16));
+
+        drop(cli);
+        cr.stop();
+        s.stop();
+        v.stop();
+        w.unwatch_all();
+        sp.stop();
+        p.close();
+        assert_eq!(w.active_watch_count(), 0);
+
+        let ws = Arc::downgrade(&s);
+        let ww = Arc::downgrade(&w);
+        let wv = Arc::downgrade(&v);
+        let wc = Arc::downgrade(&cr);
+        let wp = Arc::downgrade(&p);
+        drop(s);
+        drop(w);
+        drop(v);
+        drop(cr);
+        drop(cn);
+        drop(sp);
+        drop(p);
+
+        assert!(
+            ws.upgrade().is_none(),
+            "Z2 violation (cycle {cycle}): UiServer retained by callback cycle!"
+        );
+        assert!(
+            ww.upgrade().is_none(),
+            "Z2 violation (cycle {cycle}): DirectoryWatcher retained!"
+        );
+        assert!(
+            wv.upgrade().is_none(),
+            "Z2 violation (cycle {cycle}): VolumeSessionManager retained!"
+        );
+        assert!(
+            wc.upgrade().is_none(),
+            "Z2 violation (cycle {cycle}): BackgroundVolumeCrawler retained!"
+        );
+        assert!(
+            wp.upgrade().is_none(),
+            "Z2 violation (cycle {cycle}): IndexPipeline retained!"
+        );
+    };
+
+    // Warm up cycle 0, measure handle baseline, then repeat 5 cycles in-process.
+    run_full_graph_cycle(0);
+    let baseline_handles = z_current_process_handle_count();
+    for cycle in 1..=5 {
+        run_full_graph_cycle(cycle);
+    }
+    let after_handles = z_current_process_handle_count();
+    assert!(
+        after_handles <= baseline_handles + 8,
+        "Z2 handle leak across repeated full-graph cycles: baseline={baseline_handles}, after={after_handles}"
+    );
+}
+
+/// Z3: Reversed watch registrations AND subtree release racing a newer post-release
+/// registration MUST preserve the newer owner and deliver its next filesystem notification.
+#[test]
+fn z3_reversed_watch_registration_and_release_preserve_newer_owner() {
+    use ff_engine::ui_server::UiServerDirectoryHookPoint;
+    use ff_protocol::ui_protocol::{
+        ReleaseDirectoryWatchesAckPayload, serialize_release_directory_watches_request,
+    };
+    use ff_protocol::windows_path::windows_path_equal_u16;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let db_path = tmp.path().join("z3.db");
+    let dir_rev = tmp.path().join("rev_dir");
+    let dir_rel = tmp.path().join("rel_dir");
+    fs::create_dir_all(&dir_rev).expect("dir_rev");
+    fs::create_dir_all(&dir_rel).expect("dir_rel");
+    fs::write(dir_rev.join("v1.txt"), b"1").expect("v1");
+    fs::write(dir_rel.join("initial.txt"), b"0").expect("initial");
+
+    let dir_rev_u16 = to_u16(&dir_rev.to_string_lossy());
+    let dir_rel_u16 = to_u16(&dir_rel.to_string_lossy());
+
+    let pipeline = Arc::new(IndexPipeline::new());
+    assert!(pipeline.open(&db_path.to_string_lossy(), None));
+    let harness = UiHarness::start("z3_races", Arc::clone(&pipeline));
+    let client = connect_pipe_client(&harness.pipe_name);
+    let dl = Instant::now() + Duration::from_secs(10);
+    assert!(PipeFraming::write_frame_overlapped(
+        &client,
+        UiMessageType::Subscribe.to_u16(),
+        &[],
+        None,
+        Some(dl),
+    ));
+    let ack_frame = read_ui_frame_timeout(&client, Duration::from_secs(2)).expect("SubscribeAck");
+    let ack = SubscribeAckPayload::decode(&ack_frame.payload).expect("decode SubscribeAck");
+    let base_prefix = String::from_utf16_lossy(&ack.section_name);
+
+    let read_latest_snap = || {
+        let g = harness.snapshot_publisher.current_generation();
+        let sec = format!("{base_prefix}.{g}");
+        read_mapped_snapshot_section(&sec, g).expect("map snap")
+    };
+
+    // --- Part A: Old registration (token 1) pauses at AfterInsertBeforeWatchRegister while
+    //     newer registration (token 2) completes; releasing token 1 MUST NOT destroy token 2! ---
+    let rev_entered = Arc::new((parking_lot::Mutex::new(false), parking_lot::Condvar::new()));
+    let rev_release = Arc::new((parking_lot::Mutex::new(false), parking_lot::Condvar::new()));
+    let _g_rev = ZReleaseGuard(Arc::clone(&rev_release));
+    {
+        let match_p = dir_rev_u16.clone();
+        let ent = Arc::clone(&rev_entered);
+        let rel = Arc::clone(&rev_release);
+        let count = Arc::new(AtomicUsize::new(0));
+        harness
+            .server
+            .set_directory_hook_for_testing(Some(Arc::new(move |point, path| {
+                if point == UiServerDirectoryHookPoint::AfterInsertBeforeWatchRegister
+                    && windows_path_equal_u16(path, &match_p)
+                    && count.fetch_add(1, Ordering::AcqRel) == 0
+                {
+                    *ent.0.lock() = true;
+                    ent.1.notify_all();
+                    let mut g = rel.0.lock();
+                    while !*g {
+                        rel.1.wait(&mut g);
+                    }
+                }
+            })));
+    }
+
+    // Request #1 (token 1) pauses before watch registration.
+    assert!(PipeFraming::write_frame_overlapped(
+        &client,
+        UiMessageType::RequestDirectory.to_u16(),
+        &RequestDirectoryPayload {
+            path: dir_rev_u16.clone(),
+        }
+        .encode()
+        .unwrap(),
+        None,
+        Some(dl),
+    ));
+    {
+        let w_dl = Instant::now() + Duration::from_secs(5);
+        let mut g = rev_entered.0.lock();
+        while !*g {
+            assert!(!rev_entered.1.wait_until(&mut g, w_dl).timed_out());
+        }
+    }
+    let tok1 = harness
+        .server
+        .current_watch_owner_token_for_testing(&dir_rev_u16)
+        .expect("token 1");
+
+    // Mutate directory so Request #2 produces changed content -> allocates newer owner token 2!
+    fs::write(dir_rev.join("v2.txt"), b"2").expect("v2");
+    assert!(PipeFraming::write_frame_overlapped(
+        &client,
+        UiMessageType::RequestDirectory.to_u16(),
+        &RequestDirectoryPayload {
+            path: dir_rev_u16.clone(),
+        }
+        .encode()
+        .unwrap(),
+        None,
+        Some(dl),
+    ));
+    let w_dl = Instant::now() + Duration::from_secs(5);
+    while harness
+        .server
+        .current_watch_owner_token_for_testing(&dir_rev_u16)
+        .is_none_or(|t| t <= tok1)
+        || !harness.server.is_path_watched_for_testing(&dir_rev_u16)
+    {
+        assert!(Instant::now() < w_dl, "timed out waiting for newer owner 2");
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    // Release older Worker 1!
+    {
+        *rev_release.0.lock() = true;
+        rev_release.1.notify_all();
+    }
+    thread::sleep(Duration::from_millis(80));
+    assert!(
+        harness.server.is_path_watched_for_testing(&dir_rev_u16),
+        "Z3 violation: stale Worker 1 destroyed newer Worker 2's watch!"
+    );
+
+    // Verify a subsequent real filesystem change reaches owner 2 and updates the snapshot!
+    fs::write(dir_rev.join("after_reversal.txt"), b"3").expect("after_reversal");
+    let wait_live = Instant::now() + Duration::from_secs(5);
+    let mut saw_reversal_file = false;
+    while Instant::now() < wait_live {
+        let snap = read_latest_snap();
+        if let Some((_, d)) = snap
+            .iter()
+            .find(|(p, _)| windows_path_equal_u16(p, &dir_rev_u16))
+            && d.entries
+                .iter()
+                .any(|e| String::from_utf16_lossy(&e.name) == "after_reversal.txt")
+        {
+            saw_reversal_file = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        saw_reversal_file,
+        "Z3 violation: newer watch did not deliver subsequent notification after owner reversal!"
+    );
+
+    // --- Part B: Release pauses at BeforeReleaseUnwatch while a NEW post-release registration
+    //     installs a newer watch on `dir_rel`; resuming release MUST NOT sweep the newer watch! ---
+    harness.server.set_directory_hook_for_testing(None);
+    assert!(PipeFraming::write_frame_overlapped(
+        &client,
+        UiMessageType::RequestDirectory.to_u16(),
+        &RequestDirectoryPayload {
+            path: dir_rel_u16.clone(),
+        }
+        .encode()
+        .unwrap(),
+        None,
+        Some(dl),
+    ));
+    let w_dl = Instant::now() + Duration::from_secs(5);
+    while !harness.server.is_path_watched_for_testing(&dir_rel_u16) {
+        assert!(Instant::now() < w_dl);
+        thread::sleep(Duration::from_millis(10));
+    }
+    let rel_old_tok = harness
+        .server
+        .current_watch_owner_token_for_testing(&dir_rel_u16)
+        .expect("old rel token");
+
+    let rel_entered = Arc::new((parking_lot::Mutex::new(false), parking_lot::Condvar::new()));
+    let rel_release = Arc::new((parking_lot::Mutex::new(false), parking_lot::Condvar::new()));
+    let _g_rel = ZReleaseGuard(Arc::clone(&rel_release));
+    {
+        let match_p = dir_rel_u16.clone();
+        let ent = Arc::clone(&rel_entered);
+        let rel = Arc::clone(&rel_release);
+        let fired = Arc::new(AtomicBool::new(false));
+        harness
+            .server
+            .set_directory_hook_for_testing(Some(Arc::new(move |point, path| {
+                if point == UiServerDirectoryHookPoint::BeforeReleaseUnwatch
+                    && windows_path_equal_u16(path, &match_p)
+                    && !fired.swap(true, Ordering::AcqRel)
+                {
+                    *ent.0.lock() = true;
+                    ent.1.notify_all();
+                    let mut g = rel.0.lock();
+                    while !*g {
+                        rel.1.wait(&mut g);
+                    }
+                }
+            })));
+    }
+
+    // Client 1 sends ReleaseDirectoryWatches([dir_rel]) -> pauses at BeforeReleaseUnwatch!
+    let rel_payload =
+        serialize_release_directory_watches_request(88, std::slice::from_ref(&dir_rel_u16))
+            .unwrap();
+    assert!(PipeFraming::write_frame_overlapped(
+        &client,
+        UiMessageType::ReleaseDirectoryWatches.to_u16(),
+        &rel_payload,
+        None,
+        Some(dl),
+    ));
+    {
+        let w_dl = Instant::now() + Duration::from_secs(5);
+        let mut g = rel_entered.0.lock();
+        while !*g {
+            assert!(!rel_entered.1.wait_until(&mut g, w_dl).timed_out());
+        }
+    }
+
+    // Second client submits a fresh RequestDirectory(dir_rel) AFTER working_set unlocked!
+    let client2 = connect_pipe_client(&harness.pipe_name);
+    assert!(PipeFraming::write_frame_overlapped(
+        &client2,
+        UiMessageType::Subscribe.to_u16(),
+        &[],
+        None,
+        Some(dl),
+    ));
+    let _ = read_ui_frame_timeout(&client2, Duration::from_secs(2)).expect("SubscribeAck2");
+    assert!(PipeFraming::write_frame_overlapped(
+        &client2,
+        UiMessageType::RequestDirectory.to_u16(),
+        &RequestDirectoryPayload {
+            path: dir_rel_u16.clone(),
+        }
+        .encode()
+        .unwrap(),
+        None,
+        Some(dl),
+    ));
+    let w_dl = Instant::now() + Duration::from_secs(5);
+    while harness
+        .server
+        .current_watch_owner_token_for_testing(&dir_rel_u16)
+        .is_none_or(|t| t <= rel_old_tok)
+    {
+        assert!(
+            Instant::now() < w_dl,
+            "timed out waiting for post-release owner"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+
+    // Resume the paused subtree release!
+    {
+        *rel_release.0.lock() = true;
+        rel_release.1.notify_all();
+    }
+    // Wait for ReleaseDirectoryWatchesAck on client 1.
+    let ack_dl = Instant::now() + Duration::from_secs(5);
+    let mut got_ack = false;
+    while Instant::now() < ack_dl {
+        if let Some(f) = read_ui_frame_timeout(&client, Duration::from_millis(300))
+            && f.header.message_type == UiMessageType::ReleaseDirectoryWatchesAck.to_u16()
+        {
+            let dec = ReleaseDirectoryWatchesAckPayload::decode(&f.payload).unwrap();
+            if dec.request_id == 88 {
+                got_ack = true;
+                break;
+            }
+        }
+    }
+    assert!(got_ack);
+    assert!(
+        harness.server.is_path_watched_for_testing(&dir_rel_u16),
+        "Z3 violation: subtree release swept newer post-release watch!"
+    );
+
+    // Verify next filesystem change reaches the post-release watch!
+    fs::write(dir_rel.join("after_release_race.txt"), b"ok").expect("after_release_race");
+    let wait_live2 = Instant::now() + Duration::from_secs(5);
+    let mut saw_rel_file = false;
+    while Instant::now() < wait_live2 {
+        let snap = read_latest_snap();
+        if let Some((_, d)) = snap
+            .iter()
+            .find(|(p, _)| windows_path_equal_u16(p, &dir_rel_u16))
+            && d.entries
+                .iter()
+                .any(|e| String::from_utf16_lossy(&e.name) == "after_release_race.txt")
+        {
+            saw_rel_file = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        saw_rel_file,
+        "Z3 violation: post-release watch did not receive subsequent notification!"
+    );
+
+    drop(client2);
+    drop(client);
+}
+
+/// Z4: Zero directory worker startup must roll back explicitly; under blocked workers +
+/// 32-entry queue overflow + shared failing path from 2 clients, displaced requesters and
+/// BOTH shared requesters receive explicit `DirectoryError` and unrelated requests recover.
+#[test]
+fn z4_directory_queue_pressure_shared_failing_path_and_zero_worker_startup() {
+    use ff_engine::ui_server::UiServerWorkerKind;
+    use ff_protocol::snapshot_format::DirectoryEnumerationStatus;
+    use ff_protocol::ui_protocol::{DirectoryErrorPayload, DirectoryErrorReason};
+    use ff_protocol::windows_path::windows_path_equal_u16;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let db_path = tmp.path().join("z4.db");
+    let sid = current_session_id();
+
+    // --- Part A: Zero directory worker startup must fail closed and roll back cleanly! ---
+    {
+        let tok = unique_token("z4_zero_workers");
+        let pipe_name = format!(r"\\.\pipe\FastFiles.Z4Zero.{tok}");
+        let snap_prefix = format!(r"Local\FastFiles.Z4ZeroSnap.{tok}");
+        let p = Arc::new(IndexPipeline::new());
+        assert!(p.open(&db_path.to_string_lossy(), None));
+        let sp = Arc::new(SnapshotPublisher::new());
+        assert!(sp.start(sid, Some(&snap_prefix)));
+        let w = Arc::new(DirectoryWatcher::new());
+        let cn = Arc::new(PrivilegedConnection::new());
+        let v = Arc::new(VolumeSessionManager::new(Arc::clone(&cn), Arc::clone(&p)));
+        let cr = Arc::new(BackgroundVolumeCrawler::new(Arc::clone(&p), Arc::clone(&v)));
+        let s = Arc::new(UiServer::new(
+            Arc::clone(&p),
+            Arc::clone(&sp),
+            Arc::clone(&w),
+            Arc::clone(&v),
+            Arc::clone(&cr),
+        ));
+        s.set_spawn_fault_injector_for_testing(Some(Arc::new(|kind| {
+            kind == UiServerWorkerKind::DirectoryWorker
+        })));
+        assert!(
+            !s.start(sid, Some(&pipe_name)),
+            "Z4 violation: UiServer::start() succeeded with zero directory workers!"
+        );
+        sp.stop();
+        p.close();
+        let weak_s = Arc::downgrade(&s);
+        drop(s);
+        drop(w);
+        drop(v);
+        drop(cr);
+        drop(cn);
+        drop(sp);
+        drop(p);
+        assert!(weak_s.upgrade().is_none());
+    }
+
+    // --- Part B: Block all 4 directory workers, add shared failing path from 2 clients,
+    //     fill 32-entry queue (evicting oldest), verify explicit errors & recovery ---
+    let pipeline = Arc::new(IndexPipeline::new());
+    assert!(pipeline.open(&db_path.to_string_lossy(), None));
+    let harness = UiHarness::start("z4_queue", Arc::clone(&pipeline));
+
+    let block_dirs: Vec<Vec<u16>> = (0..4)
+        .map(|i| {
+            let d = tmp.path().join(format!("block_{i}"));
+            fs::create_dir_all(&d).unwrap();
+            to_u16(&d.to_string_lossy())
+        })
+        .collect();
+    let evicted_dir = tmp.path().join("evicted_first");
+    fs::create_dir_all(&evicted_dir).unwrap();
+    let evicted_u16 = to_u16(&evicted_dir.to_string_lossy());
+
+    let shared_fail_dir = tmp.path().join("shared_fail");
+    fs::create_dir_all(&shared_fail_dir).unwrap();
+    let shared_fail_u16 = to_u16(&shared_fail_dir.to_string_lossy());
+
+    let flood_dirs: Vec<Vec<u16>> = (0..31)
+        .map(|i| {
+            let d = tmp.path().join(format!("flood_{i}"));
+            fs::create_dir_all(&d).unwrap();
+            to_u16(&d.to_string_lossy())
+        })
+        .collect();
+    let healthy_dir = tmp.path().join("healthy_recover");
+    fs::create_dir_all(&healthy_dir).unwrap();
+    fs::write(healthy_dir.join("ok.txt"), b"ok").unwrap();
+    let healthy_u16 = to_u16(&healthy_dir.to_string_lossy());
+
+    let workers_blocked = Arc::new((parking_lot::Mutex::new(0usize), parking_lot::Condvar::new()));
+    let workers_release = Arc::new((parking_lot::Mutex::new(false), parking_lot::Condvar::new()));
+    let _g_rel = ZReleaseGuard(Arc::clone(&workers_release));
+
+    {
+        let b_dirs = block_dirs.clone();
+        let sf = shared_fail_u16.clone();
+        let wb = Arc::clone(&workers_blocked);
+        let wr = Arc::clone(&workers_release);
+        harness
+            .server
+            .set_directory_enumerator_fault_injector_for_testing(Some(Arc::new(move |path| {
+                if b_dirs.iter().any(|b| windows_path_equal_u16(b, path)) {
+                    {
+                        let mut c = wb.0.lock();
+                        *c += 1;
+                        wb.1.notify_all();
+                    }
+                    let mut g = wr.0.lock();
+                    while !*g {
+                        wr.1.wait(&mut g);
+                    }
+                    return None;
+                }
+                if windows_path_equal_u16(&sf, path) {
+                    return Some(DirectoryEnumerationStatus::AccessDenied);
+                }
+                None
+            })));
+    }
+
+    let c1 = connect_pipe_client(&harness.pipe_name);
+    let c2 = connect_pipe_client(&harness.pipe_name);
+    let dl = Instant::now() + Duration::from_secs(10);
+    for c in [&c1, &c2] {
+        assert!(PipeFraming::write_frame_overlapped(
+            c,
+            UiMessageType::Subscribe.to_u16(),
+            &[],
+            None,
+            Some(dl),
+        ));
+    }
+    let ack1 = read_ui_frame_timeout(&c1, Duration::from_secs(2)).expect("SubscribeAck c1");
+    let _ = read_ui_frame_timeout(&c2, Duration::from_secs(2)).expect("SubscribeAck c2");
+    let base_prefix = String::from_utf16_lossy(
+        &SubscribeAckPayload::decode(&ack1.payload)
+            .unwrap()
+            .section_name,
+    );
+
+    let send_dir = |cli: &OwnedHandle, path: &[u16]| {
+        assert!(PipeFraming::write_frame_overlapped(
+            cli,
+            UiMessageType::RequestDirectory.to_u16(),
+            &RequestDirectoryPayload {
+                path: path.to_vec(),
+            }
+            .encode()
+            .unwrap(),
+            None,
+            Some(dl),
+        ));
+    };
+
+    // 1) Occupy all 4 directory workers!
+    for b in &block_dirs {
+        send_dir(&c1, b);
+    }
+    {
+        let w_dl = Instant::now() + Duration::from_secs(5);
+        let mut c = workers_blocked.0.lock();
+        while *c < 4 {
+            assert!(!workers_blocked.1.wait_until(&mut c, w_dl).timed_out());
+        }
+    }
+
+    // 2) Queue `evicted_u16` (slot 1), then `shared_fail_u16` from BOTH c1 and c2 (slot 2),
+    //    then 31 flood dirs (total 33 distinct queued paths -> evicts `evicted_u16`!).
+    send_dir(&c1, &evicted_u16);
+    send_dir(&c1, &shared_fail_u16);
+    send_dir(&c2, &shared_fail_u16);
+    for f in &flood_dirs {
+        send_dir(&c1, f);
+    }
+
+    // Verify `c1` receives explicit DirectoryError for the displaced `evicted_u16`!
+    let mut c1_saw_evicted_err = false;
+    let mut c1_saw_shared_err = false;
+    let mut c2_saw_shared_err = false;
+
+    let ev_dl = Instant::now() + Duration::from_secs(4);
+    while !c1_saw_evicted_err && Instant::now() < ev_dl {
+        if let Some(frame) = read_ui_frame_timeout(&c1, Duration::from_millis(250))
+            && frame.header.message_type == UiMessageType::DirectoryError.to_u16()
+            && let Some(err) = DirectoryErrorPayload::decode(&frame.payload)
+            && windows_path_equal_u16(&err.path, &evicted_u16)
+        {
+            assert_eq!(err.reason, DirectoryErrorReason::EnumerationFailed);
+            c1_saw_evicted_err = true;
+        }
+    }
+    assert!(
+        c1_saw_evicted_err,
+        "Z4 violation: displaced queued directory request was silently dropped without error!"
+    );
+
+    // 3) Unblock workers so `shared_fail_u16` executes -> BOTH c1 and c2 MUST get AccessDenied!
+    {
+        *workers_release.0.lock() = true;
+        workers_release.1.notify_all();
+    }
+    let sf_dl = Instant::now() + Duration::from_secs(8);
+    while (!c1_saw_shared_err || !c2_saw_shared_err) && Instant::now() < sf_dl {
+        if !c1_saw_shared_err
+            && let Some(frame) = read_ui_frame_timeout(&c1, Duration::from_millis(150))
+            && frame.header.message_type == UiMessageType::DirectoryError.to_u16()
+            && let Some(err) = DirectoryErrorPayload::decode(&frame.payload)
+            && windows_path_equal_u16(&err.path, &shared_fail_u16)
+        {
+            assert_eq!(err.reason, DirectoryErrorReason::AccessDenied);
+            c1_saw_shared_err = true;
+        }
+        if !c2_saw_shared_err
+            && let Some(frame) = read_ui_frame_timeout(&c2, Duration::from_millis(150))
+            && frame.header.message_type == UiMessageType::DirectoryError.to_u16()
+            && let Some(err) = DirectoryErrorPayload::decode(&frame.payload)
+            && windows_path_equal_u16(&err.path, &shared_fail_u16)
+        {
+            assert_eq!(err.reason, DirectoryErrorReason::AccessDenied);
+            c2_saw_shared_err = true;
+        }
+    }
+    assert!(
+        c1_saw_shared_err && c2_saw_shared_err,
+        "Z4 violation: shared failing path did not notify both requesters (c1={c1_saw_shared_err}, c2={c2_saw_shared_err})!"
+    );
+
+    // 4) Unrelated healthy request recovers cleanly!
+    send_dir(&c2, &healthy_u16);
+    let rec_dl = Instant::now() + Duration::from_secs(5);
+    let mut recovered = false;
+    while Instant::now() < rec_dl {
+        let g = harness.snapshot_publisher.current_generation();
+        if let Some(snap) = read_mapped_snapshot_section(&format!("{base_prefix}.{g}"), g)
+            && let Some((_, d)) = snap
+                .iter()
+                .find(|(p, _)| windows_path_equal_u16(p, &healthy_u16))
+            && d.status == DirectoryEnumerationStatus::Success
+            && d.entries
+                .iter()
+                .any(|e| String::from_utf16_lossy(&e.name) == "ok.txt")
+        {
+            recovered = true;
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        recovered,
+        "Z4 violation: unrelated healthy directory did not recover after queue pressure!"
+    );
+
+    drop(c2);
+    drop(c1);
+}

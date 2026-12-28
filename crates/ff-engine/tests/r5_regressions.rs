@@ -3302,3 +3302,175 @@ fn b3_b4_late_enum_failure_second_chunk_rollback_restart_and_fencing() {
     assert_eq!(leftover_tmp, 0);
     reopened.close();
 }
+
+/// Z4 regression: when two clients request the same queued failing directory path while
+/// workers are busy, BOTH clients receive the targeted `DirectoryError` instead of only
+/// the last requester.
+#[test]
+fn z4_shared_failing_directory_delivers_error_to_all_queued_requesters() {
+    let tmp = TempDir::new().expect("tempdir");
+    let db_path = tmp.path().join("r5_z4.db");
+    let block_dirs: Vec<Vec<u16>> = (0..4)
+        .map(|i| {
+            let d = tmp.path().join(format!("r5_blk_{i}"));
+            fs::create_dir_all(&d).unwrap();
+            to_u16(&d.to_string_lossy())
+        })
+        .collect();
+    let fail_dir = tmp.path().join("r5_shared_fail");
+    fs::create_dir_all(&fail_dir).unwrap();
+    let fail_u16 = to_u16(&fail_dir.to_string_lossy());
+
+    let sid = current_session_id();
+    let tok = unique_token("r5_z4");
+    let pipe_name = format!(r"\\.\pipe\FastFiles.R5Z4.{tok}");
+    let snap_prefix = format!(r"Local\FastFiles.R5Z4Snap.{tok}");
+
+    let pipeline = Arc::new(IndexPipeline::new());
+    assert!(pipeline.open(&db_path.to_string_lossy(), None));
+    let publisher = Arc::new(SnapshotPublisher::new());
+    assert!(publisher.start(sid, Some(&snap_prefix)));
+    let watcher = Arc::new(DirectoryWatcher::new());
+    let conn = Arc::new(PrivilegedConnection::new());
+    let vm = Arc::new(VolumeSessionManager::new(
+        Arc::clone(&conn),
+        Arc::clone(&pipeline),
+    ));
+    let crawler = Arc::new(BackgroundVolumeCrawler::new(
+        Arc::clone(&pipeline),
+        Arc::clone(&vm),
+    ));
+    let server = Arc::new(UiServer::new(
+        Arc::clone(&pipeline),
+        Arc::clone(&publisher),
+        Arc::clone(&watcher),
+        Arc::clone(&vm),
+        Arc::clone(&crawler),
+    ));
+
+    let blocked = Arc::new((parking_lot::Mutex::new(0usize), parking_lot::Condvar::new()));
+    let release = Arc::new((parking_lot::Mutex::new(false), parking_lot::Condvar::new()));
+    struct UnblockGuard(Arc<(parking_lot::Mutex<bool>, parking_lot::Condvar)>);
+    impl Drop for UnblockGuard {
+        fn drop(&mut self) {
+            *self.0.0.lock() = true;
+            self.0.1.notify_all();
+        }
+    }
+    let _guard = UnblockGuard(Arc::clone(&release));
+
+    {
+        let b_dirs = block_dirs.clone();
+        let f_u16 = fail_u16.clone();
+        let blk = Arc::clone(&blocked);
+        let rel = Arc::clone(&release);
+        server.set_directory_enumerator_fault_injector_for_testing(Some(Arc::new(move |path| {
+            if b_dirs.iter().any(|b| windows_path_equal_u16(b, path)) {
+                {
+                    let mut c = blk.0.lock();
+                    *c += 1;
+                    blk.1.notify_all();
+                }
+                let mut g = rel.0.lock();
+                while !*g {
+                    rel.1.wait(&mut g);
+                }
+                return None;
+            }
+            if windows_path_equal_u16(&f_u16, path) {
+                return Some(DirectoryEnumerationStatus::NotFound);
+            }
+            None
+        })));
+    }
+
+    assert!(server.start(sid, Some(&pipe_name)));
+    server.publish_snapshot();
+
+    let c1 = connect_pipe_client(&pipe_name);
+    let c2 = connect_pipe_client(&pipe_name);
+    let dl = Instant::now() + Duration::from_secs(10);
+    for c in [&c1, &c2] {
+        assert!(PipeFraming::write_frame_overlapped(
+            c,
+            UiMessageType::Subscribe.to_u16(),
+            &[],
+            None,
+            Some(dl),
+        ));
+        let _ = read_ui_frame_timeout(c, Duration::from_secs(2)).expect("SubscribeAck");
+    }
+
+    for b in &block_dirs {
+        assert!(PipeFraming::write_frame_overlapped(
+            &c1,
+            UiMessageType::RequestDirectory.to_u16(),
+            &RequestDirectoryPayload { path: b.clone() }
+                .encode()
+                .unwrap(),
+            None,
+            Some(dl),
+        ));
+    }
+    {
+        let w_dl = Instant::now() + Duration::from_secs(5);
+        let mut c = blocked.0.lock();
+        while *c < 4 {
+            assert!(!blocked.1.wait_until(&mut c, w_dl).timed_out());
+        }
+    }
+
+    // Both clients queue the exact same failing path while all 4 workers are busy.
+    for c in [&c1, &c2] {
+        assert!(PipeFraming::write_frame_overlapped(
+            c,
+            UiMessageType::RequestDirectory.to_u16(),
+            &RequestDirectoryPayload {
+                path: fail_u16.clone(),
+            }
+            .encode()
+            .unwrap(),
+            None,
+            Some(dl),
+        ));
+    }
+    thread::sleep(Duration::from_millis(50));
+    {
+        *release.0.lock() = true;
+        release.1.notify_all();
+    }
+
+    let mut c1_err = false;
+    let mut c2_err = false;
+    let err_dl = Instant::now() + Duration::from_secs(5);
+    while (!c1_err || !c2_err) && Instant::now() < err_dl {
+        if !c1_err
+            && let Some(f) = read_ui_frame_timeout(&c1, Duration::from_millis(150))
+            && f.header.message_type == UiMessageType::DirectoryError.to_u16()
+            && let Some(e) = DirectoryErrorPayload::decode(&f.payload)
+            && windows_path_equal_u16(&e.path, &fail_u16)
+        {
+            assert_eq!(e.reason, DirectoryErrorReason::NoLongerAvailable);
+            c1_err = true;
+        }
+        if !c2_err
+            && let Some(f) = read_ui_frame_timeout(&c2, Duration::from_millis(150))
+            && f.header.message_type == UiMessageType::DirectoryError.to_u16()
+            && let Some(e) = DirectoryErrorPayload::decode(&f.payload)
+            && windows_path_equal_u16(&e.path, &fail_u16)
+        {
+            assert_eq!(e.reason, DirectoryErrorReason::NoLongerAvailable);
+            c2_err = true;
+        }
+    }
+    assert!(
+        c1_err && c2_err,
+        "R5 Z4 regression: both clients must receive DirectoryError (c1={c1_err}, c2={c2_err})"
+    );
+
+    drop(c2);
+    drop(c1);
+    server.stop();
+    publisher.stop();
+    pipeline.close();
+}
