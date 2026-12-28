@@ -363,6 +363,8 @@ pub struct BridgePreviewDescriptor {
     pub file_id_low: u64,
     pub file_id_high: u64,
     pub volume_row_id: i64,
+    /// Optional content revision fingerprint (`0` = unspecified) to fence same-path replacement (H3).
+    pub content_revision: u64,
 }
 
 /// Result returned from `PreviewController` to the UI thread.

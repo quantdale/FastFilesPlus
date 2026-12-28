@@ -16,15 +16,18 @@ use ff_ui::features::file_operations::{
     K_WM_APP_FILE_OPERATION_EVENT, format_file_op_terminal_status,
 };
 use ff_ui::features::{
-    NewFileWriter, PreviewController, PreviewDeliverySlot, PreviewProvider, QuickLookSiblingEntry,
-    QuickLookSiblingView, QuickLookTargetResolution, QuickLookWindow, SettingsDialog,
-    resolve_quick_look_target,
+    NewFileWriter, PreviewController, PreviewDelivery, PreviewDeliverySlot, PreviewProvider,
+    QuickLookSiblingEntry, QuickLookSiblingView, QuickLookTargetResolution, QuickLookWindow,
+    SettingsDialog, resolve_quick_look_target,
 };
+use ff_ui::shell::icon_cache::{IconCache, IconCacheBudget};
+use ff_ui::shell::inspector_pane::ExplorerInspectorPane;
+use ff_ui::shell::thumbnail_cache::{ContentRevision, ThumbnailCache, ThumbnailCacheBudget};
 use ff_ui::shell_bridge::{
     BridgeConnectionState, BridgeFileOpEvent, BridgeFileOpEventKind, BridgeFileOpKind,
     BridgeFileOpRequest, BridgeForgetVolumeResult, BridgeHwnd, BridgePreviewDescriptor,
-    BridgePreviewKind, BridgePreviewState, BridgeUnavailableVolume, BridgeVolumeStatusRecord,
-    EngineControlBridge, FileOpsHost, PreviewHost, SettingsDialogHost,
+    BridgePreviewKind, BridgePreviewResult, BridgePreviewState, BridgeUnavailableVolume,
+    BridgeVolumeStatusRecord, EngineControlBridge, FileOpsHost, PreviewHost, SettingsDialogHost,
 };
 use ff_ui_core::explorer_types::ExplorerFileItem;
 use ff_ui_core::file_ops::{
@@ -2502,4 +2505,575 @@ fn sta_batch_rename_o3_blocked_rollback_and_partial_commit_identity_reporting() 
     );
 
     ops2.stop();
+}
+
+fn make_test_hbitmap(px: i32) -> ff_ui_win32::guards::OwnedHbitmap {
+    use windows::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, DIB_RGB_COLORS,
+    };
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: px,
+            biHeight: -px,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits: *mut c_void = std::ptr::null_mut();
+    // SAFETY: Creating a 32bpp DIB section of dimensions `px x px` owned by `OwnedHbitmap`.
+    let raw = unsafe {
+        CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &raw mut bits, None, 0)
+            .expect("CreateDIBSection")
+    };
+    ff_ui_win32::guards::OwnedHbitmap::from_raw(raw).expect("OwnedHbitmap")
+}
+
+fn make_test_hicon() -> ff_ui_win32::guards::OwnedHicon {
+    use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, ICONINFO};
+    let color = make_test_hbitmap(16);
+    let mask = make_test_hbitmap(16);
+    let info = ICONINFO {
+        fIcon: windows_core::BOOL(1),
+        xHotspot: 0,
+        yHotspot: 0,
+        hbmMask: mask.as_raw(),
+        hbmColor: color.as_raw(),
+    };
+    // SAFETY: Creating an independent `HICON` from temporary owned bitmaps.
+    let raw = unsafe { CreateIconIndirect(&info).expect("CreateIconIndirect") };
+    ff_ui_win32::guards::OwnedHicon::from_raw(raw).expect("OwnedHicon")
+}
+
+#[test]
+fn shell_image_caches_bounded_churn_dedup_coalesce_replacement_and_placeholder_h1_h3() {
+    use ff_ui_win32::d2d_renderer::D2DRenderer;
+    use ff_ui_win32::guards::CoInitGuard;
+
+    let _co = CoInitGuard::sta();
+
+    // 1. H1: Scroll forward through hundreds of unique keys at multiple thumbnail sizes (64, 128,
+    // 256, 512 px) while holding conversion; verify pending handles & bytes plateau within budget,
+    // visible item still loads at capacity, and teardown releases every handle once.
+    // (Process-wide GDI/USER handle plateau & recovery is asserted in the isolated
+    // `window_shell_handle_stability` binary where sibling tests cannot pollute handle counts.)
+    for size_px in [64u32, 128, 256, 512] {
+        let budget = ThumbnailCacheBudget {
+            max_queued: 64,
+            max_pending_handles: 24,
+            max_pending_bytes: 2 * 1024 * 1024, // 2 MiB
+            max_converted_bitmaps: 32,
+            max_failed_entries: 64,
+        };
+        let tc = ThumbnailCache::with_budget_and_resolver(
+            HWND::default(),
+            budget,
+            Some(Arc::new(move |_path, px, _rev, _cancel| {
+                Some(make_test_hbitmap(px as i32))
+            })),
+        );
+        // Feed 240 unique keys in batches so multiple cache turnovers occur while holding conversion.
+        for batch in 0..8 {
+            for i in 0..30 {
+                let id = batch * 30 + i;
+                tc.prefetch_with_revision(
+                    &format!("C:\\scroll\\size_{size_px}\\img_{id:04}.png"),
+                    size_px,
+                    ContentRevision {
+                        size_bytes: 1024 + id as u64,
+                        modified_time: 100,
+                        ..Default::default()
+                    },
+                );
+            }
+            assert!(wait_until(Duration::from_secs(3), || {
+                let m = tc.metrics();
+                m.queued_count == 0 && m.active_count == 0
+            }));
+        }
+        // Visible item requested at capacity must still resolve and become pending.
+        let visible_path = format!("C:\\scroll\\size_{size_px}\\visible_now.png");
+        let visible_rev = ContentRevision {
+            size_bytes: 9999,
+            modified_time: 200,
+            ..Default::default()
+        };
+        tc.prefetch_with_revision(&visible_path, size_px, visible_rev);
+        assert!(wait_until(Duration::from_secs(2), || {
+            let m = tc.metrics();
+            m.queued_count == 0 && m.active_count == 0
+        }));
+        assert!(
+            tc.take_pending_handle_for_test(&visible_path, size_px, visible_rev),
+            "Visible item at capacity must still complete and be consumable"
+        );
+
+        let m = tc.metrics();
+        eprintln!(
+            "AFTER_H1_THUMB size={size_px}px peak_q={} peak_pending={} peak_bytes={} evicted_handles={}",
+            m.peak_queued_count,
+            m.peak_pending_count,
+            m.peak_pending_bytes,
+            m.evicted_pending_handles,
+        );
+        assert!(m.peak_queued_count <= budget.max_queued);
+        assert!(m.peak_pending_count <= budget.max_pending_handles);
+        assert!(
+            m.peak_pending_bytes
+                <= budget
+                    .max_pending_bytes
+                    .max((size_px as usize) * (size_px as usize) * 4),
+            "peak_pending_bytes={} exceeded cap for {size_px}px",
+            m.peak_pending_bytes
+        );
+        assert!(m.evicted_pending_handles > 0);
+
+        tc.flush();
+        let mf = tc.metrics();
+        assert_eq!(mf.pending_count, 0);
+        assert_eq!(mf.pending_bytes, 0);
+        assert_eq!(mf.native_acquired, mf.native_released);
+        drop(tc);
+    }
+
+    // IconCache H1 churn with held conversion: verify queued & pending USER handles stay bounded.
+    {
+        let budget = IconCacheBudget {
+            max_queued: 48,
+            max_pending_handles: 20,
+            max_converted_bitmaps: 64,
+            max_failed_entries: 64,
+        };
+        let ic = IconCache::with_budget_and_resolver(
+            HWND::default(),
+            budget,
+            Some(Arc::new(|_key, _cancel| Some(make_test_hicon()))),
+        );
+        for batch in 0..6 {
+            for i in 0..30 {
+                ic.prefetch(&format!(".churn_{:04}", batch * 30 + i));
+            }
+            assert!(wait_until(Duration::from_secs(3), || {
+                let m = ic.metrics();
+                m.queued_count == 0 && m.active_count == 0
+            }));
+        }
+        let m = ic.metrics();
+        eprintln!(
+            "AFTER_H1_ICON peak_q={} peak_pending={} evicted_handles={}",
+            m.peak_queued_count, m.peak_pending_count, m.evicted_pending_handles
+        );
+        assert!(m.peak_queued_count <= budget.max_queued);
+        assert!(m.peak_pending_count <= budget.max_pending_handles);
+        assert!(m.evicted_pending_handles > 0);
+        ic.flush();
+        let mf = ic.metrics();
+        assert_eq!(mf.pending_count, 0);
+        assert_eq!(mf.native_acquired, mf.native_released);
+        drop(ic);
+    }
+
+    // 2. H1/H2: Reverse-scroll hit rate on real D2D converted bitmaps + coalesced ready signal.
+    {
+        let host_cls = to_wide_null("STATIC");
+        let host_title = to_wide_null("");
+        // SAFETY: Creating a temporary hidden 256x256 HWND for real D2D bitmap upload testing.
+        let raw_d2d_hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                PCWSTR(host_cls.as_ptr()),
+                PCWSTR(host_title.as_ptr()),
+                windows::Win32::UI::WindowsAndMessaging::WS_OVERLAPPEDWINDOW,
+                0,
+                0,
+                256,
+                256,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("CreateWindowExW D2D host")
+        };
+        let d2d_hwnd = OwnedHwnd::from_raw(raw_d2d_hwnd).expect("d2d hwnd");
+        let mut renderer = D2DRenderer::new();
+        assert!(
+            renderer.initialize(d2d_hwnd.as_raw()),
+            "D2DRenderer::initialize must succeed for real D2D conversion hit-rate test"
+        );
+        let ctx = renderer.device_context().cloned().expect("D2D context");
+        {
+            let budget = ThumbnailCacheBudget {
+                max_queued: 64,
+                max_pending_handles: 32,
+                max_pending_bytes: 8 * 1024 * 1024,
+                max_converted_bitmaps: 64,
+                max_failed_entries: 64,
+            };
+            let mut tc = ThumbnailCache::with_budget_and_resolver(
+                d2d_hwnd.as_raw(),
+                budget,
+                Some(Arc::new(|_path, px, _rev, _cancel| {
+                    Some(make_test_hbitmap(px as i32))
+                })),
+            );
+            let rev = ContentRevision {
+                size_bytes: 512,
+                modified_time: 10,
+                ..Default::default()
+            };
+            // Forward scroll through 48 items, converting recent 32 into D2D LRU.
+            for i in 0..48 {
+                let p = format!("C:\\revscroll\\item_{i:03}.png");
+                tc.prefetch_with_revision(&p, 64, rev);
+            }
+            assert!(wait_until(Duration::from_secs(3), || {
+                let m = tc.metrics();
+                m.queued_count == 0 && m.active_count == 0
+            }));
+            // Coalesced ready signal: 48 completions before ack -> 1 ready post!
+            let m_before_ack = tc.metrics();
+            assert_eq!(m_before_ack.ready_posts, 1);
+            assert!(m_before_ack.ready_coalesced >= 15);
+            assert!(tc.acknowledge_ready_signal());
+
+            // Convert recent 32 visible items into D2D LRU.
+            let mut converted = 0usize;
+            for i in (16..48).rev() {
+                let p = format!("C:\\revscroll\\item_{i:03}.png");
+                if tc.get_with_revision(&ctx, &p, 64, rev).is_some() {
+                    converted += 1;
+                }
+            }
+            assert!(converted > 0);
+            let hits_before = tc.metrics().cache_hits;
+            // Reverse scroll back across those converted items -> 100% cache hits!
+            let mut rev_hits = 0usize;
+            for i in 16..48 {
+                let p = format!("C:\\revscroll\\item_{i:03}.png");
+                if tc.get_with_revision(&ctx, &p, 64, rev).is_some() {
+                    rev_hits += 1;
+                }
+            }
+            let hits_after = tc.metrics().cache_hits;
+            let hit_rate_pct = (hits_after - hits_before) * 100 / (converted as u64).max(1);
+            eprintln!(
+                "AFTER_H1_REVERSE_SCROLL converted={converted} rev_hits={rev_hits} hit_rate_pct={hit_rate_pct}%"
+            );
+            assert_eq!(hits_after - hits_before, converted as u64);
+            tc.flush();
+            let mf = tc.metrics();
+            assert_eq!(mf.native_acquired, mf.native_released);
+        }
+        drop(ctx);
+        drop(renderer);
+        drop(d2d_hwnd);
+    }
+
+    // 3. H2: Slow extraction across repeated paints deduplicates active key (1 extraction),
+    // and flush / failed notification races release every discarded native resource once.
+    {
+        let (start_tx, start_rx) = crossbeam_channel::unbounded();
+        let (rel_tx, rel_rx) = crossbeam_channel::unbounded();
+        let rel_rx = Arc::new(Mutex::new(rel_rx));
+        let rel_rx_c = Arc::clone(&rel_rx);
+
+        let tc = ThumbnailCache::with_budget_and_resolver(
+            HWND::default(),
+            ThumbnailCacheBudget::default(),
+            Some(Arc::new(move |path, px, _rev, _cancel| {
+                let _ = start_tx.send(path.to_owned());
+                let _ = rel_rx_c.lock().recv_timeout(Duration::from_secs(3));
+                Some(make_test_hbitmap(px as i32))
+            })),
+        );
+        let rev = ContentRevision {
+            size_bytes: 123,
+            modified_time: 1,
+            ..Default::default()
+        };
+        tc.prefetch_with_revision("C:\\slow\\photo.png", 128, rev);
+        let started = start_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("started slow extraction");
+        assert_eq!(started, "C:\\slow\\photo.png");
+
+        // Simulate 15 repeated repaints while key is actively resolving in-flight.
+        for _ in 0..15 {
+            tc.prefetch_with_revision("C:\\slow\\photo.png", 128, rev);
+        }
+        let _ = rel_tx.send(());
+        assert!(wait_until(Duration::from_secs(2), || {
+            let m = tc.metrics();
+            m.queued_count == 0 && m.active_count == 0
+        }));
+        let m = tc.metrics();
+        assert_eq!(
+            m.resolutions_started, 1,
+            "Repeated paints must run only ONE extraction per key+revision"
+        );
+        assert!(m.duplicate_suppressed >= 15);
+        assert!(tc.take_pending_handle_for_test("C:\\slow\\photo.png", 128, rev));
+
+        // Flush racing an active completion discards the retired HBITMAP once without installing.
+        let rev2 = ContentRevision {
+            size_bytes: 456,
+            modified_time: 2,
+            ..Default::default()
+        };
+        tc.prefetch_with_revision("C:\\slow\\flush_race.png", 128, rev2);
+        let _ = start_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("start");
+        tc.flush();
+        let _ = rel_tx.send(());
+        assert!(wait_until(Duration::from_secs(2), || {
+            let m = tc.metrics();
+            m.active_count == 0 && m.native_acquired == m.native_released
+        }));
+        let mf = tc.metrics();
+        assert_eq!(
+            mf.pending_count, 0,
+            "Retired post-flush result must not install"
+        );
+        assert_eq!(mf.native_acquired, mf.native_released);
+
+        // Failed notification hook drains dead-owner pending handles cleanly once.
+        tc.set_notify_hook(Some(Arc::new(|_gen| false)));
+        let rev3 = ContentRevision {
+            size_bytes: 789,
+            modified_time: 3,
+            ..Default::default()
+        };
+        tc.prefetch_with_revision("C:\\slow\\post_fail.png", 128, rev3);
+        let _ = start_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("start");
+        let _ = rel_tx.send(());
+        assert!(wait_until(Duration::from_secs(2), || {
+            let m = tc.metrics();
+            m.ready_post_failures >= 1 && m.native_acquired == m.native_released
+        }));
+        let mp = tc.metrics();
+        assert_eq!(mp.pending_count, 0);
+        assert_eq!(mp.native_acquired, mp.native_released);
+    }
+
+    // IconCache H2: repeated paints during slow extraction run only 1 resolution + coalesced wake.
+    {
+        let (start_tx, start_rx) = crossbeam_channel::unbounded();
+        let (rel_tx, rel_rx) = crossbeam_channel::unbounded();
+        let rel_rx = Arc::new(Mutex::new(rel_rx));
+        let rel_rx_c = Arc::clone(&rel_rx);
+        let ic = IconCache::with_budget_and_resolver(
+            HWND::default(),
+            IconCacheBudget::default(),
+            Some(Arc::new(move |key, _cancel| {
+                let _ = start_tx.send(key.to_owned());
+                let _ = rel_rx_c.lock().recv_timeout(Duration::from_secs(3));
+                Some(make_test_hicon())
+            })),
+        );
+        ic.prefetch(".slowext");
+        let _ = start_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("start");
+        for _ in 0..12 {
+            ic.prefetch(".slowext");
+        }
+        let _ = rel_tx.send(());
+        assert!(wait_until(Duration::from_secs(2), || {
+            let m = ic.metrics();
+            m.queued_count == 0 && m.active_count == 0
+        }));
+        let m = ic.metrics();
+        assert_eq!(m.resolutions_started, 1);
+        assert!(m.duplicate_suppressed >= 12);
+        drop(ic);
+    }
+
+    // 4. H3: Same-path replacement after failure AND while old extraction is pending, plus
+    // inspector preview revision invalidation and cloud-placeholder no-recall protection.
+    {
+        let (start_tx, start_rx) = crossbeam_channel::unbounded();
+        let (rel_tx, rel_rx) = crossbeam_channel::unbounded();
+        let rel_rx = Arc::new(Mutex::new(rel_rx));
+        let rel_rx_c = Arc::clone(&rel_rx);
+        let fail_first_rev = Arc::new(AtomicBool::new(true));
+        let fail_c = Arc::clone(&fail_first_rev);
+
+        let tc = ThumbnailCache::with_budget_and_resolver(
+            HWND::default(),
+            ThumbnailCacheBudget::default(),
+            Some(Arc::new(move |path, px, rev, _cancel| {
+                let _ = start_tx.send((path.to_owned(), rev));
+                if rev.modified_time == 1 && fail_c.load(Ordering::Acquire) {
+                    return None; // Failed decode on rev 1
+                }
+                if rev.modified_time == 2 {
+                    // Hold rev 2 so rev 3 can supersede it in-flight!
+                    let _ = rel_rx_c.lock().recv_timeout(Duration::from_secs(3));
+                }
+                Some(make_test_hbitmap(px as i32))
+            })),
+        );
+
+        let same_path = "C:\\replace\\avatar.png";
+        let rev1 = ContentRevision {
+            size_bytes: 10,
+            modified_time: 1,
+            ..Default::default()
+        };
+        let rev2 = ContentRevision {
+            size_bytes: 200,
+            modified_time: 2,
+            ..Default::default()
+        };
+        let rev3 = ContentRevision {
+            size_bytes: 400,
+            modified_time: 3,
+            ..Default::default()
+        };
+
+        // Rev 1 fails -> recorded as failed.
+        tc.prefetch_with_revision(same_path, 128, rev1);
+        let _ = start_rx.recv_timeout(Duration::from_secs(2)).expect("rev1");
+        assert!(wait_until(Duration::from_secs(2), || {
+            let m = tc.metrics();
+            m.failed_count == 1 && m.active_count == 0
+        }));
+
+        // Replace file at same path with rev 2 -> negative entry invalidated, retry starts!
+        tc.prefetch_with_revision(same_path, 128, rev2);
+        let (_, started_rev) = start_rx.recv_timeout(Duration::from_secs(2)).expect("rev2");
+        assert_eq!(started_rev, rev2);
+
+        // While rev 2 is still in-flight, replace file AGAIN with rev 3!
+        tc.prefetch_with_revision(same_path, 128, rev3);
+        let _ = rel_tx.send(()); // Release stale rev 2
+        let (_, started_rev3) = start_rx.recv_timeout(Duration::from_secs(2)).expect("rev3");
+        assert_eq!(started_rev3, rev3);
+        assert!(wait_until(Duration::from_secs(2), || {
+            let m = tc.metrics();
+            m.queued_count == 0 && m.active_count == 0
+        }));
+        // Stale rev 2 must NOT be installed; rev 3 MUST be present!
+        assert!(!tc.take_pending_handle_for_test(same_path, 128, rev2));
+        assert!(tc.take_pending_handle_for_test(same_path, 128, rev3));
+
+        // Cloud placeholder must NEVER invoke resolver (zero recall!).
+        let calls_before_cloud = tc.metrics().resolutions_started;
+        for attr in [
+            FILE_ATTRIBUTE_OFFLINE,
+            FILE_ATTRIBUTE_RECALL_ON_OPEN,
+            FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+        ] {
+            tc.prefetch_with_revision(
+                "C:\\onedrive\\dehydrated.png",
+                128,
+                ContentRevision {
+                    attributes: attr,
+                    size_bytes: 1024,
+                    modified_time: 50,
+                    ..Default::default()
+                },
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        assert_eq!(
+            tc.metrics().resolutions_started,
+            calls_before_cloud,
+            "Dehydrated cloud placeholders must never be extracted or recalled"
+        );
+        let mf = tc.metrics();
+        assert_eq!(mf.native_acquired, mf.native_released);
+    }
+
+    // 5. H3: Inspector pane & PreviewDeliverySlot invalidate stale preview on same-path replacement.
+    {
+        let mut inspector = ExplorerInspectorPane::new();
+        let item_v1 = ExplorerFileItem {
+            name: "doc.txt".to_owned(),
+            full_path: "C:\\work\\doc.txt".to_owned(),
+            size_bytes: 100,
+            modified_time: 1000,
+            frn: 11,
+            volume_row_id: 1,
+            ..Default::default()
+        };
+        let item_v2 = ExplorerFileItem {
+            size_bytes: 250,
+            modified_time: 2000,
+            frn: 22,
+            ..item_v1.clone()
+        };
+        inspector.set_selection_summary(
+            Some(item_v1.clone()),
+            None,
+            "work",
+            1,
+            100,
+            true,
+            "C:\\work",
+        );
+        inspector.set_preview_result(BridgePreviewResult {
+            kind: BridgePreviewKind::Text,
+            state: BridgePreviewState::Ready,
+            text: "OLD_V1_CONTENT".to_owned(),
+            ..Default::default()
+        });
+        assert!(inspector.has_preview_result());
+
+        // Same path, new content revision -> stale preview cleared immediately!
+        inspector.set_selection_summary(
+            Some(item_v2.clone()),
+            None,
+            "work",
+            1,
+            250,
+            true,
+            "C:\\work",
+        );
+        assert!(
+            !inspector.has_preview_result(),
+            "Same-path replacement must clear stale inspector preview"
+        );
+
+        // PreviewDeliverySlot rejects late old-revision delivery for the same path.
+        let slot = PreviewDeliverySlot::new_open(BridgeHwnd(0), 0, 1);
+        let rev_v1 = ContentRevision::from_item(&item_v1).fingerprint();
+        let rev_v2 = ContentRevision::from_item(&item_v2).fingerprint();
+        slot.set_active_request_with_revision(2, &item_v2.full_path, rev_v2);
+        assert!(!slot.publish(PreviewDelivery {
+            window_generation: 1,
+            request_id: 2,
+            target_path: item_v1.full_path.clone(),
+            content_revision: rev_v1,
+            result: BridgePreviewResult {
+                kind: BridgePreviewKind::Text,
+                state: BridgePreviewState::Ready,
+                text: "LATE_OLD_REV".to_owned(),
+                ..Default::default()
+            },
+        }));
+        assert!(slot.publish(PreviewDelivery {
+            window_generation: 1,
+            request_id: 2,
+            target_path: item_v2.full_path.clone(),
+            content_revision: rev_v2,
+            result: BridgePreviewResult {
+                kind: BridgePreviewKind::Text,
+                state: BridgePreviewState::Ready,
+                text: "FRESH_V2_CONTENT".to_owned(),
+                ..Default::default()
+            },
+        }));
+        let got = slot
+            .take_ready_with_revision(1, 2, &item_v2.full_path, rev_v2)
+            .expect("v2 delivery");
+        assert_eq!(got.result.text, "FRESH_V2_CONTENT");
+    }
 }

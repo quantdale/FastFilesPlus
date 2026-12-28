@@ -167,7 +167,7 @@ use super::special_views::{
     GalleryView, GalleryViewCallbacks, HomeView, HomeViewCallbacks, ThisPcView,
     ThisPcViewCallbacks, WM_APP_GALLERY_ITEMS_READY,
 };
-use super::thumbnail_cache::{ThumbnailCache, WM_APP_THUMBNAIL_READY};
+use super::thumbnail_cache::{ContentRevision, ThumbnailCache, WM_APP_THUMBNAIL_READY};
 
 const K_SHELL_CLASS_NAME: &str = "FastFilesMainWindow";
 const K_WM_APP_ENGINE_SNAPSHOT_CHANGED: u32 = WM_APP + 50;
@@ -863,6 +863,7 @@ pub struct WindowShell {
     transient_status: String,
     active_preview_req_id: u64,
     active_preview_path: String,
+    active_preview_revision: Option<ContentRevision>,
     aggregate_tracker: FolderAggregateTracker,
     current_rects: ExplorerShellRects,
     content_rect: RectF,
@@ -1016,6 +1017,7 @@ impl WindowShell {
             transient_status: String::new(),
             active_preview_req_id: 0,
             active_preview_path: String::new(),
+            active_preview_revision: None,
             aggregate_tracker: FolderAggregateTracker::default(),
             current_rects: ExplorerShellRects::default(),
             content_rect: RectF::default(),
@@ -4139,31 +4141,40 @@ impl WindowShell {
             || self.inspector_mode != InspectorPaneMode::Preview
             || preview_candidate.is_none()
         {
-            if !self.active_preview_path.is_empty() || self.active_preview_req_id != 0 {
+            if !self.active_preview_path.is_empty()
+                || self.active_preview_req_id != 0
+                || self.active_preview_revision.is_some()
+            {
                 self.active_preview_path.clear();
                 self.active_preview_req_id = 0;
+                self.active_preview_revision = None;
                 self.preview_delivery.invalidate_request();
                 self.preview_host.clear();
                 self.inspector.clear_preview_bitmap();
             }
-        } else if let Some(item) = preview_candidate
-            && !windows_path_equal(&item.full_path, &self.active_preview_path)
-        {
-            self.active_preview_path = item.full_path.clone();
-            let limit = self.settings.max_auto_preview_bytes.max(1024 * 1024);
-            self.active_preview_req_id = self.preview_host.request(BridgePreviewDescriptor {
-                path: item.full_path,
-                size_bytes: item.size_bytes,
-                allocated_size_bytes: item.allocated_size_bytes,
-                allocated_size_known: item.allocated_size_known,
-                max_bytes: limit,
-                enforce_max_bytes: false,
-                attributes: item.attributes,
-                is_directory: item.is_directory,
-                file_id_low: item.frn,
-                file_id_high: 0,
-                volume_row_id: item.volume_row_id,
-            });
+        } else if let Some(item) = preview_candidate {
+            let next_rev = ContentRevision::from_item(&item);
+            let target_changed = !windows_path_equal(&item.full_path, &self.active_preview_path)
+                || self.active_preview_revision != Some(next_rev);
+            if target_changed {
+                self.active_preview_path = item.full_path.clone();
+                self.active_preview_revision = Some(next_rev);
+                let limit = self.settings.max_auto_preview_bytes.max(1024 * 1024);
+                self.active_preview_req_id = self.preview_host.request(BridgePreviewDescriptor {
+                    path: item.full_path,
+                    size_bytes: item.size_bytes,
+                    allocated_size_bytes: item.allocated_size_bytes,
+                    allocated_size_known: item.allocated_size_known,
+                    max_bytes: limit,
+                    enforce_max_bytes: false,
+                    attributes: item.attributes,
+                    is_directory: item.is_directory,
+                    file_id_low: item.frn,
+                    file_id_high: item.frn_high,
+                    volume_row_id: item.volume_row_id,
+                    content_revision: next_rev.fingerprint(),
+                });
+            }
         }
     }
 
@@ -4280,6 +4291,7 @@ impl WindowShell {
         if !self.settings.preview_enabled {
             self.active_preview_path.clear();
             self.active_preview_req_id = 0;
+            self.active_preview_revision = None;
             self.preview_delivery.invalidate_request();
             self.preview_host.clear();
             self.inspector.clear_preview_bitmap();
@@ -5405,6 +5417,7 @@ impl WindowShell {
         self.preview_delivery.close();
         self.active_preview_req_id = 0;
         self.active_preview_path.clear();
+        self.active_preview_revision = None;
         self.preview_host.clear();
         self.quick_look.close();
         self.storage_scan_delivery.destroy();
@@ -6609,8 +6622,24 @@ impl WindowShell {
                 }
                 LRESULT(0)
             }
-            WM_APP_ICON_READY | WM_APP_THUMBNAIL_READY => {
-                self.request_repaint();
+            WM_APP_ICON_READY => {
+                if self
+                    .icon_cache
+                    .as_ref()
+                    .is_some_and(IconCache::acknowledge_ready_signal)
+                {
+                    self.request_repaint();
+                }
+                LRESULT(0)
+            }
+            WM_APP_THUMBNAIL_READY => {
+                if self
+                    .thumbnail_cache
+                    .as_ref()
+                    .is_some_and(ThumbnailCache::acknowledge_ready_signal)
+                {
+                    self.request_repaint();
+                }
                 LRESULT(0)
             }
             WM_APP_GALLERY_ITEMS_READY => {
@@ -7042,10 +7071,14 @@ impl WindowShell {
                 LRESULT(0)
             }
             K_WM_APP_PREVIEW_READY => {
-                let taken = self.preview_delivery.take_ready(
+                let expected_rev = self
+                    .active_preview_revision
+                    .map_or(0, ContentRevision::fingerprint);
+                let taken = self.preview_delivery.take_ready_with_revision(
                     self.preview_window_gen,
                     self.active_preview_req_id,
                     &self.active_preview_path,
+                    expected_rev,
                 );
                 if self.settings.preview_enabled
                     && let Some(delivery) = taken
@@ -8196,6 +8229,7 @@ mod tests {
             transient_status: String::new(),
             active_preview_req_id: 0,
             active_preview_path: String::new(),
+            active_preview_revision: None,
             aggregate_tracker: FolderAggregateTracker::default(),
             current_rects: ExplorerShellRects::default(),
             content_rect: RectF::new(240.0, 126.0, 1000.0, 700.0),

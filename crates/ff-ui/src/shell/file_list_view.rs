@@ -66,7 +66,7 @@ use crate::shell::helpers::{
     K_GLYPH_FILE, K_GLYPH_FOLDER, format_filetime, format_size, is_thumbnail_eligible_extension,
 };
 use crate::shell::icon_cache::{IconCache, K_FOLDER_ICON_KEY, icon_key_for_extension};
-use crate::shell::thumbnail_cache::ThumbnailCache;
+use crate::shell::thumbnail_cache::{ContentRevision, ThumbnailCache};
 
 const K_ROW_HORIZONTAL_INSET: f32 = 6.0;
 const K_ROW_VERTICAL_INSET: f32 = 1.0;
@@ -3383,8 +3383,9 @@ impl FileListView {
             && is_thumbnail_eligible_extension(&item.extension)
             && let Some(tc) = thumbnail_cache
         {
-            tc.prefetch(&item.full_path, thumb_px, item.attributes);
-            if let Some(bmp) = tc.get(ctx, &item.full_path, thumb_px) {
+            let rev = ContentRevision::from_item(item);
+            tc.prefetch_with_revision(&item.full_path, thumb_px, rev);
+            if let Some(bmp) = tc.get_with_revision(ctx, &item.full_path, thumb_px, rev) {
                 let dest = to_d2d_rect(icon_rect);
                 // SAFETY: Drawing cached thumbnail bitmap into `icon_rect`.
                 unsafe {

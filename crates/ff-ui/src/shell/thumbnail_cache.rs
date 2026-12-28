@@ -1,13 +1,15 @@
 //! Asynchronous, bounded LRU cache of Windows Shell thumbnails via `IShellItemImageFactory`
-//! (`ThumbnailCache.*`). Strictly cloud-placeholder safe (never triggers OneDrive hydration).
+//! (`ThumbnailCache.*`). Strictly cloud-placeholder safe (never triggers OneDrive hydration),
+//! bounded across queued, active, pending native `HBITMAP`, and converted Direct2D resources (H1-H3).
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use ff_protocol::windows_path::is_same_or_descendant_windows_path;
+use ff_ui_core::explorer_types::ExplorerFileItem;
 use ff_ui_core::preview_model::{K_CLOUD_PLACEHOLDER_ATTRIBUTES, is_cloud_placeholder_attributes};
 use ff_ui_core::seams::icon_lru::IconLru;
 use ff_ui_win32::extended_path::extended_length_path_wide;
@@ -22,7 +24,7 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_BITMAP_PROPERTIES1, ID2D1Bitmap1, ID2D1DeviceContext,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
-use windows::Win32::Graphics::Gdi::HPALETTE;
+use windows::Win32::Graphics::Gdi::{BITMAP, GetObjectW, HGDIOBJ, HPALETTE};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
     WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICBitmapUsePremultipliedAlpha,
@@ -46,14 +48,120 @@ use windows::Win32::UI::Shell::{
     IShellItem, IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK,
     SIIGBF_ICONONLY, SIIGBF_INCACHEONLY, SIIGBF_THUMBNAILONLY,
 };
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+use windows::Win32::UI::WindowsAndMessaging::{IsWindow, PostMessageW, WM_APP};
 use windows_core::{Interface, PCWSTR};
 
 /// Posted to owner `HWND` when a background Windows Shell thumbnail finishes loading.
 pub const WM_APP_THUMBNAIL_READY: u32 = WM_APP + 58;
 
-const K_MAX_CACHED_THUMBNAILS: usize = 256;
-const K_MAX_PENDING_QUEUE: usize = 128;
+pub const K_MAX_CACHED_THUMBNAILS: usize = 256;
+pub const K_MAX_PENDING_QUEUE: usize = 128;
+pub const K_MAX_PENDING_HANDLES: usize = 48;
+pub const K_MAX_PENDING_BITMAP_BYTES: usize = 16 * 1024 * 1024;
+pub const K_MAX_FAILED_THUMBNAILS: usize = 512;
+const K_MAX_LATEST_REVISION_TRACKED: usize = 4096;
+
+/// File identity and content revision derived from already-known item metadata
+/// without adding per-paint synchronous filesystem calls (H3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
+pub struct ContentRevision {
+    pub volume_row_id: i64,
+    pub frn_low: u64,
+    pub frn_high: u64,
+    pub size_bytes: u64,
+    pub modified_time: u64,
+    pub created_time: u64,
+    pub attributes: u32,
+}
+
+impl ContentRevision {
+    #[must_use]
+    pub const fn from_item(item: &ExplorerFileItem) -> Self {
+        Self {
+            volume_row_id: item.volume_row_id,
+            frn_low: item.frn,
+            frn_high: item.frn_high,
+            size_bytes: item.size_bytes,
+            modified_time: item.modified_time,
+            created_time: item.created_time,
+            attributes: item.attributes,
+        }
+    }
+
+    /// Stable non-zero 64-bit fingerprint for correlating preview requests/deliveries.
+    #[must_use]
+    pub const fn fingerprint(self) -> u64 {
+        const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+        const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+        let mut h = FNV_OFFSET;
+        h = (h ^ (self.volume_row_id as u64)).wrapping_mul(FNV_PRIME);
+        h = (h ^ self.frn_low).wrapping_mul(FNV_PRIME);
+        h = (h ^ self.frn_high).wrapping_mul(FNV_PRIME);
+        h = (h ^ self.size_bytes).wrapping_mul(FNV_PRIME);
+        h = (h ^ self.modified_time).wrapping_mul(FNV_PRIME);
+        h = (h ^ self.created_time).wrapping_mul(FNV_PRIME);
+        h = (h ^ (self.attributes as u64)).wrapping_mul(FNV_PRIME);
+        if h == 0 { 1 } else { h }
+    }
+}
+
+/// Resource limits enforced across every stage of the thumbnail pipeline (H1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThumbnailCacheBudget {
+    pub max_queued: usize,
+    pub max_pending_handles: usize,
+    pub max_pending_bytes: usize,
+    pub max_converted_bitmaps: usize,
+    pub max_failed_entries: usize,
+}
+
+impl Default for ThumbnailCacheBudget {
+    fn default() -> Self {
+        Self {
+            max_queued: K_MAX_PENDING_QUEUE,
+            max_pending_handles: K_MAX_PENDING_HANDLES,
+            max_pending_bytes: K_MAX_PENDING_BITMAP_BYTES,
+            max_converted_bitmaps: K_MAX_CACHED_THUMBNAILS,
+            max_failed_entries: K_MAX_FAILED_THUMBNAILS,
+        }
+    }
+}
+
+/// Live and peak telemetry for verifying H1-H3 budgets, deduplication, and cleanup.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ThumbnailCacheMetrics {
+    pub queued_count: usize,
+    pub active_count: usize,
+    pub pending_count: usize,
+    pub pending_bytes: usize,
+    pub converted_count: usize,
+    pub failed_count: usize,
+    pub peak_queued_count: usize,
+    pub peak_pending_count: usize,
+    pub peak_pending_bytes: usize,
+    pub peak_converted_count: usize,
+    pub resolutions_started: u64,
+    pub resolutions_succeeded: u64,
+    pub resolutions_failed: u64,
+    pub duplicate_suppressed: u64,
+    pub evicted_queued: u64,
+    pub evicted_pending_handles: u64,
+    pub evicted_pending_bytes: u64,
+    pub ready_posts: u64,
+    pub ready_coalesced: u64,
+    pub ready_post_failures: u64,
+    pub native_acquired: u64,
+    pub native_released: u64,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+}
+
+/// Custom background thumbnail resolver callback (for deterministic testing).
+pub type ThumbnailResolver =
+    Arc<dyn Fn(&str, u32, ContentRevision, &AtomicBool) -> Option<OwnedHbitmap> + Send + Sync>;
+
+/// Optional custom ready-signal notifier override (returns `true` on simulated post success).
+pub type ThumbnailNotifyHook = Arc<dyn Fn(u64) -> bool + Send + Sync>;
 
 /// Returns `true` if `attributes` / `reparse_tag` denote a dehydrated cloud placeholder.
 /// Never treats `FILE_ATTRIBUTE_UNPINNED` alone as dehydrated without placeholder/partial state.
@@ -162,23 +270,243 @@ pub fn is_dehydrated_cloud_placeholder_path(path: &str) -> bool {
     false
 }
 
-struct Request {
-    key: String,
-    path: String,
+fn measure_hbitmap_bytes(hbitmap: &OwnedHbitmap, fallback_px: u32) -> usize {
+    let mut bmp = BITMAP::default();
+    // SAFETY: Querying GDI `BITMAP` header for an owned `HBITMAP`.
+    let got = unsafe {
+        GetObjectW(
+            HGDIOBJ(hbitmap.as_raw().0),
+            std::mem::size_of::<BITMAP>() as i32,
+            Some((&raw mut bmp).cast()),
+        )
+    };
+    if got > 0 && bmp.bmWidth != 0 && bmp.bmHeight != 0 {
+        let w = bmp.bmWidth.unsigned_abs() as usize;
+        let h = bmp.bmHeight.unsigned_abs() as usize;
+        let bpp = usize::from(bmp.bmBitsPixel.max(32)).div_ceil(8);
+        return w.saturating_mul(h).saturating_mul(bpp);
+    }
+    let px = fallback_px.max(1) as usize;
+    px.saturating_mul(px).saturating_mul(4)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+struct ThumbnailKey {
     target_px: u32,
-    attributes: u32,
+    path_lower: String,
+    revision: ContentRevision,
+}
+
+impl ThumbnailKey {
+    fn new(path: &str, target_px: u32, revision: ContentRevision) -> Self {
+        Self {
+            target_px,
+            path_lower: path.to_lowercase(),
+            revision,
+        }
+    }
+
+    fn lru_string(&self) -> String {
+        format!(
+            "{}|{:x}|{}",
+            self.target_px,
+            self.revision.fingerprint(),
+            self.path_lower
+        )
+    }
+}
+
+struct Request {
+    key: ThumbnailKey,
+    path: String,
+    generation: u64,
+    touched_seq: u64,
+}
+
+struct PendingBitmapEntry {
+    bitmap: OwnedHbitmap,
+    bytes: usize,
+    last_touched_seq: u64,
+}
+
+struct MetricsCounters {
+    peak_queued_count: AtomicUsize,
+    peak_pending_count: AtomicUsize,
+    peak_pending_bytes: AtomicUsize,
+    peak_converted_count: AtomicUsize,
+    resolutions_started: AtomicU64,
+    resolutions_succeeded: AtomicU64,
+    resolutions_failed: AtomicU64,
+    duplicate_suppressed: AtomicU64,
+    evicted_queued: AtomicU64,
+    evicted_pending_handles: AtomicU64,
+    evicted_pending_bytes: AtomicU64,
+    ready_posts: AtomicU64,
+    ready_coalesced: AtomicU64,
+    ready_post_failures: AtomicU64,
+    native_acquired: AtomicU64,
+    native_released: AtomicU64,
+    cache_hits: AtomicU64,
+    cache_misses: AtomicU64,
+}
+
+impl Default for MetricsCounters {
+    fn default() -> Self {
+        Self {
+            peak_queued_count: AtomicUsize::new(0),
+            peak_pending_count: AtomicUsize::new(0),
+            peak_pending_bytes: AtomicUsize::new(0),
+            peak_converted_count: AtomicUsize::new(0),
+            resolutions_started: AtomicU64::new(0),
+            resolutions_succeeded: AtomicU64::new(0),
+            resolutions_failed: AtomicU64::new(0),
+            duplicate_suppressed: AtomicU64::new(0),
+            evicted_queued: AtomicU64::new(0),
+            evicted_pending_handles: AtomicU64::new(0),
+            evicted_pending_bytes: AtomicU64::new(0),
+            ready_posts: AtomicU64::new(0),
+            ready_coalesced: AtomicU64::new(0),
+            ready_post_failures: AtomicU64::new(0),
+            native_acquired: AtomicU64::new(0),
+            native_released: AtomicU64::new(0),
+            cache_hits: AtomicU64::new(0),
+            cache_misses: AtomicU64::new(0),
+        }
+    }
 }
 
 struct SharedState {
     stopping: AtomicBool,
+    generation: u64,
+    access_seq: u64,
+    wake_posted: bool,
+    budget: ThumbnailCacheBudget,
+    notify_hook: Option<ThumbnailNotifyHook>,
+
+    in_flight_key: Option<ThumbnailKey>,
     in_flight_path: String,
-    in_flight_cancelled: bool,
+    in_flight_touched_seq: u64,
+    in_flight_cancel: Option<Arc<AtomicBool>>,
+
     queue: VecDeque<Request>,
-    queued_set: HashSet<String>,
-    failed_set: HashSet<String>,
-    pending_bitmaps: BTreeMap<String, OwnedHbitmap>,
-    bitmaps: BTreeMap<String, ID2D1Bitmap1>,
+    queued_set: HashSet<ThumbnailKey>,
+
+    failed_set: HashSet<ThumbnailKey>,
+    failed_order: VecDeque<ThumbnailKey>,
+
+    latest_revisions: HashMap<(u32, String), ContentRevision>,
+    latest_revision_order: VecDeque<(u32, String)>,
+
+    pending_bitmaps: BTreeMap<ThumbnailKey, PendingBitmapEntry>,
+    pending_bytes: usize,
+
+    bitmaps: BTreeMap<ThumbnailKey, ID2D1Bitmap1>,
+    lru_key_to_thumb: HashMap<String, ThumbnailKey>,
     lru: IconLru,
+}
+
+impl SharedState {
+    fn next_seq(&mut self) -> u64 {
+        self.access_seq = self.access_seq.wrapping_add(1).max(1);
+        self.access_seq
+    }
+
+    fn record_failed(&mut self, key: ThumbnailKey) {
+        if self.failed_set.contains(&key) {
+            return;
+        }
+        let max_failed = self.budget.max_failed_entries.max(1);
+        while self.failed_order.len() >= max_failed {
+            if let Some(old) = self.failed_order.pop_front() {
+                self.failed_set.remove(&old);
+            }
+        }
+        self.failed_set.insert(key.clone());
+        self.failed_order.push_back(key);
+    }
+
+    fn purge_key(&mut self, key: &ThumbnailKey, dropped: &mut Vec<OwnedHbitmap>) {
+        if let Some(entry) = self.pending_bitmaps.remove(key) {
+            self.pending_bytes = self.pending_bytes.saturating_sub(entry.bytes);
+            dropped.push(entry.bitmap);
+        }
+        if self.bitmaps.remove(key).is_some() {
+            self.lru_key_to_thumb.remove(&key.lru_string());
+        }
+        self.failed_set.remove(key);
+        if self.queued_set.remove(key) {
+            self.queue.retain(|r| &r.key != key);
+        }
+        if self.in_flight_key.as_ref() == Some(key)
+            && let Some(cancel) = self.in_flight_cancel.as_ref()
+        {
+            cancel.store(true, Ordering::Release);
+        }
+    }
+
+    fn update_latest_revision(
+        &mut self,
+        target_px: u32,
+        path_lower: &str,
+        revision: ContentRevision,
+        dropped: &mut Vec<OwnedHbitmap>,
+    ) {
+        let slot_key = (target_px, path_lower.to_owned());
+        if let Some(&prev_rev) = self.latest_revisions.get(&slot_key) {
+            if prev_rev != revision {
+                let old_key = ThumbnailKey {
+                    target_px,
+                    path_lower: path_lower.to_owned(),
+                    revision: prev_rev,
+                };
+                self.purge_key(&old_key, dropped);
+                self.latest_revisions.insert(slot_key, revision);
+            }
+            return;
+        }
+        while self.latest_revisions.len() >= K_MAX_LATEST_REVISION_TRACKED {
+            let Some(oldest) = self.latest_revision_order.pop_front() else {
+                break;
+            };
+            self.latest_revisions.remove(&oldest);
+        }
+        self.latest_revisions.insert(slot_key.clone(), revision);
+        self.latest_revision_order.push_back(slot_key);
+    }
+
+    fn evict_stale_pending_for(
+        &mut self,
+        incoming_bytes: usize,
+        evicted: &mut Vec<OwnedHbitmap>,
+        counters: &MetricsCounters,
+    ) {
+        let max_handles = self.budget.max_pending_handles.max(1);
+        let max_bytes = self.budget.max_pending_bytes.max(1);
+
+        while !self.pending_bitmaps.is_empty()
+            && (self.pending_bitmaps.len() >= max_handles
+                || self.pending_bytes.saturating_add(incoming_bytes) > max_bytes)
+        {
+            let victim_key = self
+                .pending_bitmaps
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_touched_seq)
+                .map(|(k, _)| k.clone());
+            let Some(victim_key) = victim_key else {
+                break;
+            };
+            if let Some(victim) = self.pending_bitmaps.remove(&victim_key) {
+                self.pending_bytes = self.pending_bytes.saturating_sub(victim.bytes);
+                counters
+                    .evicted_pending_handles
+                    .fetch_add(1, Ordering::Relaxed);
+                counters
+                    .evicted_pending_bytes
+                    .fetch_add(victim.bytes as u64, Ordering::Relaxed);
+                evicted.push(victim.bitmap);
+            }
+        }
+    }
 }
 
 // SAFETY: Synchronized via `Mutex`; `ID2D1Bitmap1` is COM-refcounted and only touched on UI thread.
@@ -186,7 +514,7 @@ unsafe impl Send for SharedState {}
 
 /// Asynchronous, bounded LRU cache of Windows Shell thumbnails via `IShellItemImageFactory`.
 pub struct ThumbnailCache {
-    state: Arc<(Mutex<SharedState>, Condvar, Condvar)>,
+    state: Arc<(Mutex<SharedState>, Condvar, Condvar, MetricsCounters)>,
     worker: Option<JoinHandle<()>>,
     wic_factory: Option<IWICImagingFactory>,
 }
@@ -194,27 +522,50 @@ pub struct ThumbnailCache {
 impl ThumbnailCache {
     #[must_use]
     pub fn new(owner: HWND) -> Self {
+        Self::with_budget_and_resolver(owner, ThumbnailCacheBudget::default(), None)
+    }
+
+    /// Creates a `ThumbnailCache` with explicit resource budgets and an optional custom resolver.
+    #[must_use]
+    pub fn with_budget_and_resolver(
+        owner: HWND,
+        budget: ThumbnailCacheBudget,
+        resolver: Option<ThumbnailResolver>,
+    ) -> Self {
         let state = Arc::new((
             Mutex::new(SharedState {
                 stopping: AtomicBool::new(false),
+                generation: 1,
+                access_seq: 0,
+                wake_posted: false,
+                budget,
+                notify_hook: None,
+                in_flight_key: None,
                 in_flight_path: String::new(),
-                in_flight_cancelled: false,
+                in_flight_touched_seq: 0,
+                in_flight_cancel: None,
                 queue: VecDeque::new(),
                 queued_set: HashSet::new(),
                 failed_set: HashSet::new(),
+                failed_order: VecDeque::new(),
+                latest_revisions: HashMap::new(),
+                latest_revision_order: VecDeque::new(),
                 pending_bitmaps: BTreeMap::new(),
+                pending_bytes: 0,
                 bitmaps: BTreeMap::new(),
+                lru_key_to_thumb: HashMap::new(),
                 lru: IconLru::new(),
             }),
             Condvar::new(),
             Condvar::new(),
+            MetricsCounters::default(),
         ));
 
         let owner_raw = owner.0 as isize;
         let worker_state = Arc::clone(&state);
         let worker = std::thread::Builder::new()
             .name("ff-thumbnail-cache".to_owned())
-            .spawn(move || Self::worker_main(owner_raw, worker_state))
+            .spawn(move || Self::worker_main(owner_raw, worker_state, resolver))
             .ok();
 
         Self {
@@ -224,48 +575,126 @@ impl ThumbnailCache {
         }
     }
 
-    fn make_cache_key(path: &str, target_px: u32) -> String {
-        format!("{target_px}|{path}")
+    /// Installs an optional ready-notification hook (for testing failed notification races).
+    pub fn set_notify_hook(&self, hook: Option<ThumbnailNotifyHook>) {
+        self.state.0.lock().notify_hook = hook;
     }
 
-    fn path_from_key(key: &str) -> &str {
-        match key.find('|') {
-            Some(sep) => &key[sep + 1..],
-            None => "",
-        }
-    }
-
-    /// Queues background thumbnail fetch if not cached, pending, queued, or failed.
+    /// Queues background thumbnail fetch using legacy `(path, target_px, attributes)` identity.
     pub fn prefetch(&self, path: &str, target_px: u32, attributes: u32) {
+        self.prefetch_with_revision(
+            path,
+            target_px,
+            ContentRevision {
+                attributes,
+                ..Default::default()
+            },
+        );
+    }
+
+    /// Queues background thumbnail fetch keyed by `(target_px, path, ContentRevision)` (H1-H3).
+    ///
+    /// - Skips dehydrated cloud placeholders without triggering recall.
+    /// - Purges stale positive, pending, queued, in-flight, and failed entries on revision change.
+    /// - Deduplicates queued, active (in-flight), pending, and converted keys.
+    pub fn prefetch_with_revision(&self, path: &str, target_px: u32, revision: ContentRevision) {
         if path.is_empty() || target_px == 0 {
             return;
         }
-        let key = Self::make_cache_key(path, target_px);
-        let (lock, work_cv, _) = &*self.state;
-        let mut guard = lock.lock();
-        if guard.stopping.load(Ordering::Acquire) {
+        // Cloud placeholder safety: never enqueue dehydrated placeholders for extraction.
+        if is_cloud_placeholder_attributes(revision.attributes) {
             return;
         }
-        if guard.bitmaps.contains_key(&key)
-            || guard.pending_bitmaps.contains_key(&key)
-            || guard.queued_set.contains(&key)
-            || guard.failed_set.contains(&key)
-        {
-            return;
+        let key = ThumbnailKey::new(path, target_px, revision);
+        let mut dropped_bitmaps = Vec::new();
+
+        // Scope lock and early returns inside a closure so any bitmaps purged by
+        // `update_latest_revision` are always dropped outside the mutex and accounted for.
+        (|| {
+            let (lock, work_cv, _, counters) = &*self.state;
+            let mut guard = lock.lock();
+            if guard.stopping.load(Ordering::Acquire) {
+                return;
+            }
+            guard.update_latest_revision(
+                target_px,
+                &key.path_lower,
+                revision,
+                &mut dropped_bitmaps,
+            );
+
+            let seq = guard.next_seq();
+            if guard.bitmaps.contains_key(&key) {
+                guard.lru.touch(&key.lru_string());
+                return;
+            }
+            if let Some(pending) = guard.pending_bitmaps.get_mut(&key) {
+                pending.last_touched_seq = seq;
+                return;
+            }
+            // Single-owner deduplication (H2): never re-enqueue a key currently resolving in-flight.
+            if guard.in_flight_key.as_ref() == Some(&key) {
+                guard.in_flight_touched_seq = seq;
+                counters
+                    .duplicate_suppressed
+                    .fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            if guard.queued_set.contains(&key) {
+                // Promote visible/re-requested key to the hot LIFO back of the queue.
+                if let Some(pos) = guard.queue.iter().position(|r| r.key == key)
+                    && let Some(mut req) = guard.queue.remove(pos)
+                {
+                    req.touched_seq = seq;
+                    guard.queue.push_back(req);
+                }
+                counters
+                    .duplicate_suppressed
+                    .fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            if guard.failed_set.contains(&key) {
+                return;
+            }
+
+            let max_q = guard.budget.max_queued.max(1);
+            while guard.queue.len() >= max_q {
+                if let Some(old) = guard.queue.pop_front() {
+                    guard.queued_set.remove(&old.key);
+                    counters.evicted_queued.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            let generation = guard.generation;
+            guard.queued_set.insert(key.clone());
+            guard.queue.push_back(Request {
+                key,
+                path: path.to_owned(),
+                generation,
+                touched_seq: seq,
+            });
+            counters
+                .peak_queued_count
+                .fetch_max(guard.queue.len(), Ordering::Relaxed);
+            work_cv.notify_one();
+        })();
+
+        if !dropped_bitmaps.is_empty() {
+            let released = dropped_bitmaps.len() as u64;
+            drop(dropped_bitmaps);
+            self.state
+                .3
+                .native_released
+                .fetch_add(released, Ordering::Relaxed);
         }
-        if guard.queue.len() >= K_MAX_PENDING_QUEUE
-            && let Some(old) = guard.queue.pop_front()
-        {
-            guard.queued_set.remove(&old.key);
-        }
-        guard.queued_set.insert(key.clone());
-        guard.queue.push_back(Request {
-            key,
-            path: path.to_owned(),
-            target_px,
-            attributes,
-        });
-        work_cv.notify_one();
+    }
+
+    /// Acknowledges a coalesced `WM_APP_THUMBNAIL_READY` wake before repainting (H2).
+    /// Returns `true` if pending thumbnails are waiting for UI conversion.
+    #[must_use]
+    pub fn acknowledge_ready_signal(&self) -> bool {
+        let mut guard = self.state.0.lock();
+        guard.wake_posted = false;
+        !guard.pending_bitmaps.is_empty()
     }
 
     /// Returns cached `ID2D1Bitmap1` or converts a pending `HBITMAP` on the UI thread.
@@ -275,36 +704,153 @@ impl ThumbnailCache {
         path: &str,
         target_px: u32,
     ) -> Option<ID2D1Bitmap1> {
+        let rev = {
+            let guard = self.state.0.lock();
+            guard
+                .latest_revisions
+                .get(&(target_px, path.to_lowercase()))
+                .copied()
+                .unwrap_or_default()
+        };
+        self.get_with_revision(ctx, path, target_px, rev)
+    }
+
+    /// Returns cached `ID2D1Bitmap1` or converts a pending `HBITMAP` matching `revision` (H3).
+    pub fn get_with_revision(
+        &mut self,
+        ctx: &ID2D1DeviceContext,
+        path: &str,
+        target_px: u32,
+        revision: ContentRevision,
+    ) -> Option<ID2D1Bitmap1> {
         if path.is_empty() || target_px == 0 {
             return None;
         }
-        let key = Self::make_cache_key(path, target_px);
-        {
+        let key = ThumbnailKey::new(path, target_px, revision);
+        let expected_gen;
+        let pending_entry = {
             let mut guard = self.state.0.lock();
+            expected_gen = guard.generation;
             if let Some(bmp) = guard.bitmaps.get(&key).cloned() {
-                guard.lru.touch(&key);
+                guard.lru.touch(&key.lru_string());
+                self.state.3.cache_hits.fetch_add(1, Ordering::Relaxed);
                 return Some(bmp);
             }
-        }
-
-        let pending_bmp = {
-            let mut guard = self.state.0.lock();
-            guard.pending_bitmaps.remove(&key)
+            if let Some(entry) = guard.pending_bitmaps.remove(&key) {
+                guard.pending_bytes = guard.pending_bytes.saturating_sub(entry.bytes);
+                if guard.pending_bitmaps.is_empty() {
+                    guard.wake_posted = false;
+                }
+                Some(entry)
+            } else {
+                self.state.3.cache_misses.fetch_add(1, Ordering::Relaxed);
+                None
+            }
         }?;
 
-        self.convert_pending_bitmap(ctx, &key, pending_bmp)
+        self.convert_pending_bitmap(ctx, key, expected_gen, pending_entry.bitmap)
     }
 
-    /// Drops device-dependent D2D bitmaps (called on device loss or DPI change).
+    /// Consumes a pending native `HBITMAP` without D2D upload (for headless scroll/turnover tests).
+    #[must_use]
+    pub fn take_pending_handle_for_test(
+        &self,
+        path: &str,
+        target_px: u32,
+        revision: ContentRevision,
+    ) -> bool {
+        let key = ThumbnailKey::new(path, target_px, revision);
+        let removed = {
+            let mut guard = self.state.0.lock();
+            if let Some(entry) = guard.pending_bitmaps.remove(&key) {
+                guard.pending_bytes = guard.pending_bytes.saturating_sub(entry.bytes);
+                if guard.pending_bitmaps.is_empty() {
+                    guard.wake_posted = false;
+                }
+                Some(entry.bitmap)
+            } else {
+                None
+            }
+        };
+        if let Some(bmp) = removed {
+            drop(bmp);
+            self.state.3.native_released.fetch_add(1, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Snapshot of current and peak counts, bytes, deduplication, and handle balance.
+    #[must_use]
+    pub fn metrics(&self) -> ThumbnailCacheMetrics {
+        let (lock, _, _, counters) = &*self.state;
+        let guard = lock.lock();
+        ThumbnailCacheMetrics {
+            queued_count: guard.queue.len(),
+            active_count: usize::from(guard.in_flight_key.is_some()),
+            pending_count: guard.pending_bitmaps.len(),
+            pending_bytes: guard.pending_bytes,
+            converted_count: guard.bitmaps.len(),
+            failed_count: guard.failed_set.len(),
+            peak_queued_count: counters.peak_queued_count.load(Ordering::Relaxed),
+            peak_pending_count: counters.peak_pending_count.load(Ordering::Relaxed),
+            peak_pending_bytes: counters.peak_pending_bytes.load(Ordering::Relaxed),
+            peak_converted_count: counters.peak_converted_count.load(Ordering::Relaxed),
+            resolutions_started: counters.resolutions_started.load(Ordering::Relaxed),
+            resolutions_succeeded: counters.resolutions_succeeded.load(Ordering::Relaxed),
+            resolutions_failed: counters.resolutions_failed.load(Ordering::Relaxed),
+            duplicate_suppressed: counters.duplicate_suppressed.load(Ordering::Relaxed),
+            evicted_queued: counters.evicted_queued.load(Ordering::Relaxed),
+            evicted_pending_handles: counters.evicted_pending_handles.load(Ordering::Relaxed),
+            evicted_pending_bytes: counters.evicted_pending_bytes.load(Ordering::Relaxed),
+            ready_posts: counters.ready_posts.load(Ordering::Relaxed),
+            ready_coalesced: counters.ready_coalesced.load(Ordering::Relaxed),
+            ready_post_failures: counters.ready_post_failures.load(Ordering::Relaxed),
+            native_acquired: counters.native_acquired.load(Ordering::Relaxed),
+            native_released: counters.native_released.load(Ordering::Relaxed),
+            cache_hits: counters.cache_hits.load(Ordering::Relaxed),
+            cache_misses: counters.cache_misses.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Drops device-dependent D2D bitmaps, retires pending native handles, and invalidates
+    /// in-flight/queued work from the prior generation (called on device loss, DPI change, or teardown).
     pub fn flush(&self) {
-        let mut guard = self.state.0.lock();
-        guard.bitmaps.clear();
-        guard.lru.clear();
-        guard.failed_set.clear();
+        let drained: Vec<OwnedHbitmap> = {
+            let mut guard = self.state.0.lock();
+            guard.generation = guard.generation.wrapping_add(1).max(1);
+            guard.wake_posted = false;
+            guard.bitmaps.clear();
+            guard.lru_key_to_thumb.clear();
+            guard.lru.clear();
+            guard.failed_set.clear();
+            guard.failed_order.clear();
+            guard.queue.clear();
+            guard.queued_set.clear();
+            guard.latest_revisions.clear();
+            guard.latest_revision_order.clear();
+            if let Some(cancel) = guard.in_flight_cancel.as_ref() {
+                cancel.store(true, Ordering::Release);
+            }
+            guard.pending_bytes = 0;
+            std::mem::take(&mut guard.pending_bitmaps)
+                .into_values()
+                .map(|e| e.bitmap)
+                .collect()
+        };
+        if !drained.is_empty() {
+            let count = drained.len() as u64;
+            drop(drained);
+            self.state
+                .3
+                .native_released
+                .fetch_add(count, Ordering::Relaxed);
+        }
     }
 
-    /// Releases queued, cached, and in-flight thumbnail state matching `target_paths`
-    /// (or descendants) before a file mutation.
+    /// Releases queued, cached, pending, failed, and in-flight thumbnail state matching
+    /// `target_paths` (or descendants) before or after a file mutation (H3).
     pub fn release_matching_paths(&self, target_paths: &[String], timeout_ms: u32) {
         if target_paths.is_empty() {
             return;
@@ -316,55 +862,74 @@ impl ThumbnailCache {
                     .any(|target| is_same_or_descendant_windows_path(candidate, target))
         };
 
-        let (lock, _, idle_cv) = &*self.state;
-        let mut guard = lock.lock();
+        let mut drained = Vec::new();
+        {
+            let (lock, _, idle_cv, _) = &*self.state;
+            let mut guard = lock.lock();
 
-        let mut idx = 0;
-        while idx < guard.queue.len() {
-            if matches_any(&guard.queue[idx].path) {
-                if let Some(removed) = guard.queue.remove(idx) {
-                    guard.queued_set.remove(&removed.key);
+            let mut idx = 0;
+            while idx < guard.queue.len() {
+                if matches_any(&guard.queue[idx].path) {
+                    if let Some(removed) = guard.queue.remove(idx) {
+                        guard.queued_set.remove(&removed.key);
+                    }
+                } else {
+                    idx += 1;
                 }
-            } else {
-                idx += 1;
+            }
+
+            guard.failed_set.retain(|k| !matches_any(&k.path_lower));
+            guard.failed_order.retain(|k| !matches_any(&k.path_lower));
+            guard.latest_revisions.retain(|(_, p), _| !matches_any(p));
+            guard.latest_revision_order.retain(|(_, p)| !matches_any(p));
+
+            let pending_victims: Vec<ThumbnailKey> = guard
+                .pending_bitmaps
+                .keys()
+                .filter(|k| matches_any(&k.path_lower))
+                .cloned()
+                .collect();
+            for k in pending_victims {
+                if let Some(entry) = guard.pending_bitmaps.remove(&k) {
+                    guard.pending_bytes = guard.pending_bytes.saturating_sub(entry.bytes);
+                    drained.push(entry.bitmap);
+                }
+            }
+
+            let bitmap_victims: Vec<ThumbnailKey> = guard
+                .bitmaps
+                .keys()
+                .filter(|k| matches_any(&k.path_lower))
+                .cloned()
+                .collect();
+            for k in bitmap_victims {
+                guard.bitmaps.remove(&k);
+                guard.lru_key_to_thumb.remove(&k.lru_string());
+            }
+
+            if !guard.in_flight_path.is_empty() && matches_any(&guard.in_flight_path) {
+                if let Some(cancel) = guard.in_flight_cancel.as_ref() {
+                    cancel.store(true, Ordering::Release);
+                }
+                let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
+                while !guard.stopping.load(Ordering::Acquire)
+                    && !guard.in_flight_path.is_empty()
+                    && matches_any(&guard.in_flight_path)
+                {
+                    if idle_cv.wait_until(&mut guard, deadline).timed_out() {
+                        break;
+                    }
+                }
             }
         }
 
-        guard
-            .failed_set
-            .retain(|k| !matches_any(Self::path_from_key(k)));
-
-        let pending_victims: Vec<String> = guard
-            .pending_bitmaps
-            .keys()
-            .filter(|k| matches_any(Self::path_from_key(k)))
-            .cloned()
-            .collect();
-        for k in pending_victims {
-            guard.pending_bitmaps.remove(&k);
-        }
-
-        let bitmap_victims: Vec<String> = guard
-            .bitmaps
-            .keys()
-            .filter(|k| matches_any(Self::path_from_key(k)))
-            .cloned()
-            .collect();
-        for k in bitmap_victims {
-            guard.bitmaps.remove(&k);
-        }
-
-        if !guard.in_flight_path.is_empty() && matches_any(&guard.in_flight_path) {
-            guard.in_flight_cancelled = true;
-            let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
-            while !guard.stopping.load(Ordering::Acquire)
-                && !guard.in_flight_path.is_empty()
-                && matches_any(&guard.in_flight_path)
-            {
-                if idle_cv.wait_until(&mut guard, deadline).timed_out() {
-                    break;
-                }
-            }
+        if !drained.is_empty() {
+            let count = drained.len() as u64;
+            drop(drained);
+            self.state
+                .3
+                .native_released
+                .fetch_add(count, Ordering::Relaxed);
         }
     }
 
@@ -381,61 +946,92 @@ impl ThumbnailCache {
     fn convert_pending_bitmap(
         &mut self,
         ctx: &ID2D1DeviceContext,
-        key: &str,
+        key: ThumbnailKey,
+        expected_gen: u64,
         hbitmap: OwnedHbitmap,
     ) -> Option<ID2D1Bitmap1> {
-        let wic = self.ensure_wic_factory()?.clone();
-        // SAFETY: Converting `hbitmap` to 32bppPBGRA WIC bitmap and creating a D2D bitmap.
-        let d2d_bitmap = unsafe {
-            let wic_bmp = wic
-                .CreateBitmapFromHBITMAP(
-                    hbitmap.as_raw(),
-                    HPALETTE::default(),
-                    WICBitmapUsePremultipliedAlpha,
-                )
-                .ok()?;
-            let converter = wic.CreateFormatConverter().ok()?;
-            converter
-                .Initialize(
-                    &wic_bmp,
-                    &GUID_WICPixelFormat32bppPBGRA,
-                    WICBitmapDitherTypeNone,
-                    None,
-                    0.0,
-                    WICBitmapPaletteTypeCustom,
-                )
-                .ok()?;
+        let converted = (|| -> Option<ID2D1Bitmap1> {
+            let wic = self.ensure_wic_factory()?.clone();
+            // SAFETY: Converting `hbitmap` to 32bppPBGRA WIC bitmap and creating a D2D bitmap.
+            unsafe {
+                let wic_bmp = wic
+                    .CreateBitmapFromHBITMAP(
+                        hbitmap.as_raw(),
+                        HPALETTE::default(),
+                        WICBitmapUsePremultipliedAlpha,
+                    )
+                    .ok()?;
+                let converter = wic.CreateFormatConverter().ok()?;
+                converter
+                    .Initialize(
+                        &wic_bmp,
+                        &GUID_WICPixelFormat32bppPBGRA,
+                        WICBitmapDitherTypeNone,
+                        None,
+                        0.0,
+                        WICBitmapPaletteTypeCustom,
+                    )
+                    .ok()?;
 
-            let props = D2D1_BITMAP_PROPERTIES1 {
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                },
-                dpiX: 96.0,
-                dpiY: 96.0,
-                bitmapOptions: Default::default(),
-                colorContext: std::mem::ManuallyDrop::new(None),
-            };
-            ctx.CreateBitmapFromWicBitmap(&converter, Some(&props))
-                .ok()?
-        };
+                let props = D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                    bitmapOptions: Default::default(),
+                    colorContext: std::mem::ManuallyDrop::new(None),
+                };
+                ctx.CreateBitmapFromWicBitmap(&converter, Some(&props)).ok()
+            }
+        })();
+
+        // Always release the native HBITMAP exactly once whether conversion succeeded or failed.
         drop(hbitmap);
+        self.state.3.native_released.fetch_add(1, Ordering::Relaxed);
+
+        let d2d_bitmap = converted?;
 
         let mut guard = self.state.0.lock();
-        guard.bitmaps.insert(key.to_owned(), d2d_bitmap.clone());
-        guard.lru.touch(key);
-        for victim in guard.lru.trim_to(K_MAX_CACHED_THUMBNAILS) {
-            guard.bitmaps.remove(&victim);
+        if guard.stopping.load(Ordering::Acquire) || guard.generation != expected_gen {
+            return None;
         }
+        if guard
+            .latest_revisions
+            .get(&(key.target_px, key.path_lower.clone()))
+            .is_some_and(|&latest| latest != key.revision)
+        {
+            return None;
+        }
+        let lru_str = key.lru_string();
+        guard.bitmaps.insert(key.clone(), d2d_bitmap.clone());
+        guard.lru_key_to_thumb.insert(lru_str.clone(), key);
+        guard.lru.touch(&lru_str);
+        let max_converted = guard.budget.max_converted_bitmaps.max(1);
+        let victims = guard.lru.trim_to(max_converted);
+        for victim_lru in victims {
+            if let Some(victim_key) = guard.lru_key_to_thumb.remove(&victim_lru) {
+                guard.bitmaps.remove(&victim_key);
+            }
+        }
+        self.state
+            .3
+            .peak_converted_count
+            .fetch_max(guard.bitmaps.len(), Ordering::Relaxed);
         Some(d2d_bitmap)
     }
 
-    fn worker_main(owner_raw: isize, state: Arc<(Mutex<SharedState>, Condvar, Condvar)>) {
+    fn worker_main(
+        owner_raw: isize,
+        state: Arc<(Mutex<SharedState>, Condvar, Condvar, MetricsCounters)>,
+        resolver: Option<ThumbnailResolver>,
+    ) {
         let _co = CoInitGuard::sta();
-        let (lock, work_cv, idle_cv) = &*state;
+        let (lock, work_cv, idle_cv, counters) = &*state;
 
         loop {
-            let req = {
+            let (req, cancel_flag) = {
                 let mut guard = lock.lock();
                 while !guard.stopping.load(Ordering::Acquire) && guard.queue.is_empty() {
                     work_cv.wait(&mut guard);
@@ -448,44 +1044,161 @@ impl ThumbnailCache {
                     continue;
                 };
                 guard.queued_set.remove(&r.key);
-                guard.in_flight_path = r.path.clone();
-                guard.in_flight_cancelled = false;
-                r
-            };
-
-            let bmp = Self::resolve_thumbnail(&req.path, req.target_px, req.attributes);
-
-            let mut guard = lock.lock();
-            guard.in_flight_path.clear();
-            let cancelled = guard.in_flight_cancelled;
-            guard.in_flight_cancelled = false;
-            idle_cv.notify_all();
-
-            if guard.stopping.load(Ordering::Acquire) {
-                drop(bmp);
-                return;
-            }
-            if cancelled {
-                drop(bmp);
-                continue;
-            }
-            let Some(bmp) = bmp else {
-                if guard.failed_set.len() >= 1024 {
-                    guard.failed_set.clear();
+                if r.generation != guard.generation {
+                    continue;
                 }
-                guard.failed_set.insert(req.key);
-                continue;
+                let cancel = Arc::new(AtomicBool::new(false));
+                guard.in_flight_key = Some(r.key.clone());
+                guard.in_flight_path = r.path.clone();
+                guard.in_flight_touched_seq = r.touched_seq;
+                guard.in_flight_cancel = Some(Arc::clone(&cancel));
+                (r, cancel)
             };
-            if guard.pending_bitmaps.contains_key(&req.key) {
-                drop(bmp);
-                continue;
+
+            counters.resolutions_started.fetch_add(1, Ordering::Relaxed);
+            let bmp = match resolver.as_ref() {
+                Some(custom) => {
+                    if is_cloud_placeholder_attributes(req.key.revision.attributes) {
+                        None
+                    } else {
+                        custom(&req.path, req.key.target_px, req.key.revision, &cancel_flag)
+                    }
+                }
+                None => Self::resolve_thumbnail(
+                    &req.path,
+                    req.key.target_px,
+                    req.key.revision.attributes,
+                ),
+            };
+            if bmp.is_some() {
+                counters.native_acquired.fetch_add(1, Ordering::Relaxed);
+                counters
+                    .resolutions_succeeded
+                    .fetch_add(1, Ordering::Relaxed);
+            } else {
+                counters.resolutions_failed.fetch_add(1, Ordering::Relaxed);
             }
-            guard.pending_bitmaps.insert(req.key, bmp);
-            if owner_raw != 0 {
-                let hwnd = HWND(owner_raw as *mut core::ffi::c_void);
-                // SAFETY: Posted under `lock` so stop never races with `PostMessageW`.
-                unsafe {
-                    let _ = PostMessageW(Some(hwnd), WM_APP_THUMBNAIL_READY, WPARAM(0), LPARAM(0));
+            let bmp_bytes = bmp
+                .as_ref()
+                .map_or(0, |b| measure_hbitmap_bytes(b, req.key.target_px));
+
+            let mut evicted: Vec<OwnedHbitmap> = Vec::new();
+            let mut should_post = false;
+            let mut post_gen = 0u64;
+            let mut notify_hook: Option<ThumbnailNotifyHook> = None;
+
+            {
+                let mut guard = lock.lock();
+                let effective_seq = guard.in_flight_touched_seq.max(req.touched_seq);
+                guard.in_flight_key = None;
+                guard.in_flight_path.clear();
+                guard.in_flight_touched_seq = 0;
+                guard.in_flight_cancel = None;
+                idle_cv.notify_all();
+
+                let retired = guard.stopping.load(Ordering::Acquire)
+                    || cancel_flag.load(Ordering::Acquire)
+                    || req.generation != guard.generation
+                    || guard
+                        .latest_revisions
+                        .get(&(req.key.target_px, req.key.path_lower.clone()))
+                        .is_some_and(|&latest| latest != req.key.revision);
+
+                if retired {
+                    if let Some(b) = bmp {
+                        evicted.push(b);
+                    }
+                } else if let Some(hbmp) = bmp {
+                    if guard.pending_bitmaps.contains_key(&req.key)
+                        || guard.bitmaps.contains_key(&req.key)
+                    {
+                        evicted.push(hbmp);
+                    } else {
+                        guard.evict_stale_pending_for(bmp_bytes, &mut evicted, counters);
+                        guard.pending_bytes = guard.pending_bytes.saturating_add(bmp_bytes);
+                        guard.pending_bitmaps.insert(
+                            req.key,
+                            PendingBitmapEntry {
+                                bitmap: hbmp,
+                                bytes: bmp_bytes,
+                                last_touched_seq: effective_seq,
+                            },
+                        );
+                        counters
+                            .peak_pending_count
+                            .fetch_max(guard.pending_bitmaps.len(), Ordering::Relaxed);
+                        counters
+                            .peak_pending_bytes
+                            .fetch_max(guard.pending_bytes, Ordering::Relaxed);
+
+                        if owner_raw != 0 || guard.notify_hook.is_some() {
+                            if !guard.wake_posted {
+                                guard.wake_posted = true;
+                                should_post = true;
+                                post_gen = guard.generation;
+                                notify_hook = guard.notify_hook.clone();
+                            } else {
+                                counters.ready_coalesced.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                } else {
+                    guard.record_failed(req.key);
+                }
+            }
+
+            // Release retired/evicted native HBITMAPs outside the mutex on the worker thread.
+            if !evicted.is_empty() {
+                let count = evicted.len() as u64;
+                drop(evicted);
+                counters.native_released.fetch_add(count, Ordering::Relaxed);
+            }
+
+            if should_post {
+                let posted = if let Some(hook) = notify_hook {
+                    hook(post_gen)
+                } else {
+                    let hwnd = HWND(owner_raw as *mut core::ffi::c_void);
+                    // SAFETY: Wake-only notification (`LPARAM(0)`) for coalesced repaint.
+                    unsafe {
+                        PostMessageW(
+                            Some(hwnd),
+                            WM_APP_THUMBNAIL_READY,
+                            WPARAM(post_gen as usize),
+                            LPARAM(0),
+                        )
+                        .is_ok()
+                    }
+                };
+
+                if posted {
+                    counters.ready_posts.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    counters.ready_post_failures.fetch_add(1, Ordering::Relaxed);
+                    // On failed notification to a dead/missing window, drop pending handles once.
+                    let owner_dead = owner_raw == 0 || {
+                        let hwnd = HWND(owner_raw as *mut core::ffi::c_void);
+                        // SAFETY: Querying Win32 validity of owner HWND after failed PostMessageW.
+                        !unsafe { IsWindow(Some(hwnd)).as_bool() }
+                    };
+                    let drained: Vec<OwnedHbitmap> = {
+                        let mut guard = lock.lock();
+                        guard.wake_posted = false;
+                        if owner_dead || guard.stopping.load(Ordering::Acquire) {
+                            guard.pending_bytes = 0;
+                            std::mem::take(&mut guard.pending_bitmaps)
+                                .into_values()
+                                .map(|e| e.bitmap)
+                                .collect()
+                        } else {
+                            Vec::new()
+                        }
+                    };
+                    if !drained.is_empty() {
+                        let count = drained.len() as u64;
+                        drop(drained);
+                        counters.native_released.fetch_add(count, Ordering::Relaxed);
+                    }
                 }
             }
         }
@@ -520,7 +1233,11 @@ impl ThumbnailCache {
         } else {
             false
         };
-        let cache_only = dehydrated || has_cloud_or_reparse_bits;
+        // Never risk shell hydration on dehydrated cloud placeholders (H3/cloud policy).
+        if dehydrated {
+            return None;
+        }
+        let cache_only = has_cloud_or_reparse_bits;
 
         let path_wide = to_wide_null(path);
         // SAFETY: Resolving `IShellItem` from parsing name (`path` then `ext_wide`).
@@ -559,9 +1276,13 @@ impl ThumbnailCache {
 impl Drop for ThumbnailCache {
     fn drop(&mut self) {
         {
-            let (lock, work_cv, idle_cv) = &*self.state;
+            let (lock, work_cv, idle_cv, _) = &*self.state;
             let mut guard = lock.lock();
             guard.stopping.store(true, Ordering::Release);
+            guard.generation = guard.generation.wrapping_add(1).max(1);
+            if let Some(cancel) = guard.in_flight_cancel.as_ref() {
+                cancel.store(true, Ordering::Release);
+            }
             guard.queue.clear();
             guard.queued_set.clear();
             work_cv.notify_all();
@@ -572,7 +1293,21 @@ impl Drop for ThumbnailCache {
             let _ = worker.join();
             ShutdownDiagnostics::append_shutdown_phase("thumbnail-worker-join", "end");
         }
-        let mut guard = self.state.0.lock();
-        guard.pending_bitmaps.clear();
+        let drained: Vec<OwnedHbitmap> = {
+            let mut guard = self.state.0.lock();
+            guard.pending_bytes = 0;
+            std::mem::take(&mut guard.pending_bitmaps)
+                .into_values()
+                .map(|e| e.bitmap)
+                .collect()
+        };
+        if !drained.is_empty() {
+            let count = drained.len() as u64;
+            drop(drained);
+            self.state
+                .3
+                .native_released
+                .fetch_add(count, Ordering::Relaxed);
+        }
     }
 }

@@ -955,6 +955,7 @@ pub struct PreviewDelivery {
     pub window_generation: u64,
     pub request_id: u64,
     pub target_path: String,
+    pub content_revision: u64,
     pub result: BridgePreviewResult,
 }
 
@@ -980,6 +981,7 @@ struct PreviewDeliverySlotInner {
     window_generation: u64,
     active_request_id: u64,
     active_target_path: String,
+    active_content_revision: u64,
     closed: bool,
     wake_posted: bool,
     pending: Option<PreviewDelivery>,
@@ -1019,6 +1021,7 @@ impl PreviewDeliverySlot {
                 window_generation: 0,
                 active_request_id: 0,
                 active_target_path: String::new(),
+                active_content_revision: 0,
                 closed: true,
                 wake_posted: false,
                 pending: None,
@@ -1053,12 +1056,23 @@ impl PreviewDeliverySlot {
         inner.window_generation = window_generation;
         inner.active_request_id = 0;
         inner.active_target_path.clear();
+        inner.active_content_revision = 0;
         inner.closed = false;
         inner.wake_posted = false;
     }
 
     /// Registers the active request identity and drops any superseded pending payload.
     pub fn set_active_request(&self, request_id: u64, target_path: &str) {
+        self.set_active_request_with_revision(request_id, target_path, 0);
+    }
+
+    /// Registers the active request identity and content revision, dropping superseded payloads (H3).
+    pub fn set_active_request_with_revision(
+        &self,
+        request_id: u64,
+        target_path: &str,
+        content_revision: u64,
+    ) {
         let mut inner = self.inner.lock();
         if inner.closed {
             return;
@@ -1066,6 +1080,7 @@ impl PreviewDeliverySlot {
         inner.active_request_id = request_id;
         inner.active_target_path.clear();
         inner.active_target_path.push_str(target_path);
+        inner.active_content_revision = content_revision;
         if inner.pending.take().is_some() {
             self.dropped_stale.fetch_add(1, Ordering::Relaxed);
         }
@@ -1076,6 +1091,7 @@ impl PreviewDeliverySlot {
         let mut inner = self.inner.lock();
         inner.active_request_id = 0;
         inner.active_target_path.clear();
+        inner.active_content_revision = 0;
         if inner.pending.take().is_some() {
             self.dropped_stale.fetch_add(1, Ordering::Relaxed);
         }
@@ -1088,6 +1104,7 @@ impl PreviewDeliverySlot {
         inner.hwnd = BridgeHwnd(0);
         inner.active_request_id = 0;
         inner.active_target_path.clear();
+        inner.active_content_revision = 0;
         inner.wake_posted = false;
         if inner.pending.take().is_some() {
             self.dropped_on_close.fetch_add(1, Ordering::Relaxed);
@@ -1124,7 +1141,9 @@ impl PreviewDeliverySlot {
             if inner.active_request_id != 0
                 && (delivery.request_id != inner.active_request_id
                     || (!inner.active_target_path.is_empty()
-                        && !windows_path_equal(&delivery.target_path, &inner.active_target_path)))
+                        && !windows_path_equal(&delivery.target_path, &inner.active_target_path))
+                    || (inner.active_content_revision != 0
+                        && delivery.content_revision != inner.active_content_revision))
             {
                 self.dropped_stale.fetch_add(1, Ordering::Relaxed);
                 return false;
@@ -1194,6 +1213,24 @@ impl PreviewDeliverySlot {
         expected_request_id: u64,
         expected_target_path: &str,
     ) -> Option<PreviewDelivery> {
+        self.take_ready_with_revision(
+            expected_window_gen,
+            expected_request_id,
+            expected_target_path,
+            0,
+        )
+    }
+
+    /// Takes the pending delivery only if open and matching window generation, request id,
+    /// target path, and optional content revision fingerprint (H3).
+    #[must_use]
+    pub fn take_ready_with_revision(
+        &self,
+        expected_window_gen: u64,
+        expected_request_id: u64,
+        expected_target_path: &str,
+        expected_content_revision: u64,
+    ) -> Option<PreviewDelivery> {
         let mut inner = self.inner.lock();
         inner.wake_posted = false;
         let pending = inner.pending.take()?;
@@ -1203,6 +1240,8 @@ impl PreviewDeliverySlot {
             || pending.request_id != expected_request_id
             || (!expected_target_path.is_empty()
                 && !windows_path_equal(&pending.target_path, expected_target_path))
+            || (expected_content_revision != 0
+                && pending.content_revision != expected_content_revision)
         {
             self.dropped_stale.fetch_add(1, Ordering::Relaxed);
             return None;
@@ -1376,13 +1415,14 @@ impl PreviewController {
         coalesce_delay: Duration,
     ) -> Self {
         let slot_for_worker = Arc::clone(&slot);
-        let completion: Arc<dyn Fn(u64, String, BridgePreviewResult) + Send + Sync> =
-            Arc::new(move |req_id, path, result| {
+        let completion: Arc<dyn Fn(u64, String, u64, BridgePreviewResult) + Send + Sync> =
+            Arc::new(move |req_id, path, content_revision, result| {
                 let win_gen = slot_for_worker.window_generation();
                 let _ = slot_for_worker.publish(PreviewDelivery {
                     window_generation: win_gen,
                     request_id: req_id,
                     target_path: path,
+                    content_revision,
                     result,
                 });
             });
@@ -1406,15 +1446,15 @@ impl PreviewController {
         completion: PreviewCompletion,
         coalesce_delay: Duration,
     ) -> Self {
-        let completion_arc: Arc<dyn Fn(u64, String, BridgePreviewResult) + Send + Sync> =
-            Arc::new(move |req_id, _path, result| completion(req_id, result));
+        let completion_arc: Arc<dyn Fn(u64, String, u64, BridgePreviewResult) + Send + Sync> =
+            Arc::new(move |req_id, _path, _rev, result| completion(req_id, result));
         Self::build(providers, None, completion_arc, coalesce_delay)
     }
 
     fn build(
         providers: Vec<Box<dyn PreviewProvider>>,
         delivery_slot: Option<Arc<PreviewDeliverySlot>>,
-        completion: Arc<dyn Fn(u64, String, BridgePreviewResult) + Send + Sync>,
+        completion: Arc<dyn Fn(u64, String, u64, BridgePreviewResult) + Send + Sync>,
         coalesce_delay: Duration,
     ) -> Self {
         let providers = Arc::new(providers);
@@ -1699,7 +1739,7 @@ impl Drop for WorkerExitGuard {
 
 fn worker_loop(
     providers: Arc<Vec<Box<dyn PreviewProvider>>>,
-    completion: Arc<dyn Fn(u64, String, BridgePreviewResult) + Send + Sync>,
+    completion: Arc<dyn Fn(u64, String, u64, BridgePreviewResult) + Send + Sync>,
     state: Arc<Mutex<SharedState>>,
     work_available: Arc<Condvar>,
     idle_cv: Arc<Condvar>,
@@ -1770,6 +1810,7 @@ fn worker_loop(
             completion(
                 item.request_id,
                 item.path,
+                item.descriptor.content_revision,
                 to_bridge_result(result, file_size),
             );
         }
@@ -1781,6 +1822,7 @@ impl PreviewHost for PreviewController {
         let cancellation = Arc::new(AtomicBool::new(false));
         let ready_at = Instant::now() + self.coalesce_delay;
         let path_for_slot = descriptor.path.clone();
+        let rev_for_slot = descriptor.content_revision;
         let req_id = {
             let mut st = self.state.lock();
             if let Some(prev) = st.active_cancellation.as_ref() {
@@ -1801,7 +1843,7 @@ impl PreviewHost for PreviewController {
                 ready_at,
             });
             if let Some(slot) = self.delivery_slot.as_ref() {
-                slot.set_active_request(id, &path_for_slot);
+                slot.set_active_request_with_revision(id, &path_for_slot, rev_for_slot);
             }
             id
         };

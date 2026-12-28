@@ -1,8 +1,10 @@
-//! Bounded, DPI-aware, thread-deferred system-icon cache (`IconCache.*`).
+//! Bounded, DPI-aware, thread-deferred system-icon cache (`IconCache.*`),
+//! bounding queued requests, active in-flight extraction, pending native `HICON` handles,
+//! and converted Direct2D bitmaps through teardown (H1-H2).
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 
 use ff_ui_core::seams::icon_lru::IconLru;
@@ -29,7 +31,7 @@ use windows::Win32::UI::Shell::{
     SHFILEINFOW, SHGFI_ICON, SHGFI_USEFILEATTRIBUTES, SHGSI_ICON, SHGetFileInfoW,
     SHGetStockIconInfo, SHSTOCKICONINFO, SIID_FOLDER,
 };
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+use windows::Win32::UI::WindowsAndMessaging::{IsWindow, PostMessageW, WM_APP};
 use windows_core::{Interface, PCWSTR};
 
 /// Posted to the owner `HWND` when the background worker finishes resolving an icon.
@@ -38,7 +40,62 @@ pub const WM_APP_ICON_READY: u32 = WM_APP + 27;
 /// Cache key for the generic folder icon.
 pub const K_FOLDER_ICON_KEY: &str = "folder";
 
-const K_MAX_CACHED_BITMAPS: usize = 512;
+pub const K_MAX_CACHED_BITMAPS: usize = 512;
+pub const K_MAX_PENDING_ICON_QUEUE: usize = 128;
+pub const K_MAX_PENDING_ICONS: usize = 64;
+pub const K_MAX_FAILED_ICONS: usize = 256;
+
+/// Resource limits enforced across every stage of the icon pipeline (H1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IconCacheBudget {
+    pub max_queued: usize,
+    pub max_pending_handles: usize,
+    pub max_converted_bitmaps: usize,
+    pub max_failed_entries: usize,
+}
+
+impl Default for IconCacheBudget {
+    fn default() -> Self {
+        Self {
+            max_queued: K_MAX_PENDING_ICON_QUEUE,
+            max_pending_handles: K_MAX_PENDING_ICONS,
+            max_converted_bitmaps: K_MAX_CACHED_BITMAPS,
+            max_failed_entries: K_MAX_FAILED_ICONS,
+        }
+    }
+}
+
+/// Live and peak telemetry for verifying H1-H2 budgets, deduplication, and cleanup.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IconCacheMetrics {
+    pub queued_count: usize,
+    pub active_count: usize,
+    pub pending_count: usize,
+    pub converted_count: usize,
+    pub failed_count: usize,
+    pub peak_queued_count: usize,
+    pub peak_pending_count: usize,
+    pub peak_converted_count: usize,
+    pub resolutions_started: u64,
+    pub resolutions_succeeded: u64,
+    pub resolutions_failed: u64,
+    pub duplicate_suppressed: u64,
+    pub evicted_queued: u64,
+    pub evicted_pending_handles: u64,
+    pub ready_posts: u64,
+    pub ready_coalesced: u64,
+    pub ready_post_failures: u64,
+    pub native_acquired: u64,
+    pub native_released: u64,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+}
+
+/// Custom icon resolver callback (for deterministic testing).
+pub type IconResolver = Arc<dyn Fn(&str, &AtomicBool) -> Option<OwnedHicon> + Send + Sync>;
+
+/// Optional custom ready-signal notifier override (returns `true` on simulated post success).
+pub type IconNotifyHook = Arc<dyn Fn(u64) -> bool + Send + Sync>;
 
 /// Normalizes an extension into an icon cache key (`.txt` -> `.txt`, `txt` -> `.txt`, `""` -> `""`).
 #[must_use]
@@ -56,16 +113,106 @@ fn normalize_cache_key(key: &str) -> String {
     key.to_lowercase()
 }
 
+struct IconRequest {
+    key: String,
+    generation: u64,
+    touched_seq: u64,
+}
+
+struct PendingIconEntry {
+    icon: OwnedHicon,
+    last_touched_seq: u64,
+}
+
+#[derive(Default)]
+struct IconMetricsCounters {
+    peak_queued_count: AtomicUsize,
+    peak_pending_count: AtomicUsize,
+    peak_converted_count: AtomicUsize,
+    resolutions_started: AtomicU64,
+    resolutions_succeeded: AtomicU64,
+    resolutions_failed: AtomicU64,
+    duplicate_suppressed: AtomicU64,
+    evicted_queued: AtomicU64,
+    evicted_pending_handles: AtomicU64,
+    ready_posts: AtomicU64,
+    ready_coalesced: AtomicU64,
+    ready_post_failures: AtomicU64,
+    native_acquired: AtomicU64,
+    native_released: AtomicU64,
+    cache_hits: AtomicU64,
+    cache_misses: AtomicU64,
+}
+
 struct SharedState {
     stopping: AtomicBool,
-    queue: VecDeque<String>,
+    generation: u64,
+    access_seq: u64,
+    wake_posted: bool,
+    budget: IconCacheBudget,
+    notify_hook: Option<IconNotifyHook>,
+
+    in_flight_key: Option<String>,
+    in_flight_touched_seq: u64,
+    in_flight_cancel: Option<Arc<AtomicBool>>,
+
+    queue: VecDeque<IconRequest>,
     queued_set: HashSet<String>,
-    pending_icons: BTreeMap<String, OwnedHicon>,
+
+    failed_set: HashSet<String>,
+    failed_order: VecDeque<String>,
+
+    pending_icons: BTreeMap<String, PendingIconEntry>,
     bitmaps: BTreeMap<String, ID2D1Bitmap1>,
     lru: IconLru,
     dpi_scale: f32,
     icon_size_dip: f32,
     density_profile: UiDensityProfile,
+}
+
+impl SharedState {
+    fn next_seq(&mut self) -> u64 {
+        self.access_seq = self.access_seq.wrapping_add(1).max(1);
+        self.access_seq
+    }
+
+    fn record_failed(&mut self, key: String) {
+        if self.failed_set.contains(&key) {
+            return;
+        }
+        let max_failed = self.budget.max_failed_entries.max(1);
+        while self.failed_order.len() >= max_failed {
+            if let Some(old) = self.failed_order.pop_front() {
+                self.failed_set.remove(&old);
+            }
+        }
+        self.failed_set.insert(key.clone());
+        self.failed_order.push_back(key);
+    }
+
+    fn evict_stale_pending_if_needed(
+        &mut self,
+        evicted: &mut Vec<OwnedHicon>,
+        counters: &IconMetricsCounters,
+    ) {
+        let max_handles = self.budget.max_pending_handles.max(1);
+        while self.pending_icons.len() >= max_handles {
+            let victim_key = self
+                .pending_icons
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_touched_seq)
+                .map(|(k, _)| k.clone());
+            let Some(victim_key) = victim_key else {
+                break;
+            };
+            if let Some(victim) = self.pending_icons.remove(&victim_key) {
+                counters
+                    .evicted_pending_handles
+                    .fetch_add(1, Ordering::Relaxed);
+                evicted.push(victim.icon);
+            }
+        }
+    }
 }
 
 // SAFETY: `SharedState` is synchronized by `Mutex` except `bitmaps` which is only
@@ -75,7 +222,7 @@ unsafe impl Send for SharedState {}
 /// Bounded, DPI-aware, thread-deferred system-icon cache.
 pub struct IconCache {
     owner: isize,
-    state: Arc<(Mutex<SharedState>, Condvar)>,
+    state: Arc<(Mutex<SharedState>, Condvar, IconMetricsCounters)>,
     worker: Option<JoinHandle<()>>,
     wic_factory: Option<IWICImagingFactory>,
 }
@@ -83,13 +230,33 @@ pub struct IconCache {
 impl IconCache {
     #[must_use]
     pub fn new(owner: HWND) -> Self {
+        Self::with_budget_and_resolver(owner, IconCacheBudget::default(), None)
+    }
+
+    /// Creates an `IconCache` with explicit resource budgets and an optional custom resolver.
+    #[must_use]
+    pub fn with_budget_and_resolver(
+        owner: HWND,
+        budget: IconCacheBudget,
+        resolver: Option<IconResolver>,
+    ) -> Self {
         let initial_scale = dpi_scale_for_window(owner);
         let initial_dip = get_ui_density(UiDensityProfile::Compact).icon_size;
         let state = Arc::new((
             Mutex::new(SharedState {
                 stopping: AtomicBool::new(false),
+                generation: 1,
+                access_seq: 0,
+                wake_posted: false,
+                budget,
+                notify_hook: None,
+                in_flight_key: None,
+                in_flight_touched_seq: 0,
+                in_flight_cancel: None,
                 queue: VecDeque::new(),
                 queued_set: HashSet::new(),
+                failed_set: HashSet::new(),
+                failed_order: VecDeque::new(),
                 pending_icons: BTreeMap::new(),
                 bitmaps: BTreeMap::new(),
                 lru: IconLru::new(),
@@ -98,13 +265,14 @@ impl IconCache {
                 density_profile: UiDensityProfile::Compact,
             }),
             Condvar::new(),
+            IconMetricsCounters::default(),
         ));
 
         let owner_raw = owner.0 as isize;
         let worker_state = Arc::clone(&state);
         let worker = std::thread::Builder::new()
             .name("ff-icon-cache".to_owned())
-            .spawn(move || Self::worker_main(owner_raw, worker_state))
+            .spawn(move || Self::worker_main(owner_raw, worker_state, resolver))
             .ok();
 
         Self {
@@ -113,6 +281,10 @@ impl IconCache {
             worker,
             wic_factory: None,
         }
+    }
+
+    pub fn set_notify_hook(&self, hook: Option<IconNotifyHook>) {
+        self.state.0.lock().notify_hook = hook;
     }
 
     pub fn set_density_profile(&mut self, profile: UiDensityProfile) {
@@ -125,23 +297,74 @@ impl IconCache {
         }
     }
 
-    /// Queues background icon resolution if not already cached, pending, or queued.
+    /// Queues background icon resolution if not already cached, pending, active, queued, or failed.
     pub fn prefetch(&self, raw_key: &str) {
         let key = normalize_cache_key(raw_key);
-        let (lock, cv) = &*self.state;
+        let (lock, cv, counters) = &*self.state;
         let mut guard = lock.lock();
         if guard.stopping.load(Ordering::Acquire) {
             return;
         }
-        if guard.bitmaps.contains_key(&key)
-            || guard.pending_icons.contains_key(&key)
-            || guard.queued_set.contains(&key)
-        {
+        let seq = guard.next_seq();
+        if guard.bitmaps.contains_key(&key) {
+            guard.lru.touch(&key);
             return;
         }
+        if let Some(pending) = guard.pending_icons.get_mut(&key) {
+            pending.last_touched_seq = seq;
+            return;
+        }
+        // Single-owner deduplication (H2): never re-enqueue a key currently resolving in-flight.
+        if guard.in_flight_key.as_deref() == Some(key.as_str()) {
+            guard.in_flight_touched_seq = seq;
+            counters
+                .duplicate_suppressed
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        if guard.queued_set.contains(&key) {
+            if let Some(pos) = guard.queue.iter().position(|r| r.key == key)
+                && let Some(mut req) = guard.queue.remove(pos)
+            {
+                req.touched_seq = seq;
+                guard.queue.push_back(req);
+            }
+            counters
+                .duplicate_suppressed
+                .fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        if guard.failed_set.contains(&key) {
+            return;
+        }
+
+        let max_q = guard.budget.max_queued.max(1);
+        while guard.queue.len() >= max_q {
+            if let Some(old) = guard.queue.pop_front() {
+                guard.queued_set.remove(&old.key);
+                counters.evicted_queued.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        let generation = guard.generation;
         guard.queued_set.insert(key.clone());
-        guard.queue.push_back(key);
+        guard.queue.push_back(IconRequest {
+            key,
+            generation,
+            touched_seq: seq,
+        });
+        counters
+            .peak_queued_count
+            .fetch_max(guard.queue.len(), Ordering::Relaxed);
         cv.notify_one();
+    }
+
+    /// Acknowledges a coalesced `WM_APP_ICON_READY` wake before repainting (H2).
+    /// Returns `true` if pending icons are waiting for UI conversion.
+    #[must_use]
+    pub fn acknowledge_ready_signal(&self) -> bool {
+        let mut guard = self.state.0.lock();
+        guard.wake_posted = false;
+        !guard.pending_icons.is_empty()
     }
 
     /// Returns the cached `ID2D1Bitmap1` or converts a worker-resolved `HICON` on the UI thread.
@@ -149,35 +372,118 @@ impl IconCache {
     /// per-call `GetDpiForWindow` syscalls during painting.
     pub fn get(&mut self, ctx: &ID2D1DeviceContext, raw_key: &str) -> Option<ID2D1Bitmap1> {
         let key = normalize_cache_key(raw_key);
-
-        {
-            let mut guard = self.state.0.lock();
-            if let Some(bmp) = guard.bitmaps.get(&key).cloned() {
-                guard.lru.touch(&key);
-                return Some(bmp);
-            }
-        }
-
+        let expected_gen;
         let pending_icon = {
             let mut guard = self.state.0.lock();
-            guard.pending_icons.remove(&key)
+            expected_gen = guard.generation;
+            if let Some(bmp) = guard.bitmaps.get(&key).cloned() {
+                guard.lru.touch(&key);
+                self.state.2.cache_hits.fetch_add(1, Ordering::Relaxed);
+                return Some(bmp);
+            }
+            if let Some(entry) = guard.pending_icons.remove(&key) {
+                if guard.pending_icons.is_empty() {
+                    guard.wake_posted = false;
+                }
+                Some(entry.icon)
+            } else {
+                self.state.2.cache_misses.fetch_add(1, Ordering::Relaxed);
+                None
+            }
         }?;
 
-        self.convert_pending_icon(ctx, &key, pending_icon)
+        self.convert_pending_icon(ctx, &key, expected_gen, pending_icon)
     }
 
-    /// Drops all cached device-dependent bitmaps (called on `WM_DPICHANGED` or device loss).
+    /// Consumes a pending native `HICON` without D2D upload (for headless tests).
+    #[must_use]
+    pub fn take_pending_handle_for_test(&self, raw_key: &str) -> bool {
+        let key = normalize_cache_key(raw_key);
+        let removed = {
+            let mut guard = self.state.0.lock();
+            if let Some(entry) = guard.pending_icons.remove(&key) {
+                if guard.pending_icons.is_empty() {
+                    guard.wake_posted = false;
+                }
+                Some(entry.icon)
+            } else {
+                None
+            }
+        };
+        if let Some(icon) = removed {
+            drop(icon);
+            self.state.2.native_released.fetch_add(1, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Drops all cached device-dependent bitmaps, retires pending native handles, and
+    /// invalidates in-flight/queued work from the prior generation (device loss / DPI / teardown).
     pub fn flush(&self) {
         let owner_hwnd = HWND(self.owner as *mut core::ffi::c_void);
-        let mut guard = self.state.0.lock();
-        guard.bitmaps.clear();
-        guard.lru.clear();
-        guard.dpi_scale = dpi_scale_for_window(owner_hwnd);
+        let drained: Vec<OwnedHicon> = {
+            let mut guard = self.state.0.lock();
+            guard.generation = guard.generation.wrapping_add(1).max(1);
+            guard.wake_posted = false;
+            guard.bitmaps.clear();
+            guard.lru.clear();
+            guard.failed_set.clear();
+            guard.failed_order.clear();
+            guard.queue.clear();
+            guard.queued_set.clear();
+            if let Some(cancel) = guard.in_flight_cancel.as_ref() {
+                cancel.store(true, Ordering::Release);
+            }
+            guard.dpi_scale = dpi_scale_for_window(owner_hwnd);
+            std::mem::take(&mut guard.pending_icons)
+                .into_values()
+                .map(|e| e.icon)
+                .collect()
+        };
+        if !drained.is_empty() {
+            let count = drained.len() as u64;
+            drop(drained);
+            self.state
+                .2
+                .native_released
+                .fetch_add(count, Ordering::Relaxed);
+        }
     }
 
     #[must_use]
     pub fn dpi_scale(&self) -> f32 {
         self.state.0.lock().dpi_scale
+    }
+
+    #[must_use]
+    pub fn metrics(&self) -> IconCacheMetrics {
+        let (lock, _, counters) = &*self.state;
+        let guard = lock.lock();
+        IconCacheMetrics {
+            queued_count: guard.queue.len(),
+            active_count: usize::from(guard.in_flight_key.is_some()),
+            pending_count: guard.pending_icons.len(),
+            converted_count: guard.bitmaps.len(),
+            failed_count: guard.failed_set.len(),
+            peak_queued_count: counters.peak_queued_count.load(Ordering::Relaxed),
+            peak_pending_count: counters.peak_pending_count.load(Ordering::Relaxed),
+            peak_converted_count: counters.peak_converted_count.load(Ordering::Relaxed),
+            resolutions_started: counters.resolutions_started.load(Ordering::Relaxed),
+            resolutions_succeeded: counters.resolutions_succeeded.load(Ordering::Relaxed),
+            resolutions_failed: counters.resolutions_failed.load(Ordering::Relaxed),
+            duplicate_suppressed: counters.duplicate_suppressed.load(Ordering::Relaxed),
+            evicted_queued: counters.evicted_queued.load(Ordering::Relaxed),
+            evicted_pending_handles: counters.evicted_pending_handles.load(Ordering::Relaxed),
+            ready_posts: counters.ready_posts.load(Ordering::Relaxed),
+            ready_coalesced: counters.ready_coalesced.load(Ordering::Relaxed),
+            ready_post_failures: counters.ready_post_failures.load(Ordering::Relaxed),
+            native_acquired: counters.native_acquired.load(Ordering::Relaxed),
+            native_released: counters.native_released.load(Ordering::Relaxed),
+            cache_hits: counters.cache_hits.load(Ordering::Relaxed),
+            cache_misses: counters.cache_misses.load(Ordering::Relaxed),
+        }
     }
 
     fn ensure_wic_factory(&mut self) -> Option<&IWICImagingFactory> {
@@ -194,6 +500,7 @@ impl IconCache {
         &mut self,
         ctx: &ID2D1DeviceContext,
         key: &str,
+        expected_gen: u64,
         icon: OwnedHicon,
     ) -> Option<ID2D1Bitmap1> {
         let (icon_dip, dpi_scale) = {
@@ -201,70 +508,88 @@ impl IconCache {
             (guard.icon_size_dip, guard.dpi_scale)
         };
         let target_px = ((icon_dip * dpi_scale) + 0.5).max(1.0) as u32;
-        let wic = self.ensure_wic_factory()?.clone();
 
-        // SAFETY: Converting `icon` to a 32bppPBGRA WIC bitmap and uploading to Direct2D.
-        let d2d_bitmap = unsafe {
-            let source_bmp = wic.CreateBitmapFromHICON(icon.as_raw()).ok()?;
-            let mut src_w = 0u32;
-            let mut src_h = 0u32;
-            let _ = source_bmp.GetSize(&mut src_w, &mut src_h);
-            let mut source: IWICBitmapSource = source_bmp.cast().ok()?;
-            if (src_w != target_px || src_h != target_px)
-                && let Ok(scaler) = wic.CreateBitmapScaler()
-                && scaler
+        let converted = (|| -> Option<ID2D1Bitmap1> {
+            let wic = self.ensure_wic_factory()?.clone();
+            // SAFETY: Converting `icon` to a 32bppPBGRA WIC bitmap and uploading to Direct2D.
+            unsafe {
+                let source_bmp = wic.CreateBitmapFromHICON(icon.as_raw()).ok()?;
+                let mut src_w = 0u32;
+                let mut src_h = 0u32;
+                let _ = source_bmp.GetSize(&mut src_w, &mut src_h);
+                let mut source: IWICBitmapSource = source_bmp.cast().ok()?;
+                if (src_w != target_px || src_h != target_px)
+                    && let Ok(scaler) = wic.CreateBitmapScaler()
+                    && scaler
+                        .Initialize(
+                            &source,
+                            target_px,
+                            target_px,
+                            WICBitmapInterpolationModeHighQualityCubic,
+                        )
+                        .is_ok()
+                {
+                    source = scaler.cast().ok()?;
+                }
+                let converter = wic.CreateFormatConverter().ok()?;
+                converter
                     .Initialize(
                         &source,
-                        target_px,
-                        target_px,
-                        WICBitmapInterpolationModeHighQualityCubic,
+                        &GUID_WICPixelFormat32bppPBGRA,
+                        WICBitmapDitherTypeNone,
+                        None,
+                        0.0,
+                        WICBitmapPaletteTypeCustom,
                     )
-                    .is_ok()
-            {
-                source = scaler.cast().ok()?;
-            }
-            let converter = wic.CreateFormatConverter().ok()?;
-            converter
-                .Initialize(
-                    &source,
-                    &GUID_WICPixelFormat32bppPBGRA,
-                    WICBitmapDitherTypeNone,
-                    None,
-                    0.0,
-                    WICBitmapPaletteTypeCustom,
-                )
-                .ok()?;
+                    .ok()?;
 
-            let props = D2D1_BITMAP_PROPERTIES1 {
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                },
-                dpiX: 96.0,
-                dpiY: 96.0,
-                bitmapOptions: Default::default(),
-                colorContext: std::mem::ManuallyDrop::new(None),
-            };
-            ctx.CreateBitmapFromWicBitmap(&converter, Some(&props))
-                .ok()?
-        };
+                let props = D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                    bitmapOptions: Default::default(),
+                    colorContext: std::mem::ManuallyDrop::new(None),
+                };
+                ctx.CreateBitmapFromWicBitmap(&converter, Some(&props)).ok()
+            }
+        })();
+
+        // Always release the native HICON exactly once whether conversion succeeded or failed.
         drop(icon);
+        self.state.2.native_released.fetch_add(1, Ordering::Relaxed);
+
+        let d2d_bitmap = converted?;
 
         let mut guard = self.state.0.lock();
+        if guard.stopping.load(Ordering::Acquire) || guard.generation != expected_gen {
+            return None;
+        }
         guard.bitmaps.insert(key.to_owned(), d2d_bitmap.clone());
         guard.lru.touch(key);
-        for victim in guard.lru.trim_to(K_MAX_CACHED_BITMAPS) {
+        let max_converted = guard.budget.max_converted_bitmaps.max(1);
+        for victim in guard.lru.trim_to(max_converted) {
             guard.bitmaps.remove(&victim);
         }
+        self.state
+            .2
+            .peak_converted_count
+            .fetch_max(guard.bitmaps.len(), Ordering::Relaxed);
         Some(d2d_bitmap)
     }
 
-    fn worker_main(owner_raw: isize, state: Arc<(Mutex<SharedState>, Condvar)>) {
+    fn worker_main(
+        owner_raw: isize,
+        state: Arc<(Mutex<SharedState>, Condvar, IconMetricsCounters)>,
+        resolver: Option<IconResolver>,
+    ) {
         let _co = CoInitGuard::sta();
-        let (lock, cv) = &*state;
+        let (lock, cv, counters) = &*state;
 
         loop {
-            let key = {
+            let (req, cancel_flag) = {
                 let mut guard = lock.lock();
                 while !guard.stopping.load(Ordering::Acquire) && guard.queue.is_empty() {
                     cv.wait(&mut guard);
@@ -272,28 +597,138 @@ impl IconCache {
                 if guard.stopping.load(Ordering::Acquire) {
                     return;
                 }
-                let Some(k) = guard.queue.pop_front() else {
+                // LIFO-biased: newest visible extensions resolve first under scroll churn.
+                let Some(r) = guard.queue.pop_back() else {
                     continue;
                 };
-                guard.queued_set.remove(&k);
-                k
+                guard.queued_set.remove(&r.key);
+                if r.generation != guard.generation {
+                    continue;
+                }
+                let cancel = Arc::new(AtomicBool::new(false));
+                guard.in_flight_key = Some(r.key.clone());
+                guard.in_flight_touched_seq = r.touched_seq;
+                guard.in_flight_cancel = Some(Arc::clone(&cancel));
+                (r, cancel)
             };
 
-            let Some(icon) = Self::resolve_icon(&key) else {
-                continue;
+            counters.resolutions_started.fetch_add(1, Ordering::Relaxed);
+            let icon = match resolver.as_ref() {
+                Some(custom) => custom(&req.key, &cancel_flag),
+                None => Self::resolve_icon(&req.key),
             };
-
-            let mut guard = lock.lock();
-            if guard.stopping.load(Ordering::Acquire) || guard.pending_icons.contains_key(&key) {
-                drop(icon);
-                continue;
+            if icon.is_some() {
+                counters.native_acquired.fetch_add(1, Ordering::Relaxed);
+                counters
+                    .resolutions_succeeded
+                    .fetch_add(1, Ordering::Relaxed);
+            } else {
+                counters.resolutions_failed.fetch_add(1, Ordering::Relaxed);
             }
-            guard.pending_icons.insert(key, icon);
-            if owner_raw != 0 {
-                let hwnd = HWND(owner_raw as *mut core::ffi::c_void);
-                // SAFETY: Posting `WM_APP_ICON_READY` while holding `lock` guarantees no post after stop.
-                unsafe {
-                    let _ = PostMessageW(Some(hwnd), WM_APP_ICON_READY, WPARAM(0), LPARAM(0));
+
+            let mut evicted: Vec<OwnedHicon> = Vec::new();
+            let mut should_post = false;
+            let mut post_gen = 0u64;
+            let mut notify_hook: Option<IconNotifyHook> = None;
+
+            {
+                let mut guard = lock.lock();
+                let effective_seq = guard.in_flight_touched_seq.max(req.touched_seq);
+                guard.in_flight_key = None;
+                guard.in_flight_touched_seq = 0;
+                guard.in_flight_cancel = None;
+
+                let retired = guard.stopping.load(Ordering::Acquire)
+                    || cancel_flag.load(Ordering::Acquire)
+                    || req.generation != guard.generation;
+
+                if retired {
+                    if let Some(ic) = icon {
+                        evicted.push(ic);
+                    }
+                } else if let Some(ic) = icon {
+                    if guard.pending_icons.contains_key(&req.key)
+                        || guard.bitmaps.contains_key(&req.key)
+                    {
+                        evicted.push(ic);
+                    } else {
+                        guard.evict_stale_pending_if_needed(&mut evicted, counters);
+                        guard.pending_icons.insert(
+                            req.key,
+                            PendingIconEntry {
+                                icon: ic,
+                                last_touched_seq: effective_seq,
+                            },
+                        );
+                        counters
+                            .peak_pending_count
+                            .fetch_max(guard.pending_icons.len(), Ordering::Relaxed);
+
+                        if owner_raw != 0 || guard.notify_hook.is_some() {
+                            if !guard.wake_posted {
+                                guard.wake_posted = true;
+                                should_post = true;
+                                post_gen = guard.generation;
+                                notify_hook = guard.notify_hook.clone();
+                            } else {
+                                counters.ready_coalesced.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                } else {
+                    guard.record_failed(req.key);
+                }
+            }
+
+            if !evicted.is_empty() {
+                let count = evicted.len() as u64;
+                drop(evicted);
+                counters.native_released.fetch_add(count, Ordering::Relaxed);
+            }
+
+            if should_post {
+                let posted = if let Some(hook) = notify_hook {
+                    hook(post_gen)
+                } else {
+                    let hwnd = HWND(owner_raw as *mut core::ffi::c_void);
+                    // SAFETY: Wake-only notification (`LPARAM(0)`) for coalesced repaint.
+                    unsafe {
+                        PostMessageW(
+                            Some(hwnd),
+                            WM_APP_ICON_READY,
+                            WPARAM(post_gen as usize),
+                            LPARAM(0),
+                        )
+                        .is_ok()
+                    }
+                };
+
+                if posted {
+                    counters.ready_posts.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    counters.ready_post_failures.fetch_add(1, Ordering::Relaxed);
+                    let owner_dead = owner_raw == 0 || {
+                        let hwnd = HWND(owner_raw as *mut core::ffi::c_void);
+                        // SAFETY: Querying Win32 validity of owner HWND after failed PostMessageW.
+                        !unsafe { IsWindow(Some(hwnd)).as_bool() }
+                    };
+                    let drained: Vec<OwnedHicon> = {
+                        let mut guard = lock.lock();
+                        guard.wake_posted = false;
+                        if owner_dead || guard.stopping.load(Ordering::Acquire) {
+                            std::mem::take(&mut guard.pending_icons)
+                                .into_values()
+                                .map(|e| e.icon)
+                                .collect()
+                        } else {
+                            Vec::new()
+                        }
+                    };
+                    if !drained.is_empty() {
+                        let count = drained.len() as u64;
+                        drop(drained);
+                        counters.native_released.fetch_add(count, Ordering::Relaxed);
+                    }
                 }
             }
         }
@@ -358,9 +793,13 @@ impl IconCache {
 impl Drop for IconCache {
     fn drop(&mut self) {
         {
-            let (lock, cv) = &*self.state;
+            let (lock, cv, _) = &*self.state;
             let mut guard = lock.lock();
             guard.stopping.store(true, Ordering::Release);
+            guard.generation = guard.generation.wrapping_add(1).max(1);
+            if let Some(cancel) = guard.in_flight_cancel.as_ref() {
+                cancel.store(true, Ordering::Release);
+            }
             guard.queue.clear();
             guard.queued_set.clear();
             cv.notify_all();
@@ -370,7 +809,20 @@ impl Drop for IconCache {
             let _ = worker.join();
             ShutdownDiagnostics::append_shutdown_phase("icon-worker-join", "end");
         }
-        let mut guard = self.state.0.lock();
-        guard.pending_icons.clear();
+        let drained: Vec<OwnedHicon> = {
+            let mut guard = self.state.0.lock();
+            std::mem::take(&mut guard.pending_icons)
+                .into_values()
+                .map(|e| e.icon)
+                .collect()
+        };
+        if !drained.is_empty() {
+            let count = drained.len() as u64;
+            drop(drained);
+            self.state
+                .2
+                .native_released
+                .fetch_add(count, Ordering::Relaxed);
+        }
     }
 }

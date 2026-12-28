@@ -39,7 +39,7 @@ use super::helpers::{
     format_size, format_with_commas, resolve_effective_theme,
 };
 use super::icon_cache::{IconCache, K_FOLDER_ICON_KEY, icon_key_for_extension};
-use super::thumbnail_cache::ThumbnailCache;
+use super::thumbnail_cache::{ContentRevision, ThumbnailCache};
 
 const K_HEADER_HEIGHT: f32 = 46.0;
 const K_SCROLLBAR_HIT_WIDTH: f32 = 14.0;
@@ -324,15 +324,21 @@ impl ExplorerInspectorPane {
         folder_summary_total_bytes_known: bool,
         folder_summary_path: &str,
     ) {
-        let prev_primary = (self.multi_selection.is_none() && self.items.len() == 1)
-            .then(|| self.items[0].full_path.clone());
+        let prev_primary = (self.multi_selection.is_none() && self.items.len() == 1).then(|| {
+            (
+                self.items[0].full_path.clone(),
+                ContentRevision::from_item(&self.items[0]),
+            )
+        });
         let next_primary = if multi_selection.is_none() {
-            single_item.as_ref().map(|i| i.full_path.clone())
+            single_item
+                .as_ref()
+                .map(|i| (i.full_path.clone(), ContentRevision::from_item(i)))
         } else {
             None
         };
         let primary_changed = match (&prev_primary, &next_primary) {
-            (Some(a), Some(b)) => !windows_path_equal(a, b),
+            (Some((a, ra)), Some((b, rb))) => !windows_path_equal(a, b) || ra != rb,
             (None, None) => false,
             _ => true,
         };
@@ -376,6 +382,16 @@ impl ExplorerInspectorPane {
     #[must_use]
     pub const fn retained_item_count(&self) -> usize {
         self.items.len()
+    }
+
+    #[must_use]
+    pub fn has_preview_result(&self) -> bool {
+        self.preview_result.is_some()
+    }
+
+    #[must_use]
+    pub fn preview_result(&self) -> Option<&BridgePreviewResult> {
+        self.preview_result.as_ref()
     }
 
     pub fn reset_folder_aggregate_pending(&mut self) {
@@ -1058,10 +1074,13 @@ impl ExplorerInspectorPane {
             hero_rect.bottom - 14.0,
         );
         if !item.is_directory
+            && !item.is_cloud_placeholder
+            && !ff_ui_core::preview_model::is_cloud_placeholder_attributes(item.attributes)
             && let Some(tc) = thumbnail_cache
         {
-            tc.prefetch(&item.full_path, 256, item.attributes);
-            if let Some(bmp) = tc.get(ctx, &item.full_path, 256) {
+            let rev = ContentRevision::from_item(&item);
+            tc.prefetch_with_revision(&item.full_path, 256, rev);
+            if let Some(bmp) = tc.get_with_revision(ctx, &item.full_path, 256, rev) {
                 // SAFETY: Drawing cached shell thumbnail bitmap.
                 unsafe {
                     ctx.DrawBitmap(

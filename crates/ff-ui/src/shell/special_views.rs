@@ -47,7 +47,7 @@ use super::helpers::{
     parent_directory_of, resolve_effective_theme,
 };
 use super::icon_cache::{IconCache, K_FOLDER_ICON_KEY, icon_key_for_extension};
-use super::thumbnail_cache::{ThumbnailCache, is_dehydrated_cloud_placeholder};
+use super::thumbnail_cache::{ContentRevision, ThumbnailCache, is_dehydrated_cloud_placeholder};
 
 /// Posted to the host window when [`GalleryView`]'s background scan finishes.
 pub const WM_APP_GALLERY_ITEMS_READY: u32 = WM_APP + 72;
@@ -3356,9 +3356,15 @@ impl GalleryView {
                 let inner =
                     RectF::new(tr.left + 3.0, tr.top + 3.0, tr.right - 3.0, tr.bottom - 3.0);
                 let mut drew_thumb = false;
-                if let Some(tcache) = thumbnail_cache.as_deref_mut() {
-                    tcache.prefetch(&item.full_path, target_px, item.attributes);
-                    if let Some(bmp) = tcache.get(ctx, &item.full_path, target_px) {
+                if !item.is_cloud_placeholder
+                    && !is_dehydrated_cloud_placeholder(item.attributes, 0)
+                    && let Some(tcache) = thumbnail_cache.as_deref_mut()
+                {
+                    let rev = ContentRevision::from_item(item);
+                    tcache.prefetch_with_revision(&item.full_path, target_px, rev);
+                    if let Some(bmp) =
+                        tcache.get_with_revision(ctx, &item.full_path, target_px, rev)
+                    {
                         // SAFETY: `bmp` is a live D2D bitmap bound to `ctx`.
                         unsafe {
                             ctx.DrawBitmap(

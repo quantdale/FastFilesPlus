@@ -5,13 +5,21 @@
 //! polluted by concurrent sibling unit tests opening files, Restart Manager
 //! sessions, or worker threads inside the same process.
 
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
 use ff_ui::features::QuickLookWindow;
-use ff_ui::shell::icon_cache::{IconCache, K_FOLDER_ICON_KEY};
+use ff_ui::shell::icon_cache::{IconCache, IconCacheBudget, K_FOLDER_ICON_KEY};
+use ff_ui::shell::thumbnail_cache::{ContentRevision, ThumbnailCache, ThumbnailCacheBudget};
 use ff_ui::shell::window_shell::WindowShell;
-use ff_ui_win32::guards::OleInitGuard;
+use ff_ui_win32::guards::{OleInitGuard, OwnedHbitmap};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::Graphics::Gdi::InvalidateRect;
-use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, DIB_RGB_COLORS, InvalidateRect,
+};
+use windows::Win32::System::Threading::{
+    GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetGuiResources, GetProcessHandleCount,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, SW_HIDE, SW_SHOWNOACTIVATE,
@@ -107,7 +115,20 @@ fn window_shell_steady_state_paint_and_lifecycle_handles() {
             }
             pump_pending_messages();
         }
-        let h25 = current_handle_count();
+        let mut h25 = current_handle_count();
+        if h25 > h5 {
+            // Allow any transient background EngineClient reconnect/DXGI fence handle opened
+            // mid-loop to close before judging steady-state leak; a genuine per-paint leak
+            // (+20 across 20 paints) will never settle back to `h5`.
+            for _ in 0..10 {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+                pump_pending_messages();
+                h25 = current_handle_count();
+                if h25 <= h5 {
+                    break;
+                }
+            }
+        }
         assert!(
             h25 as i64 - h5 as i64 <= 0,
             "Steady-state WM_PAINT leaked handles: h5={h5}, h25={h25}"
@@ -188,6 +209,133 @@ fn window_shell_steady_state_paint_and_lifecycle_handles() {
         assert!(
             h20 as i64 - h5 as i64 <= 0,
             "QuickLookWindow rapid reopen leaked handles: h5={h5}, h20={h20}"
+        );
+    }
+
+    // 5) H1-H3: ThumbnailCache & IconCache churn with held conversion across multiple sizes
+    // must plateau GDI/USER handles within budget and recover cleanly after teardown.
+    {
+        let gdi_count = || -> u32 {
+            // SAFETY: Querying process GDI handle count.
+            unsafe { GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS) }
+        };
+        let user_count = || -> u32 {
+            // SAFETY: Querying process USER handle count.
+            unsafe { GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS) }
+        };
+
+        let make_dib = |px: i32| -> OwnedHbitmap {
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: px,
+                    biHeight: -px,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+            // SAFETY: Creating test 32bpp DIB section owned by `OwnedHbitmap`.
+            let raw = unsafe {
+                CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &raw mut bits, None, 0)
+                    .expect("CreateDIBSection")
+            };
+            OwnedHbitmap::from_raw(raw).expect("OwnedHbitmap")
+        };
+
+        // IconCache: 350 unique extensions with held conversion must plateau within budget.
+        let u_base = user_count();
+        let ic_budget = IconCacheBudget {
+            max_queued: 64,
+            max_pending_handles: 32,
+            max_converted_bitmaps: 128,
+            max_failed_entries: 128,
+        };
+        let ic = IconCache::with_budget_and_resolver(HWND::default(), ic_budget, None);
+        for batch in 0..7 {
+            for i in 0..50 {
+                ic.prefetch(&format!(".ffstab_{:04}", batch * 50 + i));
+            }
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                let m = ic.metrics();
+                if m.queued_count == 0 && m.active_count == 0 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let u_peak_delta = user_count() as i64 - u_base as i64;
+        let ic_m = ic.metrics();
+        assert!(ic_m.peak_pending_count <= ic_budget.max_pending_handles);
+        assert!(
+            u_peak_delta <= (ic_budget.max_pending_handles as i64) + 16,
+            "IconCache USER handle plateau exceeded budget: delta={u_peak_delta}"
+        );
+        drop(ic);
+        let u_after_delta = user_count() as i64 - u_base as i64;
+        assert!(
+            u_after_delta <= 2,
+            "IconCache USER handles did not recover after drop: delta={u_after_delta}"
+        );
+
+        // ThumbnailCache: 300 unique keys across 64/128/256px with held conversion.
+        let g_base = gdi_count();
+        let tc_budget = ThumbnailCacheBudget {
+            max_queued: 64,
+            max_pending_handles: 32,
+            max_pending_bytes: 4 * 1024 * 1024,
+            max_converted_bitmaps: 64,
+            max_failed_entries: 128,
+        };
+        let tc = ThumbnailCache::with_budget_and_resolver(
+            HWND::default(),
+            tc_budget,
+            Some(Arc::new(move |_path, px, _rev, _cancel| {
+                Some(make_dib(px as i32))
+            })),
+        );
+        for &px in &[64u32, 128, 256] {
+            for i in 0..100 {
+                tc.prefetch_with_revision(
+                    &format!("C:\\stab\\sz_{px}\\f_{i:04}.png"),
+                    px,
+                    ContentRevision {
+                        size_bytes: 100 + i as u64,
+                        modified_time: 1,
+                        ..Default::default()
+                    },
+                );
+            }
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                let m = tc.metrics();
+                if m.queued_count == 0 && m.active_count == 0 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        let g_peak_delta = gdi_count() as i64 - g_base as i64;
+        let tc_m = tc.metrics();
+        assert!(tc_m.peak_pending_count <= tc_budget.max_pending_handles);
+        assert!(tc_m.peak_pending_bytes <= tc_budget.max_pending_bytes);
+        assert!(
+            g_peak_delta <= (tc_budget.max_pending_handles as i64) + 16,
+            "ThumbnailCache GDI handle plateau exceeded budget: delta={g_peak_delta}"
+        );
+        drop(tc);
+        let g_after_delta = gdi_count() as i64 - g_base as i64;
+        assert!(
+            g_after_delta <= 2,
+            "ThumbnailCache GDI handles did not recover after drop: delta={g_after_delta}"
+        );
+        eprintln!(
+            "AFTER_H1_HANDLE_STABILITY: icon_user_peak_delta={u_peak_delta} icon_user_after={u_after_delta} thumb_gdi_peak_delta={g_peak_delta} thumb_gdi_after={g_after_delta} thumb_peak_bytes={}",
+            tc_m.peak_pending_bytes
         );
     }
 }
