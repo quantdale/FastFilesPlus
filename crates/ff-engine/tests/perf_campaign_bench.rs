@@ -445,6 +445,7 @@ fn bench_track_a_search_and_cold_start() {
                 allocated_size_bytes: 4096,
                 allocated_size_known: true,
                 name_is_ascii: true,
+                is_hidden: false,
             };
             if acc.admit_view(&view) {
                 let cand = Candidate {
@@ -460,6 +461,7 @@ fn bench_track_a_search_and_cold_start() {
                     persistent_indexed: true,
                     allocated_size_bytes: 4096,
                     allocated_size_known: true,
+                    is_hidden: false,
                 };
                 acc.add_view_matched(cand, None);
             }

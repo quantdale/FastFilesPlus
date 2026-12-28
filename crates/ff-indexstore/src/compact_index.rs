@@ -101,7 +101,9 @@ pub const K_COMPACT_FLAG_ALLOC_KNOWN: u16 = 1 << 1;
 pub const K_COMPACT_FLAG_NAME_ASCII: u16 = 1 << 2;
 pub const K_COMPACT_FLAG_IS_VOLUME_ROOT: u16 = 1 << 3;
 pub const K_COMPACT_FLAG_EXCEPTIONAL_FOLD: u16 = 1 << 4;
+pub const K_COMPACT_FLAG_HIDDEN: u16 = 1 << 5;
 
+const K_FILE_ATTRIBUTE_HIDDEN: u32 = 0x0000_0002;
 const K_FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
 const K_MAX_PATH_DEPTH: usize = 512;
 
@@ -205,6 +207,11 @@ impl CompactRecord {
     #[inline]
     pub const fn is_volume_root(&self) -> bool {
         (self.flags & K_COMPACT_FLAG_IS_VOLUME_ROOT) != 0
+    }
+
+    #[inline]
+    pub const fn is_hidden(&self) -> bool {
+        (self.flags & K_COMPACT_FLAG_HIDDEN) != 0
     }
 
     #[inline]
@@ -1417,6 +1424,9 @@ impl CompactSearchIndex {
             if exceptional {
                 flags |= K_COMPACT_FLAG_EXCEPTIONAL_FOLD;
             }
+            if (entry.attributes & K_FILE_ATTRIBUTE_HIDDEN) != 0 {
+                flags |= K_COMPACT_FLAG_HIDDEN;
+            }
 
             let ext_id = if !is_dir && !is_root {
                 ext_interner.intern(&folded_scratch)
@@ -1785,6 +1795,9 @@ where
             }
             if exceptional {
                 flags |= K_COMPACT_FLAG_EXCEPTIONAL_FOLD;
+            }
+            if (rec.attributes & K_FILE_ATTRIBUTE_HIDDEN) != 0 {
+                flags |= K_COMPACT_FLAG_HIDDEN;
             }
 
             let ext_id = if !is_dir && !is_root {

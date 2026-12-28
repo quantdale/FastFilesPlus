@@ -13,9 +13,9 @@
 use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use ff_protocol::settings::{
     BrowseViewMode, DensityPreference, Settings, ThemePreference, load_legacy_shortcut_settings,
@@ -67,9 +67,7 @@ use windows::Win32::Graphics::Gdi::{
     BLACK_BRUSH, BeginPaint, COLOR_WINDOW, ClientToScreen, EndPaint, FillRect, GetStockObject,
     HBRUSH, HDC, InvalidateRect, PAINTSTRUCT, ScreenToClient,
 };
-use windows::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT,
-};
+use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN};
 use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::{
@@ -134,7 +132,7 @@ use crate::shell_bridge::{
     StorageAnalysisHost,
 };
 
-use super::engine_client::{EngineClient, FolderAggregateDelivery};
+use super::engine_client::{EngineClient, FolderAggregateDelivery, ScopeCoverage};
 use super::engine_status_policy::get_engine_status_presentation;
 use super::explorer_chrome::{
     ChromeCommandId, ExplorerChrome, ExplorerChromeCallbacks, K_WM_APP_CHROME_EDIT_ACTION,
@@ -160,6 +158,7 @@ use super::icon_cache::{IconCache, WM_APP_ICON_READY};
 use super::inspector_pane::{
     ExplorerInspectorPane, InspectorCallbacks, InspectorMultiSelectionSummary,
 };
+use super::search_worker::{LocalSearchCoordinator, LocalSearchDeliverySlot, LocalSearchRequest};
 use super::special_views::{
     GalleryView, GalleryViewCallbacks, HomeView, HomeViewCallbacks, ThisPcView,
     ThisPcViewCallbacks, WM_APP_GALLERY_ITEMS_READY,
@@ -197,13 +196,58 @@ thread_local! {
     static UNADOPTED_SHELL_PTRS: RefCell<HashSet<usize>> = RefCell::new(HashSet::new());
 }
 
-struct LocalSearchResultMsg {
-    pane_idx: usize,
-    generation: u64,
-    items: Vec<ExplorerFileItem>,
-    truncated: bool,
-    elapsed_ms: f64,
-    final_batch: bool,
+/// Captured per-pane search request context so replies, fallback, cancellation,
+/// and policy changes always bind to the originating pane, root, sort, and visibility (Q1-Q3).
+#[derive(Debug, Clone)]
+struct ActiveSearchContext {
+    pane_epoch: u64,
+    engine_request_id: u64,
+    local_gen: u64,
+    trimmed_query: String,
+    effective_query: String,
+    scope_code: u8,
+    scope_path: String,
+    everywhere: bool,
+    show_hidden: bool,
+    sort_field: ExplorerSortField,
+    sort_ascending: bool,
+    sort_supported_by_engine: bool,
+    used_hidden_filter_clause: bool,
+    scope_coverage: ScopeCoverage,
+}
+
+/// Maps UI sort selection onto the engine wire sort field (`0..=6`) and reports
+/// whether the engine natively orders by that field before applying `max_results`.
+const fn map_explorer_sort_to_wire(field: ExplorerSortField, ascending: bool) -> (u8, bool, bool) {
+    match field {
+        ExplorerSortField::Relevance => (0, false, true),
+        ExplorerSortField::Name => (1, !ascending, true),
+        ExplorerSortField::Path => (2, !ascending, true),
+        ExplorerSortField::Size => (3, !ascending, true),
+        ExplorerSortField::DateModified => (4, !ascending, true),
+        // Wire sort enum 0..=6 has no Type column; sort locally and flag truncation limitation.
+        ExplorerSortField::Type => (1, !ascending, false),
+    }
+}
+
+/// Decides whether an empty engine search response for `ctx` should fall back to
+/// bounded local enumeration rather than trusting the empty reply as complete (Q2).
+fn should_run_local_fallback_for_search_response(
+    status: IndexedSearchStatus,
+    candidate_count: usize,
+    ctx: &ActiveSearchContext,
+) -> bool {
+    if status == IndexedSearchStatus::Unavailable {
+        return true;
+    }
+    if status != IndexedSearchStatus::Completed || candidate_count > 0 {
+        return false;
+    }
+    match ctx.scope_coverage {
+        ScopeCoverage::Covered => false,
+        ScopeCoverage::WatchedFolderOnly => ctx.scope_code != 0,
+        ScopeCoverage::Uncertain | ScopeCoverage::Uncovered => !ctx.everywhere,
+    }
 }
 
 struct DropQueryPayload {
@@ -475,6 +519,7 @@ struct PaneViewState {
     file_list: FileListView,
     search_state: ExplorerSearchState,
     last_search_request_id: u64,
+    active_search: Option<ActiveSearchContext>,
     search_started_at: Instant,
     current_loaded_path: String,
     current_dir_identity: Option<(i64, u64, u64)>,
@@ -560,6 +605,7 @@ impl PaneViewState {
             file_list,
             search_state: ExplorerSearchState::default(),
             last_search_request_id: 0,
+            active_search: None,
             search_started_at: Instant::now(),
             current_loaded_path: String::new(),
             current_dir_identity: None,
@@ -593,8 +639,10 @@ pub struct WindowShell {
     // Services & caches
     engine: Arc<EngineClient>,
     engine_state: EngineConnectionState,
+    engine_privileged_active: bool,
     engine_has_coverage: bool,
-    local_search_gen: Arc<AtomicU64>,
+    local_search_delivery: Arc<LocalSearchDeliverySlot>,
+    local_search: Option<LocalSearchCoordinator>,
     folder_worker: Option<AsyncFolderWorker>,
     icon_cache: Option<IconCache>,
     thumbnail_cache: Option<ThumbnailCache>,
@@ -741,8 +789,10 @@ impl WindowShell {
             drop_target: None,
             engine: Arc::new(EngineClient::new()),
             engine_state: EngineConnectionState::Starting,
+            engine_privileged_active: false,
             engine_has_coverage: false,
-            local_search_gen: Arc::new(AtomicU64::new(0)),
+            local_search_delivery: Arc::new(LocalSearchDeliverySlot::new()),
+            local_search: None,
             folder_worker: None,
             icon_cache: None,
             thumbnail_cache: None,
@@ -980,6 +1030,22 @@ impl WindowShell {
                 }
             }
         })));
+        let search_wake_hwnd = hwnd.0 as usize;
+        self.local_search = Some(LocalSearchCoordinator::new(
+            Arc::clone(&self.local_search_delivery),
+            Arc::new(move |pane_idx| {
+                // SAFETY: Waking UI thread to drain coalesced single-slot search update.
+                unsafe {
+                    PostMessageW(
+                        Some(HWND(search_wake_hwnd as *mut c_void)),
+                        K_WM_APP_LOCAL_SEARCH_READY,
+                        WPARAM(pane_idx),
+                        LPARAM(0),
+                    )
+                    .is_ok()
+                }
+            }),
+        ));
         self.icon_cache = Some(IconCache::new(hwnd));
         self.thumbnail_cache = Some(ThumbnailCache::new(hwnd));
         self.gallery_view.set_notify_hwnd(hwnd.0 as isize);
@@ -1934,6 +2000,14 @@ impl WindowShell {
             }
             ShellAction::SortChanged(field, asc) => {
                 let pane_idx = self.workspace.active_pane_index().min(1);
+                if self.panes[pane_idx].search_state.active {
+                    self.panes[pane_idx].file_list.set_sort(field, asc);
+                    let q = self.panes[pane_idx].search_state.query.clone();
+                    if !q.is_empty() {
+                        self.execute_pane_search(pane_idx, &q);
+                        return;
+                    }
+                }
                 self.panes[pane_idx].file_list.sort_in_place(field, asc);
                 self.refresh_uia_tree();
                 self.notify_uia_event(UiaEventKind::StructureChanged);
@@ -2093,19 +2167,38 @@ impl WindowShell {
         }
     }
 
+    fn cancel_pane_search_work(&mut self, pane_idx: usize) {
+        let idx = pane_idx.min(1);
+        let prev_req = self.panes[idx].last_search_request_id;
+        if prev_req != 0 {
+            self.panes[idx].last_search_request_id = 0;
+            self.engine.cancel_indexed_search(prev_req);
+        }
+        if let Some(coord) = self.local_search.as_ref() {
+            let _ = coord.cancel_pane(idx);
+        } else {
+            self.local_search_delivery.clear_pane(idx);
+        }
+        if let Some(worker) = self.folder_worker.as_ref() {
+            worker.invalidate_filter(idx);
+            self.panes[idx].latest_filter_req_id = worker.latest_filter_request_id(idx);
+        } else {
+            self.panes[idx].latest_filter_req_id =
+                self.panes[idx].latest_filter_req_id.wrapping_add(1);
+        }
+        self.panes[idx].active_search = None;
+    }
+
     fn clear_active_search(&mut self) {
         let pane_idx = self.workspace.active_pane_index().min(1);
         let was_active = self.panes[pane_idx].search_state.active
-            || !self.panes[pane_idx].search_state.query.is_empty();
+            || !self.panes[pane_idx].search_state.query.is_empty()
+            || self.panes[pane_idx].last_search_request_id != 0
+            || self.panes[pane_idx].active_search.is_some();
         if !was_active {
             return;
         }
-        self.local_search_gen.fetch_add(1, Ordering::AcqRel);
-        if let Some(worker) = self.folder_worker.as_ref() {
-            worker.invalidate_filter(pane_idx);
-        }
-        self.panes[pane_idx].latest_filter_req_id =
-            self.panes[pane_idx].latest_filter_req_id.wrapping_add(1);
+        self.cancel_pane_search_work(pane_idx);
         self.panes[pane_idx].search_state.active = false;
         self.panes[pane_idx].search_state.searching = false;
         self.panes[pane_idx].search_state.scope_everywhere = false;
@@ -2368,6 +2461,7 @@ impl WindowShell {
     fn invalidate_pane_async_work(&mut self, pane_idx: usize) {
         let idx = pane_idx.min(1);
         self.panes[idx].pane_epoch = self.panes[idx].pane_epoch.wrapping_add(1).max(1);
+        self.cancel_pane_search_work(idx);
         if let Some(worker) = self.folder_worker.as_ref() {
             worker.invalidate_pane(idx);
             self.panes[idx].latest_load_req_id = worker.latest_load_request_id(idx);
@@ -2676,21 +2770,25 @@ impl WindowShell {
 
     fn on_search_query_changed(&mut self, query: &str) {
         let pane_idx = self.workspace.active_pane_index().min(1);
+        self.execute_pane_search(pane_idx, query);
+    }
+
+    fn execute_pane_search(&mut self, pane_idx: usize, query: &str) {
+        let pane_idx = pane_idx.min(1);
         let trimmed = query.trim().to_owned();
         if trimmed.is_empty() {
-            self.local_search_gen.fetch_add(1, Ordering::AcqRel);
-            if let Some(worker) = self.folder_worker.as_ref() {
-                worker.invalidate_filter(pane_idx);
-                self.panes[pane_idx].latest_filter_req_id =
-                    worker.latest_filter_request_id(pane_idx);
-            }
+            self.cancel_pane_search_work(pane_idx);
             self.panes[pane_idx].search_state.active = false;
             self.panes[pane_idx].search_state.searching = false;
             self.panes[pane_idx].search_state.result_count = 0;
             self.panes[pane_idx].search_state.truncated = false;
             self.panes[pane_idx].search_state.query.clear();
             self.panes[pane_idx].file_list.set_loading(false);
-            let loc = location_of(self.workspace.active_context());
+            let loc = self
+                .workspace
+                .pane_context(pane_idx)
+                .map(location_of)
+                .unwrap_or_else(|| location_of(self.workspace.active_context()));
             if location_to_view_kind(&loc) == ExplorerViewKind::Folder && !loc.path().is_empty() {
                 self.load_directory_into_pane(pane_idx, loc.path(), false);
             } else {
@@ -2701,8 +2799,12 @@ impl WindowShell {
             return;
         }
 
-        // Character-1 instant live search
-        let loc = location_of(self.workspace.active_context());
+        // Capture originating pane context (NEVER assume focus stays on this pane) (Q1).
+        let loc = self
+            .workspace
+            .pane_context(pane_idx)
+            .map(location_of)
+            .unwrap_or_else(|| location_of(self.workspace.active_context()));
         let in_folder =
             location_to_view_kind(&loc) == ExplorerViewKind::Folder && !loc.path().is_empty();
         if !in_folder {
@@ -2747,13 +2849,21 @@ impl WindowShell {
             effective_query.push_str(&ss.date_chip);
         }
 
-        // Cancel any prior local recursive fallback search or in-flight engine search.
-        self.local_search_gen.fetch_add(1, Ordering::AcqRel);
-        let prev_req = self.panes[pane_idx].last_search_request_id;
-        if prev_req != 0 {
-            self.engine.cancel_indexed_search(prev_req);
-        }
+        // Cancel ONLY this pane's prior engine and local search work (Q1).
+        self.cancel_pane_search_work(pane_idx);
         self.panes[pane_idx].search_started_at = Instant::now();
+
+        let show_hidden = self.settings.show_hidden_files;
+        let sort_field = self.panes[pane_idx].file_list.sort_field();
+        let sort_asc = self.panes[pane_idx].file_list.sort_ascending();
+        let (wire_sort, wire_desc, sort_supported_by_engine) =
+            map_explorer_sort_to_wire(sort_field, sort_asc);
+        let used_hidden_filter_clause = !show_hidden;
+        let engine_query = if used_hidden_filter_clause {
+            format!("{effective_query} -is:hidden")
+        } else {
+            effective_query.clone()
+        };
 
         // Instant borrowed in-memory filter of the current folder without cloning the
         // directory or constructing rejected display rows; large folders offload to the
@@ -2777,9 +2887,6 @@ impl WindowShell {
                 });
 
             if let Some(source) = source_opt {
-                let show_hidden = self.settings.show_hidden_files;
-                let sort_field = self.panes[pane_idx].file_list.sort_field();
-                let sort_asc = self.panes[pane_idx].file_list.sort_ascending();
                 if source.entry_count() <= K_ASYNC_FOLDER_FILTER_THRESHOLD {
                     if let Some(worker) = self.folder_worker.as_ref() {
                         worker.invalidate_filter(pane_idx);
@@ -2837,15 +2944,19 @@ impl WindowShell {
             self.panes[pane_idx].file_list.set_items(Vec::new(), false);
         }
 
-        let hwnd_val = self.hwnd.0 as usize;
         // Wire scope enum: 0=CurrentDirectory, 1=CurrentSubtree, 2=CurrentVolume, 3=AllIndexedLocations.
         let scope_code = if everywhere || !in_folder { 3u8 } else { 1u8 };
-        let req_id = self.engine.request_indexed_search(
-            &effective_query,
+        let scope_coverage = self.engine.scope_coverage(scope_code, &scope_path);
+        let pane_epoch = self.panes[pane_idx].pane_epoch;
+        let hwnd_val = self.hwnd.0 as usize;
+
+        let req_id = self.engine.request_indexed_search_for_pane(
+            pane_idx,
+            &engine_query,
             scope_code,
             &scope_path,
-            0,
-            false,
+            wire_sort,
+            wire_desc,
             500,
             Box::new(move |resp| {
                 let boxed = Box::into_raw(Box::new((pane_idx, resp)));
@@ -2867,228 +2978,55 @@ impl WindowShell {
             }),
         );
         self.panes[pane_idx].last_search_request_id = req_id;
+        let ctx = ActiveSearchContext {
+            pane_epoch,
+            engine_request_id: req_id,
+            local_gen: 0,
+            trimmed_query: trimmed,
+            effective_query,
+            scope_code,
+            scope_path,
+            everywhere,
+            show_hidden,
+            sort_field,
+            sort_ascending: sort_asc,
+            sort_supported_by_engine,
+            used_hidden_filter_clause,
+            scope_coverage,
+        };
+        self.panes[pane_idx].active_search = Some(ctx.clone());
         if req_id == 0 {
-            self.spawn_local_fallback_search(pane_idx, effective_query, scope_path, everywhere);
+            self.submit_local_fallback_search(pane_idx, ctx);
         }
         self.recompute_layout();
         self.request_repaint();
     }
 
-    fn spawn_local_fallback_search(
-        &mut self,
-        pane_idx: usize,
-        effective_query: String,
-        scope_path: String,
-        everywhere: bool,
-    ) {
-        let search_gen = self.local_search_gen.fetch_add(1, Ordering::AcqRel) + 1;
-        let gen_counter = Arc::clone(&self.local_search_gen);
-        let hwnd_val = self.hwnd.0 as usize;
-        let show_hidden = self.settings.show_hidden_files;
-        let snapshot = self.engine.read_snapshot_cached();
-        let query_lower = self.panes[pane_idx].search_state.query.to_lowercase();
-        let drive_roots: Vec<String> = self.drives.iter().map(|d| d.root_path.clone()).collect();
-
-        let _ = std::thread::Builder::new()
-            .name("ff-local-search".to_owned())
-            .spawn(move || {
-                const K_MAX_VISITED: usize = 25_000;
-                const K_MAX_MATCHES: usize = 400;
-                const K_TIME_BUDGET: Duration = Duration::from_millis(1400);
-
-                let start = Instant::now();
-                let mut last_post = start;
-                let mut posted_count = 0usize;
-                let post_batch =
-                    |items: Vec<ExplorerFileItem>, truncated: bool, final_batch: bool| {
-                        let msg = Box::into_raw(Box::new(LocalSearchResultMsg {
-                            pane_idx,
-                            generation: search_gen,
-                            items,
-                            truncated,
-                            elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
-                            final_batch,
-                        }));
-                        // SAFETY: Posting heap-owned `LocalSearchResultMsg` to live UI window.
-                        if unsafe {
-                            PostMessageW(
-                                Some(HWND(hwnd_val as *mut c_void)),
-                                K_WM_APP_LOCAL_SEARCH_READY,
-                                WPARAM(0),
-                                LPARAM(msg as isize),
-                            )
-                            .is_err()
-                        } {
-                            // SAFETY: Reclaiming payload on failed `PostMessageW`.
-                            unsafe {
-                                drop(Box::from_raw(msg));
-                            }
-                        }
-                    };
-                let parsed = ff_search::query::parse_query(
-                    &effective_query,
-                    ff_search::query::FilterRegistry::with_defaults(),
-                );
-                let mut matches: Vec<ExplorerFileItem> = Vec::new();
-                let mut seen_paths: HashSet<String> = HashSet::new();
-                let mut truncated = false;
-
-                let try_match_entry =
-                    |dir_path: &str,
-                     entry: &ff_protocol::snapshot_format::SnapshotDirectoryEntry,
-                     matches: &mut Vec<ExplorerFileItem>,
-                     seen: &mut HashSet<String>| {
-                        if !show_hidden && (entry.attributes & FILE_ATTRIBUTE_HIDDEN.0) != 0 {
-                            return;
-                        }
-                        let mut item = snapshot_entry_to_explorer_item(dir_path, entry, true);
-                        let cand = ff_search::query::Candidate {
-                            name: item.name.clone(),
-                            folder: dir_path.to_owned(),
-                            size_bytes: item.size_bytes,
-                            modified_time: item.modified_time,
-                            created_time: item.created_time,
-                            is_directory: item.is_directory,
-                            allocated_size_bytes: item.allocated_size_bytes,
-                            allocated_size_known: item.allocated_size_known,
-                            ..Default::default()
-                        };
-                        if parsed.matches(&cand) && seen.insert(item.full_path.to_lowercase()) {
-                            let name_lower = item.name.to_lowercase();
-                            item.match_tier = if name_lower == query_lower {
-                                SearchMatchTier::Exact
-                            } else if name_lower.starts_with(&query_lower) {
-                                SearchMatchTier::Prefix
-                            } else {
-                                SearchMatchTier::Substring
-                            };
-                            matches.push(item);
-                        }
-                    };
-
-                // 1) Fast pass over already-cached snapshot directories when searching Everywhere.
-                if (everywhere || scope_path.is_empty())
-                    && let Some(snap) = snapshot.as_ref()
-                {
-                    for (dir_u16, dir) in &snap.directories {
-                        if gen_counter.load(Ordering::Acquire) != search_gen {
-                            return;
-                        }
-                        let dir_str = ff_ui_win32::util::from_wide(dir_u16);
-                        for entry in &dir.entries {
-                            try_match_entry(&dir_str, entry, &mut matches, &mut seen_paths);
-                            if matches.len() >= K_MAX_MATCHES {
-                                truncated = true;
-                                break;
-                            }
-                        }
-                        if truncated {
-                            break;
-                        }
-                    }
-                }
-
-                // 2) Bounded BFS filesystem walk (metadata-only, reparse-safe, no cloud hydration).
-                let mut queue: VecDeque<(String, usize)> = VecDeque::new();
-                let max_depth = if everywhere || scope_path.is_empty() {
-                    4usize
-                } else {
-                    8usize
-                };
-                if !everywhere && !scope_path.is_empty() {
-                    queue.push_back((normalize_folder_path(&scope_path), 0));
-                } else {
-                    if let Ok(profile) = std::env::var("USERPROFILE") {
-                        for sub in [
-                            "Desktop",
-                            "Downloads",
-                            "Documents",
-                            "Pictures",
-                            "Videos",
-                            "Music",
-                        ] {
-                            let p = join_path(&profile, sub);
-                            if is_directory_on_disk(&p) {
-                                queue.push_back((normalize_folder_path(&p), 0));
-                            }
-                        }
-                    }
-                    for root in drive_roots {
-                        if !root.is_empty() {
-                            queue.push_back((normalize_folder_path(&root), 1));
-                        }
-                    }
-                }
-
-                let mut visited_dirs: HashSet<String> = HashSet::new();
-                let mut visited_entries = 0usize;
-                while let Some((dir_path, depth)) = queue.pop_front() {
-                    if gen_counter.load(Ordering::Acquire) != search_gen {
-                        return;
-                    }
-                    if matches.len() >= K_MAX_MATCHES
-                        || visited_entries >= K_MAX_VISITED
-                        || start.elapsed() >= K_TIME_BUDGET
-                    {
-                        truncated = true;
-                        break;
-                    }
-                    if !visited_dirs.insert(dir_path.to_lowercase()) {
-                        continue;
-                    }
-                    let Some(dir) = EngineClient::enum_directory_local_fallback(&dir_path) else {
-                        continue;
-                    };
-                    for entry in &dir.entries {
-                        visited_entries += 1;
-                        try_match_entry(&dir_path, entry, &mut matches, &mut seen_paths);
-                        if matches.len() >= K_MAX_MATCHES {
-                            truncated = true;
-                            break;
-                        }
-                        if depth < max_depth
-                            && (entry.attributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0
-                            && (entry.attributes & FILE_ATTRIBUTE_REPARSE_POINT.0) == 0
-                        {
-                            let child_name = ff_ui_win32::util::from_wide(&entry.name);
-                            if !child_name.is_empty()
-                                && !child_name.eq_ignore_ascii_case("$Recycle.Bin")
-                                && !child_name.eq_ignore_ascii_case("System Volume Information")
-                                && !child_name.eq_ignore_ascii_case("Windows")
-                                && !child_name.eq_ignore_ascii_case("node_modules")
-                                && !child_name.eq_ignore_ascii_case(".git")
-                            {
-                                let child_path = join_path(&dir_path, &child_name);
-                                queue.push_back((child_path, depth + 1));
-                            }
-                        }
-                        if visited_entries >= K_MAX_VISITED {
-                            truncated = true;
-                            break;
-                        }
-                    }
-                    if matches.len() > posted_count
-                        && (matches.len() >= 25
-                            || last_post.elapsed() >= Duration::from_millis(120))
-                    {
-                        posted_count = matches.len();
-                        last_post = Instant::now();
-                        post_batch(matches.clone(), false, false);
-                    }
-                }
-
-                if gen_counter.load(Ordering::Acquire) != search_gen {
-                    return;
-                }
-
-                matches.sort_by(|a, b| {
-                    (a.match_tier as u8)
-                        .cmp(&(b.match_tier as u8))
-                        .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-                });
-
-                post_batch(matches, truncated, true);
-            });
+    fn submit_local_fallback_search(&mut self, pane_idx: usize, mut ctx: ActiveSearchContext) {
+        let idx = pane_idx.min(1);
+        let req = LocalSearchRequest {
+            pane_idx: idx,
+            pane_epoch: ctx.pane_epoch,
+            effective_query: ctx.effective_query.clone(),
+            trimmed_query: ctx.trimmed_query.clone(),
+            scope_path: ctx.scope_path.clone(),
+            everywhere: ctx.everywhere,
+            show_hidden: ctx.show_hidden,
+            sort_field: ctx.sort_field,
+            sort_ascending: ctx.sort_ascending,
+            max_results: 500,
+            snapshot: self.engine.read_snapshot_cached(),
+            drive_roots: self.drives.iter().map(|d| d.root_path.clone()).collect(),
+        };
+        if let Some(coord) = self.local_search.as_ref() {
+            let gen_id = coord.submit(req);
+            ctx.local_gen = gen_id;
+            self.panes[idx].active_search = Some(ctx);
+        } else {
+            self.panes[idx].search_state.searching = false;
+            self.panes[idx].file_list.set_loading(false);
+            self.set_transient_status("Local search worker unavailable.");
+        }
     }
 
     fn on_search_submit(&mut self) {
@@ -3962,12 +3900,26 @@ impl WindowShell {
     }
 
     fn reload_settings_from_disk(&mut self) {
+        let prev_show_hidden = self.settings.show_hidden_files;
         self.settings = load_settings(false);
         self.apply_settings_to_views();
-        let pane_idx = self.workspace.active_pane_index().min(1);
-        let loc = location_of(self.workspace.active_context());
-        if location_to_view_kind(&loc) == ExplorerViewKind::Folder && !loc.path().is_empty() {
-            self.load_directory_into_pane(pane_idx, loc.path(), true);
+        let pane_count = if self.workspace.is_dual_pane() { 2 } else { 1 };
+        for idx in 0..pane_count {
+            if self.panes[idx].search_state.active {
+                if prev_show_hidden != self.settings.show_hidden_files {
+                    let q = self.panes[idx].search_state.query.clone();
+                    if !q.is_empty() {
+                        self.execute_pane_search(idx, &q);
+                    }
+                }
+            } else if let Some(ctx) = self.workspace.pane_context(idx) {
+                let loc = location_of(ctx);
+                if location_to_view_kind(&loc) == ExplorerViewKind::Folder && !loc.path().is_empty()
+                {
+                    let path = loc.path().to_owned();
+                    self.load_directory_into_pane(idx, &path, true);
+                }
+            }
         }
         self.recompute_layout();
         self.request_repaint();
@@ -4162,10 +4114,15 @@ impl WindowShell {
         };
         let _presentation =
             get_engine_status_presentation(self.engine_state, self.engine_has_coverage);
-        let badge_label = match (self.engine_state, self.engine_has_coverage) {
-            (EngineConnectionState::Connected, true) => "Live index",
-            (EngineConnectionState::Connected, false) => "Folder watch",
-            (EngineConnectionState::Starting, _) => "Connecting...",
+        let badge_label = match (
+            self.engine_state,
+            self.engine_has_coverage,
+            self.engine_privileged_active,
+        ) {
+            (EngineConnectionState::Connected, true, true) => "Live index",
+            (EngineConnectionState::Connected, true, false) => "Indexed",
+            (EngineConnectionState::Connected, false, _) => "Folder watch",
+            (EngineConnectionState::Starting, _, _) => "Connecting...",
             _ => "Local mode",
         };
         ExplorerStatusInfo {
@@ -4174,7 +4131,7 @@ impl WindowShell {
             selected_bytes,
             selected_bytes_known,
             engine_connected: self.engine_state == EngineConnectionState::Connected,
-            privileged_live_index: self.engine_has_coverage,
+            privileged_live_index: self.engine_privileged_active,
             background_index_ready: self.engine_has_coverage,
             index_badge_text: badge_label.to_owned(),
             transient_notice: if self.transient_status.is_empty() {
@@ -4863,7 +4820,12 @@ impl WindowShell {
         }
         self.renderer.trim_memory();
         self.renderer = D2DRenderer::new();
-        self.local_search_gen.fetch_add(1, Ordering::AcqRel);
+        self.cancel_pane_search_work(0);
+        self.cancel_pane_search_work(1);
+        self.local_search_delivery.destroy();
+        if let Some(coord) = self.local_search.take() {
+            coord.shutdown();
+        }
         if let Some(worker) = self.folder_worker.take() {
             worker.shutdown();
         }
@@ -4919,14 +4881,7 @@ impl WindowShell {
                 }
             }
         });
-        drain_owned_messages_on_destroy(self.hwnd, K_WM_APP_LOCAL_SEARCH_READY, |m| {
-            if m.lParam.0 != 0 {
-                // SAFETY: Local fallback search boxed `LocalSearchResultMsg` into `LPARAM`.
-                unsafe {
-                    drop(Box::from_raw(m.lParam.0 as *mut LocalSearchResultMsg));
-                }
-            }
-        });
+        drain_owned_messages_on_destroy(self.hwnd, K_WM_APP_LOCAL_SEARCH_READY, |_| {});
         drain_owned_messages_on_destroy(self.hwnd, K_WM_APP_ENGINE_FOLDER_AGGREGATE, |m| {
             if m.lParam.0 != 0 {
                 // SAFETY: Aggregate callback boxed `FolderAggregateResultMsg` into `LPARAM`.
@@ -6033,7 +5988,8 @@ impl WindowShell {
                     2 => EngineConnectionState::Unavailable,
                     _ => EngineConnectionState::Starting,
                 };
-                self.engine_has_coverage = lparam.0 != 0;
+                self.engine_privileged_active = lparam.0 != 0;
+                self.engine_has_coverage = self.engine.has_persistent_coverage();
                 if let Some(sd) = self.settings_dialog.as_mut() {
                     sd.set_engine_active(self.engine_state == EngineConnectionState::Connected);
                 }
@@ -6041,6 +5997,7 @@ impl WindowShell {
                 LRESULT(0)
             }
             K_WM_APP_ENGINE_SNAPSHOT_CHANGED => {
+                self.engine_has_coverage = self.engine.has_persistent_coverage();
                 let split_active = self.workspace.is_dual_pane();
                 let pane_count = if split_active { 2 } else { 1 };
                 let mut any_changed = false;
@@ -6204,56 +6161,76 @@ impl WindowShell {
                         unsafe { Box::from_raw(lparam.0 as *mut (usize, IndexedSearchResponse)) };
                     let (pane_idx, resp) = *boxed;
                     let idx = pane_idx.min(1);
-                    if resp.request_id == self.panes[idx].last_search_request_id
-                        && self.panes[idx].search_state.active
-                    {
-                        let everywhere = self.panes[idx].search_state.scope_everywhere;
-                        let needs_local_fallback = resp.status == IndexedSearchStatus::Unavailable
-                            || (resp.candidates.is_empty()
-                                && !everywhere
-                                && !self.engine_has_coverage);
-                        if needs_local_fallback {
-                            let loc = location_of(self.workspace.active_context());
-                            let scope_path = if everywhere
-                                || location_to_view_kind(&loc) != ExplorerViewKind::Folder
-                            {
-                                String::new()
-                            } else {
-                                loc.path().to_owned()
-                            };
-                            let mut effective_query = self.panes[idx].search_state.query.clone();
-                            let ss = &self.panes[idx].search_state;
-                            if !ss.type_chip.is_empty() {
-                                let filter_tok = match ss.type_chip.as_str() {
-                                    "folders" => "is:folder",
-                                    "images" => "kind:image",
-                                    "videos" => "kind:video",
-                                    "docs" => "kind:document",
-                                    "code" => "kind:code",
-                                    "archives" => "kind:archive",
-                                    other => other,
-                                };
-                                effective_query.push(' ');
-                                effective_query.push_str(filter_tok);
-                            }
-                            if !ss.size_chip.is_empty() {
-                                effective_query.push_str(" size:");
-                                effective_query.push_str(&ss.size_chip);
-                            }
-                            if !ss.date_chip.is_empty() {
-                                effective_query.push_str(" modified:");
-                                effective_query.push_str(&ss.date_chip);
-                            }
-                            self.spawn_local_fallback_search(
-                                idx,
-                                effective_query,
-                                scope_path,
-                                everywhere,
-                            );
+                    let matched_ctx = self.panes[idx].active_search.as_ref().and_then(|ctx| {
+                        (resp.request_id == ctx.engine_request_id
+                            && ctx.pane_epoch == self.panes[idx].pane_epoch
+                            && self.panes[idx].search_state.active)
+                            .then(|| ctx.clone())
+                    });
+                    if let Some(ctx) = matched_ctx {
+                        if resp.status == IndexedSearchStatus::Cancelled {
                             return LRESULT(0);
                         }
+                        // Legacy peer compatibility: if an older peer rejects `-is:hidden` with
+                        // `InvalidRequest`, fall back to complete local search when folder-scoped,
+                        // or re-submit without `-is:hidden` and label limited visibility.
+                        if resp.status == IndexedSearchStatus::InvalidRequest
+                            && ctx.used_hidden_filter_clause
+                        {
+                            if !ctx.everywhere && !ctx.scope_path.is_empty() {
+                                self.submit_local_fallback_search(idx, ctx);
+                            } else {
+                                let (wire_sort, wire_desc, _) =
+                                    map_explorer_sort_to_wire(ctx.sort_field, ctx.sort_ascending);
+                                let hwnd_val = self.hwnd.0 as usize;
+                                let retry_id = self.engine.request_indexed_search_for_pane(
+                                    idx,
+                                    &ctx.effective_query,
+                                    ctx.scope_code,
+                                    &ctx.scope_path,
+                                    wire_sort,
+                                    wire_desc,
+                                    500,
+                                    Box::new(move |retry_resp| {
+                                        let boxed = Box::into_raw(Box::new((idx, retry_resp)));
+                                        // SAFETY: Posting retry response to UI window.
+                                        if unsafe {
+                                            PostMessageW(
+                                                Some(HWND(hwnd_val as *mut c_void)),
+                                                K_WM_APP_ENGINE_SEARCH_READY,
+                                                WPARAM(0),
+                                                LPARAM(boxed as isize),
+                                            )
+                                            .is_err()
+                                        } {
+                                            // SAFETY: Reclaiming payload on failed `PostMessageW`.
+                                            unsafe {
+                                                drop(Box::from_raw(boxed));
+                                            }
+                                        }
+                                    }),
+                                );
+                                self.panes[idx].last_search_request_id = retry_id;
+                                let mut retry_ctx = ctx;
+                                retry_ctx.engine_request_id = retry_id;
+                                retry_ctx.used_hidden_filter_clause = false;
+                                retry_ctx.scope_coverage = ScopeCoverage::Uncertain;
+                                self.panes[idx].active_search = Some(retry_ctx);
+                            }
+                            return LRESULT(0);
+                        }
+
+                        if should_run_local_fallback_for_search_response(
+                            resp.status,
+                            resp.candidates.len(),
+                            &ctx,
+                        ) {
+                            self.submit_local_fallback_search(idx, ctx);
+                            return LRESULT(0);
+                        }
+
                         let persistent = resp.status == IndexedSearchStatus::Completed;
-                        let q_lower = self.panes[idx].search_state.query.to_lowercase();
+                        let q_lower = ctx.trimmed_query.to_lowercase();
                         let mut items = Vec::with_capacity(resp.candidates.len());
                         for m in resp.candidates {
                             let name = ff_ui_win32::util::from_wide(&m.name);
@@ -6295,40 +6272,64 @@ impl WindowShell {
                                 ..Default::default()
                             });
                         }
+                        // Preserve engine order for Relevance and all engine-supported sorts;
+                        // sort locally ONLY for unsupported wire sorts (e.g. Type).
+                        if !ctx.sort_supported_by_engine {
+                            FileListView::sort_items(
+                                &mut items,
+                                ctx.sort_field,
+                                ctx.sort_ascending,
+                            );
+                        }
                         self.panes[idx].search_state.searching = false;
                         self.panes[idx].file_list.set_loading(false);
                         self.panes[idx].search_state.result_count = items.len();
                         self.panes[idx].search_state.truncated = resp.truncated;
                         self.panes[idx].search_state.elapsed_ms =
                             self.panes[idx].search_started_at.elapsed().as_secs_f64() * 1000.0;
-                        self.panes[idx].is_partial_fallback = !persistent || resp.truncated;
+                        let coverage_limited = ctx.scope_coverage != ScopeCoverage::Covered;
+                        let sort_limited = !ctx.sort_supported_by_engine && resp.truncated;
+                        self.panes[idx].is_partial_fallback =
+                            !persistent || resp.truncated || coverage_limited || sort_limited;
                         self.panes[idx].file_list.set_items(items, false);
+                        self.update_inspector_selection();
                         self.refresh_uia_tree();
+                        self.notify_uia_event(UiaEventKind::StructureChanged);
                         self.request_repaint();
                     }
                 }
                 LRESULT(0)
             }
             K_WM_APP_LOCAL_SEARCH_READY => {
-                if lparam.0 != 0 {
-                    // SAFETY: Reclaiming boxed `LocalSearchResultMsg` from local search worker.
-                    let msg = unsafe { Box::from_raw(lparam.0 as *mut LocalSearchResultMsg) };
-                    let idx = msg.pane_idx.min(1);
-                    if msg.generation == self.local_search_gen.load(Ordering::Acquire)
-                        && self.panes[idx].search_state.active
-                    {
-                        let mut items = msg.items;
-                        let sort_field = self.panes[idx].file_list.sort_field();
-                        let sort_asc = self.panes[idx].file_list.sort_ascending();
-                        FileListView::sort_items(&mut items, sort_field, sort_asc);
+                let idx = wparam.0.min(1);
+                if let Some(msg) = self.local_search_delivery.take_pending(idx)
+                    && let Some(ctx) = self.panes[idx].active_search.as_ref()
+                    && msg.pane_epoch == self.panes[idx].pane_epoch
+                    && msg.generation == ctx.local_gen
+                    && msg.sort_field == ctx.sort_field
+                    && msg.sort_ascending == ctx.sort_ascending
+                    && msg.show_hidden == ctx.show_hidden
+                    && self.panes[idx].search_state.active
+                {
+                    if msg.failed {
+                        self.panes[idx].search_state.searching = false;
+                        self.panes[idx].file_list.set_loading(false);
+                        self.set_transient_status("Local search failed to start.");
+                        self.request_repaint();
+                    } else {
+                        // Results are already ordered by `LocalSearchCoordinator` using the
+                        // requested sort/direction and pre-cap visibility; never overwrite with
+                        // an implicit alphabetical sort (Q3/Q4).
                         self.panes[idx].search_state.searching = !msg.final_batch;
                         self.panes[idx].file_list.set_loading(!msg.final_batch);
-                        self.panes[idx].search_state.result_count = items.len();
+                        self.panes[idx].search_state.result_count = msg.items.len();
                         self.panes[idx].search_state.truncated = msg.truncated;
                         self.panes[idx].search_state.elapsed_ms = msg.elapsed_ms;
                         self.panes[idx].is_partial_fallback = true;
-                        self.panes[idx].file_list.set_items(items, false);
+                        self.panes[idx].file_list.set_items(msg.items, false);
+                        self.update_inspector_selection();
                         self.refresh_uia_tree();
+                        self.notify_uia_event(UiaEventKind::StructureChanged);
                         self.request_repaint();
                     }
                 }
@@ -7402,5 +7403,85 @@ mod tests {
             inspector.multi_selection_summary().unwrap().total_count,
             50_000
         );
+    }
+
+    #[test]
+    fn q2_q3_coverage_separation_and_sort_wire_mapping() {
+        assert_eq!(
+            map_explorer_sort_to_wire(ExplorerSortField::Relevance, true),
+            (0, false, true)
+        );
+        assert_eq!(
+            map_explorer_sort_to_wire(ExplorerSortField::Name, true),
+            (1, false, true)
+        );
+        assert_eq!(
+            map_explorer_sort_to_wire(ExplorerSortField::Name, false),
+            (1, true, true)
+        );
+        assert_eq!(
+            map_explorer_sort_to_wire(ExplorerSortField::Path, false),
+            (2, true, true)
+        );
+        assert_eq!(
+            map_explorer_sort_to_wire(ExplorerSortField::Size, false),
+            (3, true, true)
+        );
+        assert_eq!(
+            map_explorer_sort_to_wire(ExplorerSortField::DateModified, false),
+            (4, true, true)
+        );
+        assert_eq!(
+            map_explorer_sort_to_wire(ExplorerSortField::Type, true),
+            (1, false, false)
+        );
+
+        let make_ctx = |scope_code: u8, everywhere: bool, cov: ScopeCoverage| ActiveSearchContext {
+            pane_epoch: 1,
+            engine_request_id: 1,
+            local_gen: 0,
+            trimmed_query: "foo".to_owned(),
+            effective_query: "foo".to_owned(),
+            scope_code,
+            scope_path: r"C:\Work".to_owned(),
+            everywhere,
+            show_hidden: false,
+            sort_field: ExplorerSortField::Size,
+            sort_ascending: false,
+            sort_supported_by_engine: true,
+            used_hidden_filter_clause: true,
+            scope_coverage: cov,
+        };
+
+        // Proven covered empty response is authoritative -> NO redundant local scan!
+        assert!(!should_run_local_fallback_for_search_response(
+            IndexedSearchStatus::Completed,
+            0,
+            &make_ctx(1, false, ScopeCoverage::Covered),
+        ));
+        // Direct folder watch (scope 0) is authoritative -> NO redundant local scan!
+        assert!(!should_run_local_fallback_for_search_response(
+            IndexedSearchStatus::Completed,
+            0,
+            &make_ctx(0, false, ScopeCoverage::WatchedFolderOnly),
+        ));
+        // Recursive subtree on folder-watch-only (scope 1) -> falls back to local subtree walk!
+        assert!(should_run_local_fallback_for_search_response(
+            IndexedSearchStatus::Completed,
+            0,
+            &make_ctx(1, false, ScopeCoverage::WatchedFolderOnly),
+        ));
+        // Uncertain coverage on folder scope -> falls back to local walk!
+        assert!(should_run_local_fallback_for_search_response(
+            IndexedSearchStatus::Completed,
+            0,
+            &make_ctx(1, false, ScopeCoverage::Uncertain),
+        ));
+        // Unavailable always falls back!
+        assert!(should_run_local_fallback_for_search_response(
+            IndexedSearchStatus::Unavailable,
+            0,
+            &make_ctx(3, true, ScopeCoverage::Covered),
+        ));
     }
 }

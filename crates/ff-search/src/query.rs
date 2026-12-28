@@ -35,6 +35,7 @@ pub struct Candidate {
     pub persistent_indexed: bool,
     pub allocated_size_bytes: u64,
     pub allocated_size_known: bool,
+    pub is_hidden: bool,
 }
 
 impl Default for Candidate {
@@ -52,6 +53,7 @@ impl Default for Candidate {
             persistent_indexed: true,
             allocated_size_bytes: 0,
             allocated_size_known: false,
+            is_hidden: false,
         }
     }
 }
@@ -73,6 +75,7 @@ pub struct CandidateView<'a> {
     pub allocated_size_bytes: u64,
     pub allocated_size_known: bool,
     pub name_is_ascii: bool,
+    pub is_hidden: bool,
 }
 
 impl Default for CandidateView<'_> {
@@ -92,6 +95,7 @@ impl Default for CandidateView<'_> {
             allocated_size_bytes: 0,
             allocated_size_known: false,
             name_is_ascii: false,
+            is_hidden: false,
         }
     }
 }
@@ -122,6 +126,7 @@ impl<'a> CandidateView<'a> {
             allocated_size_bytes: candidate.allocated_size_bytes,
             allocated_size_known: candidate.allocated_size_known,
             name_is_ascii,
+            is_hidden: candidate.is_hidden,
         }
     }
 }
@@ -2880,7 +2885,10 @@ fn build_default_registry() -> FilterRegistry {
         FilterDefinition {
             parse_value: Arc::new(|v| {
                 let lower = v.to_ascii_lowercase();
-                if matches!(lower.as_str(), "folder" | "dir" | "file" | "empty") {
+                if matches!(
+                    lower.as_str(),
+                    "folder" | "dir" | "file" | "empty" | "hidden"
+                ) {
                     Some(FilterValue::Text(lower))
                 } else {
                     None
@@ -2895,6 +2903,7 @@ fn build_default_registry() -> FilterRegistry {
                     "folder" | "dir" => c.is_directory,
                     "file" => !c.is_directory,
                     "empty" => !c.is_directory && c.size_bytes == 0,
+                    "hidden" => c.is_hidden,
                     _ => false,
                 })
             }),
@@ -2907,6 +2916,7 @@ fn build_default_registry() -> FilterRegistry {
                     "folder" | "dir" => c.is_directory,
                     "file" => !c.is_directory,
                     "empty" => !c.is_directory && c.size_bytes == 0,
+                    "hidden" => c.is_hidden,
                     _ => false,
                 })
             })),
@@ -3573,6 +3583,7 @@ mod tests {
             persistent_indexed: true,
             allocated_size_bytes: allocated_bytes,
             allocated_size_known: allocated_known,
+            is_hidden: false,
         }
     }
 

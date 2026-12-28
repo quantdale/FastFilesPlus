@@ -21,8 +21,8 @@ use crate::compact_index::{
 };
 use crate::identity::{VolumeKey, VolumeRowId};
 
-const K_CACHE_MAGIC: &[u8; 8] = b"FFIDX004";
-const K_CACHE_VERSION: u32 = 4;
+const K_CACHE_MAGIC: &[u8; 8] = b"FFIDX005";
+const K_CACHE_VERSION: u32 = 5;
 const K_HEADER_BYTES: usize = 64;
 const K_RECORD_WIRE_BYTES: usize = 72;
 

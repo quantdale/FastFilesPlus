@@ -940,11 +940,7 @@ impl FileListView {
         }
         // For larger lists, sort compact keys + indices so O(N log N) never moves 200+ byte
         // `ExplorerFileItem` structs, then apply the permutation in-place in O(N) swaps.
-        if items.len() >= 128
-            && matches!(
-                field,
-                ExplorerSortField::Name | ExplorerSortField::Relevance | ExplorerSortField::Path
-            )
+        if items.len() >= 128 && matches!(field, ExplorerSortField::Name | ExplorerSortField::Path)
         {
             let mut order: Vec<u32> = {
                 let mut keys: Vec<(bool, &str, u32)> = items
@@ -974,6 +970,13 @@ impl FileListView {
             return;
         }
         items.sort_by(|a, b| {
+            if field == ExplorerSortField::Relevance {
+                let tier_cmp = (a.match_tier as u8).cmp(&(b.match_tier as u8));
+                if tier_cmp != std::cmp::Ordering::Equal {
+                    return tier_cmp;
+                }
+                return super::helpers::compare_natural_wide(&a.name, &b.name);
+            }
             let dir_cmp = b.is_directory.cmp(&a.is_directory);
             if dir_cmp != std::cmp::Ordering::Equal {
                 return dir_cmp;
@@ -3799,10 +3802,7 @@ fn compute_sort_permutation(
     field: ExplorerSortField,
     ascending: bool,
 ) -> Vec<u32> {
-    if matches!(
-        field,
-        ExplorerSortField::Name | ExplorerSortField::Relevance | ExplorerSortField::Path
-    ) {
+    if matches!(field, ExplorerSortField::Name | ExplorerSortField::Path) {
         let mut keys: Vec<(bool, &str, u32)> = items
             .iter()
             .enumerate()
@@ -3831,6 +3831,12 @@ fn compute_sort_permutation(
     order.sort_unstable_by(|&ai, &bi| {
         let a = &items[ai as usize];
         let b = &items[bi as usize];
+        if field == ExplorerSortField::Relevance {
+            return (a.match_tier as u8)
+                .cmp(&(b.match_tier as u8))
+                .then_with(|| super::helpers::compare_natural_wide(&a.name, &b.name))
+                .then_with(|| ai.cmp(&bi));
+        }
         let dir_cmp = b.is_directory.cmp(&a.is_directory);
         if dir_cmp != std::cmp::Ordering::Equal {
             return dir_cmp;
@@ -3898,16 +3904,30 @@ fn is_cloud_online_only(item: &ExplorerFileItem) -> bool {
 }
 
 fn is_structured_filter_token(token: &str) -> bool {
-    let Some(colon) = token.find(':') else {
+    let trimmed = token.trim_start_matches(['-', '!']);
+    let Some(colon) = trimmed.find(':') else {
         return false;
     };
     if colon == 0 {
         return false;
     }
-    let prefix = token[..colon].to_ascii_lowercase();
+    let prefix = trimmed[..colon].to_ascii_lowercase();
     matches!(
         prefix.as_str(),
-        "size" | "date" | "modified" | "type" | "kind" | "ext" | "path" | "in" | "scope"
+        "size"
+            | "date"
+            | "modified"
+            | "dm"
+            | "created"
+            | "type"
+            | "kind"
+            | "ext"
+            | "path"
+            | "in"
+            | "scope"
+            | "is"
+            | "ondisk"
+            | "allocated"
     )
 }
 

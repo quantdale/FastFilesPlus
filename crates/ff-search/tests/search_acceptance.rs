@@ -46,6 +46,7 @@ fn make_candidate(
         persistent_indexed: true,
         allocated_size_bytes: allocated_bytes,
         allocated_size_known: allocated_known,
+        is_hidden: false,
     }
 }
 

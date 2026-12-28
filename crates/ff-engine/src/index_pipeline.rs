@@ -62,6 +62,7 @@ use parking_lot::Mutex;
 use crate::volume_identity::resolve_drive_letter_for_volume_key;
 use crate::win32_util::normalize_volume_prefix_u16;
 
+const K_FILE_ATTRIBUTE_HIDDEN: u32 = 0x0000_0002;
 const K_FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
 const K_ATTR_SPARSE_FILE: u32 = 0x0000_0200;
 const K_ATTR_COMPRESSED: u32 = 0x0000_0800;
@@ -4995,6 +4996,9 @@ impl IndexPipeline {
                                                 created_time: child.creation_time,
                                                 allocated_size_bytes: child.allocated_size_bytes,
                                                 is_directory: is_dir,
+                                                is_hidden: (child.attributes
+                                                    & K_FILE_ATTRIBUTE_HIDDEN)
+                                                    != 0,
                                                 allocated_size_known: child.allocated_size_known,
                                                 name_offset,
                                                 name_length,
@@ -5053,6 +5057,7 @@ impl IndexPipeline {
                                     allocated_size_bytes: row.base.allocated_size_bytes,
                                     allocated_size_known: row.base.allocated_size_known,
                                     name_is_ascii: row.base.name_is_ascii,
+                                    is_hidden: row.base.is_hidden,
                                 };
                                 let view_start = Instant::now();
                                 let accepted = search_request.query.matches_view(&view, None);
@@ -5205,6 +5210,7 @@ impl IndexPipeline {
                                     allocated_size_bytes: entry.allocated_size_bytes,
                                     is_directory: (entry.attributes & K_FILE_ATTRIBUTE_DIRECTORY)
                                         != 0,
+                                    is_hidden: (entry.attributes & K_FILE_ATTRIBUTE_HIDDEN) != 0,
                                     allocated_size_known: entry.allocated_size_known,
                                     name_offset,
                                     name_length,
@@ -5271,6 +5277,7 @@ impl IndexPipeline {
                                 allocated_size_bytes: row.allocated_size_bytes,
                                 allocated_size_known: row.allocated_size_known,
                                 name_is_ascii: view_name_is_ascii,
+                                is_hidden: row.is_hidden,
                             };
 
                             let full_view_eval = !folder_needed_for_view;
@@ -5584,6 +5591,7 @@ impl IndexPipeline {
                                     allocated_size_bytes: rec.allocated_size_bytes,
                                     allocated_size_known: rec.allocated_size_known,
                                     name_is_ascii,
+                                    is_hidden: (rec.attributes & K_FILE_ATTRIBUTE_HIDDEN) != 0,
                                 };
                                 if !folder_needed_for_view
                                     && accumulator.can_pre_prune_before_match()
@@ -5880,6 +5888,7 @@ impl IndexPipeline {
                                     allocated_size_bytes: rec.allocated_size_bytes,
                                     allocated_size_known: rec.allocated_size_known,
                                     name_is_ascii,
+                                    is_hidden: (rec.attributes & K_FILE_ATTRIBUTE_HIDDEN) != 0,
                                 };
                                 let accepted = if durable_folder_needed {
                                     search_request
@@ -6193,6 +6202,7 @@ struct LightweightHotRow {
     created_time: u64,
     allocated_size_bytes: u64,
     is_directory: bool,
+    is_hidden: bool,
     allocated_size_known: bool,
     name_offset: usize,
     name_length: usize,
@@ -7018,6 +7028,7 @@ fn make_projection_candidate(
         persistent_indexed: true,
         allocated_size_bytes: entry.allocated_size_bytes,
         allocated_size_known: entry.allocated_size_known,
+        is_hidden: (entry.attributes & K_FILE_ATTRIBUTE_HIDDEN) != 0,
     }
 }
 
@@ -7044,6 +7055,7 @@ fn make_projection_candidate_from_lightweight(
         persistent_indexed: true,
         allocated_size_bytes: row.allocated_size_bytes,
         allocated_size_known: row.allocated_size_known,
+        is_hidden: row.is_hidden,
     }
 }
 
@@ -7066,6 +7078,7 @@ fn make_durable_candidate(rec: &EntryRecord, volume_id: VolumeRowId, prefix: &st
         persistent_indexed: true,
         allocated_size_bytes: rec.allocated_size_bytes,
         allocated_size_known: rec.allocated_size_known,
+        is_hidden: (rec.attributes & K_FILE_ATTRIBUTE_HIDDEN) != 0,
     }
 }
 

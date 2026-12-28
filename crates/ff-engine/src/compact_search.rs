@@ -540,6 +540,7 @@ struct ExtClause {
 struct CompactQueryPlan {
     impossible: bool,
     require_dir: Option<bool>,
+    require_hidden: Option<bool>,
     size_filters: Vec<(SizeFilter, bool)>,
     alloc_filters: Vec<(SizeFilter, bool)>,
     mod_filters: Vec<(DateFilter, bool)>,
@@ -669,6 +670,14 @@ impl CompactQueryPlan {
         }
     }
 
+    fn set_require_hidden(&mut self, want_hidden: bool) {
+        match self.require_hidden {
+            None => self.require_hidden = Some(want_hidden),
+            Some(prev) if prev != want_hidden => self.impossible = true,
+            Some(_) => {}
+        }
+    }
+
     /// Compiles a byte-native plan directly from `query_str` without running `parse_query`
     /// (avoiding redundant regex compilation and `Arc<dyn Fn>` closure allocations on the fast path).
     /// Returns `None` for queries requiring folder resolution, OR branches, non-ASCII literals,
@@ -681,6 +690,7 @@ impl CompactQueryPlan {
         let mut plan = Self {
             impossible: false,
             require_dir: None,
+            require_hidden: None,
             size_filters: Vec::new(),
             alloc_filters: Vec::new(),
             mod_filters: Vec::new(),
@@ -755,6 +765,7 @@ impl CompactQueryPlan {
                             }
                             plan.empty_filters.push(negated);
                         }
+                        "hidden" => plan.set_require_hidden(!negated),
                         _ => return None,
                     },
                     "ext" => {
@@ -895,6 +906,7 @@ impl CompactQueryPlan {
             && plan.fuzzy_terms.is_empty();
 
         if plan.require_dir.is_none()
+            && plan.require_hidden.is_none()
             && plan.size_filters.is_empty()
             && plan.alloc_filters.is_empty()
             && plan.mod_filters.is_empty()
@@ -960,6 +972,11 @@ impl CompactQueryPlan {
     fn matches_metadata(&self, rec: &CompactRecord) -> bool {
         if let Some(want_dir) = self.require_dir
             && rec.is_dir() != want_dir
+        {
+            return false;
+        }
+        if let Some(want_hidden) = self.require_hidden
+            && rec.is_hidden() != want_hidden
         {
             return false;
         }
@@ -2871,6 +2888,7 @@ fn matches_parsed_query_view(
             allocated_size_bytes: rec.allocated_size_bytes,
             allocated_size_known: rec.allocated_known(),
             name_is_ascii: rec.name_is_ascii(),
+            is_hidden: rec.is_hidden(),
         };
         return parsed.matches_view(&view, None);
     }
@@ -2897,6 +2915,7 @@ fn matches_parsed_query_view(
             allocated_size_bytes: rec.allocated_size_bytes,
             allocated_size_known: rec.allocated_known(),
             name_is_ascii: rec.name_is_ascii(),
+            is_hidden: rec.is_hidden(),
         };
         if !parsed.matches_view_without_folder(&view, None) {
             return false;
@@ -2917,6 +2936,7 @@ fn matches_parsed_query_view(
         persistent_indexed: true,
         allocated_size_bytes: rec.allocated_size_bytes,
         allocated_size_known: rec.allocated_known(),
+        is_hidden: rec.is_hidden(),
     };
     parsed.matches(&cand)
 }
@@ -3561,6 +3581,7 @@ mod tests {
                 persistent_indexed: true,
                 allocated_size_bytes: rec.allocated_size_bytes,
                 allocated_size_known: rec.allocated_known(),
+                is_hidden: rec.is_hidden(),
             };
             if !ff_search::search::in_scope(&cand, scope, scope_path, false) {
                 continue;

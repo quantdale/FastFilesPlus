@@ -2931,3 +2931,179 @@ fn p1_p2_p3_repeated_requests_five_volume_budget_racing_exports_and_oversized_de
     publisher.stop();
     pipeline.close();
 }
+
+#[test]
+fn q1_q3_dual_pane_overlapping_search_supersession_and_501_hidden_size_ordering() {
+    const K_FILE_ATTRIBUTE_HIDDEN: u32 = 0x0000_0002;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let db_utf8 = tmp
+        .path()
+        .join("q1_q3_search.db")
+        .to_string_lossy()
+        .into_owned();
+    let pipeline = Arc::new(IndexPipeline::new());
+    assert!(pipeline.open(&db_utf8, None));
+
+    let vol_id = pipeline.resolve_volume(&VolumeKey::new([0xD5; 16], 0x5151_5353));
+    pipeline.set_volume_rules(
+        vol_id,
+        VolumeSetting {
+            key: r"Z:\".to_owned(),
+            enabled: true,
+            rules: Vec::new(),
+        },
+    );
+
+    // Populate Z:\PaneA with:
+    // - 100 huge hidden files (`size = 10_000_000 + i`, FILE_ATTRIBUTE_HIDDEN)
+    // - 520 visible files (`size = (i + 1) * 100`, so index 519 ranks 520th in default name order
+    //   and is the LARGEST visible file at 52_000 bytes!).
+    // Populate Z:\PaneB with 5 distinct files.
+    let mut batch = vec![
+        make_mft_v2(5, 5, "Z:", 0, 0, K_FILE_ATTRIBUTE_DIRECTORY),
+        make_mft_v2(10, 5, "PaneA", 0, 0, K_FILE_ATTRIBUTE_DIRECTORY),
+        make_mft_v2(20, 5, "PaneB", 0, 0, K_FILE_ATTRIBUTE_DIRECTORY),
+    ];
+    for i in 0..100u64 {
+        batch.push(make_mft_v2(
+            1000 + i,
+            10,
+            &format!("report_a_{i:04}.dat"),
+            10_000_000 + i,
+            10_000_000 + i,
+            K_FILE_ATTRIBUTE_ARCHIVE | K_FILE_ATTRIBUTE_HIDDEN,
+        ));
+    }
+    for i in 0..520u64 {
+        batch.push(make_mft_v2(
+            2000 + i,
+            10,
+            &format!("report_v_{i:04}.dat"),
+            (i + 1) * 100,
+            (i + 1) * 100,
+            K_FILE_ATTRIBUTE_ARCHIVE,
+        ));
+    }
+    for i in 0..5u64 {
+        batch.push(make_mft_v2(
+            5000 + i,
+            20,
+            &format!("beta_doc_{i:02}.txt"),
+            500 + i,
+            4096,
+            K_FILE_ATTRIBUTE_ARCHIVE,
+        ));
+    }
+    assert!(pipeline.apply_mft_batch_v2(vol_id, &batch));
+    assert!(pipeline.mark_scan_complete(vol_id));
+
+    // Verify Q3 on BOTH live read-plane (before compact build) AND compact search index!
+    for pass in 0..2 {
+        if pass == 1 {
+            assert!(pipeline.rebuild_compact_index(None));
+        }
+        let req = IndexedSearchRequest {
+            request_id: (1u64 << 56) | (10 + pass),
+            scope: 1,      // CurrentSubtree
+            sort_field: 3, // Size
+            descending: true,
+            max_results: 500,
+            query: to_u16("report -is:hidden"),
+            scope_path: to_u16(r"Z:\PaneA"),
+        };
+        let resp = pipeline.search_indexed(&req, None, None);
+        assert_eq!(resp.status, IndexedSearchStatus::Completed, "pass {pass}");
+        assert!(
+            resp.truncated,
+            "520 visible matches > 500 cap (pass {pass})"
+        );
+        assert_eq!(resp.candidates.len(), 500, "pass {pass}");
+        // Largest visible file (`report_v_0519.dat`, id=2519, size=52000) MUST rank #1!
+        assert_eq!(resp.candidates[0].id, 2519, "pass {pass}");
+        assert_eq!(resp.candidates[0].size_bytes, 52_000, "pass {pass}");
+        // 500th returned visible file must be `report_v_0020.dat` (id=2020, size=2100).
+        assert_eq!(resp.candidates[499].id, 2020, "pass {pass}");
+        assert_eq!(resp.candidates[499].size_bytes, 2_100, "pass {pass}");
+        // Zero hidden entries (ids 1000..1100) may occupy any slot!
+        assert!(
+            resp.candidates
+                .iter()
+                .all(|c| !(1000..1100).contains(&c.id)),
+            "hidden entries must be excluded before cap (pass {pass})"
+        );
+    }
+
+    // Verify Q1 over live UiServer pipe: two overlapping pane-tagged searches on the SAME
+    // connection for Z:\PaneA and Z:\PaneB BOTH complete with their exact scopes!
+    let harness = UiHarness::start("q1_dual_pane", Arc::clone(&pipeline));
+    let client = connect_pipe_client(&harness.pipe_name);
+    let deadline = Instant::now() + Duration::from_secs(6);
+    assert!(PipeFraming::write_frame_overlapped(
+        &client,
+        UiMessageType::Subscribe.to_u16(),
+        &[],
+        None,
+        Some(deadline),
+    ));
+    let _ = read_ui_frame_timeout(&client, Duration::from_secs(2)).expect("SubscribeAck");
+
+    let pane0_req_id = (1u64 << 56) | 1;
+    let pane1_req_id = (2u64 << 56) | 2;
+    let req_p0 = IndexedSearchRequest {
+        request_id: pane0_req_id,
+        scope: 1,
+        sort_field: 3,
+        descending: true,
+        max_results: 500,
+        query: to_u16("report -is:hidden"),
+        scope_path: to_u16(r"Z:\PaneA"),
+    };
+    let req_p1 = IndexedSearchRequest {
+        request_id: pane1_req_id,
+        scope: 1,
+        sort_field: 1,
+        descending: false,
+        max_results: 500,
+        query: to_u16("beta_doc"),
+        scope_path: to_u16(r"Z:\PaneB"),
+    };
+    assert!(PipeFraming::write_frame_overlapped(
+        &client,
+        UiMessageType::RequestIndexedSearch.to_u16(),
+        &serialize_indexed_search_request(&req_p0).unwrap(),
+        None,
+        Some(deadline),
+    ));
+    assert!(PipeFraming::write_frame_overlapped(
+        &client,
+        UiMessageType::RequestIndexedSearch.to_u16(),
+        &serialize_indexed_search_request(&req_p1).unwrap(),
+        None,
+        Some(deadline),
+    ));
+
+    let mut got_p0: Option<IndexedSearchResponse> = None;
+    let mut got_p1: Option<IndexedSearchResponse> = None;
+    let wait_end = Instant::now() + Duration::from_secs(5);
+    while (got_p0.is_none() || got_p1.is_none()) && Instant::now() < wait_end {
+        if let Some(msg) = read_ui_frame_timeout(&client, Duration::from_secs(2))
+            && msg.header.message_type == UiMessageType::IndexedSearchResultV2.to_u16()
+        {
+            let r = parse_indexed_search_response_v2(&msg.payload).unwrap();
+            if r.request_id == pane0_req_id {
+                got_p0 = Some(r);
+            } else if r.request_id == pane1_req_id {
+                got_p1 = Some(r);
+            }
+        }
+    }
+    let r0 = got_p0.expect("pane 0 search completed");
+    let r1 = got_p1.expect("pane 1 search completed");
+    assert_eq!(r0.status, IndexedSearchStatus::Completed);
+    assert_eq!(r0.candidates.len(), 500);
+    assert_eq!(r0.candidates[0].id, 2519);
+    assert_eq!(r1.status, IndexedSearchStatus::Completed);
+    assert_eq!(r1.candidates.len(), 5);
+    assert!(r1.candidates.iter().all(|c| (5000..5005).contains(&c.id)));
+}

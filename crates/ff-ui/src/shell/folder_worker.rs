@@ -106,6 +106,7 @@ pub fn filter_directory_borrowed(
                 allocated_size_bytes: entry.allocated_size_bytes,
                 allocated_size_known: entry.allocated_size_known,
                 name_is_ascii,
+                is_hidden: (entry.attributes & FILE_ATTRIBUTE_HIDDEN.0) != 0,
             };
             parsed.matches_view(&view, None)
         } else {
@@ -122,6 +123,7 @@ pub fn filter_directory_borrowed(
                 persistent_indexed: entry.volume_row_id != 0,
                 allocated_size_bytes: entry.allocated_size_bytes,
                 allocated_size_known: entry.allocated_size_known,
+                is_hidden: (entry.attributes & FILE_ATTRIBUTE_HIDDEN.0) != 0,
             };
             parsed.matches(&cand)
         };

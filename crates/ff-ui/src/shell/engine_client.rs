@@ -1,7 +1,7 @@
 //! Same-privilege UI control-plane client (`FastFiles.exe` <-> `FastFilesEngine.exe`)
 //! and read-only shared-memory snapshot consumer (`EngineClient.*`).
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::mem::offset_of;
 use std::sync::Arc;
@@ -293,12 +293,26 @@ struct PendingReleaseAck {
 #[doc(hidden)]
 pub type SnapshotDecodeHook = Arc<dyn Fn(u64) + Send + Sync>;
 
+/// Proven index coverage classification for a specific search scope (Q2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScopeCoverage {
+    /// Target scope is covered by a ready persistent index (not scanning/partial).
+    Covered,
+    /// Target direct folder is covered by an active unprivileged folder watch (non-recursive).
+    WatchedFolderOnly,
+    /// Connected to engine, but coverage for this scope is partial, scanning, or unproven.
+    Uncertain,
+    /// Disconnected or scope is explicitly uncovered.
+    Uncovered,
+}
+
 #[derive(Default)]
 struct MappingState {
     section_prefix: String,
     mapped_generation: u64,
     cached_snapshot: Option<Arc<SnapshotReadResult>>,
     cached_persistent_coverage: bool,
+    cached_indexed_drives: HashSet<u8>,
     decode_session_id: u64,
 }
 
@@ -392,6 +406,7 @@ struct Inner {
     on_new_generation: Mutex<Option<GenerationCallback>>,
     on_status: Mutex<Option<StatusCallback>>,
     on_directory_error: Mutex<Option<DirectoryErrorCallback>>,
+    latest_volume_statuses: Mutex<Vec<BridgeVolumeStatusRecord>>,
     engine_pipe_name: Mutex<String>,
     is_isolated_pipe: AtomicBool,
 }
@@ -425,6 +440,7 @@ impl Inner {
             on_new_generation: Mutex::new(None),
             on_status: Mutex::new(None),
             on_directory_error: Mutex::new(None),
+            latest_volume_statuses: Mutex::new(Vec::new()),
             engine_pipe_name: Mutex::new(String::new()),
             is_isolated_pipe: AtomicBool::new(false),
         }
@@ -621,11 +637,26 @@ impl Inner {
             dq.pending = None;
             dq.active_session_id
         };
+        let mut indexed_drives = HashSet::new();
+        for (path_u16, dir) in &snap.directories {
+            if dir.status == DirectoryEnumerationStatus::Success
+                && dir.volume_row_id != 0
+                && path_u16.len() >= 2
+                && path_u16[1] == b':' as u16
+                && path_u16[0] <= 0x7F
+            {
+                let drive = (path_u16[0] as u8).to_ascii_uppercase();
+                if drive.is_ascii_uppercase() {
+                    indexed_drives.insert(drive);
+                }
+            }
+        }
         let mut ms = self.mapping_state.lock();
         ms.section_prefix = section_prefix.to_owned();
         ms.mapped_generation = generation;
         ms.cached_snapshot = Some(snap);
         ms.cached_persistent_coverage = has_persistent;
+        ms.cached_indexed_drives = indexed_drives;
         ms.decode_session_id = session_id;
         true
     }
@@ -703,9 +734,24 @@ impl Inner {
                 {
                     false
                 } else {
+                    let mut indexed_drives = HashSet::new();
+                    for (path_u16, dir) in &snap.directories {
+                        if dir.status == DirectoryEnumerationStatus::Success
+                            && dir.volume_row_id != 0
+                            && path_u16.len() >= 2
+                            && path_u16[1] == b':' as u16
+                            && path_u16[0] <= 0x7F
+                        {
+                            let drive = (path_u16[0] as u8).to_ascii_uppercase();
+                            if drive.is_ascii_uppercase() {
+                                indexed_drives.insert(drive);
+                            }
+                        }
+                    }
                     ms.mapped_generation = req.generation;
                     ms.cached_snapshot = Some(snap);
                     ms.cached_persistent_coverage = has_persistent;
+                    ms.cached_indexed_drives = indexed_drives;
                     true
                 }
             };
@@ -745,7 +791,9 @@ impl Inner {
         ms.mapped_generation = 0;
         ms.cached_snapshot = None;
         ms.cached_persistent_coverage = false;
+        ms.cached_indexed_drives.clear();
         ms.decode_session_id = 0;
+        self.latest_volume_statuses.lock().clear();
     }
 
     /// Foreground-safe O(1) snapshot read: never maps or parses on the UI thread (P4).
@@ -756,6 +804,79 @@ impl Inner {
     fn has_persistent_coverage(&self) -> bool {
         let ms = self.mapping_state.lock();
         ms.cached_snapshot.is_some() && ms.cached_persistent_coverage
+    }
+
+    fn scope_coverage(&self, scope: u8, scope_path: &str) -> ScopeCoverage {
+        let connected = self.running.load(Ordering::Acquire)
+            && *self.connection_state.lock() == BridgeConnectionState::Connected;
+        if !connected {
+            return ScopeCoverage::Uncovered;
+        }
+        let statuses = self.latest_volume_statuses.lock().clone();
+        let ms = self.mapping_state.lock();
+        let Some(ref snap) = ms.cached_snapshot else {
+            return ScopeCoverage::Uncertain;
+        };
+
+        let is_drive_incomplete = |drive_ascii: u8| -> bool {
+            statuses.iter().any(|st| {
+                st.drive_letter <= 0x7F
+                    && st.drive_letter.to_ascii_uppercase() == drive_ascii
+                    && (st.is_scanning || (st.condition_flags & 0x0E) != 0)
+            })
+        };
+
+        // Scope 0 = CurrentDirectory, 1 = CurrentSubtree, 2 = CurrentVolume, 3 = AllIndexedLocations
+        if scope <= 2 && !scope_path.is_empty() {
+            let bytes = scope_path.as_bytes();
+            let scope_drive = if bytes.len() >= 2 && bytes[1] == b':' {
+                Some(bytes[0].to_ascii_uppercase())
+            } else {
+                None
+            };
+            if let Some(dir) = snap.find_directory(scope_path)
+                && dir.status == DirectoryEnumerationStatus::Success
+            {
+                if dir.volume_row_id != 0 {
+                    return if scope_drive.is_some_and(is_drive_incomplete) {
+                        ScopeCoverage::Uncertain
+                    } else {
+                        ScopeCoverage::Covered
+                    };
+                }
+                // Degraded unprivileged folder watch covers the direct folder only (scope 0).
+                return if scope == 0 {
+                    ScopeCoverage::WatchedFolderOnly
+                } else {
+                    ScopeCoverage::Uncertain
+                };
+            }
+
+            if let Some(drive) = scope_drive
+                && ms.cached_indexed_drives.contains(&drive)
+            {
+                return if is_drive_incomplete(drive) {
+                    ScopeCoverage::Uncertain
+                } else {
+                    ScopeCoverage::Covered
+                };
+            }
+            return ScopeCoverage::Uncertain;
+        }
+
+        // AllIndexedLocations: proven covered only when persistent coverage exists and no
+        // reported volume is scanning/partial/pending reconciliation.
+        if !ms.cached_persistent_coverage || ms.cached_indexed_drives.is_empty() {
+            return ScopeCoverage::Uncertain;
+        }
+        if !statuses.is_empty()
+            && statuses
+                .iter()
+                .any(|st| st.is_scanning || (st.condition_flags & 0x0E) != 0)
+        {
+            return ScopeCoverage::Uncertain;
+        }
+        ScopeCoverage::Covered
     }
 
     fn fail_indexed_search_callbacks(&self) {
@@ -1500,6 +1621,7 @@ impl Inner {
                                 last_error: 0,
                             })
                             .collect();
+                        *self.latest_volume_statuses.lock() = converted.clone();
                         let cb = self.volume_status_callbacks.lock().1.pop_front();
                         if let Some(item) = cb {
                             (item.callback)(converted);
@@ -1927,6 +2049,21 @@ impl EngineClient {
         self.inner.has_persistent_coverage()
     }
 
+    #[must_use]
+    pub fn is_privileged_active(&self) -> bool {
+        self.inner.privileged_active.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn scope_coverage(&self, scope: u8, scope_path: &str) -> ScopeCoverage {
+        self.inner.scope_coverage(scope, scope_path)
+    }
+
+    #[must_use]
+    pub fn pending_indexed_search_count(&self) -> usize {
+        self.inner.indexed_search_callbacks.lock().len()
+    }
+
     pub fn retry_connect(&self) {
         let (lock, cv) = &self.inner.retry_state;
         *lock.lock() = true;
@@ -1979,7 +2116,62 @@ impl EngineClient {
         max_results: u32,
         callback: IndexedSearchCallback,
     ) -> u64 {
-        let request_id = self.inner.last_request_id.fetch_add(1, Ordering::AcqRel) + 1;
+        self.request_indexed_search_with_lane(
+            0,
+            query,
+            scope,
+            scope_path,
+            sort_field,
+            descending,
+            max_results,
+            callback,
+        )
+    }
+
+    /// Submits an indexed search tagged with a per-pane lane (`pane_idx` 0 -> lane 1,
+    /// `pane_idx` 1 -> lane 2) so two panes sharing one connection never supersede each
+    /// other on the engine coordinator while older servers treat the 64-bit `request_id`
+    /// as an opaque non-zero identifier (Q1).
+    #[allow(clippy::too_many_arguments)]
+    pub fn request_indexed_search_for_pane(
+        &self,
+        pane_idx: usize,
+        query: &str,
+        scope: u8,
+        scope_path: &str,
+        sort_field: u8,
+        descending: bool,
+        max_results: u32,
+        callback: IndexedSearchCallback,
+    ) -> u64 {
+        let lane = ((pane_idx.min(1)) as u8) + 1;
+        self.request_indexed_search_with_lane(
+            lane,
+            query,
+            scope,
+            scope_path,
+            sort_field,
+            descending,
+            max_results,
+            callback,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn request_indexed_search_with_lane(
+        &self,
+        lane: u8,
+        query: &str,
+        scope: u8,
+        scope_path: &str,
+        sort_field: u8,
+        descending: bool,
+        max_results: u32,
+        callback: IndexedSearchCallback,
+    ) -> u64 {
+        let seq =
+            (self.inner.last_request_id.fetch_add(1, Ordering::AcqRel) + 1) & 0x00FF_FFFF_FFFF_FFFF;
+        let request_id = ((u64::from(lane) & 0xFF) << 56) | seq.max(1);
         self.inner
             .indexed_search_callbacks
             .lock()
@@ -3381,5 +3573,321 @@ mod tests {
 
         client.stop();
         listener.stop();
+    }
+
+    #[test]
+    fn q1_q2_shared_client_pane_callbacks_retire_and_mode_separate_from_coverage() {
+        use ff_ipc::pipe_listener::{DEFAULT_MAX_CONCURRENT_CONNECTIONS, PipeListener};
+        use ff_protocol::snapshot_format::{
+            K_SNAPSHOT_FORMAT_VERSION, SnapshotSharedHeader, serialize_snapshot,
+        };
+        use ff_protocol::ui_protocol::{
+            EngineStatusPayload, IndexedSearchCandidate, PrivilegedPathStatus,
+            parse_indexed_search_request, serialize_indexed_search_response_v2,
+        };
+        use windows::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MapViewOfFile, PAGE_READWRITE, UnmapViewOfFile,
+        };
+
+        let pipe_name = format!(
+            r"\\.\pipe\FastFilesTest.Q1Q2.{}.{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let section_prefix = format!(
+            r"Local\FastFiles.Q1Q2Snap.{}.{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+
+        // Snapshot has C:\Indexed (volume_row_id=1) AND E:\Watched (volume_row_id=0, folder-watch).
+        // Drive D:\ is NOT indexed at all, even though we will report PrivilegedPathStatus::Active!
+        let mut dirs = BTreeMap::new();
+        dirs.insert(
+            r"C:\Indexed".encode_utf16().collect::<Vec<u16>>(),
+            SnapshotDirectory {
+                status: DirectoryEnumerationStatus::Success,
+                volume_row_id: 1,
+                directory_id_low: 10,
+                entries: vec![SnapshotDirectoryEntry {
+                    name: "ok.txt".encode_utf16().collect(),
+                    volume_row_id: 1,
+                    file_id_low: 11,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        dirs.insert(
+            r"E:\Watched".encode_utf16().collect::<Vec<u16>>(),
+            SnapshotDirectory {
+                status: DirectoryEnumerationStatus::Success,
+                volume_row_id: 0,
+                entries: vec![SnapshotDirectoryEntry {
+                    name: "watch.txt".encode_utf16().collect(),
+                    volume_row_id: 0,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        );
+        let raw_payload = serialize_snapshot(&dirs).expect("serialize snapshot");
+        let _snap1 = {
+            let name = format!("{section_prefix}.1");
+            let wide = to_wide_null(&name);
+            let total_size = (SnapshotSharedHeader::WIRE_SIZE + raw_payload.len()) as u32;
+            // SAFETY: Creating test pagefile-backed shared memory mapping.
+            let raw = unsafe {
+                CreateFileMappingW(
+                    INVALID_HANDLE_VALUE,
+                    None,
+                    PAGE_READWRITE,
+                    0,
+                    total_size,
+                    PCWSTR(wide.as_ptr()),
+                )
+            }
+            .expect("CreateFileMappingW");
+            let handle = Win32OwnedHandle::from_raw(raw).expect("valid handle");
+            // SAFETY: Writing header and payload into freshly created mapping.
+            unsafe {
+                let view = MapViewOfFile(raw, FILE_MAP_WRITE, 0, 0, total_size as usize);
+                assert!(!view.Value.is_null());
+                let hdr = SnapshotSharedHeader {
+                    format_version: K_SNAPSHOT_FORMAT_VERSION,
+                    reserved: 0,
+                    generation: 1,
+                    payload_size_bytes: raw_payload.len() as u64,
+                };
+                let hdr_bytes = hdr.to_le_bytes();
+                std::ptr::copy_nonoverlapping(
+                    hdr_bytes.as_ptr(),
+                    view.Value.cast::<u8>(),
+                    SnapshotSharedHeader::WIRE_SIZE,
+                );
+                std::ptr::copy_nonoverlapping(
+                    raw_payload.as_ptr(),
+                    view.Value.cast::<u8>().add(SnapshotSharedHeader::WIRE_SIZE),
+                    raw_payload.len(),
+                );
+                let _ = UnmapViewOfFile(view);
+            }
+            handle
+        };
+
+        let sec_for_srv = section_prefix.clone();
+        let listener = PipeListener::new();
+        listener
+            .start_with_shutdown(
+                &pipe_name,
+                None,
+                DEFAULT_MAX_CONCURRENT_CONNECTIONS,
+                move |pipe, stop| {
+                    let deadline = Some(Instant::now() + Duration::from_secs(5));
+                    let (st, fr) =
+                        read_frame_overlapped_detailed(&pipe, Some(stop.as_ref()), deadline);
+                    if st != FrameReadStatus::Ok || fr.is_none() {
+                        return;
+                    }
+                    let ack = SubscribeAckPayload {
+                        generation_id: 1,
+                        section_name: sec_for_srv.encode_utf16().collect(),
+                    }
+                    .encode()
+                    .unwrap();
+                    let _ = write_frame_overlapped(
+                        &pipe,
+                        UiMessageType::SubscribeAck.to_u16(),
+                        &ack,
+                        Some(stop.as_ref()),
+                        deadline,
+                    );
+                    // Report PrivilegedPathStatus::Active (mode flag) to verify Q2 does NOT
+                    // treat mode as proof of coverage for unindexed drive D:\!
+                    let status_bytes = EngineStatusPayload {
+                        status: PrivilegedPathStatus::Active,
+                    }
+                    .to_le_bytes();
+                    let _ = write_frame_overlapped(
+                        &pipe,
+                        UiMessageType::EngineStatus.to_u16(),
+                        &status_bytes,
+                        Some(stop.as_ref()),
+                        deadline,
+                    );
+
+                    // Collect 2 pane search requests, then reply OUT OF ORDER (pane 1 first, pane 0 second)!
+                    let mut reqs = Vec::new();
+                    while reqs.len() < 2 && stop.wait(0) != 0 {
+                        let (rs, rf) = read_frame_overlapped_detailed(
+                            &pipe,
+                            Some(stop.as_ref()),
+                            Some(Instant::now() + Duration::from_secs(3)),
+                        );
+                        if rs != FrameReadStatus::Ok {
+                            break;
+                        }
+                        if let Some(f) = rf
+                            && f.header.message_type == UiMessageType::RequestIndexedSearch.to_u16()
+                            && let Some(parsed) = parse_indexed_search_request(&f.payload)
+                        {
+                            reqs.push(parsed);
+                        }
+                    }
+                    for r in reqs.into_iter().rev() {
+                        let resp = IndexedSearchResponse {
+                            request_id: r.request_id,
+                            status: IndexedSearchStatus::Completed,
+                            truncated: false,
+                            candidates: vec![IndexedSearchCandidate {
+                                name: r.query.clone(),
+                                folder: r.scope_path.clone(),
+                                volume_id: 1,
+                                id: r.request_id & 0xFFFF,
+                                ..Default::default()
+                            }],
+                        };
+                        let (bytes, _) = serialize_indexed_search_response_v2(&resp).unwrap();
+                        let _ = write_frame_overlapped(
+                            &pipe,
+                            UiMessageType::IndexedSearchResultV2.to_u16(),
+                            &bytes,
+                            Some(stop.as_ref()),
+                            Some(Instant::now() + Duration::from_secs(3)),
+                        );
+                    }
+                    // Keep pipe open until client stops so cancel/disconnect retirement can be checked.
+                    while stop.wait(0) != 0 {
+                        let (rs, _) = read_frame_overlapped_detailed(
+                            &pipe,
+                            Some(stop.as_ref()),
+                            Some(Instant::now() + Duration::from_millis(50)),
+                        );
+                        if rs == FrameReadStatus::Disconnected || rs == FrameReadStatus::Cancelled {
+                            break;
+                        }
+                    }
+                },
+            )
+            .expect("start listener");
+
+        let connected = Arc::new((Mutex::new(false), Condvar::new()));
+        let conn_cb = Arc::clone(&connected);
+        let client = EngineClient::new();
+        client.start(
+            Arc::new(|_| {}),
+            Arc::new(move |st, priv_active| {
+                if st == EngineConnectionState::Connected && priv_active {
+                    *conn_cb.0.lock() = true;
+                    conn_cb.1.notify_all();
+                }
+            }),
+            Arc::new(|_, _| {}),
+            Some(&pipe_name),
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        {
+            let mut g = connected.0.lock();
+            while !*g {
+                assert!(!connected.1.wait_until(&mut g, deadline).timed_out());
+            }
+        }
+
+        // Q2: Privileged mode is active, yet coverage is strictly scope-specific!
+        assert!(client.is_privileged_active());
+        assert_eq!(
+            client.scope_coverage(1, r"C:\Indexed"),
+            ScopeCoverage::Covered
+        );
+        assert_eq!(
+            client.scope_coverage(0, r"E:\Watched"),
+            ScopeCoverage::WatchedFolderOnly
+        );
+        assert_eq!(
+            client.scope_coverage(1, r"E:\Watched"),
+            ScopeCoverage::Uncertain
+        );
+        assert_eq!(
+            client.scope_coverage(1, r"D:\Unindexed"),
+            ScopeCoverage::Uncertain
+        );
+
+        // Q1: Two overlapping pane searches on same EngineClient settle out of order cleanly!
+        let replies = Arc::new((Mutex::new(Vec::new()), Condvar::new()));
+        let r0_cb = Arc::clone(&replies);
+        let r1_cb = Arc::clone(&replies);
+        let req0 = client.request_indexed_search_for_pane(
+            0,
+            "alpha",
+            1,
+            r"C:\Indexed",
+            3,
+            true,
+            500,
+            Box::new(move |resp| {
+                r0_cb.0.lock().push((0usize, resp));
+                r0_cb.1.notify_all();
+            }),
+        );
+        let req1 = client.request_indexed_search_for_pane(
+            1,
+            "beta",
+            1,
+            r"E:\Watched",
+            1,
+            false,
+            500,
+            Box::new(move |resp| {
+                r1_cb.0.lock().push((1usize, resp));
+                r1_cb.1.notify_all();
+            }),
+        );
+        assert_eq!(req0 >> 56, 1);
+        assert_eq!(req1 >> 56, 2);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        {
+            let mut g = replies.0.lock();
+            while g.len() < 2 {
+                assert!(!replies.1.wait_until(&mut g, deadline).timed_out());
+            }
+            assert_eq!(g[0].0, 1);
+            assert_eq!(g[0].1.request_id, req1);
+            assert_eq!(g[1].0, 0);
+            assert_eq!(g[1].1.request_id, req0);
+        }
+        assert_eq!(client.pending_indexed_search_count(), 0);
+
+        // Cancellation immediately retires callback ownership without leaking.
+        let cancelled_fired = Arc::new(AtomicBool::new(false));
+        let cf_cb = Arc::clone(&cancelled_fired);
+        let req_c = client.request_indexed_search_for_pane(
+            0,
+            "cancel_me",
+            1,
+            r"C:\Indexed",
+            0,
+            false,
+            500,
+            Box::new(move |_| {
+                cf_cb.store(true, Ordering::Release);
+            }),
+        );
+        assert_eq!(client.pending_indexed_search_count(), 1);
+        client.cancel_indexed_search(req_c);
+        assert_eq!(client.pending_indexed_search_count(), 0);
+        assert!(!cancelled_fired.load(Ordering::Acquire));
+
+        client.stop();
+        listener.stop();
+        assert_eq!(client.pending_indexed_search_count(), 0);
     }
 }

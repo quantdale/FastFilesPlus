@@ -317,12 +317,20 @@ struct QueuedSearchJob {
     request: IndexedSearchRequest,
 }
 
+const K_SEARCH_LANE_SHIFT: u32 = 56;
+
+#[inline]
+const fn search_lane_of(request_id: u64) -> u8 {
+    let raw = (request_id >> K_SEARCH_LANE_SHIFT) as u8;
+    if raw <= 2 { raw } else { 0 }
+}
+
 struct SearchCoordinatorState {
     stopping: bool,
     active_count: usize,
     next_job_seq: u64,
     queue: VecDeque<QueuedSearchJob>,
-    latest_job_by_client: HashMap<u64, (u64, u64)>,
+    latest_job_by_lane: HashMap<(u64, u8), (u64, u64)>,
     active_jobs: HashSet<u64>,
     cancelled_jobs: HashSet<u64>,
 }
@@ -342,7 +350,7 @@ impl SearchCoordinator {
                 active_count: 0,
                 next_job_seq: 1,
                 queue: VecDeque::new(),
-                latest_job_by_client: HashMap::new(),
+                latest_job_by_lane: HashMap::new(),
                 active_jobs: HashSet::new(),
                 cancelled_jobs: HashSet::new(),
             }),
@@ -359,7 +367,7 @@ impl SearchCoordinator {
             guard.queue.clear();
             guard.active_jobs.clear();
             guard.cancelled_jobs.clear();
-            guard.latest_job_by_client.clear();
+            guard.latest_job_by_lane.clear();
         }
         let mut handles = self.workers.lock();
         handles.clear();
@@ -393,23 +401,38 @@ impl SearchCoordinator {
         }
     }
 
+    /// Enqueues a search request for `client_id` keyed by `(client_id, lane)`.
+    /// Legacy untagged requests (`lane == 0`) preserve exact per-client supersession;
+    /// dual-pane tagged requests (`lane == 1` or `2`) execute and cancel independently
+    /// on the same connection. Returns `(job_seq, superseded_request_id)` so callers can
+    /// deliver a terminal `Cancelled` reply for any server-superseded request.
     fn enqueue(
         &self,
         client_id: u64,
         request: IndexedSearchRequest,
-    ) -> Result<u64, (u64, IndexedSearchStatus)> {
+    ) -> Result<(u64, Option<u64>), (u64, IndexedSearchStatus)> {
         let request_id = request.request_id;
+        let lane = search_lane_of(request_id);
         let mut guard = self.state.lock();
         if guard.stopping {
             return Err((request_id, IndexedSearchStatus::Unavailable));
         }
 
-        if let Some((_, prev_seq)) = guard.latest_job_by_client.get(&client_id).copied()
-            && guard.active_jobs.contains(&prev_seq)
+        let mut superseded_req_id = None;
+        if let Some((prev_req_id, prev_seq)) =
+            guard.latest_job_by_lane.get(&(client_id, lane)).copied()
         {
-            guard.cancelled_jobs.insert(prev_seq);
+            let was_queued = guard.queue.iter().any(|j| j.job_seq == prev_seq);
+            let was_active = guard.active_jobs.contains(&prev_seq);
+            let was_already_cancelled = guard.cancelled_jobs.contains(&prev_seq);
+            if (was_queued || was_active) && !was_already_cancelled {
+                superseded_req_id = Some(prev_req_id);
+            }
+            if was_active {
+                guard.cancelled_jobs.insert(prev_seq);
+            }
+            guard.queue.retain(|j| j.job_seq != prev_seq);
         }
-        guard.queue.retain(|j| j.client_id != client_id);
 
         if guard.queue.len() >= K_MAX_QUEUED_SEARCHES {
             return Err((request_id, IndexedSearchStatus::Unavailable));
@@ -418,8 +441,8 @@ impl SearchCoordinator {
         let job_seq = guard.next_job_seq;
         guard.next_job_seq = guard.next_job_seq.wrapping_add(1).max(1);
         guard
-            .latest_job_by_client
-            .insert(client_id, (request_id, job_seq));
+            .latest_job_by_lane
+            .insert((client_id, lane), (request_id, job_seq));
 
         guard.queue.push_back(QueuedSearchJob {
             job_seq,
@@ -428,10 +451,11 @@ impl SearchCoordinator {
             request,
         });
         self.cv.notify_one();
-        Ok(job_seq)
+        Ok((job_seq, superseded_req_id))
     }
 
     fn cancel(&self, client_id: u64, request_id: u64) {
+        let lane = search_lane_of(request_id);
         let mut guard = self.state.lock();
         let before_len = guard.queue.len();
         guard
@@ -439,11 +463,11 @@ impl SearchCoordinator {
             .retain(|j| !(j.client_id == client_id && j.request_id == request_id));
         let removed_from_queue = guard.queue.len() < before_len;
 
-        if let Some(&(latest_req, latest_seq)) = guard.latest_job_by_client.get(&client_id)
+        if let Some(&(latest_req, latest_seq)) = guard.latest_job_by_lane.get(&(client_id, lane))
             && latest_req == request_id
         {
             if removed_from_queue {
-                guard.latest_job_by_client.remove(&client_id);
+                guard.latest_job_by_lane.remove(&(client_id, lane));
             } else if guard.active_jobs.contains(&latest_seq) {
                 guard.cancelled_jobs.insert(latest_seq);
             }
@@ -453,27 +477,44 @@ impl SearchCoordinator {
     fn remove_client(&self, client_id: u64) {
         let mut guard = self.state.lock();
         guard.queue.retain(|j| j.client_id != client_id);
-        if let Some((_, latest_seq)) = guard.latest_job_by_client.remove(&client_id)
-            && guard.active_jobs.contains(&latest_seq)
-        {
-            guard.cancelled_jobs.insert(latest_seq);
+        let keys: Vec<(u64, u8)> = guard
+            .latest_job_by_lane
+            .keys()
+            .copied()
+            .filter(|&(cid, _)| cid == client_id)
+            .collect();
+        for key in keys {
+            if let Some((_, seq)) = guard.latest_job_by_lane.remove(&key)
+                && guard.active_jobs.contains(&seq)
+            {
+                guard.cancelled_jobs.insert(seq);
+            }
         }
     }
 
-    fn is_job_cancelled(&self, client_id: u64, job_seq: u64) -> bool {
+    fn is_job_cancelled(&self, client_id: u64, request_id: u64, job_seq: u64) -> bool {
+        let lane = search_lane_of(request_id);
         let guard = self.state.lock();
         guard.stopping
             || guard.cancelled_jobs.contains(&job_seq)
             || guard
-                .latest_job_by_client
-                .get(&client_id)
+                .latest_job_by_lane
+                .get(&(client_id, lane))
                 .is_none_or(|&(_, latest_seq)| latest_seq != job_seq)
     }
 
-    fn finish_job(&self, job_seq: u64) {
+    fn finish_job(&self, client_id: u64, request_id: u64, job_seq: u64) {
+        let lane = search_lane_of(request_id);
         let mut guard = self.state.lock();
         guard.active_jobs.remove(&job_seq);
         guard.cancelled_jobs.remove(&job_seq);
+        if guard
+            .latest_job_by_lane
+            .get(&(client_id, lane))
+            .is_some_and(|&(_, seq)| seq == job_seq)
+        {
+            guard.latest_job_by_lane.remove(&(client_id, lane));
+        }
         guard.active_count = guard.active_count.saturating_sub(1);
         if guard.active_count == 0 {
             self.drained_cv.notify_all();
@@ -2195,8 +2236,18 @@ impl UiServer {
                 let Some(req) = parse_indexed_search_request(payload) else {
                     return;
                 };
-                if let Err((request_id, status)) = self.search_coordinator.enqueue(client.id, req) {
-                    self.send_search_error_response(client, request_id, status);
+                match self.search_coordinator.enqueue(client.id, req) {
+                    Ok((_, Some(superseded_req_id))) => {
+                        self.send_search_error_response(
+                            client,
+                            superseded_req_id,
+                            IndexedSearchStatus::Cancelled,
+                        );
+                    }
+                    Ok((_, None)) => {}
+                    Err((request_id, status)) => {
+                        self.send_search_error_response(client, request_id, status);
+                    }
                 }
             }
             UiMessageType::CancelIndexedSearch => {
@@ -2664,19 +2715,21 @@ impl UiServer {
 
             if !self
                 .search_coordinator
-                .is_job_cancelled(job.client_id, job.job_seq)
+                .is_job_cancelled(job.client_id, job.request_id, job.job_seq)
             {
                 let client = self.clients.lock().get(&job.client_id).cloned();
                 if let Some(client) = client {
                     let coordinator = &self.search_coordinator;
-                    let cancel_check = || coordinator.is_job_cancelled(job.client_id, job.job_seq);
+                    let cancel_check =
+                        || coordinator.is_job_cancelled(job.client_id, job.request_id, job.job_seq);
                     let resp =
                         self.pipeline
                             .search_indexed(&job.request, None, Some(&cancel_check));
-                    if !self
-                        .search_coordinator
-                        .is_job_cancelled(job.client_id, job.job_seq)
-                    {
+                    if !self.search_coordinator.is_job_cancelled(
+                        job.client_id,
+                        job.request_id,
+                        job.job_seq,
+                    ) {
                         if let Some((v2_bytes, _truncated)) =
                             serialize_indexed_search_response_v2(&resp)
                         {
@@ -2689,7 +2742,8 @@ impl UiServer {
                 }
             }
 
-            self.search_coordinator.finish_job(job.job_seq);
+            self.search_coordinator
+                .finish_job(job.client_id, job.request_id, job.job_seq);
         }
     }
 
@@ -3057,16 +3111,34 @@ mod tests {
             max_results: 16,
         };
 
-        let job10 = coord.enqueue(1, make_req(10)).unwrap();
-        let job11 = coord.enqueue(1, make_req(11)).unwrap();
-        assert!(coord.is_job_cancelled(1, job10));
-        assert!(!coord.is_job_cancelled(1, job11));
+        let (job10, sup0) = coord.enqueue(1, make_req(10)).unwrap();
+        assert_eq!(sup0, None);
+        let (job11, sup1) = coord.enqueue(1, make_req(11)).unwrap();
+        assert_eq!(sup1, Some(10));
+        assert!(coord.is_job_cancelled(1, 10, job10));
+        assert!(!coord.is_job_cancelled(1, 11, job11));
 
         // Reusing request_id = 10 after cancellation allocates a fresh active job_seq.
         coord.cancel(1, 11);
-        assert!(coord.is_job_cancelled(1, job11));
-        let reused10 = coord.enqueue(1, make_req(10)).unwrap();
-        assert!(!coord.is_job_cancelled(1, reused10));
+        assert!(coord.is_job_cancelled(1, 11, job11));
+        let (reused10, sup2) = coord.enqueue(1, make_req(10)).unwrap();
+        assert_eq!(sup2, None);
+        assert!(!coord.is_job_cancelled(1, 10, reused10));
+
+        // Pane-tagged lanes (lane 1 & lane 2) on the same client do NOT supersede each other.
+        let p0_req = (1u64 << K_SEARCH_LANE_SHIFT) | 100;
+        let p1_req = (2u64 << K_SEARCH_LANE_SHIFT) | 101;
+        let (p0_seq, p0_sup) = coord.enqueue(1, make_req(p0_req)).unwrap();
+        let (p1_seq, p1_sup) = coord.enqueue(1, make_req(p1_req)).unwrap();
+        assert_eq!(p0_sup, None);
+        assert_eq!(p1_sup, None);
+        assert!(!coord.is_job_cancelled(1, p0_req, p0_seq));
+        assert!(!coord.is_job_cancelled(1, p1_req, p1_seq));
+        // Cancelling pane 0 does NOT cancel pane 1.
+        coord.cancel(1, p0_req);
+        assert!(coord.is_job_cancelled(1, p0_req, p0_seq));
+        assert!(!coord.is_job_cancelled(1, p1_req, p1_seq));
+        coord.cancel(1, p1_req);
 
         for cid in 2..=8u64 {
             assert!(coord.enqueue(cid, make_req(1)).is_ok());
