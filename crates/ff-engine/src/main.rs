@@ -18,6 +18,7 @@ use ff_engine::index_pipeline::{
 };
 use ff_engine::privileged_connection::{ConnectionState, PrivilegedConnection, UnavailableReason};
 use ff_engine::snapshot_publisher::SnapshotPublisher;
+use ff_engine::teardown_deadline::TeardownDeadline;
 use ff_engine::ui_server::UiServer;
 use ff_engine::volume_session_manager::VolumeSessionManager;
 use ff_ipc::handle::OwnedHandle;
@@ -78,6 +79,8 @@ const K_SQLITE_OPEN_RETRY_DELAY: Duration = Duration::from_millis(500);
 const K_UI_OWNED_ZERO_CLIENT_GRACE: Duration = Duration::from_secs(2);
 const K_CONSOLE_CTRL_DRAIN_WAIT: Duration = Duration::from_millis(4500);
 const K_TEARDOWN_WATCHDOG_TIMEOUT: Duration = Duration::from_secs(10);
+/// The search index of a large drive takes several seconds to rebuild or save.
+const K_TEARDOWN_INDEX_STEP_TIMEOUT: Duration = Duration::from_secs(30);
 const K_TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
 
 #[repr(C)]
@@ -799,11 +802,12 @@ fn main() {
         }
     }
 
-    // 10s teardown watchdog so no hung pipe/Win32 handle can strand the session process.
-    let teardown_done = Arc::new(AtomicBool::new(false));
+    // Teardown watchdog so no hung pipe/Win32 handle can strand the session process. Each step
+    // has its own limit: closing during a crawl legitimately refreshes the search index twice.
+    let teardown = Arc::new(TeardownDeadline::new(K_TEARDOWN_INDEX_STEP_TIMEOUT));
     let in_pipeline_close = Arc::new(AtomicBool::new(false));
     {
-        let done = Arc::clone(&teardown_done);
+        let watched = Arc::clone(&teardown);
         let pipe_wd = Arc::clone(&pipeline);
         let in_close = Arc::clone(&in_pipeline_close);
         let path_str = exe_path
@@ -812,8 +816,7 @@ fn main() {
         let _ = thread::Builder::new()
             .name("ff-teardown-watchdog".to_owned())
             .spawn(move || {
-                thread::sleep(K_TEARDOWN_WATCHDOG_TIMEOUT);
-                if !done.load(Ordering::Acquire) {
+                if watched.wait_until_stuck() {
                     let _ = append_diagnostic(
                         &DiagnosticEvent {
                             category: DiagnosticCategory::VolumeStateTransition,
@@ -827,7 +830,7 @@ fn main() {
                     if !in_close.load(Ordering::Acquire) {
                         pipe_wd.try_emergency_close();
                     }
-                    // SAFETY: Force-terminates wedged process after bounded 10s teardown watchdog.
+                    // SAFETY: Force-terminates wedged process after a teardown step overran.
                     unsafe {
                         let _ = TerminateProcess(GetCurrentProcess(), 0);
                     }
@@ -843,23 +846,30 @@ fn main() {
     // Quiesce all writers and background producers BEFORE capturing the final settled compact
     // snapshot so no late commit can slip in after the snapshot is built or restamp an obsolete
     // cache with the final DB header.
+    teardown.begin_step(K_TEARDOWN_WATCHDOG_TIMEOUT);
     pipeline.begin_shutdown();
     if let Some(h) = db_init_handle {
         let _ = h.join();
     }
     idle_manager.stop();
+    teardown.begin_step(K_TEARDOWN_WATCHDOG_TIMEOUT);
     background_crawler.stop();
+    teardown.begin_step(K_TEARDOWN_WATCHDOG_TIMEOUT);
     ui_server.stop();
+    teardown.begin_step(K_TEARDOWN_WATCHDOG_TIMEOUT);
     volume_manager.stop();
     watcher.unwatch_all();
     snapshot_publisher.stop();
 
+    teardown.begin_step(K_TEARDOWN_INDEX_STEP_TIMEOUT);
     let compact_for_shutdown = pipeline.prepare_settled_compact_snapshot_for_shutdown();
 
+    teardown.begin_step(K_TEARDOWN_WATCHDOG_TIMEOUT);
     in_pipeline_close.store(true, Ordering::Release);
     pipeline.close();
     in_pipeline_close.store(false, Ordering::Release);
 
+    teardown.begin_step(K_TEARDOWN_INDEX_STEP_TIMEOUT);
     match compact_for_shutdown {
         ShutdownCompactSnapshot::Settled(compact_snap) => {
             let _ = IndexPipeline::persist_compact_cache_settled(
@@ -876,6 +886,7 @@ fn main() {
         ShutdownCompactSnapshot::StoreNotOpen => {}
     }
 
+    teardown.begin_step(K_TEARDOWN_WATCHDOG_TIMEOUT);
     if let Some(h) = msg_thread {
         let hwnd = MESSAGE_WINDOW_HWND.load(Ordering::Acquire);
         if hwnd != 0 {
@@ -887,7 +898,7 @@ fn main() {
         let _ = h.join();
     }
 
-    teardown_done.store(true, Ordering::Release);
+    teardown.finish();
     SHUTDOWN_COMPLETED.store(true, Ordering::Release);
     {
         let _done_guard = TEARDOWN_DONE_LOCK.lock();
