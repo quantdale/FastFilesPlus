@@ -2840,6 +2840,7 @@ fn d1_d2_indexed_shallow_deep_refresh_disable_and_watch_overflow_failures() {
         Arc::clone(&vm),
         Arc::clone(&crawler),
     ));
+    server.assume_index_current_for_testing();
     assert!(server.start(sid, Some(&pipe_name)));
     server.publish_snapshot();
 

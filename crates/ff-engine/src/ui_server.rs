@@ -79,6 +79,8 @@ const K_MAX_AGGREGATE_WAITERS_PER_KEY: usize = 32;
 const K_MAX_AGGREGATE_WAITERS_TOTAL: usize = 128;
 const K_MAX_INDEXED_WATCHED_DIRECTORIES: usize = 16_384;
 const K_MAX_DEGRADED_WATCHED_DIRECTORIES: usize = 1_024;
+/// Requester of work that the engine starts itself. Client ids start at 1.
+const K_NO_CLIENT: u64 = 0;
 const K_PIPE_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const K_REBALANCE_BATCH_THRESHOLD: usize = 64;
 const K_DEFAULT_MAX_OUTBOUND_DISCRETE_FRAMES: usize = 64;
@@ -956,6 +958,8 @@ struct WatchedEntry {
     content_rev: u64,
     /// The `content_rev` that the current generation holds, if clients can read this entry there.
     visible_rev: Option<u64>,
+    /// Index state whose identities a listing read from disk already carries.
+    identity_epoch: Option<(u64, u64)>,
 }
 
 impl WatchedEntry {
@@ -1084,6 +1088,7 @@ impl WorkingSetState {
                 last_touch: seq,
                 content_rev: self.revision,
                 visible_rev: None,
+                identity_epoch: None,
             },
         ) {
             let prev_indexed = prev.source.is_indexed();
@@ -1244,6 +1249,7 @@ pub struct UiServer {
     directory_hook: Mutex<Option<UiServerDirectoryHook>>,
     publish_hook: Mutex<Option<UiServerPublishHook>>,
     publish_failure_injected: AtomicBool,
+    index_assumed_current: AtomicBool,
     aggregate_hook: Mutex<Option<UiServerAggregateHook>>,
     dir_enum_fault_injector: Mutex<Option<DirectoryEnumeratorFaultInjector>>,
     peer_session_verification_enabled: AtomicBool,
@@ -1304,6 +1310,7 @@ impl UiServer {
             directory_hook: Mutex::new(None),
             publish_hook: Mutex::new(None),
             publish_failure_injected: AtomicBool::new(false),
+            index_assumed_current: AtomicBool::new(false),
             aggregate_hook: Mutex::new(None),
             dir_enum_fault_injector: Mutex::new(None),
             peer_session_verification_enabled: AtomicBool::new(true),
@@ -1334,6 +1341,7 @@ impl UiServer {
         self.volume_manager
             .set_volume_status_change_callback(Some(Arc::new(move |statuses| {
                 if let Some(srv) = srv_weak.upgrade() {
+                    srv.relist_folders_without_current_index();
                     srv.broadcast_volume_status(statuses);
                 }
             })));
@@ -1377,6 +1385,17 @@ impl UiServer {
     #[doc(hidden)]
     pub fn set_publish_hook_for_testing(&self, hook: Option<UiServerPublishHook>) {
         *self.publish_hook.lock() = hook;
+    }
+
+    /// Serves folder contents from the index as if a change journal kept it current.
+    #[doc(hidden)]
+    pub fn assume_index_current_for_testing(&self) {
+        self.index_assumed_current.store(true, Ordering::Release);
+    }
+
+    fn is_index_current(&self, volume_row_id: VolumeRowId) -> bool {
+        self.index_assumed_current.load(Ordering::Acquire)
+            || self.volume_manager.is_index_current(volume_row_id)
     }
 
     /// Makes every attempt to create a snapshot mapping fail while set.
@@ -1789,7 +1808,15 @@ impl UiServer {
             (b.global_warmup_dir_budget, b.max_payload_bytes)
         };
 
+        struct PendingIdentityRefresh {
+            key: Vec<u16>,
+            canonical_path: Vec<u16>,
+            owner_token: u64,
+            directory: SnapshotDirectory,
+            index_epoch: (u64, u64),
+        }
         struct ActiveVolumeInfo {
+            is_current: bool,
             volume_id: VolumeRowId,
             prefix: Vec<u16>,
             epoch: (u64, u64),
@@ -1845,9 +1872,11 @@ impl UiServer {
             for (idx, (vol_id, drive)) in resolved_active.into_iter().enumerate() {
                 let prefix = vec![drive, b':' as u16];
                 let vol_epoch = self.pipeline.volume_snapshot_epoch(vol_id);
+                let is_current = self.is_index_current(vol_id);
                 active_vols_info.insert(
                     vol_id,
                     ActiveVolumeInfo {
+                        is_current,
                         volume_id: vol_id,
                         prefix: prefix.clone(),
                         epoch: vol_epoch,
@@ -1856,13 +1885,19 @@ impl UiServer {
                 active_drive_map.insert(
                     fold_ascii_char(drive),
                     ActiveVolumeInfo {
+                        is_current,
                         volume_id: vol_id,
                         prefix: prefix.clone(),
                         epoch: vol_epoch,
                     },
                 );
-                let vol_budget =
+                let mut vol_budget =
                     (base_share + usize::from(idx < remainder)).min(remaining_global_warmup);
+                if !is_current {
+                    // Crawled folders may be out of date or not filled in yet, so they are not
+                    // offered unasked. The root alone still tells clients the drive is indexed.
+                    vol_budget = vol_budget.min(1);
+                }
                 if vol_budget == 0 {
                     continue;
                 }
@@ -1888,6 +1923,7 @@ impl UiServer {
         let mut stale_indexed: Vec<PendingIndexedRefresh> = Vec::new();
         let mut lost_coverage_indexed: Vec<(Vec<u16>, u64)> = Vec::new();
         let mut promotable_degraded: Vec<PendingIndexedRefresh> = Vec::new();
+        let mut identity_refreshes: Vec<PendingIdentityRefresh> = Vec::new();
         let mut uncovered_degraded: Vec<(Vec<u16>, Vec<u16>, u64)> = Vec::new();
 
         {
@@ -1899,7 +1935,8 @@ impl UiServer {
                         source_epoch,
                     } => {
                         if let Some(info) = active_vols_info.get(&volume_row_id) {
-                            if source_epoch != info.epoch {
+                            // `relist_folders_without_current_index` replaces the others.
+                            if info.is_current && source_epoch != info.epoch {
                                 stale_indexed.push(PendingIndexedRefresh {
                                     key: key.clone(),
                                     canonical_path: entry.canonical_path.clone(),
@@ -1913,11 +1950,27 @@ impl UiServer {
                         }
                     }
                     WatchSource::Degraded { watch_state } => {
-                        if entry.canonical_path.len() >= 2
+                        let covering_volume = if entry.canonical_path.len() >= 2
                             && entry.canonical_path[1] == b':' as u16
-                            && let Some(info) =
-                                active_drive_map.get(&fold_ascii_char(entry.canonical_path[0]))
                         {
+                            active_drive_map.get(&fold_ascii_char(entry.canonical_path[0]))
+                        } else {
+                            None
+                        };
+                        if let Some(info) = covering_volume
+                            && !info.is_current
+                            && watch_state != DegradedWatchState::Uncovered
+                            && entry.identity_epoch != Some(info.epoch)
+                        {
+                            identity_refreshes.push(PendingIdentityRefresh {
+                                key: key.clone(),
+                                canonical_path: entry.canonical_path.clone(),
+                                owner_token: entry.owner_token,
+                                directory: entry.directory.clone(),
+                                index_epoch: info.epoch,
+                            });
+                        }
+                        if let Some(info) = covering_volume.filter(|info| info.is_current) {
                             promotable_degraded.push(PendingIndexedRefresh {
                                 key: key.clone(),
                                 canonical_path: entry.canonical_path.clone(),
@@ -1978,6 +2031,15 @@ impl UiServer {
                 });
             }
         }
+
+        let identified: Vec<(PendingIdentityRefresh, SnapshotDirectory)> = identity_refreshes
+            .into_iter()
+            .map(|item| {
+                let mut directory = item.directory.clone();
+                self.attach_index_identity(&mut directory, &item.canonical_path);
+                (item, directory)
+            })
+            .collect();
 
         let mut revalidated_degraded: Vec<(Vec<u16>, u64, SnapshotDirectory)> = Vec::new();
         for (key, canonical_path, owner_token) in uncovered_degraded {
@@ -2066,6 +2128,21 @@ impl UiServer {
                         entry.content_rev = next_rev;
                         ws.degraded_count = ws.degraded_count.saturating_sub(1);
                         ws.indexed_count += 1;
+                        ws.revision = next_rev;
+                    }
+                }
+            }
+
+            for (item, directory) in identified {
+                let next_rev = ws.revision.wrapping_add(1);
+                if let Some(entry) = ws.directories.get_mut(&item.key)
+                    && entry.owner_token == item.owner_token
+                    && entry.directory == item.directory
+                {
+                    entry.identity_epoch = Some(item.index_epoch);
+                    if entry.directory != directory {
+                        entry.directory = directory;
+                        entry.content_rev = next_rev;
                         ws.revision = next_rev;
                     }
                 }
@@ -2852,14 +2929,13 @@ impl UiServer {
                         .cmp(&a.is_directory)
                         .then_with(|| compare_windows_path_u16(&a.name, &b.name))
                 });
-                (
-                    SnapshotDirectory {
-                        status: DirectoryEnumerationStatus::Success,
-                        entries,
-                        ..Default::default()
-                    },
-                    None,
-                )
+                let mut directory = SnapshotDirectory {
+                    status: DirectoryEnumerationStatus::Success,
+                    entries,
+                    ..Default::default()
+                };
+                self.attach_index_identity(&mut directory, path_u16);
+                (directory, None)
             }
             EnumerationStatus::AccessDenied => (
                 SnapshotDirectory {
@@ -2888,6 +2964,98 @@ impl UiServer {
         }
     }
 
+    /// Adds the index identities that folder sizes need to a listing that was read from disk.
+    /// Everything else in the listing stays as the disk reported it.
+    fn attach_index_identity(&self, directory: &mut SnapshotDirectory, path_u16: &[u16]) {
+        if directory.status != DirectoryEnumerationStatus::Success
+            || !self.pipeline.has_indexed_entries()
+        {
+            return;
+        }
+        let Some((volume_row_id, prefix)) = self.resolve_volume_and_prefix_for_path(path_u16)
+        else {
+            return;
+        };
+        let Some(indexed) =
+            self.pipeline
+                .export_single_directory_snapshot(volume_row_id, &prefix, path_u16)
+        else {
+            return;
+        };
+        if indexed.status != DirectoryEnumerationStatus::Success {
+            return;
+        }
+        directory.volume_row_id = indexed.volume_row_id;
+        directory.directory_id_low = indexed.directory_id_low;
+        directory.directory_id_high = indexed.directory_id_high;
+        directory.parent_id_low = indexed.parent_id_low;
+        directory.parent_id_high = indexed.parent_id_high;
+        let by_name: HashMap<&[u16], &SnapshotDirectoryEntry> = indexed
+            .entries
+            .iter()
+            .map(|entry| (entry.name.as_slice(), entry))
+            .collect();
+        for entry in &mut directory.entries {
+            if let Some(known) = by_name
+                .get(entry.name.as_slice())
+                .filter(|known| known.is_directory == entry.is_directory)
+            {
+                entry.volume_row_id = known.volume_row_id;
+                entry.file_id_low = known.file_id_low;
+                entry.file_id_high = known.file_id_high;
+                entry.parent_id_low = known.parent_id_low;
+                entry.parent_id_high = known.parent_id_high;
+            }
+        }
+    }
+
+    /// Lists folders from disk that were served from an index that is no longer kept current.
+    fn relist_folders_without_current_index(&self) {
+        /// Enough for every folder on screen without crowding out what clients ask for.
+        const K_MAX_RELISTED_FOLDERS: usize = 16;
+
+        let volumes: HashSet<VolumeRowId> = self
+            .working_set
+            .lock()
+            .directories
+            .values()
+            .filter_map(|entry| match entry.source {
+                WatchSource::Indexed { volume_row_id, .. } => Some(volume_row_id),
+                WatchSource::Degraded { .. } => None,
+            })
+            .collect();
+        let outdated: HashSet<VolumeRowId> = volumes
+            .into_iter()
+            .filter(|&volume_row_id| !self.is_index_current(volume_row_id))
+            .collect();
+        if outdated.is_empty() {
+            return;
+        }
+        let mut relisted: Vec<(u64, Vec<u16>)> = Vec::new();
+        {
+            let mut ws = self.working_set.lock();
+            for entry in ws.directories.values() {
+                if let WatchSource::Indexed { volume_row_id, .. } = entry.source
+                    && outdated.contains(&volume_row_id)
+                {
+                    relisted.push((entry.last_touch, entry.canonical_path.clone()));
+                }
+            }
+            relisted.sort_by_key(|(last_touch, _)| std::cmp::Reverse(*last_touch));
+            // The rest is listed again when it is next opened.
+            for (_, path) in relisted.drain(relisted.len().min(K_MAX_RELISTED_FOLDERS)..) {
+                let key: Vec<u16> = path.iter().map(|&c| fold_ascii_char(c)).collect();
+                if ws.directories.remove(&key).is_some() {
+                    ws.indexed_count = ws.indexed_count.saturating_sub(1);
+                    ws.revision = ws.revision.wrapping_add(1);
+                }
+            }
+        }
+        for (_, path) in relisted {
+            self.enqueue_directory_request(K_NO_CLIENT, path);
+        }
+    }
+
     fn invoke_directory_hook(&self, point: UiServerDirectoryHookPoint, path_u16: &[u16]) {
         let hook = self.directory_hook.lock().clone();
         if let Some(h) = hook {
@@ -2906,6 +3074,7 @@ impl UiServer {
         if self.pipeline.has_indexed_entries()
             && let Some((vol_row_id, drive_prefix)) =
                 self.resolve_volume_and_prefix_for_path(&work.path_u16)
+            && self.is_index_current(vol_row_id)
         {
             let pre_epoch = self.pipeline.volume_snapshot_epoch(vol_row_id);
             if let Some(matched_dir) = self.pipeline.export_single_directory_snapshot(

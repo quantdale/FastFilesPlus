@@ -1820,6 +1820,7 @@ fn d3_release_during_registration_33_watch_eviction_and_degraded_to_indexed_race
         Arc::clone(&vm),
         Arc::clone(&crawler),
     ));
+    server.assume_index_current_for_testing();
     assert!(server.start(sid, Some(&pipe_name)));
     server.publish_snapshot();
 
@@ -2715,6 +2716,7 @@ fn p1_p2_p3_repeated_requests_five_volume_budget_racing_exports_and_oversized_de
         Arc::clone(&vm),
         Arc::clone(&crawler),
     ));
+    server.assume_index_current_for_testing();
     assert!(server.start(sid, Some(&pipe_name)));
     server.publish_snapshot();
 
@@ -5162,4 +5164,132 @@ fn change_between_listing_and_watching_is_published() {
         );
         thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// A crawl fills the index in gradually and repeats only every few minutes, so what it recorded
+/// must not stand in for the folder itself.
+#[test]
+fn crawled_index_never_stands_in_for_the_folder_on_disk() {
+    use ff_engine::volume_identity::resolve_volume_key_for_drive_letter;
+    use ff_protocol::settings::VolumeSetting;
+    use ff_protocol::snapshot_format::DirectoryEnumerationStatus;
+    use ff_protocol::windows_path::windows_path_equal_u16;
+
+    const DIR_ATTR: u32 = 0x10;
+    const FILE_ATTR: u32 = 0x20;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let dir = tmp.path().join("crawled");
+    fs::create_dir_all(dir.join("known")).expect("known");
+    fs::write(dir.join("new.txt"), b"on disk").expect("new.txt");
+    let dir_text = dir.to_string_lossy().into_owned();
+    let dir_u16 = to_u16(&dir_text);
+
+    let pipeline = Arc::new(IndexPipeline::new());
+    assert!(pipeline.open(&tmp.path().join("crawl.db").to_string_lossy(), None));
+    let drive = dir_text.chars().next().expect("drive").to_ascii_uppercase();
+    let volume_key = resolve_volume_key_for_drive_letter(drive as u16).expect("volume key");
+    let volume = pipeline.resolve_volume(&volume_key);
+    assert!(pipeline.set_volume_available(volume, true, 1));
+    pipeline.set_volume_rules(
+        volume,
+        VolumeSetting {
+            key: format!("{drive}:\\"),
+            enabled: true,
+            rules: Vec::new(),
+        },
+    );
+    let mut parent = 5u64;
+    let mut records = vec![make_mft_v2(5, 5, &format!("{drive}:"), 0, 0, DIR_ATTR)];
+    for (frn, segment) in (5000u64..).zip(dir_text[3..].split('\\')) {
+        records.push(make_mft_v2(frn, parent, segment, 0, 0, DIR_ATTR));
+        parent = frn;
+    }
+    // The crawl reached the folder, but not yet anything in it.
+    assert!(pipeline.apply_mft_batch_v2(volume, &records));
+
+    let harness = UiHarness::start("crawled", Arc::clone(&pipeline));
+    harness.server.publish_snapshot();
+    let client = connect_pipe_client(&harness.pipe_name);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let send = |kind: UiMessageType, payload: &[u8]| {
+        assert!(PipeFraming::write_frame_overlapped(
+            &client,
+            kind.to_u16(),
+            payload,
+            None,
+            Some(deadline),
+        ));
+    };
+    send(UiMessageType::Subscribe, &[]);
+    let ack_frame = read_ui_frame_timeout(&client, Duration::from_secs(2)).expect("SubscribeAck");
+    let ack = SubscribeAckPayload::decode(&ack_frame.payload).expect("decode SubscribeAck");
+    let prefix = String::from_utf16_lossy(&ack.section_name);
+
+    // Names, sizes and index identities that clients can read, or `None` while unlisted.
+    let listing = || {
+        let g = harness.snapshot_publisher.current_generation();
+        let snap = read_mapped_snapshot_section(&format!("{prefix}.{g}"), g)?;
+        let (_, found) = snap
+            .iter()
+            .find(|(p, _)| windows_path_equal_u16(p, &dir_u16))?;
+        assert_eq!(found.status, DirectoryEnumerationStatus::Success);
+        let mut entries: Vec<(String, u64, u64)> = found
+            .entries
+            .iter()
+            .map(|e| {
+                (
+                    String::from_utf16_lossy(&e.name),
+                    e.size_bytes,
+                    e.file_id_low,
+                )
+            })
+            .collect();
+        entries.sort();
+        Some(entries)
+    };
+    let wait_for = |expected: &[(&str, u64, u64)]| {
+        let expected: Vec<(String, u64, u64)> = expected
+            .iter()
+            .map(|&(name, size, id)| (name.to_owned(), size, id))
+            .collect();
+        loop {
+            let now = listing();
+            if now.as_ref() == Some(&expected) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{now:?} never became {expected:?}"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    };
+
+    assert_eq!(listing(), None, "an unrequested folder must not look empty");
+    let request = RequestDirectoryPayload {
+        path: dir_u16.clone(),
+    };
+    send(UiMessageType::RequestDirectory, &request.encode().unwrap());
+    wait_for(&[("known", 0, 0), ("new.txt", 7, 0)]);
+
+    // The crawl catches up, with one entry that has gone and one whose size has changed since.
+    assert!(pipeline.apply_mft_batch_v2(
+        volume,
+        &[
+            make_mft_v2(7001, parent, "known", 0, 0, DIR_ATTR),
+            make_mft_v2(7002, parent, "new.txt", 999, 4096, FILE_ATTR),
+            make_mft_v2(7003, parent, "deleted.txt", 1, 4096, FILE_ATTR),
+        ],
+    ));
+    harness.server.publish_snapshot();
+    wait_for(&[("known", 0, 7001), ("new.txt", 7, 7002)]);
+
+    // The folder is still watched, so a change shows without another crawl.
+    fs::write(dir.join("later.txt"), b"1").expect("later.txt");
+    wait_for(&[
+        ("known", 0, 7001),
+        ("later.txt", 1, 0),
+        ("new.txt", 7, 7002),
+    ]);
 }

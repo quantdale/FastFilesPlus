@@ -592,6 +592,20 @@ impl VolumeSessionManager {
         self.state.lock().connection_state == ConnectionState::Active
     }
 
+    /// Whether the change journal keeps this volume's index current. Otherwise its rows are only
+    /// as fresh as the last scan or crawl.
+    #[must_use]
+    pub fn is_index_current(&self, volume_row_id: VolumeRowId) -> bool {
+        let state = self.state.lock();
+        state.connection_state == ConnectionState::Active
+            && state.sessions_by_ephemeral.values().any(|session| {
+                session.volume_row_id == volume_row_id
+                    && session.scan_complete
+                    && session.journal_active
+                    && !session.reconciling
+            })
+    }
+
     #[must_use]
     pub fn has_active_scan(&self) -> bool {
         self.state
