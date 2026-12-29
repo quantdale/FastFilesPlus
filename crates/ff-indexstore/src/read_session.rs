@@ -305,7 +305,12 @@ impl StoreReadSession {
             return None;
         }
         let conn = self.conn.as_ref()?;
-        Some(compute_compact_freshness_digest_and_counts_on_conn(conn))
+        let evidence = compute_compact_freshness_digest_and_counts_on_conn(conn);
+        if evidence.0 == 0 {
+            self.failed = true;
+            return None;
+        }
+        Some(evidence)
     }
 
     /// Streams entries on `volume_row_id` as zero-allocation UTF-8 views from this pinned

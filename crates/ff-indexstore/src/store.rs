@@ -1921,69 +1921,61 @@ fn add_recovery_pending_column(conn: &Connection) -> bool {
     ok
 }
 
+/// Returns digest 0, which no caller accepts as fresh, when any of the evidence cannot be read.
 pub(crate) fn compute_compact_freshness_digest_and_counts_on_conn(
     conn: &Connection,
 ) -> (u64, std::collections::HashMap<VolumeRowId, u64>) {
+    read_compact_freshness_evidence(conn).unwrap_or_default()
+}
+
+fn read_compact_freshness_evidence(
+    conn: &Connection,
+) -> rusqlite::Result<(u64, std::collections::HashMap<VolumeRowId, u64>)> {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mix = |h: &mut u64, v: u64| {
         *h ^= v;
         *h = h.wrapping_mul(0x0100_0000_01b3);
     };
+    let read = |sql: &str| conn.query_row(sql, [], |row| row.get::<_, i64>(0));
 
-    let mutation_seq: u64 = conn
-        .query_row(
-            "SELECT compact_mutation_seq FROM store_maintenance_meta WHERE id=1;",
-            [],
-            |row| row.get::<_, i64>(0),
-        )
-        .unwrap_or(0) as u64;
+    let mutation_seq = read("SELECT compact_mutation_seq FROM store_maintenance_meta WHERE id=1;")?;
 
     let mut counts_by_vol = std::collections::HashMap::new();
     let mut total_entries: u64 = 0;
-    if let Ok(mut stmt) =
-        conn.prepare("SELECT volume_id, COUNT(*) FROM entries GROUP BY volume_id;")
-        && let Ok(mut rows) = stmt.query([])
     {
-        while let Ok(Some(row)) = rows.next() {
-            let vid = VolumeRowId(row.get::<_, i64>(0).unwrap_or(0));
-            let cnt = row.get::<_, i64>(1).unwrap_or(0).max(0) as u64;
-            counts_by_vol.insert(vid, cnt);
+        let mut stmt =
+            conn.prepare("SELECT volume_id, COUNT(*) FROM entries GROUP BY volume_id;")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let cnt = row.get::<_, i64>(1)?.max(0) as u64;
+            counts_by_vol.insert(VolumeRowId(row.get(0)?), cnt);
             total_entries = total_entries.saturating_add(cnt);
         }
     }
 
-    let max_term_rowid: u64 = conn
-        .query_row(
-            "SELECT COALESCE(MAX(term_rowid), 0) FROM entry_name_index_map;",
-            [],
-            |row| row.get::<_, i64>(0),
-        )
-        .unwrap_or(0) as u64;
-    let user_version: u64 = conn
-        .query_row("PRAGMA user_version;", [], |row| row.get::<_, i64>(0))
-        .unwrap_or(0) as u64;
-    mix(&mut h, mutation_seq);
+    mix(&mut h, mutation_seq as u64);
     mix(&mut h, total_entries);
-    mix(&mut h, max_term_rowid);
-    mix(&mut h, user_version);
+    mix(
+        &mut h,
+        read("SELECT COALESCE(MAX(term_rowid), 0) FROM entry_name_index_map;")? as u64,
+    );
+    mix(&mut h, read("PRAGMA user_version;")? as u64);
 
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT id, serial_number, available, COALESCE(journal_id, 0), resume_usn, \
+    let mut stmt = conn.prepare(
+        "SELECT id, serial_number, available, journal_id, resume_usn, \
          scan_complete, last_reconciliation_time FROM volumes ORDER BY id;",
-    ) && let Ok(mut rows) = stmt.query([])
-    {
-        while let Ok(Some(row)) = rows.next() {
-            mix(&mut h, row.get::<_, i64>(0).unwrap_or(0) as u64);
-            mix(&mut h, row.get::<_, i64>(1).unwrap_or(0) as u64);
-            mix(&mut h, row.get::<_, i64>(2).unwrap_or(0) as u64);
-            mix(&mut h, row.get::<_, i64>(3).unwrap_or(0) as u64);
-            mix(&mut h, row.get::<_, i64>(4).unwrap_or(0) as u64);
-            mix(&mut h, row.get::<_, i64>(5).unwrap_or(0) as u64);
-            mix(&mut h, row.get::<_, i64>(6).unwrap_or(0) as u64);
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        for column in 0..7 {
+            mix(
+                &mut h,
+                row.get::<_, Option<i64>>(column)?.unwrap_or(0) as u64,
+            );
         }
     }
-    // Never return 0 for an open DB so 0 unambiguously means "unstamped / old format".
-    (if h == 0 { 1 } else { h }, counts_by_vol)
+    // Never return 0 for a readable DB so 0 unambiguously means "not known to be fresh".
+    Ok((if h == 0 { 1 } else { h }, counts_by_vol))
 }
 
 pub(crate) fn stream_entries_utf8_on_conn(
@@ -3440,5 +3432,27 @@ mod tests {
         assert_eq!(hits, vec![FileId::from_ntfs(12)]);
         session.close();
         store.close(true);
+    }
+}
+
+#[cfg(test)]
+mod freshness_evidence_tests {
+    use super::*;
+
+    #[test]
+    fn unreadable_evidence_is_never_fresh() {
+        for table in ["store_maintenance_meta", "entry_name_index_map", "volumes"] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let mut store = Store::new();
+            let opened = store.open(&dir.path().join("index.db").to_string_lossy());
+            assert!(opened.opened);
+            assert_ne!(store.compute_compact_freshness_digest(), 0);
+            let conn = store.conn.as_ref().expect("connection");
+            conn.execute_batch(&format!(
+                "PRAGMA foreign_keys=OFF; ALTER TABLE {table} RENAME TO unreadable;"
+            ))
+            .expect("hide table");
+            assert_eq!(store.compute_compact_freshness_digest(), 0, "{table}");
+        }
     }
 }

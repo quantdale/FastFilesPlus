@@ -1599,15 +1599,22 @@ impl IndexPipeline {
                 } else {
                     let (entries_digest, counts_by_vol) =
                         s.store.compute_compact_freshness_digest_and_counts();
-                    match CompactSearchIndex::try_extract_from_store_with_limits(
-                        &s.store,
-                        &vol_tuples,
-                        source_db_size,
-                        epoch,
-                        Some(&counts_by_vol),
-                        hooks.stream_fault.as_deref(),
-                        limits,
-                    ) {
+                    let extracted = if entries_digest == 0 {
+                        Err(CompactBuildError::StoreReadFailed {
+                            volume_row_id: VolumeRowId(0),
+                        })
+                    } else {
+                        CompactSearchIndex::try_extract_from_store_with_limits(
+                            &s.store,
+                            &vol_tuples,
+                            source_db_size,
+                            epoch,
+                            Some(&counts_by_vol),
+                            hooks.stream_fault.as_deref(),
+                            limits,
+                        )
+                    };
+                    match extracted {
                         Ok(staging) => {
                             s.store.shrink_memory();
                             (
