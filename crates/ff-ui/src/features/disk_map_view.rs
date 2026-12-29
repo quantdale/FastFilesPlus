@@ -313,6 +313,33 @@ struct DebounceState {
     callbacks: Option<Arc<DiskMapCallbacks>>,
 }
 
+/// Narrows the toolbar to end at `right`: first the drive picker, then every button alike.
+fn fit_header_buttons(buttons: &mut [HeaderButton], left: f32, right: f32) {
+    const K_MIN_PICKER_WIDTH: f32 = 80.0;
+    let end = |b: &[HeaderButton]| b.last().map_or(left, |last| last.rect.right);
+    let overflow = end(buttons) - right;
+    if overflow <= 0.0 {
+        return;
+    }
+    if let Some((picker, rest)) = buttons.split_first_mut() {
+        let cut = overflow.min((picker.rect.width() - K_MIN_PICKER_WIDTH).max(0.0));
+        picker.rect.right -= cut;
+        for b in rest {
+            b.rect.left -= cut;
+            b.rect.right -= cut;
+        }
+    }
+    let used = end(buttons) - left;
+    let room = (right - left).max(0.0);
+    if used > room {
+        let scale = room / used;
+        for b in buttons {
+            b.rect.left = left + (b.rect.left - left) * scale;
+            b.rect.right = left + (b.rect.right - left) * scale;
+        }
+    }
+}
+
 /// Direct2D Cushion Treemap + synchronized Folder Tree + File Types Legend view.
 pub struct DiskMapView {
     callbacks: Option<Arc<DiskMapCallbacks>>,
@@ -1377,7 +1404,7 @@ impl DiskMapView {
         let mut buttons = Vec::new();
 
         let mut push_btn = |id: HeaderBtnId, w: f32, enabled: bool, active: bool, x: &mut f32| {
-            let rect = RectF::new(*x, y0, (*x + w).min(r.right - 8.0), y1);
+            let rect = RectF::new(*x, y0, *x + w, y1);
             buttons.push(HeaderButton {
                 id,
                 rect,
@@ -1457,6 +1484,7 @@ impl DiskMapView {
         if self.highlight_ext_id != 0 {
             push_btn(HeaderBtnId::ClearExtFilter, 92.0, true, true, &mut x);
         }
+        fit_header_buttons(&mut buttons, r.left + 12.0, r.right - 8.0);
         self.header_buttons = buttons;
     }
 
@@ -3214,6 +3242,41 @@ fn find_node_by_path(
 mod tests {
     use super::*;
     use ff_ui_core::storage::{K_STORAGE_FLAG_ALLOCATED_KNOWN, K_STORAGE_FLAG_DIR, StorageNode};
+
+    #[test]
+    fn toolbar_always_ends_inside_the_view() {
+        let build = || {
+            let mut x = 12.0;
+            let widths = [170.0, 88.0, 64.0, 74.0, 96.0, 98.0, 72.0, 32.0, 32.0, 52.0];
+            widths
+                .map(|w| {
+                    let rect = RectF::new(x, 8.0, x + w, 36.0);
+                    x += w + 6.0;
+                    HeaderButton {
+                        id: HeaderBtnId::ScanOrCancel,
+                        rect,
+                        enabled: true,
+                        active: false,
+                    }
+                })
+                .to_vec()
+        };
+        for right in [1200.0, 790.0, 500.0, 300.0] {
+            let mut buttons = build();
+            fit_header_buttons(&mut buttons, 12.0, right);
+            assert!(
+                buttons.last().unwrap().rect.right <= right + 0.01,
+                "{right}"
+            );
+            for pair in buttons.windows(2) {
+                assert!(pair[0].rect.width() > 0.0);
+                assert!(pair[0].rect.right <= pair[1].rect.left, "{right}");
+            }
+            if right == 1200.0 {
+                assert_eq!(buttons[0].rect.width(), 170.0);
+            }
+        }
+    }
 
     #[test]
     fn zoom_to_path_descends_tree_in_o_depth_case_insensitively() {

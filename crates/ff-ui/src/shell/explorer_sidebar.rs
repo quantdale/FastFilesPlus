@@ -1526,8 +1526,9 @@ impl ExplorerSidebar {
     }
 }
 
-fn is_shell_uri(path: &str) -> bool {
-    path.len() >= 6 && path[..6].eq_ignore_ascii_case("shell:")
+pub(crate) fn is_shell_uri(path: &str) -> bool {
+    path.get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case("shell:"))
 }
 
 fn clean_display_path(path: &str) -> String {

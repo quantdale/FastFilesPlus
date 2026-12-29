@@ -27,11 +27,14 @@ use windows::Win32::Graphics::Imaging::{
     WICBitmapDitherTypeNone, WICBitmapInterpolationModeHighQualityCubic,
     WICBitmapPaletteTypeCustom,
 };
-use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
+use windows::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, GetDriveTypeW,
+};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Shell::{
     SHFILEINFOW, SHGFI_ICON, SHGFI_USEFILEATTRIBUTES, SHGSI_ICON, SHGetFileInfoW,
-    SHGetStockIconInfo, SHSTOCKICONINFO, SIID_FOLDER,
+    SHGetStockIconInfo, SHSTOCKICONID, SHSTOCKICONINFO, SIID_DRIVECD, SIID_DRIVEFIXED,
+    SIID_DRIVENET, SIID_DRIVEREMOVE, SIID_FOLDER,
 };
 use windows::Win32::UI::WindowsAndMessaging::{IsWindow, PostMessageW, WM_APP};
 use windows_core::{Interface, PCWSTR};
@@ -804,6 +807,16 @@ impl IconCache {
             return None;
         }
 
+        if let Some(id) = drive_stock_icon(key) {
+            let mut stock = SHSTOCKICONINFO {
+                cbSize: std::mem::size_of::<SHSTOCKICONINFO>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: `stock` is sized as required; stock icons need no access to the drive.
+            unsafe { SHGetStockIconInfo(id, SHGSI_ICON, &mut stock) }.ok()?;
+            return OwnedHicon::from_raw(stock.hIcon);
+        }
+
         let pseudo = if key.is_empty() {
             "file".to_owned()
         } else if key.starts_with('.') {
@@ -828,6 +841,24 @@ impl IconCache {
             None
         }
     }
+}
+
+/// Stock icon for a drive root key such as `C:\`, or `None` for any other key.
+fn drive_stock_icon(key: &str) -> Option<SHSTOCKICONID> {
+    let &[letter, b':', b'\\'] = key.as_bytes() else {
+        return None;
+    };
+    if !letter.is_ascii_alphabetic() {
+        return None;
+    }
+    let wide = to_wide_null(key);
+    // SAFETY: `wide` is NUL-terminated UTF-16.
+    Some(match unsafe { GetDriveTypeW(PCWSTR(wide.as_ptr())) } {
+        2 => SIID_DRIVEREMOVE,
+        4 => SIID_DRIVENET,
+        5 => SIID_DRIVECD,
+        _ => SIID_DRIVEFIXED,
+    })
 }
 
 impl Drop for IconCache {
@@ -858,5 +889,18 @@ impl Drop for IconCache {
             .2
             .native_released
             .fetch_add(released, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod drive_icon_tests {
+    use super::*;
+
+    #[test]
+    fn only_drive_roots_use_a_drive_icon() {
+        assert_eq!(drive_stock_icon(r"C:\"), Some(SIID_DRIVEFIXED));
+        for key in ["", "txt", K_FOLDER_ICON_KEY, "C:", r"C:\Users", r"1:\"] {
+            assert_eq!(drive_stock_icon(key), None, "{key}");
+        }
     }
 }

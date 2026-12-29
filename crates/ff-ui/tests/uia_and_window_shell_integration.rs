@@ -1683,6 +1683,18 @@ fn uia_client_can_focus_then_invoke_shell_elements() {
                 std::thread::sleep(Duration::from_millis(300));
                 let after_focus = tab_name(&auto);
 
+                // Commands that need a selection are exposed, and disabled without one.
+                for id in ["Cut", "Copy", "Rename", "Share", "Delete"] {
+                    let button = element(&auto, &format!("Chrome.Cmd.{id}")).expect(id);
+                    let enabled = button.CurrentIsEnabled().expect(id);
+                    assert!(!enabled.as_bool(), "{id} is enabled with nothing selected");
+                }
+                for id in ["Sort", "View", "SplitPane", "More"] {
+                    let button = element(&auto, &format!("Chrome.Cmd.{id}")).expect(id);
+                    let enabled = button.CurrentIsEnabled().expect(id);
+                    assert!(enabled.as_bool(), "{id} is disabled");
+                }
+
                 // The element that was focused must still accept the action.
                 let home = element(&auto, "Sidebar.Item.0").expect("home item");
                 let focused = home.SetFocus();

@@ -65,7 +65,8 @@ pub const K_WM_APP_RENAME_EDIT_ACTION: u32 = WM_APP + 80;
 
 use crate::shell::explorer_chrome::ScreenPoint;
 use crate::shell::helpers::{
-    K_GLYPH_FILE, K_GLYPH_FOLDER, format_filetime, format_size, is_thumbnail_eligible_extension,
+    K_GLYPH_FILE, K_GLYPH_FOLDER, fit_rect, format_filetime, format_size,
+    is_thumbnail_eligible_extension,
 };
 use crate::shell::icon_cache::{IconCache, K_FOLDER_ICON_KEY, icon_key_for_extension};
 use crate::shell::thumbnail_cache::{ContentRevision, ThumbnailCache};
@@ -3366,9 +3367,10 @@ impl FileListView {
             let rev = ContentRevision::from_item(item);
             tc.prefetch_with_revision(&item.full_path, thumb_px, rev);
             if let Some(bmp) = tc.get_with_revision(ctx, &item.full_path, thumb_px, rev) {
-                let dest = to_d2d_rect(icon_rect);
-                // SAFETY: Drawing cached thumbnail bitmap into `icon_rect`.
+                // SAFETY: Drawing cached thumbnail bitmap inside `icon_rect`.
                 unsafe {
+                    let size = bmp.GetSize();
+                    let dest = to_d2d_rect(fit_rect(icon_rect, size.width, size.height));
                     ctx.DrawBitmap(
                         &bmp,
                         Some(&dest),

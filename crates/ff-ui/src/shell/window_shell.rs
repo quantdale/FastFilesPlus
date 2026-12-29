@@ -38,7 +38,7 @@ use ff_ui_core::explorer_types::{
 };
 use ff_ui_core::navigation::{
     NavigationLocation, NavigationWorkspace, location_of, parent_navigation_path,
-    parse_navigation_path,
+    parse_navigation_path, parse_navigation_path_with,
 };
 use ff_ui_core::seams::uia_identity::uia_hash_str;
 use ff_ui_core::storage::{BoundedStorageTreeCache, StorageCategoryRuleset};
@@ -143,7 +143,7 @@ use super::explorer_chrome::{
     ChromeCommandId, ExplorerChrome, ExplorerChromeCallbacks, K_WM_APP_CHROME_EDIT_ACTION,
     ScreenPoint, SearchChipCategory,
 };
-use super::explorer_sidebar::{ExplorerSidebar, SidebarItemKind};
+use super::explorer_sidebar::{ExplorerSidebar, SidebarItemKind, is_shell_uri};
 use super::file_list_view::{
     FileListCallbacks, FileListView, K_WM_APP_RENAME_EDIT_ACTION, ListRefreshOutcome,
     ListReplaceMode, ListSortOrder,
@@ -155,8 +155,8 @@ use super::folder_worker::{
 };
 use super::helpers::{
     UIA_CONTROL_BUTTON, UIA_CONTROL_LIST_ITEM, UiaSurfaceNodeDesc, default_system_drive_root,
-    describe_type_label, extract_extension_lower, file_name_of, format_display_name, format_size,
-    format_with_commas, is_directory_on_disk, join_path, normalize_folder_path,
+    describe_type_label, expand_environment_variables, extract_extension_lower, file_name_of,
+    format_display_name, is_directory_on_disk, join_path, normalize_folder_path,
     path_exists_on_disk, resolve_effective_theme, snapshot_entry_to_explorer_item,
     system_prefers_dark_mode,
 };
@@ -433,6 +433,7 @@ struct UiaPublishedSignature {
     inspector_mode: u8,
     tab_count: usize,
     active_tab: usize,
+    enabled_buttons: u64,
     window_w_tenths: i32,
     window_h_tenths: i32,
 }
@@ -2392,8 +2393,21 @@ impl WindowShell {
             self.sync_ui_to_active_context(true);
             return;
         }
-        let parsed = parse_navigation_path(trimmed);
+        if is_shell_uri(trimmed) {
+            // Shell folders such as the Recycle Bin have no disk path to list here.
+            if !QuickActions::open_with_default_application(self.hwnd, trimmed) {
+                self.set_transient_status(&format!("Windows could not open {trimmed}"));
+            }
+            return;
+        }
+        let parsed = parse_navigation_path_with(trimmed, expand_environment_variables);
         if parsed.path.is_empty() {
+            let reason = if parsed.error.is_empty() {
+                "Enter an absolute path."
+            } else {
+                parsed.error.as_str()
+            };
+            self.set_transient_status(reason);
             return;
         }
         if is_directory_on_disk(&parsed.path) {
@@ -4830,10 +4844,11 @@ impl WindowShell {
         let vk = self.effective_active_view_kind();
         let summary = self.panes[pane_idx].file_list.summary();
         let item_count = match vk {
-            ExplorerViewKind::Home => self.home_view.total_item_count(),
-            ExplorerViewKind::ThisPc => self.this_pc_view.drives().len(),
-            ExplorerViewKind::Gallery => self.gallery_view.item_count(),
-            _ => summary.total_items,
+            ExplorerViewKind::Home => Some(self.home_view.total_item_count()),
+            ExplorerViewKind::ThisPc => Some(self.this_pc_view.drives().len()),
+            ExplorerViewKind::Gallery => Some(self.gallery_view.item_count()),
+            ExplorerViewKind::DiskMap | ExplorerViewKind::StorageAnalysis => None,
+            ExplorerViewKind::Folder | ExplorerViewKind::Search => Some(summary.total_items),
         };
         let (selected_count, selected_bytes, selected_bytes_known) = match vk {
             ExplorerViewKind::Folder | ExplorerViewKind::Search => (
@@ -4865,20 +4880,7 @@ impl WindowShell {
             privileged_live_index: self.engine_privileged_active,
             background_index_ready: self.engine_has_coverage,
             index_badge_text: badge_label.to_owned(),
-            transient_notice: if self.transient_status.is_empty() {
-                if selected_count > 0 {
-                    format!(
-                        "{} item(s)  |  {} selected ({})",
-                        format_with_commas(item_count as u64),
-                        selected_count,
-                        format_size(selected_bytes)
-                    )
-                } else {
-                    String::new()
-                }
-            } else {
-                self.transient_status.clone()
-            },
+            transient_notice: self.transient_status.clone(),
         }
     }
 
@@ -5098,6 +5100,10 @@ impl WindowShell {
             is_zoomed,
             self.window_active,
         );
+        // Drawing is when the toolbar learns which buttons are enabled.
+        if self.uia_client_active() {
+            self.mark_or_refresh_uia_structure(false);
+        }
 
         self.icon_cache = icon_cache;
         self.thumbnail_cache = thumb_cache;
@@ -5186,6 +5192,7 @@ impl WindowShell {
             inspector_mode: insp_code,
             tab_count: self.workspace.tab_count(),
             active_tab: self.workspace.active_tab_index(),
+            enabled_buttons: self.chrome.uia_enabled_buttons(),
             window_w_tenths: (self.current_rects.window.width() * 10.0).round() as i32,
             window_h_tenths: (self.current_rects.window.height() * 10.0).round() as i32,
         }
@@ -8391,6 +8398,22 @@ mod tests {
             uia_tree_dirty: false,
             uia_last_published: None,
         }
+    }
+
+    #[test]
+    fn address_bar_explains_a_path_it_cannot_open_and_expands_variables() {
+        let mut shell = new_headless_shell_for_uia_test();
+        shell.navigate_to_input("not a path");
+        assert_eq!(
+            shell.transient_status,
+            "Paths must begin with a drive or UNC root."
+        );
+        shell.navigate_to_input(r"%SystemRoot%\ff-no-such-folder");
+        let root = std::env::var("SystemRoot").expect("SystemRoot");
+        assert_eq!(
+            shell.transient_status,
+            format!(r"Path not found: {root}\ff-no-such-folder")
+        );
     }
 
     #[test]

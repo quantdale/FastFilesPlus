@@ -389,6 +389,29 @@ impl Default for ExplorerChrome {
     }
 }
 
+/// Text at the left of the status bar.
+fn status_summary(status: &ExplorerStatusInfo) -> String {
+    if !status.transient_notice.is_empty() {
+        return status.transient_notice.clone();
+    }
+    let Some(count) = status.item_count else {
+        return String::new();
+    };
+    let plural = |n: usize| if n == 1 { "item" } else { "items" };
+    let mut text = format!("{} {}", format_with_commas(count as u64), plural(count));
+    if status.selected_count > 0 {
+        text.push_str(&format!(
+            "   |   {} {} selected",
+            format_with_commas(status.selected_count as u64),
+            plural(status.selected_count)
+        ));
+        if status.selected_bytes_known {
+            text.push_str(&format!(" ({})", format_size(status.selected_bytes)));
+        }
+    }
+    text
+}
+
 impl ExplorerChrome {
     #[must_use]
     pub fn new() -> Self {
@@ -1227,7 +1250,12 @@ impl ExplorerChrome {
             return was_pressed.kind != HitKind::None;
         }
 
-        let pt = self.dip_to_screen_point(x_dip, y_dip);
+        self.activate(hit);
+        true
+    }
+
+    /// Performs the action of an enabled control, whether it was clicked or invoked.
+    fn activate(&mut self, hit: HitTarget) {
         match hit.kind {
             HitKind::Tab => {
                 if let Some(ref cb) = self.callbacks.on_select_tab {
@@ -1402,11 +1430,134 @@ impl ExplorerChrome {
                     cb(FileDisplayMode::LargeIcons);
                 }
             }
-            _ => {
-                let _ = pt;
+            _ => {}
+        }
+    }
+
+    /// Every button exposed to assistive tools: identifier, spoken name and control.
+    fn uia_buttons(&self) -> Vec<(String, String, HitTarget, RectF)> {
+        let fixed = [
+            (
+                "Chrome.NewTab",
+                "New Tab",
+                HitKind::NewTab,
+                self.new_tab_rect,
+            ),
+            ("Chrome.Back", "Back", HitKind::NavBack, self.nav_back_rect),
+            (
+                "Chrome.Forward",
+                "Forward",
+                HitKind::NavForward,
+                self.nav_forward_rect,
+            ),
+            ("Chrome.Up", "Up", HitKind::NavUp, self.nav_up_rect),
+            (
+                "Chrome.Refresh",
+                "Refresh",
+                HitKind::NavRefresh,
+                self.nav_refresh_rect,
+            ),
+            ("Chrome.Cmd.New", "New", HitKind::CmdNew, self.cmd_new_rect),
+            ("Chrome.Cmd.Cut", "Cut", HitKind::CmdCut, self.cmd_cut_rect),
+            (
+                "Chrome.Cmd.Copy",
+                "Copy",
+                HitKind::CmdCopy,
+                self.cmd_copy_rect,
+            ),
+            (
+                "Chrome.Cmd.Paste",
+                "Paste",
+                HitKind::CmdPaste,
+                self.cmd_paste_rect,
+            ),
+            (
+                "Chrome.Cmd.Rename",
+                "Rename",
+                HitKind::CmdRename,
+                self.cmd_rename_rect,
+            ),
+            (
+                "Chrome.Cmd.Share",
+                "Share",
+                HitKind::CmdShare,
+                self.cmd_share_rect,
+            ),
+            (
+                "Chrome.Cmd.Delete",
+                "Delete",
+                HitKind::CmdDelete,
+                self.cmd_delete_rect,
+            ),
+            (
+                "Chrome.Cmd.Sort",
+                "Sort",
+                HitKind::CmdSort,
+                self.cmd_sort_rect,
+            ),
+            (
+                "Chrome.Cmd.View",
+                "View",
+                HitKind::CmdView,
+                self.cmd_view_rect,
+            ),
+            (
+                "Chrome.Cmd.SplitPane",
+                "Dual pane",
+                HitKind::CmdSplitPane,
+                self.cmd_split_rect,
+            ),
+            (
+                "Chrome.Cmd.More",
+                "More options",
+                HitKind::CmdMore,
+                self.cmd_more_rect,
+            ),
+            (
+                "Chrome.Cmd.Details",
+                "Details",
+                HitKind::CmdDetails,
+                self.cmd_details_rect,
+            ),
+            (
+                "Chrome.Status.DetailsView",
+                "Details view",
+                HitKind::StatusViewDetails,
+                self.status_view_details_rect,
+            ),
+            (
+                "Chrome.Status.LargeIconsView",
+                "Large icons view",
+                HitKind::StatusViewLargeIcons,
+                self.status_view_icons_rect,
+            ),
+        ];
+        let target = |kind, index| HitTarget { kind, index };
+        let mut out: Vec<_> = fixed
+            .into_iter()
+            .map(|(id, name, kind, rect)| (id.to_owned(), name.to_owned(), target(kind, 0), rect))
+            .collect();
+        for (idx, layout) in self.tab_layouts.iter().enumerate() {
+            if layout.show_close {
+                out.push((
+                    format!("Chrome.Tab.{idx}.Close"),
+                    "Close Tab".to_owned(),
+                    target(HitKind::TabClose, idx),
+                    layout.close_rect,
+                ));
             }
         }
-        true
+        out
+    }
+
+    /// Bit per exposed button that is currently enabled.
+    pub(crate) fn uia_enabled_buttons(&self) -> u64 {
+        self.uia_buttons()
+            .iter()
+            .take(64)
+            .enumerate()
+            .filter(|(_, (_, _, target, _))| self.is_target_enabled(*target))
+            .fold(0, |bits, (i, _)| bits | (1 << i))
     }
 
     pub fn on_mbutton_up(&mut self, x_dip: f32, y_dip: f32) -> bool {
@@ -1483,41 +1634,15 @@ impl ExplorerChrome {
             });
         };
 
-        push_btn(
-            "Chrome.NewTab",
-            "New Tab",
-            self.new_tab_rect,
-            true,
-            UIA_ButtonControlTypeId.0,
-        );
-        push_btn(
-            "Chrome.Back",
-            "Back",
-            self.nav_back_rect,
-            self.can_back,
-            UIA_ButtonControlTypeId.0,
-        );
-        push_btn(
-            "Chrome.Forward",
-            "Forward",
-            self.nav_forward_rect,
-            self.can_forward,
-            UIA_ButtonControlTypeId.0,
-        );
-        push_btn(
-            "Chrome.Up",
-            "Up",
-            self.nav_up_rect,
-            self.can_up,
-            UIA_ButtonControlTypeId.0,
-        );
-        push_btn(
-            "Chrome.Refresh",
-            "Refresh",
-            self.nav_refresh_rect,
-            true,
-            UIA_ButtonControlTypeId.0,
-        );
+        for (id, name, target, rect) in self.uia_buttons() {
+            push_btn(
+                &id,
+                &name,
+                rect,
+                self.is_target_enabled(target),
+                UIA_ButtonControlTypeId.0,
+            );
+        }
         push_btn(
             "Chrome.AddressBar",
             "Address Bar",
@@ -1531,20 +1656,6 @@ impl ExplorerChrome {
             self.search_box_rect,
             true,
             UIA_EditControlTypeId.0,
-        );
-        push_btn(
-            "Chrome.Cmd.New",
-            "New",
-            self.cmd_new_rect,
-            true,
-            UIA_ButtonControlTypeId.0,
-        );
-        push_btn(
-            "Chrome.Cmd.Details",
-            "Details",
-            self.cmd_details_rect,
-            true,
-            UIA_ButtonControlTypeId.0,
         );
         if !status.index_badge_text.is_empty() {
             push_btn(
@@ -1605,39 +1716,13 @@ impl ExplorerChrome {
                 return true;
             }
         }
-        if item_hash == uia_hash_str("Chrome.NewTab") {
-            if let Some(ref cb) = self.callbacks.on_new_tab {
-                cb();
-            }
-            return true;
-        }
-        if item_hash == uia_hash_str("Chrome.Back") {
-            if self.can_back
-                && let Some(ref cb) = self.callbacks.on_back
-            {
-                cb();
-            }
-            return true;
-        }
-        if item_hash == uia_hash_str("Chrome.Forward") {
-            if self.can_forward
-                && let Some(ref cb) = self.callbacks.on_forward
-            {
-                cb();
-            }
-            return true;
-        }
-        if item_hash == uia_hash_str("Chrome.Up") {
-            if self.can_up
-                && let Some(ref cb) = self.callbacks.on_up
-            {
-                cb();
-            }
-            return true;
-        }
-        if item_hash == uia_hash_str("Chrome.Refresh") {
-            if let Some(ref cb) = self.callbacks.on_refresh {
-                cb();
+        if let Some((_, _, target, _)) = self
+            .uia_buttons()
+            .into_iter()
+            .find(|(id, ..)| uia_hash_str(id) == item_hash)
+        {
+            if self.is_target_enabled(target) {
+                self.activate(target);
             }
             return true;
         }
@@ -1648,18 +1733,6 @@ impl ExplorerChrome {
         }
         if item_hash == uia_hash_str("Chrome.SearchBox") {
             self.focus_search_box(true);
-            return true;
-        }
-        if item_hash == uia_hash_str("Chrome.Cmd.New") {
-            if let Some(ref cb) = self.callbacks.on_show_new_menu {
-                cb(self.dip_to_screen_point(self.cmd_new_rect.left, self.cmd_new_rect.bottom));
-            }
-            return true;
-        }
-        if item_hash == uia_hash_str("Chrome.Cmd.Details") {
-            if let Some(ref cb) = self.callbacks.on_toggle_inspector {
-                cb();
-            }
             return true;
         }
         if item_hash == uia_hash_str("Chrome.Status.IndexBadge") {
@@ -3396,44 +3469,7 @@ impl ExplorerChrome {
             );
         }
 
-        let summary = if !status.transient_notice.is_empty() {
-            status.transient_notice.clone()
-        } else if status.selected_count > 0 {
-            let item_word = if status.item_count == 1 {
-                "item"
-            } else {
-                "items"
-            };
-            let sel_word = if status.selected_count == 1 {
-                "item selected"
-            } else {
-                "items selected"
-            };
-            if status.selected_bytes_known {
-                format!(
-                    "{} {item_word}   |   {} {sel_word} ({})",
-                    format_with_commas(status.item_count as u64),
-                    format_with_commas(status.selected_count as u64),
-                    format_size(status.selected_bytes)
-                )
-            } else {
-                format!(
-                    "{} {item_word}   |   {} {sel_word}",
-                    format_with_commas(status.item_count as u64),
-                    format_with_commas(status.selected_count as u64),
-                )
-            }
-        } else {
-            let item_word = if status.item_count == 1 {
-                "item"
-            } else {
-                "items"
-            };
-            format!(
-                "{} {item_word}",
-                format_with_commas(status.item_count as u64)
-            )
-        };
+        let summary = status_summary(status);
 
         let summary_rect = RectF::new(
             status_rect.left + 12.0,
@@ -3788,4 +3824,29 @@ fn draw_text_format_leading(
         UiMetrics::SPACE_S,
         Arc::strong_count(&Arc::new(())),
     );
+}
+
+#[cfg(test)]
+mod status_tests {
+    use super::*;
+
+    #[test]
+    fn status_text_matches_what_the_view_lists() {
+        let mut status = ExplorerStatusInfo::default();
+        assert_eq!(status_summary(&status), "");
+        status.item_count = Some(1);
+        assert_eq!(status_summary(&status), "1 item");
+        status.item_count = Some(1200);
+        status.selected_count = 1;
+        assert_eq!(status_summary(&status), "1,200 items   |   1 item selected");
+        status.selected_count = 2;
+        status.selected_bytes = 2048;
+        status.selected_bytes_known = true;
+        assert_eq!(
+            status_summary(&status),
+            "1,200 items   |   2 items selected (2.00 KB)"
+        );
+        status.transient_notice = "Copied to clipboard".to_owned();
+        assert_eq!(status_summary(&status), "Copied to clipboard");
+    }
 }

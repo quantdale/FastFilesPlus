@@ -112,7 +112,8 @@ pub struct ExplorerSearchState {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ExplorerStatusInfo {
-    pub item_count: usize,
+    /// `None` for views that do not list items.
+    pub item_count: Option<usize>,
     pub selected_count: usize,
     pub selected_bytes: u64,
     pub selected_bytes_known: bool,

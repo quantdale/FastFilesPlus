@@ -2,6 +2,7 @@
 
 use ff_ui_core::explorer_types::{ExplorerFileItem, SearchMatchTier};
 use ff_ui_core::seams::display_path::strip_display_path_prefix;
+use ff_ui_core::ui_theme::RectF;
 use ff_ui_win32::extended_path::extended_length_path_wide;
 use ff_ui_win32::util::{from_wide, to_wide, to_wide_null};
 use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
@@ -423,6 +424,46 @@ pub fn path_exists_on_disk(path: &str) -> bool {
     unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) != INVALID_FILE_ATTRIBUTES }
 }
 
+/// Expands `%NAME%` environment variables, leaving unknown names as typed.
+#[must_use]
+pub fn expand_environment_variables(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        let expanded = after.find('%').and_then(|end| {
+            let name = &after[..end];
+            if name.is_empty() || name.contains(['=', '\\', '/']) {
+                return None;
+            }
+            Some((std::env::var(name).ok()?, end))
+        });
+        if let Some((value, end)) = expanded {
+            out.push_str(&value);
+            rest = &after[end + 1..];
+        } else {
+            out.push('%');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Largest rectangle with the proportions of `width` x `height` centred in `bounds`.
+#[must_use]
+pub fn fit_rect(bounds: RectF, width: f32, height: f32) -> RectF {
+    if width <= 0.0 || height <= 0.0 {
+        return bounds;
+    }
+    let scale = (bounds.width() / width).min(bounds.height() / height);
+    let (w, h) = (width * scale, height * scale);
+    let left = bounds.left + (bounds.width() - w) * 0.5;
+    let top = bounds.top + (bounds.height() - h) * 0.5;
+    RectF::new(left, top, left + w, top + h)
+}
+
 #[must_use]
 pub fn is_directory_on_disk(path: &str) -> bool {
     if path.is_empty() {
@@ -698,6 +739,32 @@ pub fn is_thumbnail_eligible_extension(ext_lower: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn environment_variables_expand_and_unknown_names_stay() {
+        let root = std::env::var("SystemRoot").expect("SystemRoot");
+        assert_eq!(
+            expand_environment_variables(r"%SystemRoot%\Fonts"),
+            format!(r"{root}\Fonts")
+        );
+        for kept in [r"C:\100%", r"C:\50% off 20%", "%FF_NO_SUCH_VARIABLE%", "%%"] {
+            assert_eq!(expand_environment_variables(kept), kept);
+        }
+    }
+
+    #[test]
+    fn fitted_pictures_keep_their_proportions() {
+        let square = RectF::new(10.0, 20.0, 110.0, 120.0);
+        assert_eq!(
+            fit_rect(square, 1600.0, 800.0),
+            RectF::new(10.0, 45.0, 110.0, 95.0)
+        );
+        assert_eq!(
+            fit_rect(square, 50.0, 100.0),
+            RectF::new(35.0, 20.0, 85.0, 120.0)
+        );
+        assert_eq!(fit_rect(square, 0.0, 5.0), square);
+    }
 
     #[test]
     fn compare_natural_wide_matches_win32_str_cmp_logical_w_exhaustively() {

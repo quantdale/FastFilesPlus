@@ -43,8 +43,8 @@ use windows_core::{Interface, PCWSTR};
 use super::helpers::{
     UIA_CONTROL_BUTTON, UIA_CONTROL_LIST_ITEM, UIA_CONTROL_PANE, UIA_CONTROL_TOOLBAR,
     UiaSurfaceNodeDesc, default_system_drive_root, describe_type_label, extract_extension_lower,
-    file_name_of, format_filetime, format_size, get_known_folder_path_safe, join_path, offset_rect,
-    parent_directory_of, resolve_effective_theme,
+    file_name_of, fit_rect, format_filetime, format_size, get_known_folder_path_safe, join_path,
+    offset_rect, parent_directory_of, resolve_effective_theme,
 };
 use super::icon_cache::{IconCache, K_FOLDER_ICON_KEY, icon_key_for_extension};
 use super::thumbnail_cache::{ContentRevision, ThumbnailCache, is_dehydrated_cloud_placeholder};
@@ -3367,9 +3367,11 @@ impl GalleryView {
                     {
                         // SAFETY: `bmp` is a live D2D bitmap bound to `ctx`.
                         unsafe {
+                            let size = bmp.GetSize();
+                            let fitted = fit_rect(inner, size.width, size.height);
                             ctx.DrawBitmap(
                                 &bmp,
-                                Some(&to_d2d_rect(inner)),
+                                Some(&to_d2d_rect(fitted)),
                                 1.0,
                                 D2D1_INTERPOLATION_MODE_LINEAR,
                                 None,
