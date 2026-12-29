@@ -7987,8 +7987,10 @@ fn materialize_candidate_folder(
     true
 }
 
-const K_MAX_DURABLE_ANCESTOR_CACHE_ENTRIES: usize = 1024;
-const K_MAX_DURABLE_ANCESTOR_CACHE_BYTES: usize = 256 * 1024;
+/// A search over more folders than this looks folders up again for nearly every row, so the bounds
+/// leave room for a large drive. The cache only lives as long as one search.
+const K_MAX_DURABLE_ANCESTOR_CACHE_ENTRIES: usize = 64 * 1024;
+const K_MAX_DURABLE_ANCESTOR_CACHE_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone)]
 enum CachedDurableAncestor {
