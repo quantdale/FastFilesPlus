@@ -5955,6 +5955,9 @@ mod tests {
             while !*g {
                 assert!(!done.1.wait_until(&mut g, dl).timed_out());
             }
+            // `stop` joins the thread that runs the status callback, which can report
+            // Connected again and needs this lock.
+            drop(g);
             client.stop();
             let peer_dl = Instant::now() + Duration::from_secs(2);
             while active_peer_handlers.load(Ordering::Acquire) > 0 && Instant::now() < peer_dl {
