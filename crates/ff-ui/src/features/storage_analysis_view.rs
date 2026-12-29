@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::time::{Duration, Instant};
 
 use ff_protocol::windows_path::windows_path_equal;
+use ff_ui_core::seams::display_path::compact_path_label;
 use ff_ui_core::seams::treemap_semantics::treemap_format_size;
 use ff_ui_core::storage::{
     AllocationCoverage, CategorySummary, CushionTreemap, ScanCoverageStatus, Shared,
@@ -1150,7 +1151,7 @@ impl StorageAnalysisView {
         {
             return drive.display_name();
         }
-        self.scope_path.clone()
+        compact_path_label(&self.scope_path, 22)
     }
 
     fn dip_point_to_screen(&self, x_dip: f32, y_dip: f32) -> BridgePoint {

@@ -1,6 +1,7 @@
 //! Reusable Win32/Direct2D/DirectComposition/UIA infrastructure for FastFiles UI.
 
 pub mod d2d_renderer;
+pub mod dark_dialog;
 pub mod drive_info;
 pub mod extended_path;
 pub mod guards;

@@ -22,6 +22,7 @@ use ff_ui_core::commands::{
 use ff_ui_core::seams::settings_pages::{SettingsPageControls, settings_control_on_page};
 use ff_ui_core::storage::CategoryEngine;
 use ff_ui_core::ui_theme::get_ui_theme;
+use ff_ui_win32::dark_dialog::{DarkStrip, erase_dialog_background};
 use ff_ui_win32::drive_info::{DRIVE_FIXED_TYPE, DRIVE_REMOVABLE_TYPE, query_all_drive_metadata};
 use ff_ui_win32::guards::{OwnedHbrush, OwnedHfont, SubclassGuard};
 use ff_ui_win32::native_chrome::{
@@ -66,8 +67,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LoadCursorW, MB_ICONWARNING, MB_OK, MB_YESNO, MessageBoxW, PostMessageW, RegisterClassExW,
     SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetForegroundWindow,
     SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLORDLG,
-    WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_KEYDOWN,
+    WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
+    WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN,
     WM_KILLFOCUS, WM_NCCREATE, WM_NOTIFY, WM_SETFONT, WM_SETTINGCHANGE, WM_SYSKEYDOWN,
     WM_THEMECHANGED, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
     WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
@@ -721,6 +722,7 @@ struct SettingsInner {
     owner: HWND,
     dialog: HWND,
     tab_control: HWND,
+    dark_strips: Vec<DarkStrip>,
     reset_all_btn: HWND,
     ok_btn: HWND,
     cancel_btn: HWND,
@@ -842,6 +844,7 @@ impl SettingsDialog {
                 owner: HWND(owner_hwnd.0 as *mut c_void),
                 dialog: HWND::default(),
                 tab_control: HWND::default(),
+                dark_strips: Vec::new(),
                 reset_all_btn: HWND::default(),
                 ok_btn: HWND::default(),
                 cancel_btn: HWND::default(),
@@ -1331,6 +1334,9 @@ impl SettingsInner {
         if !self.dialog.0.is_null() {
             apply_immersive_dark_title_bar(self.dialog, self.dark_theme && !hc);
             let use_dark = self.dark_theme && !hc;
+            for strip in &mut self.dark_strips {
+                strip.set_dark(use_dark);
+            }
             for ctl in [
                 self.theme_combo,
                 self.density_combo,
@@ -1359,6 +1365,16 @@ impl SettingsInner {
                 self.ok_btn,
                 self.cancel_btn,
                 self.reset_all_btn,
+                self.startup_browse_btn,
+                self.add_rule_btn,
+                self.remove_rule_btn,
+                self.move_up_btn,
+                self.move_down_btn,
+                self.pause_resume_btn,
+                self.add_to_indexing_btn,
+                self.add_category_btn,
+                self.remove_category_btn,
+                self.reset_shortcuts_btn,
             ] {
                 apply_native_explorer_theme(ctl, use_dark, NativeExplorerTheme::Explorer);
             }
@@ -3032,6 +3048,16 @@ unsafe extern "system" fn settings_wnd_proc(
                     K_RESET_SHORTCUTS_ID,
                 );
 
+                inner.dark_strips = [
+                    inner.volume_list,
+                    inner.rule_list,
+                    inner.category_list,
+                    inner.shortcut_list,
+                ]
+                .into_iter()
+                .filter_map(DarkStrip::for_list_header)
+                .chain(DarkStrip::for_tabs(inner.tab_control))
+                .collect();
                 inner.update_theme_resources();
                 inner.layout_controls();
                 inner.populate_all_pages();
@@ -3331,7 +3357,11 @@ unsafe extern "system" fn settings_wnd_proc(
                 inner.update_theme_resources();
                 LRESULT(0)
             }
-            WM_CTLCOLORDLG | WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+            WM_ERASEBKGND if inner.theme_brush.is_some() => {
+                let brush = inner.theme_brush.as_ref().map(OwnedHbrush::as_raw);
+                erase_dialog_background(hwnd, wparam, brush.unwrap_or_default())
+            }
+            WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
                 let hdc = HDC(wparam.0 as *mut c_void);
                 let hc = system_high_contrast();
                 let theme = get_ui_theme(inner.dark_theme);
@@ -3389,6 +3419,7 @@ unsafe extern "system" fn settings_wnd_proc(
                 inner.visible = false;
                 inner.volume_status_delivery.close();
                 drain_owned_messages_on_destroy(hwnd, K_WM_VOLUME_STATUS_READY, |_| {});
+                inner.dark_strips.clear();
                 inner.category_subclass = None;
                 inner.shortcut_subclass = None;
                 inner.dialog = HWND::default();

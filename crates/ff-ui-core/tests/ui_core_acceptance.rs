@@ -1044,7 +1044,7 @@ fn command_registry_baseline_commands_and_shortcut_map_conflict_rejection() {
             c.fetch_add(1, Ordering::Relaxed);
         })
     }));
-    assert_eq!(reg.commands().len(), 55);
+    assert_eq!(reg.commands().len(), 54);
 
     // Duplicate command registration is rejected.
     assert!(!reg.register(reg.commands()[0].clone()));

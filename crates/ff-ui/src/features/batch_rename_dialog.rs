@@ -8,6 +8,7 @@ use ff_ui_core::file_ops::{
     BatchRenameCase, BatchRenameEntry, BatchRenameOptions, compute_batch_rename_plan,
 };
 use ff_ui_core::ui_theme::get_ui_theme;
+use ff_ui_win32::dark_dialog::{DarkStrip, erase_dialog_background};
 use ff_ui_win32::extended_path::extended_length_path;
 use ff_ui_win32::guards::{OwnedHbrush, OwnedHfont};
 use ff_ui_win32::native_chrome::{
@@ -39,8 +40,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsDialogMessageW, IsWindow, LoadCursorW, MSG, RegisterClassW, SW_SHOW, SWP_NOACTIVATE,
     SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
     SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CREATE,
-    WM_CTLCOLORBTN, WM_CTLCOLORDLG, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC,
-    WM_DESTROY, WM_DPICHANGED, WM_NCCREATE, WM_SETFONT, WM_SETTINGCHANGE, WM_THEMECHANGED,
+    WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_NCCREATE, WM_SETFONT, WM_SETTINGCHANGE, WM_THEMECHANGED,
     WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CLIENTEDGE,
     WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
@@ -84,6 +85,7 @@ struct DialogState {
     done: bool,
     font: Option<OwnedHfont>,
     bg_brush: Option<OwnedHbrush>,
+    dark_header: Option<DarkStrip>,
     edit_brush: Option<OwnedHbrush>,
     find_label: HWND,
     find_edit: HWND,
@@ -123,6 +125,7 @@ impl DialogState {
             done: false,
             font: None,
             bg_brush: None,
+            dark_header: None,
             edit_brush: None,
             find_label: HWND::default(),
             find_edit: HWND::default(),
@@ -217,6 +220,9 @@ impl DialogState {
             self.cancel_btn,
         ] {
             apply_native_explorer_theme(ctl, use_dark, NativeExplorerTheme::Explorer);
+        }
+        if let Some(header) = self.dark_header.as_mut() {
+            header.set_dark(use_dark);
         }
         if !self.list_view.0.is_null() {
             // SAFETY: Configuring ListView background/text colors via `LVM_SET*COLOR`.
@@ -320,7 +326,7 @@ impl DialogState {
             place(self.prefix_edit, 86, 46, 190, 24);
             place(self.suffix_label, 292, 48, 62, 20);
             place(self.suffix_edit, 358, 46, 190, 24);
-            place(self.counter_check, 564, 48, 100, 20);
+            place(self.counter_check, 564, 48, 172, 20);
 
             place(self.case_label, 16, 80, 66, 20);
             place(self.case_combo, 86, 78, 124, 120);
@@ -754,6 +760,7 @@ unsafe extern "system" fn batch_rename_wnd_proc(
                     K_ID_CANCEL,
                 );
 
+                state.dark_header = DarkStrip::for_list_header(state.list_view);
                 state.apply_theme_resources(hwnd);
                 state.layout_controls(hwnd);
                 state.refresh_preview();
@@ -811,7 +818,11 @@ unsafe extern "system" fn batch_rename_wnd_proc(
                 state.apply_theme_resources(hwnd);
                 LRESULT(0)
             }
-            WM_CTLCOLORDLG | WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
+            WM_ERASEBKGND if state.bg_brush.is_some() => {
+                let brush = state.bg_brush.as_ref().map(OwnedHbrush::as_raw);
+                erase_dialog_background(hwnd, wparam, brush.unwrap_or_default())
+            }
+            WM_CTLCOLORSTATIC | WM_CTLCOLORBTN => {
                 let hdc = HDC(wparam.0 as *mut c_void);
                 let hc = system_high_contrast();
                 let theme = get_ui_theme(state.dark_theme);
@@ -867,6 +878,7 @@ unsafe extern "system" fn batch_rename_wnd_proc(
                 LRESULT(0)
             }
             WM_DESTROY => {
+                state.dark_header = None;
                 state.done = true;
                 LRESULT(0)
             }

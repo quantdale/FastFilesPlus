@@ -3946,9 +3946,21 @@ impl WindowShell {
                 let dir = self.active_directory_or_fallback();
                 self.open_disk_map(&dir, 0);
             }
-            "tools.storage_analysis" | "storage.analyze" => {
+            "tools.storage_analysis" => {
                 let dir = self.active_directory_or_fallback();
                 self.open_storage_analysis(&dir);
+            }
+            "storage.analyze" => {
+                let dir = self.active_directory_or_fallback();
+                self.open_storage_analysis(&dir);
+                // The command asks for an analysis, so start one unless it is already there.
+                let scope = self.displayed_storage_scope.clone();
+                if self.storage_tree_cache.get(&scope).is_none()
+                    && self.active_storage_scan_scope.as_deref() != Some(scope.as_str())
+                {
+                    let target = self.storage_analysis_scope_or_default();
+                    self.start_storage_scan(&target);
+                }
             }
             "app.toggle-theme" => {
                 let next_theme = if self.dark_theme {

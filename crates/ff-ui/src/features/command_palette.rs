@@ -543,12 +543,8 @@ impl PaletteInner {
             } else {
                 row.disabled_reason
             };
-            if !self.frame.0.is_null() {
-                // SAFETY: Repainting footer with inline disabled reason.
-                unsafe {
-                    let _ = InvalidateRect(Some(self.frame), None, false);
-                }
-            }
+            // Makes room for the reason below the list.
+            self.reposition();
             return;
         }
         self.inline_status.clear();
@@ -599,7 +595,7 @@ impl PaletteInner {
         let frame_w = self.scaled(560).min(owner_w - self.scaled(24));
         let max_frame_h = self.scaled(420);
         let row_h = self.scaled(36);
-        let visible_rows = self.results.len().clamp(1, 8) as i32;
+        let visible_rows = self.results.len().min(8) as i32;
         let status_h = if self.inline_status.is_empty() {
             0
         } else {
@@ -649,7 +645,7 @@ impl PaletteInner {
             }
             if !self.list.0.is_null() {
                 let list_top = self.divider_y + gap / 2;
-                let list_actual_h = (self.status_top_y - list_top).max(row_h);
+                let list_actual_h = (self.status_top_y - list_top).max(0);
                 let _ = SetWindowPos(
                     self.list,
                     None,
@@ -1042,6 +1038,10 @@ unsafe extern "system" fn palette_frame_wnd_proc(
                 if id == K_EDIT_ID && code == EN_CHANGE {
                     inner.inline_status.clear();
                     inner.refresh_results();
+                    if inner.results.is_empty() {
+                        inner.inline_status = "No matching commands.".to_owned();
+                        inner.reposition();
+                    }
                     return LRESULT(0);
                 }
                 if id == K_LIST_ID && code == LBN_DBLCLK {

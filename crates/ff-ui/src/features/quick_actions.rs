@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use ff_protocol::windows_path::windows_path_equal;
 use ff_ui_core::ui_theme::{UiMetrics, get_ui_theme};
+use ff_ui_win32::dark_dialog::erase_dialog_background;
 use ff_ui_win32::extended_path::strip_extended_length_prefix;
 use ff_ui_win32::guards::{GlobalLockGuard, OwnedHbrush, OwnedHfont};
 use ff_ui_win32::native_chrome::apply_immersive_dark_title_bar;
@@ -43,9 +44,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowTextLengthW, GetWindowTextW, HMENU, IDC_ARROW, IDCANCEL, IDOK, IsDialogMessageW,
     LoadCursorW, MB_ICONERROR, MB_OK, MSG, MessageBoxW, RegisterClassExW, SW_SHOW, SW_SHOWNORMAL,
     SendMessageW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TranslateMessage,
-    WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORDLG, WM_CTLCOLOREDIT,
-    WM_CTLCOLORSTATIC, WM_DESTROY, WM_KEYDOWN, WM_NCCREATE, WM_SETFONT, WNDCLASSEXW, WS_CAPTION,
-    WS_CHILD, WS_CLIPCHILDREN, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_NCCREATE, WM_SETFONT, WNDCLASSEXW, WS_CAPTION, WS_CHILD,
+    WS_CLIPCHILDREN, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 use windows_core::PCWSTR;
 
@@ -863,7 +864,11 @@ unsafe extern "system" fn name_prompt_proc(
                 let _ = DestroyWindow(window);
                 LRESULT(0)
             }
-            WM_CTLCOLORDLG | WM_CTLCOLORSTATIC => {
+            WM_ERASEBKGND if state.theme_brush.is_some() => {
+                let brush = state.theme_brush.as_ref().map(OwnedHbrush::as_raw);
+                erase_dialog_background(window, wparam, brush.unwrap_or_default())
+            }
+            WM_CTLCOLORSTATIC => {
                 let dc = HDC(wparam.0 as *mut c_void);
                 let hc = system_high_contrast();
                 let theme = get_ui_theme(DARK_THEME_ACTIVE.load(Ordering::Relaxed));

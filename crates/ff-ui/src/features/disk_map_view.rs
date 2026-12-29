@@ -9,6 +9,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use ff_protocol::windows_path::windows_path_equal;
+use ff_ui_core::seams::display_path::compact_path_label;
 use ff_ui_core::seams::storage_percentage::compute_storage_percentage;
 use ff_ui_core::seams::treemap_semantics::treemap_format_size;
 use ff_ui_core::storage::{
@@ -1913,7 +1914,7 @@ impl DiskMapView {
         {
             return drive.display_name();
         }
-        self.scope_path.clone()
+        compact_path_label(&self.scope_path, 22)
     }
 
     fn activate_header_button(&mut self, id: HeaderBtnId, btn_rect: RectF) {

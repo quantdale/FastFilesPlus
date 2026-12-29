@@ -3223,6 +3223,22 @@ impl GalleryView {
             theme.text,
         );
 
+        if self.items.len() >= K_GALLERY_MAX_ITEMS {
+            draw_clipped_text(
+                ctx,
+                renderer,
+                &caption_fmt,
+                "Showing 20,000 pictures. Choose a smaller source folder to see the rest.",
+                to_d2d_rect(RectF::new(
+                    self.refresh_button_rect.right + 12.0,
+                    self.refresh_button_rect.top + 7.0,
+                    self.size_segmented_rect.left - 12.0,
+                    self.refresh_button_rect.bottom,
+                )),
+                theme.text_secondary,
+            );
+        }
+
         fill_round_rect(
             ctx,
             renderer,
