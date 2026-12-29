@@ -2308,7 +2308,9 @@ pub fn intersect_sorted_gallop(out: &mut Vec<u32>, left: &[u32], right: &[u32]) 
                 step <<= 1;
                 hi = (lo + step).min(long.len());
             }
-            match long[lo..hi].binary_search(&target) {
+            // The gallop stops on the first element that is not below `target`, which may be it.
+            let end = (hi + 1).min(long.len());
+            match long[lo..end].binary_search(&target) {
                 Ok(rel) => {
                     out.push(target);
                     lo = lo + rel + 1;
@@ -2366,6 +2368,31 @@ fn union_sorted(out: &mut Vec<u32>, left: &[u32], right: &[u32]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn galloping_intersection_finds_a_match_at_every_position() {
+        let intersect = |left: &[u32], right: &[u32]| {
+            let mut out = Vec::new();
+            intersect_sorted_gallop(&mut out, left, right);
+            out
+        };
+        for len in 1..=130u32 {
+            let long: Vec<u32> = (0..len).map(|i| i * 2).collect();
+            for i in 0..=len * 2 {
+                let expected: Vec<u32> = long.iter().copied().filter(|&v| v == i).collect();
+                assert_eq!(intersect(&[i], &long), expected, "{i} in {len}");
+            }
+            for (a, b) in (0..len).step_by(3).zip((0..len).skip(1).step_by(5)) {
+                let mut short = vec![a * 2, b * 2, b * 2 + 1];
+                short.sort_unstable();
+                short.dedup();
+                let expected: Vec<u32> =
+                    short.iter().copied().filter(|v| long.contains(v)).collect();
+                assert_eq!(intersect(&short, &long), expected);
+                assert_eq!(intersect(&long, &short), expected);
+            }
+        }
+    }
     use crate::entry_record::EntryRecord;
 
     fn make_rec(frn: u64, parent: u64, name: &str, is_dir: bool) -> EntryRecord {
