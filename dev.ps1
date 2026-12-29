@@ -111,6 +111,55 @@ function Test-SourceRules {
     Write-Host '    Message IDs, features/shell boundary and profile opt-in verified.' -ForegroundColor Green
 }
 
+# Builds every test program, then runs them side by side. `cargo test` runs them one after another,
+# so the few that mostly wait hold up the rest. No crate has doctests, so nothing else is left to run.
+# A test that needs the foreground window loses it when another program opens one, so programs that
+# ask for it run first and alone.
+function Invoke-WorkspaceTests {
+    $messages = & cargo test --workspace --features ff-ipc/ipc-testing --no-run --message-format=json-render-diagnostics
+    if ($LASTEXITCODE -ne 0) {
+        return
+    }
+    $programs = @($messages | Where-Object { $_.StartsWith('{') } | ConvertFrom-Json |
+            Where-Object { $_.reason -eq 'compiler-artifact' -and $_.profile.test -and $_.executable } |
+            ForEach-Object {
+                [pscustomobject]@{
+                    Exe = $_.executable
+                    Dir = Split-Path -Parent $_.manifest_path
+                    Name = "$(Split-Path -Leaf (Split-Path -Parent $_.manifest_path)) $($_.target.kind[0]) $($_.target.name)"
+                    RunsAlone = Select-String -LiteralPath $_.target.src_path -Pattern '\bSetForegroundWindow\(' -Quiet
+                }
+            })
+    if ($programs.Count -eq 0) {
+        throw 'cargo built no test programs'
+    }
+
+    $runProgram = {
+        Set-Location -LiteralPath $_.Dir
+        $output = & $_.Exe 2>&1 | ForEach-Object { "$_" }
+        [pscustomobject]@{ Name = $_.Name; ExitCode = $LASTEXITCODE; Output = $output }
+    }
+    $failed = [Collections.Generic.List[string]]::new()
+    & {
+        $programs | Where-Object RunsAlone | ForEach-Object -ThrottleLimit 1 -Parallel $runProgram
+        $programs | Where-Object -Not RunsAlone | ForEach-Object -ThrottleLimit 4 -Parallel $runProgram
+    } | ForEach-Object {
+        $summary = $_.Output | Where-Object { $_.StartsWith('test result:') } | Select-Object -Last 1
+        # A program that ends without a summary did not run its tests, whatever its exit code.
+        if ($_.ExitCode -ne 0 -or -not $summary) {
+            $failed.Add($_.Name)
+            Write-Host "---- $($_.Name) (exit code $($_.ExitCode))" -ForegroundColor Red
+            $_.Output | Out-Host
+        } else {
+            Write-Host "    $($_.Name): $($summary.Substring('test result: '.Length))"
+        }
+    }
+    if ($failed.Count -gt 0) {
+        throw "Tests failed in: $($failed -join ', ')"
+    }
+    Write-Host "    All $($programs.Count) test programs passed." -ForegroundColor Green
+}
+
 function Get-LocalWorkstationPaths {
     $localDir = Join-Path $repoRoot '.local'
     $releaseDir = Join-Path $repoRoot 'target\local-release'
@@ -416,9 +465,7 @@ try {
             }
         }
         'test' {
-            Invoke-Step 'cargo test --workspace --features ff-ipc/ipc-testing' {
-                & cargo test --workspace --features ff-ipc/ipc-testing
-            }
+            Invoke-Step 'Workspace tests with ff-ipc/ipc-testing' { Invoke-WorkspaceTests }
         }
         'bench' {
             Invoke-Step 'perf_ntfs_bench (release-test)' {
