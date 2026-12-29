@@ -442,13 +442,20 @@ fn bench_ui_folder_refresh_filter_sort_and_summaries() {
     use ff_protocol::snapshot_format::{
         DirectoryEnumerationStatus, SnapshotDirectory, SnapshotDirectoryEntry,
     };
-    use ff_ui::shell::file_list_view::ListReplaceMode;
+    use ff_ui::shell::file_list_view::{ListReplaceMode, ListSortOrder};
     use ff_ui::shell::folder_worker::{
-        AsyncFolderWorker, FolderListingSource, FolderWorkerCompletion, filter_directory_borrowed,
+        AsyncFolderWorker, FolderFilterRequest, FolderListingSource, FolderLoadRequest,
+        filter_directory_borrowed,
     };
     use parking_lot::{Condvar, Mutex};
     use std::time::Duration;
 
+    let order = ListSortOrder {
+        field: ExplorerSortField::Name,
+        ascending: true,
+        folders_first: true,
+        natural_sort: true,
+    };
     let n = 50_000usize;
     let dir = Arc::new(SnapshotDirectory {
         status: DirectoryEnumerationStatus::Success,
@@ -487,8 +494,7 @@ fn bench_ui_folder_refresh_filter_sort_and_summaries() {
             "target_invoice",
             true,
             true,
-            ExplorerSortField::Name,
-            true,
+            order,
             &|| false,
         )
         .expect("filter");
@@ -556,12 +562,11 @@ fn bench_ui_folder_refresh_filter_sort_and_summaries() {
                 ..Default::default()
             })
         }),
-        Arc::new(move |ev| {
-            if matches!(ev, FolderWorkerCompletion::Filter(_)) {
-                let mut g = done_cb.0.lock();
-                *g += 1;
-                done_cb.1.notify_all();
-            }
+        Arc::new(move |_| {
+            let mut g = done_cb.0.lock();
+            *g += 1;
+            done_cb.1.notify_all();
+            true
         }),
     );
     let mut input_delay_us = Vec::with_capacity(20);
@@ -569,36 +574,36 @@ fn bench_ui_folder_refresh_filter_sort_and_summaries() {
     for i in 0..20 {
         let t = Instant::now();
         if i == 0 {
-            let _ = worker.submit_load(
-                0,
-                1,
-                r"Z:\DelayedCold".to_owned(),
-                false,
-                true,
-                true,
-                ExplorerSortField::Name,
-                true,
-            );
+            let _ = worker.submit_load(FolderLoadRequest {
+                pane_idx: 0,
+                pane_epoch: 1,
+                path: r"Z:\DelayedCold".to_owned(),
+                preserve_interaction: false,
+                show_ext: true,
+                show_hidden: true,
+                order,
+                listing: None,
+            });
         }
         let q = format!("target_invoice_{i}");
-        let _ = worker.submit_filter(
-            0,
-            1,
-            r"C:\Projects".to_owned(),
-            source.clone(),
-            q.clone(),
-            q,
-            true,
-            true,
-            ExplorerSortField::Name,
-            true,
-        );
+        let _ = worker.submit_filter(FolderFilterRequest {
+            pane_idx: 0,
+            pane_epoch: 1,
+            path: r"C:\Projects".to_owned(),
+            source: source.clone(),
+            source_refreshed: false,
+            effective_query: q.clone(),
+            trimmed_query: q,
+            show_ext: true,
+            show_hidden: true,
+            order,
+        });
         input_delay_us.push(t.elapsed().as_secs_f64() * 1_000_000.0);
     }
     {
         let mut g = done.0.lock();
         let deadline = Instant::now() + Duration::from_secs(5);
-        while *g == 0 {
+        while worker.take_filter(0).is_none() {
             assert!(!done.1.wait_until(&mut g, deadline).timed_out());
         }
     }

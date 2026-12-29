@@ -1010,6 +1010,7 @@ impl FileListView {
                     })
                     .collect();
                 keys.sort_unstable_by(|a, b| {
+                    note_row_comparison();
                     if folders_first {
                         let dir_cmp = b.0.cmp(&a.0);
                         if dir_cmp != std::cmp::Ordering::Equal {
@@ -1034,6 +1035,17 @@ impl FileListView {
         items.sort_by(|a, b| order.compare(&SortRowRef::from(a), &SortRowRef::from(b)));
     }
 
+    /// The complete order this list displays its rows in.
+    #[must_use]
+    pub const fn sort_order(&self) -> ListSortOrder {
+        ListSortOrder {
+            field: self.sort_field,
+            ascending: self.sort_ascending,
+            folders_first: self.folders_first,
+            natural_sort: self.natural_sort,
+        }
+    }
+
     pub fn set_search_mode(&mut self, search_mode: bool, query_text: &str, scope_everywhere: bool) {
         if self.search_mode != search_mode {
             self.uia_structure_revision = self.uia_structure_revision.wrapping_add(1);
@@ -1054,6 +1066,11 @@ impl FileListView {
 
     pub fn set_loading(&mut self, loading: bool) {
         self.loading = loading;
+    }
+
+    #[must_use]
+    pub const fn is_loading(&self) -> bool {
+        self.loading
     }
 
     pub fn set_focused(&mut self, focused: bool) {
@@ -3944,9 +3961,32 @@ impl<'a> From<&'a ExplorerFileItem> for SortRowRef<'a> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Row comparisons made by the current thread, so tests can prove which thread sorts.
+    pub(super) static ROW_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn note_row_comparison() {
+    #[cfg(test)]
+    ROW_COMPARISONS.set(ROW_COMPARISONS.get() + 1);
+}
+
 impl ListSortOrder {
+    /// Sorts `items` stably into this order.
+    pub fn sort(&self, items: &mut [ExplorerFileItem]) {
+        FileListView::sort_items_with_options(
+            items,
+            self.field,
+            self.ascending,
+            self.folders_first,
+            self.natural_sort,
+        );
+    }
+
     #[must_use]
     pub fn compare(&self, a: &SortRowRef<'_>, b: &SortRowRef<'_>) -> std::cmp::Ordering {
+        note_row_comparison();
         let text = |l: &str, r: &str| compare_sort_text(l, r, self.natural_sort);
         if self.field == ExplorerSortField::Relevance {
             return (a.match_tier as u8)
@@ -3990,6 +4030,7 @@ fn compute_sort_permutation(
             })
             .collect();
         keys.sort_unstable_by(|a, b| {
+            note_row_comparison();
             if folders_first {
                 let dir_cmp = b.0.cmp(&a.0);
                 if dir_cmp != std::cmp::Ordering::Equal {

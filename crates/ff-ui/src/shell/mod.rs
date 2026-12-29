@@ -14,3 +14,4 @@ pub mod search_worker;
 pub mod special_views;
 pub mod thumbnail_cache;
 pub mod window_shell;
+pub mod worker_lane;

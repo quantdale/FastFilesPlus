@@ -8,7 +8,6 @@ use std::hash::{DefaultHasher, Hasher};
 use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrd};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use ff_protocol::snapshot_format::{
@@ -18,7 +17,7 @@ use ff_search::needle::is_ascii_u16;
 use ff_search::query::{Candidate, CandidateView, FilterRegistry, Query, parse_query};
 use ff_ui_core::explorer_types::{ExplorerFileItem, ExplorerSortField, SearchMatchTier};
 use ff_ui_win32::util::from_wide;
-use parking_lot::{Condvar, Mutex};
+use parking_lot::Mutex;
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT,
 };
@@ -29,6 +28,9 @@ use super::folder_worker::DirectoryEnumeratorFn;
 use super::helpers::{
     describe_type_label, extract_extension_lower, is_directory_on_disk, join_path,
     normalize_folder_path, snapshot_entry_to_explorer_item,
+};
+use super::worker_lane::{
+    K_WORKER_ADMISSION_TIMEOUT, LaneFailure, LaneHooks, WorkerLane, WorkerLifetimeConfig,
 };
 
 const K_MAX_VISITED_ENTRIES: usize = 25_000;
@@ -75,6 +77,7 @@ impl Default for LocalSearchLimits {
 pub struct LocalSearchConfig {
     pub limits: LocalSearchLimits,
     pub clock: LocalSearchClock,
+    pub lifetime: WorkerLifetimeConfig,
 }
 
 impl Default for LocalSearchConfig {
@@ -82,6 +85,7 @@ impl Default for LocalSearchConfig {
         Self {
             limits: LocalSearchLimits::default(),
             clock: Arc::new(Instant::now),
+            lifetime: WorkerLifetimeConfig::default(),
         }
     }
 }
@@ -419,31 +423,22 @@ impl TopKMatches {
     }
 }
 
+#[derive(Clone)]
 struct QueuedLocalSearch {
     generation: u64,
     request: LocalSearchRequest,
 }
 
-struct CoordinatorQueueState {
-    pending: [Option<QueuedLocalSearch>; 2],
-    next_pane_rr: usize,
-    shutdown: bool,
-    live_workers: usize,
-}
-
 pub type LocalSearchWakeFn = Arc<dyn Fn(usize) -> bool + Send + Sync>;
 
-/// Bounded 2-worker local fallback search coordinator with independent per-pane
-/// lifetimes, single-slot coalescing, mid-directory cancellation, and explicit
-/// failure delivery when no worker is available (Q1/Q4).
+/// Bounded local fallback search coordinator with independent per-pane lifetimes,
+/// single-slot coalescing, mid-directory cancellation, and explicit failure delivery
+/// when no worker can run a search (Q1/Q4/R4).
 pub struct LocalSearchCoordinator {
-    queue: Arc<(Mutex<CoordinatorQueueState>, Condvar)>,
+    lane: WorkerLane<QueuedLocalSearch>,
     pane_gen: Arc<[AtomicU64; 2]>,
     delivery: Arc<LocalSearchDeliverySlot>,
-    wake_ui: LocalSearchWakeFn,
-    stopped: Arc<AtomicBool>,
     counters: Arc<LocalSearchWorkCounters>,
-    threads: Mutex<Vec<JoinHandle<()>>>,
 }
 
 impl LocalSearchCoordinator {
@@ -496,98 +491,53 @@ impl LocalSearchCoordinator {
         worker_count: usize,
         config: LocalSearchConfig,
     ) -> Self {
-        let queue = Arc::new((
-            Mutex::new(CoordinatorQueueState {
-                pending: [None, None],
-                next_pane_rr: 0,
-                shutdown: false,
-                live_workers: 0,
-            }),
-            Condvar::new(),
-        ));
         let pane_gen = Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
-        let stopped = Arc::new(AtomicBool::new(false));
         let counters = Arc::new(LocalSearchWorkCounters::default());
-        let mut threads = Vec::with_capacity(worker_count.min(2));
-
-        for worker_idx in 0..worker_count.min(2) {
-            let q = Arc::clone(&queue);
-            let worker = SearchWorker {
-                pane_gen: Arc::clone(&pane_gen),
-                delivery: Arc::clone(&delivery),
-                wake_ui: Arc::clone(&wake_ui),
-                stopped: Arc::clone(&stopped),
-                source: Arc::clone(&source),
-                config: config.clone(),
-                counters: Arc::clone(&counters),
-            };
-            if let Ok(h) = std::thread::Builder::new()
-                .name(format!("ff-local-search-{worker_idx}"))
-                .spawn(move || {
-                    worker_loop(&q, &worker);
-                })
-            {
-                queue.0.lock().live_workers += 1;
-                threads.push(h);
-            }
-        }
-
+        let lifetime = config.lifetime.clone();
+        let worker = Arc::new(SearchWorker {
+            pane_gen: Arc::clone(&pane_gen),
+            delivery: Arc::clone(&delivery),
+            wake_ui,
+            source,
+            config,
+            counters: Arc::clone(&counters),
+        });
+        let (run, current, failed) = (Arc::clone(&worker), Arc::clone(&worker), worker);
+        let target = worker_count.min(2);
+        let lane = WorkerLane::new(
+            "ff-local-search",
+            target,
+            target * 2,
+            lifetime,
+            LaneHooks {
+                run: Box::new(move |job| run.run(job)),
+                is_current: Box::new(move |job| current.is_current(job)),
+                failed: Box::new(move |job, _: LaneFailure| failed.publish_failure(job)),
+            },
+        );
         Self {
-            queue,
+            lane,
             pane_gen,
             delivery,
-            wake_ui,
-            stopped,
             counters,
-            threads: Mutex::new(threads),
         }
     }
 
     /// Submits a latest-request local fallback search for `req.pane_idx` without
     /// cancelling the other pane. Returns the per-pane generation token.
-    /// If no worker thread is available (failed admission), immediately publishes a
-    /// terminal `failed: true` update so the UI never stalls in a loading state.
+    /// If no worker can run it, a terminal `failed: true` update is published so the UI
+    /// never stalls in a loading state.
     pub fn submit(&self, req: LocalSearchRequest) -> u64 {
         let idx = req.pane_idx.min(1);
         let generation = self.pane_gen[idx].fetch_add(1, AtomicOrd::AcqRel) + 1;
         self.delivery.bind_pane(idx, req.pane_epoch, generation);
-
-        let admitted = {
-            let (lock, cv) = &*self.queue;
-            let mut st = lock.lock();
-            if st.shutdown || st.live_workers == 0 {
-                false
-            } else {
-                st.pending[idx] = Some(QueuedLocalSearch {
-                    generation,
-                    request: req.clone(),
-                });
-                cv.notify_one();
-                true
-            }
-        };
-
-        if !admitted {
-            let wake = Arc::clone(&self.wake_ui);
-            let _ = self.delivery.publish(
-                LocalSearchUpdate {
-                    pane_idx: idx,
-                    pane_epoch: req.pane_epoch,
-                    generation,
-                    sort_field: req.sort_field,
-                    sort_ascending: req.sort_ascending,
-                    show_hidden: req.show_hidden,
-                    items: Vec::new(),
-                    truncated: false,
-                    coverage_limited: true,
-                    elapsed_ms: 0.0,
-                    final_batch: true,
-                    failed: true,
-                },
-                move |p| wake(p),
-            );
-        }
-
+        self.lane.submit(
+            idx,
+            QueuedLocalSearch {
+                generation,
+                request: req,
+            },
+        );
         generation
     }
 
@@ -595,14 +545,19 @@ impl LocalSearchCoordinator {
     pub fn cancel_pane(&self, pane_idx: usize) -> u64 {
         let idx = pane_idx.min(1);
         let next_gen = self.pane_gen[idx].fetch_add(1, AtomicOrd::AcqRel) + 1;
-        self.queue.0.lock().pending[idx] = None;
+        self.lane.cancel_pending(idx);
         self.delivery.clear_pane(idx);
         next_gen
     }
 
+    /// Fails searches that no worker picked up in time because all are blocked.
+    pub fn expire_unstarted(&self, now: Instant) {
+        self.lane.expire_unstarted(now, K_WORKER_ADMISSION_TIMEOUT);
+    }
+
     #[must_use]
     pub fn live_worker_count(&self) -> usize {
-        self.queue.0.lock().live_workers
+        self.lane.live_workers()
     }
 
     #[must_use]
@@ -614,22 +569,12 @@ impl LocalSearchCoordinator {
         }
     }
 
+    /// Cancels all searches and retires the workers without waiting for them (R6).
     pub fn shutdown(&self) {
-        self.stopped.store(true, AtomicOrd::Release);
         for idx in 0..2 {
-            self.pane_gen[idx].fetch_add(1, AtomicOrd::AcqRel);
+            let _ = self.cancel_pane(idx);
         }
-        {
-            let (lock, cv) = &*self.queue;
-            let mut st = lock.lock();
-            st.shutdown = true;
-            st.pending = [None, None];
-            cv.notify_all();
-        }
-        let handles: Vec<JoinHandle<()>> = std::mem::take(&mut *self.threads.lock());
-        for h in handles {
-            let _ = h.join();
-        }
+        self.lane.shutdown();
     }
 }
 
@@ -643,52 +588,42 @@ struct SearchWorker {
     pane_gen: Arc<[AtomicU64; 2]>,
     delivery: Arc<LocalSearchDeliverySlot>,
     wake_ui: LocalSearchWakeFn,
-    stopped: Arc<AtomicBool>,
     source: DirectoryStreamFn,
     config: LocalSearchConfig,
     counters: Arc<LocalSearchWorkCounters>,
 }
 
-fn worker_loop(queue: &(Mutex<CoordinatorQueueState>, Condvar), worker: &SearchWorker) {
-    let (lock, cv) = queue;
-    loop {
-        let job = {
-            let mut st = lock.lock();
-            loop {
-                if st.shutdown {
-                    st.live_workers = st.live_workers.saturating_sub(1);
-                    return;
-                }
-                let start = st.next_pane_rr & 1;
-                let picked = if let Some(j) = st.pending[start].take() {
-                    st.next_pane_rr = start ^ 1;
-                    Some(j)
-                } else if let Some(j) = st.pending[start ^ 1].take() {
-                    st.next_pane_rr = start;
-                    Some(j)
-                } else {
-                    None
-                };
-                if let Some(j) = picked {
-                    break j;
-                }
-                cv.wait(&mut st);
-            }
-        };
+impl SearchWorker {
+    fn is_current(&self, job: &QueuedLocalSearch) -> bool {
+        self.pane_gen[job.request.pane_idx.min(1)].load(AtomicOrd::Acquire) == job.generation
+    }
 
-        let idx = job.request.pane_idx.min(1);
-        let gen_id = job.generation;
-        let is_cancelled = || {
-            worker.stopped.load(AtomicOrd::Acquire)
-                || worker.pane_gen[idx].load(AtomicOrd::Acquire) != gen_id
-        };
-        if !is_cancelled() {
-            execute_local_search_job(&job.request, gen_id, worker, &is_cancelled);
-        }
-        worker
-            .counters
-            .finished_jobs
-            .fetch_add(1, AtomicOrd::AcqRel);
+    fn run(&self, job: &QueuedLocalSearch) {
+        execute_local_search_job(&job.request, job.generation, self, &|| {
+            !self.is_current(job)
+        });
+        self.counters.finished_jobs.fetch_add(1, AtomicOrd::AcqRel);
+    }
+
+    fn publish_failure(&self, job: &QueuedLocalSearch) {
+        let req = &job.request;
+        let _ = self.delivery.publish(
+            LocalSearchUpdate {
+                pane_idx: req.pane_idx.min(1),
+                pane_epoch: req.pane_epoch,
+                generation: job.generation,
+                sort_field: req.sort_field,
+                sort_ascending: req.sort_ascending,
+                show_hidden: req.show_hidden,
+                items: Vec::new(),
+                truncated: false,
+                coverage_limited: true,
+                elapsed_ms: 0.0,
+                final_batch: true,
+                failed: true,
+            },
+            |pane| (self.wake_ui)(pane),
+        );
     }
 }
 
@@ -1184,6 +1119,8 @@ fn folded_name_hash(name: &[u16]) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use parking_lot::Condvar;
+
     use super::*;
 
     #[test]

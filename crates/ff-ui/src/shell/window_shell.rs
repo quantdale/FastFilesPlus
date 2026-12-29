@@ -146,11 +146,12 @@ use super::explorer_chrome::{
 use super::explorer_sidebar::{ExplorerSidebar, SidebarItemKind};
 use super::file_list_view::{
     FileListCallbacks, FileListView, K_WM_APP_RENAME_EDIT_ACTION, ListRefreshOutcome,
-    ListReplaceMode,
+    ListReplaceMode, ListSortOrder,
 };
 use super::folder_worker::{
-    AsyncFolderWorker, FolderListingSource, FolderWorkerCompletion,
-    K_ASYNC_FOLDER_FILTER_THRESHOLD, filter_directory_borrowed,
+    AsyncFolderWorker, DirectoryRenderSignature, FolderFilterRequest, FolderFilterResult,
+    FolderListingSource, FolderLoadRequest, FolderLoadResult, FolderOutcome,
+    K_ASYNC_FOLDER_FILTER_THRESHOLD, compute_directory_render_signature, filter_directory_borrowed,
 };
 use super::helpers::{
     UIA_CONTROL_BUTTON, UIA_CONTROL_LIST_ITEM, UiaSurfaceNodeDesc, default_system_drive_root,
@@ -617,77 +618,6 @@ struct FolderAggregateResultMsg {
 struct DirectoryErrorMsg {
     path: String,
     reason: DirectoryErrorReason,
-}
-
-/// Content + display-setting fingerprint for a rendered directory pane (R1).
-/// Comparing this signature before replacing a pane ensures unrelated snapshot
-/// generations never rebuild an unchanged pane or disrupt its draft/selection/scroll.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct DirectoryRenderSignature {
-    path_lower: String,
-    status: DirectoryEnumerationStatus,
-    volume_row_id: i64,
-    directory_id_low: u64,
-    directory_id_high: u64,
-    show_ext: bool,
-    show_hidden: bool,
-    entry_count: usize,
-    content_hash_lo: u64,
-    content_hash_hi: u64,
-}
-
-fn compute_directory_render_signature(
-    dir_path: &str,
-    dir: &SnapshotDirectory,
-    show_ext: bool,
-    show_hidden: bool,
-) -> DirectoryRenderSignature {
-    const FNV_OFFSET_1: u64 = 0xcbf2_9ce4_8422_2325;
-    const FNV_PRIME_1: u64 = 0x0000_0100_0000_01b3;
-    const FNV_OFFSET_2: u64 = 0x8422_2325_cbf2_9ce4;
-    const FNV_PRIME_2: u64 = 0x0000_0100_0000_01c5;
-
-    let mut h1 = FNV_OFFSET_1;
-    let mut h2 = FNV_OFFSET_2;
-    let mix = |h1: &mut u64, h2: &mut u64, v: u64| {
-        *h1 = (*h1 ^ v).wrapping_mul(FNV_PRIME_1);
-        *h2 = (*h2 ^ v.rotate_left(17)).wrapping_mul(FNV_PRIME_2);
-    };
-
-    let mut visible_count = 0usize;
-    for entry in &dir.entries {
-        if !show_hidden && (entry.attributes & FILE_ATTRIBUTE_HIDDEN.0) != 0 {
-            continue;
-        }
-        visible_count += 1;
-        mix(&mut h1, &mut h2, entry.name.len() as u64);
-        for &u in &entry.name {
-            mix(&mut h1, &mut h2, u as u64);
-        }
-        mix(&mut h1, &mut h2, u64::from(entry.is_directory));
-        mix(&mut h1, &mut h2, entry.size_bytes);
-        mix(&mut h1, &mut h2, entry.allocated_size_bytes);
-        mix(&mut h1, &mut h2, u64::from(entry.allocated_size_known));
-        mix(&mut h1, &mut h2, entry.attributes as u64);
-        mix(&mut h1, &mut h2, entry.creation_time);
-        mix(&mut h1, &mut h2, entry.last_modified_time);
-        mix(&mut h1, &mut h2, entry.volume_row_id as u64);
-        mix(&mut h1, &mut h2, entry.file_id_low);
-        mix(&mut h1, &mut h2, entry.file_id_high);
-    }
-
-    DirectoryRenderSignature {
-        path_lower: normalize_folder_path(dir_path).to_lowercase(),
-        status: dir.status,
-        volume_row_id: dir.volume_row_id,
-        directory_id_low: dir.directory_id_low,
-        directory_id_high: dir.directory_id_high,
-        show_ext,
-        show_hidden,
-        entry_count: visible_count,
-        content_hash_lo: h1,
-        content_hash_hi: h2,
-    }
 }
 
 struct PaneViewState {
@@ -1218,22 +1148,17 @@ impl WindowShell {
 
         // Initialize caches & child windows
         let worker_hwnd = hwnd.0 as usize;
-        self.folder_worker = Some(AsyncFolderWorker::new(Arc::new(move |completion| {
-            let boxed = Box::into_raw(Box::new(completion));
-            // SAFETY: Posting heap-owned `FolderWorkerCompletion` to live UI window.
-            if unsafe {
+        self.folder_worker = Some(AsyncFolderWorker::new(Arc::new(move |pane_idx| {
+            // SAFETY: Waking the UI thread; the message carries no payload, so a late or
+            // lost wake can neither leak a listing nor touch a new owner of the handle.
+            unsafe {
                 PostMessageW(
                     Some(HWND(worker_hwnd as *mut c_void)),
                     K_WM_APP_FOLDER_WORKER_READY,
-                    WPARAM(0),
-                    LPARAM(boxed as isize),
+                    WPARAM(pane_idx),
+                    LPARAM(0),
                 )
-                .is_err()
-            } {
-                // SAFETY: Reclaiming payload on failed `PostMessageW`.
-                unsafe {
-                    drop(Box::from_raw(boxed));
-                }
+                .is_ok()
             }
         })));
         let search_wake_hwnd = hwnd.0 as usize;
@@ -3033,25 +2958,223 @@ impl WindowShell {
                     .replace_items(Vec::new(), ListReplaceMode::Navigation);
             }
             self.panes[pane_idx].file_list.set_loading(true);
-            let sort_field = self.panes[pane_idx].file_list.sort_field();
-            let sort_asc = self.panes[pane_idx].file_list.sort_ascending();
-            let epoch = self.panes[pane_idx].pane_epoch;
-            if let Some(worker) = self.folder_worker.as_ref() {
-                let req_id = worker.submit_load(
-                    pane_idx,
-                    epoch,
-                    norm.clone(),
-                    same_folder_refresh,
-                    show_ext,
-                    show_hidden,
-                    sort_field,
-                    sort_asc,
-                );
-                self.panes[pane_idx].latest_load_req_id = req_id;
-            }
+            self.submit_folder_load(pane_idx, &norm, same_folder_refresh, None);
         }
 
         self.engine.request_directory(&norm);
+    }
+
+    fn pane_sort_order(&self, pane_idx: usize) -> ListSortOrder {
+        ListSortOrder {
+            folders_first: self.settings.folders_first,
+            natural_sort: self.settings.natural_sort,
+            ..self.panes[pane_idx].file_list.sort_order()
+        }
+    }
+
+    /// Prepares a folder listing off the UI thread, reading it from disk unless `listing`
+    /// already holds it.
+    fn submit_folder_load(
+        &mut self,
+        pane_idx: usize,
+        path: &str,
+        preserve_interaction: bool,
+        listing: Option<Arc<SnapshotDirectory>>,
+    ) {
+        let request = FolderLoadRequest {
+            pane_idx,
+            pane_epoch: self.panes[pane_idx].pane_epoch,
+            path: path.to_owned(),
+            preserve_interaction,
+            show_ext: true,
+            show_hidden: self.settings.show_hidden_files,
+            order: self.pane_sort_order(pane_idx),
+            listing,
+        };
+        if let Some(worker) = self.folder_worker.as_ref() {
+            self.panes[pane_idx].latest_load_req_id = worker.submit_load(request);
+            self.sync_worker_delivery_poll_timer();
+        }
+    }
+
+    fn submit_folder_filter(&mut self, request: FolderFilterRequest) {
+        let pane_idx = request.pane_idx;
+        if let Some(worker) = self.folder_worker.as_ref() {
+            self.panes[pane_idx].latest_filter_req_id = worker.submit_filter(request);
+            self.sync_worker_delivery_poll_timer();
+        }
+    }
+
+    /// Applies the pane's settled folder load and filter, if any. Safe to call repeatedly:
+    /// each outcome is handed out once, whether a wake message or the poll asks for it.
+    fn drain_folder_delivery(&mut self, pane_idx: usize) {
+        let idx = pane_idx.min(1);
+        let Some(worker) = self.folder_worker.as_ref() else {
+            return;
+        };
+        let load = worker.take_load(idx);
+        let filter = worker.take_filter(idx);
+        let mut changed = false;
+        match load {
+            Some(FolderOutcome::Ready(result)) => changed |= self.apply_folder_load(idx, result),
+            Some(FolderOutcome::Failed) => changed |= self.apply_folder_load_failure(idx),
+            None => {}
+        }
+        match filter {
+            Some(FolderOutcome::Ready(result)) => {
+                changed |= self.apply_folder_filter(idx, result);
+            }
+            // The indexed search behind the same query still completes the page.
+            Some(FolderOutcome::Failed) if self.panes[idx].search_state.searching => {
+                self.set_transient_status(
+                    "The quick folder filter could not run. Edit the search to try again.",
+                );
+            }
+            Some(FolderOutcome::Failed) | None => {}
+        }
+        if changed {
+            self.update_inspector_selection();
+            self.mark_or_refresh_uia_structure(false);
+            self.notify_uia_event(UiaEventKind::StructureChanged);
+            self.request_repaint();
+        }
+    }
+
+    fn pane_awaits_folder_load(&self, idx: usize) -> bool {
+        let pane = &self.panes[idx];
+        !pane.search_state.active
+            && !pane.current_dir_from_snapshot
+            && self
+                .workspace
+                .pane_context(idx)
+                .map(location_of)
+                .is_some_and(|loc| {
+                    location_to_view_kind(&loc) == ExplorerViewKind::Folder
+                        && windows_path_equal(
+                            &normalize_folder_path(loc.path()),
+                            &pane.current_loaded_path,
+                        )
+                })
+    }
+
+    fn apply_folder_load(&mut self, idx: usize, result: FolderLoadResult) -> bool {
+        let request = &result.request;
+        if request.pane_epoch != self.panes[idx].pane_epoch
+            || result.request_id != self.panes[idx].latest_load_req_id
+            || !windows_path_equal(&self.panes[idx].current_loaded_path, &request.path)
+            || !self.pane_awaits_folder_load(idx)
+        {
+            return false;
+        }
+        let Some(dir) = result.directory else {
+            return self.apply_folder_load_failure(idx);
+        };
+        if request.order != self.pane_sort_order(idx)
+            || request.show_hidden != self.settings.show_hidden_files
+        {
+            // The rows were prepared under settings that no longer apply. Prepare the same
+            // listing again instead of sorting it here (R7).
+            let path = result.request.path;
+            self.submit_folder_load(idx, &path, result.request.preserve_interaction, Some(dir));
+            return false;
+        }
+
+        let pane = &mut self.panes[idx];
+        pane.file_list.set_loading(false);
+        pane.last_dir_signature = result.signature;
+        pane.directory_status = dir.status;
+        pane.is_partial_fallback = dir.status != DirectoryEnumerationStatus::Success;
+        if dir.status == DirectoryEnumerationStatus::Success {
+            pane.file_list.set_empty_state("", "");
+            pane.cached_listing = Some(FolderListingSource::Local(dir));
+            let mode = if result.request.preserve_interaction {
+                ListReplaceMode::SameFolderRefresh
+            } else {
+                ListReplaceMode::Navigation
+            };
+            let _ = pane.file_list.replace_items(result.items, mode);
+        } else {
+            apply_terminal_directory_error(&mut pane.file_list, dir.status);
+            pane.cached_listing = None;
+        }
+        true
+    }
+
+    /// The folder could not be read by any worker: leave the loading state and offer a
+    /// retry. Rows that are already on screen stay.
+    fn apply_folder_load_failure(&mut self, idx: usize) -> bool {
+        if !self.pane_awaits_folder_load(idx) {
+            return false;
+        }
+        let pane = &mut self.panes[idx];
+        pane.file_list.set_loading(false);
+        pane.last_dir_signature = None;
+        if pane.file_list.items().is_empty() {
+            pane.directory_status = DirectoryEnumerationStatus::IoError;
+            pane.is_partial_fallback = true;
+            pane.cached_listing = None;
+            apply_terminal_directory_error(
+                &mut pane.file_list,
+                DirectoryEnumerationStatus::IoError,
+            );
+        } else {
+            self.set_transient_status("This folder could not be refreshed.");
+        }
+        true
+    }
+
+    fn apply_folder_filter(&mut self, idx: usize, result: FolderFilterResult) -> bool {
+        let pane = &self.panes[idx];
+        if result.request.pane_epoch != pane.pane_epoch
+            || result.request_id != pane.latest_filter_req_id
+            || !pane.search_state.active
+            || !pane.search_state.searching
+            || pane.search_state.query != result.request.trimmed_query
+        {
+            return false;
+        }
+        let order = self.pane_sort_order(idx);
+        let show_hidden = self.settings.show_hidden_files;
+        let source = self.current_listing_source(idx, &result.request.path);
+        let same_source = source
+            .as_ref()
+            .is_some_and(|source| source.is_same_listing(&result.request.source));
+        let settings_changed =
+            result.request.order != order || result.request.show_hidden != show_hidden;
+        if settings_changed || (!same_source && !result.request.source_refreshed) {
+            // Without a listing the folder is gone and the indexed search has the last word.
+            if let Some(source) = source {
+                self.submit_folder_filter(FolderFilterRequest {
+                    source,
+                    order,
+                    show_hidden,
+                    source_refreshed: true,
+                    ..result.request
+                });
+            }
+            return false;
+        }
+        self.panes[idx].search_state.result_count = result.items.len();
+        self.panes[idx]
+            .file_list
+            .replace_items(result.items, ListReplaceMode::Navigation);
+        true
+    }
+
+    /// The newest complete listing known for `norm`, which must be the pane's folder.
+    fn current_listing_source(&self, pane_idx: usize, norm: &str) -> Option<FolderListingSource> {
+        self.engine
+            .read_snapshot_cached()
+            .filter(|snap| snap.find_directory(norm).is_some())
+            .map(|snap| FolderListingSource::Snapshot {
+                snapshot: snap,
+                path: norm.to_owned(),
+            })
+            .or_else(|| {
+                windows_path_equal(&self.panes[pane_idx].current_loaded_path, norm)
+                    .then(|| self.panes[pane_idx].cached_listing.clone())
+                    .flatten()
+            })
     }
 
     fn dispatch_folder_aggregate_request(&mut self, target: FolderAggregateTarget) {
@@ -3224,21 +3347,7 @@ impl WindowShell {
         // bounded latest-request filter worker so typing never stalls (R2).
         if resolved_scope.instant_current_folder_filter {
             let norm = normalize_folder_path(loc.path());
-            let source_opt = self
-                .engine
-                .read_snapshot_cached()
-                .filter(|snap| snap.find_directory(&norm).is_some())
-                .map(|snap| FolderListingSource::Snapshot {
-                    snapshot: snap,
-                    path: norm.clone(),
-                })
-                .or_else(|| {
-                    if windows_path_equal(&self.panes[pane_idx].current_loaded_path, &norm) {
-                        self.panes[pane_idx].cached_listing.clone()
-                    } else {
-                        None
-                    }
-                });
+            let source_opt = self.current_listing_source(pane_idx, &norm);
 
             if let Some(source) = source_opt {
                 if source.entry_count() <= K_ASYNC_FOLDER_FILTER_THRESHOLD {
@@ -3248,45 +3357,33 @@ impl WindowShell {
                             worker.latest_filter_request_id(pane_idx);
                     }
                     if let Some(dir) = source.directory()
-                        && let Some((mut instant, _stats)) = filter_directory_borrowed(
+                        && let Some((instant, _stats)) = filter_directory_borrowed(
                             dir,
                             &norm,
                             &effective_query,
                             &trimmed,
                             true,
                             show_hidden,
-                            sort_field,
-                            sort_asc,
+                            self.pane_sort_order(pane_idx),
                             &|| false,
                         )
                     {
-                        if !self.settings.folders_first || !self.settings.natural_sort {
-                            FileListView::sort_items_with_options(
-                                &mut instant,
-                                sort_field,
-                                sort_asc,
-                                self.settings.folders_first,
-                                self.settings.natural_sort,
-                            );
-                        }
                         self.panes[pane_idx].search_state.result_count = instant.len();
                         self.panes[pane_idx].file_list.set_items(instant, false);
                     }
-                } else if let Some(worker) = self.folder_worker.as_ref() {
-                    let epoch = self.panes[pane_idx].pane_epoch;
-                    let req_id = worker.submit_filter(
+                } else {
+                    self.submit_folder_filter(FolderFilterRequest {
                         pane_idx,
-                        epoch,
-                        norm,
+                        pane_epoch: self.panes[pane_idx].pane_epoch,
+                        path: norm,
                         source,
-                        effective_query.clone(),
-                        trimmed.clone(),
-                        true,
+                        source_refreshed: false,
+                        effective_query: effective_query.clone(),
+                        trimmed_query: trimmed.clone(),
+                        show_ext: true,
                         show_hidden,
-                        sort_field,
-                        sort_asc,
-                    );
-                    self.panes[pane_idx].latest_filter_req_id = req_id;
+                        order: self.pane_sort_order(pane_idx),
+                    });
                 }
             } else {
                 if let Some(worker) = self.folder_worker.as_ref() {
@@ -3397,13 +3494,32 @@ impl WindowShell {
     }
 
     fn has_outstanding_worker_delivery(&self) -> bool {
-        self.panes.iter().any(|pane| {
-            pane.search_state.searching
-                && pane
-                    .active_search
-                    .as_ref()
-                    .is_some_and(|ctx| ctx.local_gen != 0)
-        })
+        self.folder_worker
+            .as_ref()
+            .is_some_and(AsyncFolderWorker::has_outstanding)
+            || self.panes.iter().any(|pane| {
+                pane.search_state.searching
+                    && pane
+                        .active_search
+                        .as_ref()
+                        .is_some_and(|ctx| ctx.local_gen != 0)
+            })
+    }
+
+    /// Collects results whose wake was lost and fails requests that every worker is too
+    /// blocked to start.
+    fn poll_worker_delivery_at(&mut self, now: Instant) {
+        if let Some(worker) = self.folder_worker.as_ref() {
+            worker.expire_unstarted(now);
+        }
+        if let Some(coord) = self.local_search.as_ref() {
+            coord.expire_unstarted(now);
+        }
+        for idx in 0..2 {
+            self.drain_folder_delivery(idx);
+            self.drain_local_search_delivery(idx);
+        }
+        self.sync_worker_delivery_poll_timer();
     }
 
     /// Keeps the recovery poll running only while a worker result is outstanding.
@@ -5665,15 +5781,6 @@ impl WindowShell {
                 }
             }
         });
-        drain_owned_messages_on_destroy(self.hwnd, K_WM_APP_FOLDER_WORKER_READY, |m| {
-            if m.lParam.0 != 0 {
-                // SAFETY: `AsyncFolderWorker` callback boxed `FolderWorkerCompletion` into `LPARAM`.
-                unsafe {
-                    drop(Box::from_raw(m.lParam.0 as *mut FolderWorkerCompletion));
-                }
-            }
-        });
-
         // Never perform an unconditional close-time full save of `self.settings`:
         // settings mutations commit deliberately via serialized field-level patches (E1).
         unregister_global_shell_hwnd(self.hwnd);
@@ -6768,9 +6875,7 @@ impl WindowShell {
                         self.stop_storage_scan_poll_timer();
                     }
                 } else if wparam.0 == K_TIMER_WORKER_DELIVERY_POLL {
-                    self.drain_local_search_delivery(0);
-                    self.drain_local_search_delivery(1);
-                    self.sync_worker_delivery_poll_timer();
+                    self.poll_worker_delivery_at(Instant::now());
                 }
                 LRESULT(0)
             }
@@ -6844,125 +6949,8 @@ impl WindowShell {
                 LRESULT(0)
             }
             K_WM_APP_FOLDER_WORKER_READY => {
-                if lparam.0 != 0 {
-                    // SAFETY: Reclaiming boxed `FolderWorkerCompletion` from `AsyncFolderWorker`.
-                    let completion =
-                        unsafe { Box::from_raw(lparam.0 as *mut FolderWorkerCompletion) };
-                    match *completion {
-                        FolderWorkerCompletion::Load(res) => {
-                            let idx = res.pane_idx.min(1);
-                            let pane_in_folder = self
-                                .workspace
-                                .pane_context(idx)
-                                .map(location_of)
-                                .is_some_and(|loc| {
-                                    location_to_view_kind(&loc) == ExplorerViewKind::Folder
-                                        && windows_path_equal(
-                                            &normalize_folder_path(loc.path()),
-                                            &res.path,
-                                        )
-                                });
-                            if pane_in_folder
-                                && res.pane_epoch == self.panes[idx].pane_epoch
-                                && res.request_id == self.panes[idx].latest_load_req_id
-                                && !self.panes[idx].search_state.active
-                                && !self.panes[idx].current_dir_from_snapshot
-                                && windows_path_equal(
-                                    &self.panes[idx].current_loaded_path,
-                                    &res.path,
-                                )
-                            {
-                                self.panes[idx].file_list.set_loading(false);
-                                if let Some(dir) = res.directory {
-                                    let sig = compute_directory_render_signature(
-                                        &res.path,
-                                        &dir,
-                                        res.show_ext,
-                                        res.show_hidden,
-                                    );
-                                    if dir.status != DirectoryEnumerationStatus::Success {
-                                        apply_terminal_directory_error(
-                                            &mut self.panes[idx].file_list,
-                                            dir.status,
-                                        );
-                                        self.panes[idx].directory_status = dir.status;
-                                        self.panes[idx].is_partial_fallback = true;
-                                        self.panes[idx].cached_listing = None;
-                                        self.panes[idx].last_dir_signature = Some(sig);
-                                    } else {
-                                        self.panes[idx].file_list.set_empty_state("", "");
-                                        self.panes[idx].directory_status =
-                                            DirectoryEnumerationStatus::Success;
-                                        self.panes[idx].is_partial_fallback = false;
-                                        self.panes[idx].cached_listing =
-                                            Some(FolderListingSource::Local(Arc::clone(&dir)));
-                                        self.panes[idx].last_dir_signature = Some(sig);
-                                        let mode = if res.preserve_interaction {
-                                            ListReplaceMode::SameFolderRefresh
-                                        } else {
-                                            ListReplaceMode::Navigation
-                                        };
-                                        let mut items = res.items;
-                                        if !self.settings.folders_first
-                                            || !self.settings.natural_sort
-                                        {
-                                            let sf = self.panes[idx].file_list.sort_field();
-                                            let sa = self.panes[idx].file_list.sort_ascending();
-                                            FileListView::sort_items_with_options(
-                                                &mut items,
-                                                sf,
-                                                sa,
-                                                self.settings.folders_first,
-                                                self.settings.natural_sort,
-                                            );
-                                        }
-                                        let _ =
-                                            self.panes[idx].file_list.replace_items(items, mode);
-                                    }
-                                } else {
-                                    self.panes[idx]
-                                        .file_list
-                                        .replace_items(Vec::new(), ListReplaceMode::Navigation);
-                                    self.panes[idx].cached_listing = None;
-                                }
-                                self.update_inspector_selection();
-                                self.mark_or_refresh_uia_structure(false);
-                                self.notify_uia_event(UiaEventKind::StructureChanged);
-                                self.request_repaint();
-                            }
-                        }
-                        FolderWorkerCompletion::Filter(res) => {
-                            let idx = res.pane_idx.min(1);
-                            if res.pane_epoch == self.panes[idx].pane_epoch
-                                && res.request_id == self.panes[idx].latest_filter_req_id
-                                && self.panes[idx].search_state.active
-                                && self.panes[idx].search_state.query == res.trimmed_query
-                                && self.panes[idx].search_state.searching
-                            {
-                                let mut items = res.items;
-                                if !self.settings.folders_first || !self.settings.natural_sort {
-                                    let sf = self.panes[idx].file_list.sort_field();
-                                    let sa = self.panes[idx].file_list.sort_ascending();
-                                    FileListView::sort_items_with_options(
-                                        &mut items,
-                                        sf,
-                                        sa,
-                                        self.settings.folders_first,
-                                        self.settings.natural_sort,
-                                    );
-                                }
-                                self.panes[idx].search_state.result_count = items.len();
-                                self.panes[idx]
-                                    .file_list
-                                    .replace_items(items, ListReplaceMode::Navigation);
-                                self.update_inspector_selection();
-                                self.mark_or_refresh_uia_structure(false);
-                                self.notify_uia_event(UiaEventKind::StructureChanged);
-                                self.request_repaint();
-                            }
-                        }
-                    }
-                }
+                self.drain_folder_delivery(wparam.0);
+                self.sync_worker_delivery_poll_timer();
                 LRESULT(0)
             }
             K_WM_APP_ENGINE_DIRECTORY_ERROR => {
@@ -9004,6 +8992,385 @@ mod tests {
         fn with_epoch(mut self, shell: &WindowShell, pane: usize) -> Self {
             self.pane_epoch = shell.panes[pane].pane_epoch;
             self
+        }
+    }
+
+    fn folder_fixture(n: usize) -> SnapshotDirectory {
+        SnapshotDirectory {
+            status: DirectoryEnumerationStatus::Success,
+            volume_row_id: 1,
+            entries: (0..n)
+                .map(|i| {
+                    let k = i.wrapping_mul(2_654_435_761) % n;
+                    SnapshotDirectoryEntry {
+                        name: format!("Document_{k}_v{}.rs", k % 12)
+                            .encode_utf16()
+                            .collect(),
+                        is_directory: k.is_multiple_of(20),
+                        attributes: if k.is_multiple_of(7) {
+                            FILE_ATTRIBUTE_HIDDEN.0
+                        } else {
+                            0
+                        },
+                        size_bytes: (k as u64 % 977) * 128,
+                        volume_row_id: 1,
+                        file_id_low: i as u64 + 1000,
+                        ..Default::default()
+                    }
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    /// Headless shell whose folder worker reads `source`. Wakes are lost, so tests drive
+    /// delivery through the recovery poll.
+    fn shell_with_folder_worker(
+        source: impl Fn(&str) -> Option<SnapshotDirectory> + Send + Sync + 'static,
+    ) -> WindowShell {
+        let mut shell = new_headless_shell_for_uia_test();
+        shell.folder_worker = Some(AsyncFolderWorker::with_enumerator(
+            Arc::new(source),
+            Arc::new(|_| false),
+        ));
+        shell
+    }
+
+    fn use_custom_order(shell: &mut WindowShell, field: ExplorerSortField, ascending: bool) {
+        shell.settings.folders_first = false;
+        shell.settings.natural_sort = false;
+        shell.panes[0].file_list.set_sort_options(false, false);
+        shell.panes[0].file_list.set_sort(field, ascending);
+    }
+
+    /// Polls until nothing is outstanding and returns the row comparisons and hashed
+    /// signature entries this (the UI) thread spent on it.
+    fn settle_folder_work(shell: &mut WindowShell) -> (usize, usize) {
+        use crate::shell::{file_list_view::ROW_COMPARISONS, folder_worker::SIGNATURE_ENTRIES};
+        ROW_COMPARISONS.set(0);
+        SIGNATURE_ENTRIES.set(0);
+        crate::shell::worker_lane::test_support::wait_for("folder work", || {
+            poll_worker_delivery(shell);
+            !shell.has_outstanding_worker_delivery()
+        });
+        (ROW_COMPARISONS.get(), SIGNATURE_ENTRIES.get())
+    }
+
+    fn row_ids(list: &FileListView) -> Vec<(u64, String)> {
+        list.items()
+            .iter()
+            .map(|row| (row.frn, row.full_path.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn r4_failed_load_leaves_loading_with_a_retry_that_works() {
+        let healthy = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let h = Arc::clone(&healthy);
+        let mut shell = shell_with_folder_worker(move |_| {
+            assert!(h.load(Ordering::SeqCst), "injected enumerator panic");
+            Some(folder_fixture(40))
+        });
+        shell.load_directory_into_pane(0, r"C:\Work", false);
+        assert!(shell.panes[0].file_list.is_loading());
+        settle_folder_work(&mut shell);
+        assert!(!shell.panes[0].file_list.is_loading());
+        assert_eq!(
+            shell.panes[0].file_list.empty_state(),
+            ("Unable to read this folder.", "Retry")
+        );
+
+        healthy.store(true, Ordering::SeqCst);
+        shell.load_directory_into_pane(0, r"C:\Work", true);
+        settle_folder_work(&mut shell);
+        assert_eq!(shell.panes[0].file_list.empty_state(), ("", ""));
+        let shown = shell.panes[0].file_list.item_count();
+        assert!(shown > 0);
+
+        // A refresh that fails keeps the rows that are already there.
+        healthy.store(false, Ordering::SeqCst);
+        shell.load_directory_into_pane(0, r"C:\Work", true);
+        settle_folder_work(&mut shell);
+        assert!(!shell.panes[0].file_list.is_loading());
+        assert_eq!(shell.panes[0].file_list.item_count(), shown);
+        assert_eq!(
+            shell.transient_status,
+            "This folder could not be refreshed."
+        );
+    }
+
+    #[test]
+    fn r4_failed_filter_reports_and_leaves_the_indexed_search_in_charge() {
+        use crate::shell::worker_lane::test_support::lifetime_with_failures;
+        let mut shell = new_headless_shell_for_uia_test();
+        let failing = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
+        shell.folder_worker = Some(AsyncFolderWorker::with_lifetimes(
+            Arc::new(|_| None),
+            Arc::new(|_| false),
+            crate::shell::worker_lane::WorkerLifetimeConfig::default(),
+            lifetime_with_failures(16, &failing),
+        ));
+        begin_filter(&mut shell, &Arc::new(folder_fixture(600)));
+        settle_folder_work(&mut shell);
+        assert!(shell.transient_status.contains("filter could not run"));
+        assert!(shell.panes[0].search_state.searching);
+    }
+
+    fn begin_filter(shell: &mut WindowShell, dir: &Arc<SnapshotDirectory>) {
+        let source = FolderListingSource::Local(Arc::clone(dir));
+        shell.panes[0].current_loaded_path = r"C:\Work".to_owned();
+        shell.panes[0].cached_listing = Some(source.clone());
+        shell.panes[0].search_state.active = true;
+        shell.panes[0].search_state.searching = true;
+        shell.panes[0].search_state.query = "document".to_owned();
+        let request = FolderFilterRequest {
+            pane_idx: 0,
+            pane_epoch: shell.panes[0].pane_epoch,
+            path: r"C:\Work".to_owned(),
+            source,
+            source_refreshed: false,
+            effective_query: "document".to_owned(),
+            trimmed_query: "document".to_owned(),
+            show_ext: true,
+            show_hidden: shell.settings.show_hidden_files,
+            order: shell.pane_sort_order(0),
+        };
+        shell.submit_folder_filter(request);
+    }
+
+    #[test]
+    fn r7_loads_and_filters_match_the_synchronous_oracle_without_ui_sorting_or_hashing() {
+        for (field, ascending) in [
+            (ExplorerSortField::Name, true),
+            (ExplorerSortField::Name, false),
+            (ExplorerSortField::Size, true),
+            (ExplorerSortField::Size, false),
+            (ExplorerSortField::Type, false),
+            (ExplorerSortField::DateModified, false),
+        ] {
+            for show_hidden in [false, true] {
+                let dir = folder_fixture(5_000);
+                let served = dir.clone();
+                let mut shell = shell_with_folder_worker(move |_| Some(served.clone()));
+                shell.settings.show_hidden_files = show_hidden;
+                use_custom_order(&mut shell, field, ascending);
+
+                let mut oracle = FileListView::new();
+                oracle.set_sort_options(false, false);
+                oracle.set_sort(field, ascending);
+                apply_directory_snapshot_to_file_list(
+                    &mut oracle,
+                    r"C:\Work",
+                    &dir,
+                    true,
+                    show_hidden,
+                );
+                let expected = row_ids(&oracle);
+
+                shell.load_directory_into_pane(0, r"C:\Work", false);
+                let ui_work = settle_folder_work(&mut shell);
+                assert_eq!(ui_work, (0, 0), "{field:?} load");
+                assert_eq!(row_ids(&shell.panes[0].file_list), expected, "{field:?}");
+                assert_eq!(
+                    shell.panes[0].last_dir_signature,
+                    Some(compute_directory_render_signature(
+                        r"C:\Work",
+                        &dir,
+                        true,
+                        show_hidden
+                    ))
+                );
+
+                begin_filter(&mut shell, &Arc::new(dir));
+                shell.panes[0].file_list.set_items(Vec::new(), false);
+                assert_eq!(settle_folder_work(&mut shell), (0, 0), "{field:?} filter");
+                assert_eq!(row_ids(&shell.panes[0].file_list), expected, "{field:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn r7_refresh_keeps_selection_focus_and_scroll_under_a_custom_order() {
+        let grown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let g = Arc::clone(&grown);
+        let mut shell = shell_with_folder_worker(move |_| {
+            let mut dir = folder_fixture(500);
+            if g.load(Ordering::SeqCst) {
+                dir.entries.insert(
+                    0,
+                    SnapshotDirectoryEntry {
+                        name: "AAA_first.rs".encode_utf16().collect(),
+                        volume_row_id: 1,
+                        file_id_low: 9_999,
+                        ..Default::default()
+                    },
+                );
+            }
+            Some(dir)
+        });
+        use_custom_order(&mut shell, ExplorerSortField::Name, true);
+        shell.load_directory_into_pane(0, r"C:\Work", false);
+        settle_folder_work(&mut shell);
+        let list = &mut shell.panes[0].file_list;
+        list.select_index(5, false);
+        list.add_to_selection(9);
+        list.set_scroll_y_for_test(48.0);
+        let selected: Vec<u64> = list.selected_items().iter().map(|i| i.frn).collect();
+        let before: Vec<usize> = list.selected_indices().iter().copied().collect();
+
+        grown.store(true, Ordering::SeqCst);
+        shell.load_directory_into_pane(0, r"C:\Work", true);
+        assert_eq!(settle_folder_work(&mut shell), (0, 0));
+        let list = &shell.panes[0].file_list;
+        assert_eq!(list.items()[0].frn, 9_999);
+        let after: Vec<u64> = list.selected_items().iter().map(|i| i.frn).collect();
+        assert_eq!(after, selected);
+        let shifted: Vec<usize> = list.selected_indices().iter().copied().collect();
+        assert_eq!(shifted, before.iter().map(|i| i + 1).collect::<Vec<_>>());
+        assert_eq!(list.scroll_y(), 48.0);
+    }
+
+    #[test]
+    fn r7_settings_changed_during_preparation_reuse_the_listing_that_was_read() {
+        let reads = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let r = Arc::clone(&reads);
+        let mut shell = shell_with_folder_worker(move |_| {
+            r.fetch_add(1, Ordering::SeqCst);
+            Some(folder_fixture(500))
+        });
+        shell.load_directory_into_pane(0, r"C:\Work", false);
+        // The user changes the sort and hidden files before the result is collected.
+        use_custom_order(&mut shell, ExplorerSortField::Size, false);
+        shell.settings.show_hidden_files = !shell.settings.show_hidden_files;
+        assert_eq!(settle_folder_work(&mut shell), (0, 0));
+
+        let mut oracle = FileListView::new();
+        oracle.set_sort_options(false, false);
+        oracle.set_sort(ExplorerSortField::Size, false);
+        apply_directory_snapshot_to_file_list(
+            &mut oracle,
+            r"C:\Work",
+            &folder_fixture(500),
+            true,
+            shell.settings.show_hidden_files,
+        );
+        assert_eq!(row_ids(&shell.panes[0].file_list), row_ids(&oracle));
+        assert_eq!(reads.load(Ordering::SeqCst), 1, "the folder was read again");
+
+        // The same change while a filter is being prepared, plus a replaced listing.
+        let old = Arc::new(folder_fixture(500));
+        begin_filter(&mut shell, &old);
+        use_custom_order(&mut shell, ExplorerSortField::Name, false);
+        let mut newer = folder_fixture(500);
+        newer.entries.truncate(300);
+        shell.panes[0].cached_listing = Some(FolderListingSource::Local(Arc::new(newer.clone())));
+        assert_eq!(settle_folder_work(&mut shell), (0, 0));
+        let mut oracle = FileListView::new();
+        oracle.set_sort_options(false, false);
+        oracle.set_sort(ExplorerSortField::Name, false);
+        apply_directory_snapshot_to_file_list(
+            &mut oracle,
+            r"C:\Work",
+            &newer,
+            true,
+            shell.settings.show_hidden_files,
+        );
+        assert_eq!(row_ids(&shell.panes[0].file_list), row_ids(&oracle));
+    }
+
+    #[test]
+    fn r6_shell_teardown_does_not_wait_for_blocked_loads_or_searches() {
+        use crate::shell::search_worker::LocalSearchConfig;
+        use crate::shell::worker_lane::test_support::{Gate, OpenOnDrop, wait_for};
+        let gate = Arc::new(Gate::default());
+        let _open = OpenOnDrop(Arc::clone(&gate));
+        for round in 0..2 {
+            let g = Arc::clone(&gate);
+            let mut shell = shell_with_folder_worker(move |_| {
+                g.pass();
+                None
+            });
+            let g = Arc::clone(&gate);
+            shell.local_search = Some(LocalSearchCoordinator::with_config(
+                Arc::clone(&shell.local_search_delivery),
+                Arc::new(|_| false),
+                Arc::new(move |_, _| {
+                    g.pass();
+                    None
+                }),
+                2,
+                LocalSearchConfig::default(),
+            ));
+            shell.load_directory_into_pane(0, r"C:\Work", false);
+            begin_search(&mut shell, 1, local_ctx(1, 0));
+            shell.submit_local_fallback_search(1, local_ctx(1, 0).with_epoch(&shell, 1));
+            wait_for("a blocked load and search", || {
+                gate.entered() == (round + 1) * 2
+            });
+            let t = Instant::now();
+            shell.on_destroy();
+            assert!(
+                t.elapsed() < std::time::Duration::from_secs(2),
+                "teardown waited"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn bench_r7_folder_dispatch_with_custom_order() {
+        let n = 50_000usize;
+        let mut dir = folder_fixture(n);
+        for entry in &mut dir.entries {
+            entry.attributes = 0;
+        }
+        let dir = Arc::new(dir);
+        for (label, field) in [
+            ("name", ExplorerSortField::Name),
+            ("size", ExplorerSortField::Size),
+        ] {
+            for kind in ["load", "filter"] {
+                let mut shell = shell_with_folder_worker(|_| None);
+                use_custom_order(&mut shell, field, true);
+                shell.panes[0].current_loaded_path = r"C:\Work".to_owned();
+                let (mut ui, mut total) = (Vec::new(), Vec::new());
+                for trial in 0..24 {
+                    let started = Instant::now();
+                    if kind == "load" {
+                        shell.submit_folder_load(0, r"C:\Work", false, Some(Arc::clone(&dir)));
+                    } else {
+                        begin_filter(&mut shell, &dir);
+                    }
+                    let mut t;
+                    loop {
+                        t = Instant::now();
+                        shell.handle_message(
+                            HWND::default(),
+                            K_WM_APP_FOLDER_WORKER_READY,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                        if !shell.has_outstanding_worker_delivery() {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_micros(200));
+                    }
+                    if trial >= 4 {
+                        ui.push(t.elapsed().as_secs_f64() * 1000.0);
+                        total.push(started.elapsed().as_secs_f64() * 1000.0);
+                    }
+                    assert_eq!(shell.panes[0].file_list.item_count(), n);
+                }
+                ui.sort_by(f64::total_cmp);
+                total.sort_by(f64::total_cmp);
+                println!(
+                    "BENCH_METRIC track=R name=ui_dispatch_{kind}_{label}_50k p50_ms={:.2} p95_ms={:.2} submit_to_shown_p50_ms={:.2} p95_ms={:.2}",
+                    ui[ui.len() / 2],
+                    ui[ui.len() * 95 / 100],
+                    total[total.len() / 2],
+                    total[total.len() * 95 / 100]
+                );
+            }
         }
     }
 }
