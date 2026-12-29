@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::mem::offset_of;
+use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
@@ -153,6 +154,8 @@ const K_CLIENT_MAX_OUTBOUND_BYTES: usize = 2 * 1024 * 1024;
 const K_MAX_CONNECT_ATTEMPTS: usize = 5;
 const K_MAX_INVALIDATION_QUEUE_SIZE: usize = 64;
 const K_LOCAL_FALLBACK_ENUM_BUFFER_SIZE: usize = 64 * 1024;
+/// Entries handed out per batch when a directory is read with `FindFirstFileExW`.
+const K_LOCAL_FALLBACK_FIND_BATCH: usize = 256;
 const K_SNAPSHOT_DECODE_MAX_RETRIES: u32 = 3;
 const K_SNAPSHOT_DECODE_RETRY_DELAY: Duration = Duration::from_millis(25);
 const K_MAX_ANNOUNCEMENT_QUEUE_LEN: usize = 64;
@@ -2791,6 +2794,32 @@ impl EngineClient {
     /// + `FileFullDirectoryInfo`, falling back to `FindFirstFileExW(FindExInfoBasic)`).
     #[must_use]
     pub fn enum_directory_local_fallback(path: &str) -> Option<SnapshotDirectory> {
+        let mut entries: Vec<SnapshotDirectoryEntry> = Vec::new();
+        let status = Self::enum_directory_local_batched(path, &mut |batch| {
+            entries.append(batch);
+            ControlFlow::Continue(())
+        })?;
+        if status != DirectoryEnumerationStatus::Success {
+            entries.clear();
+        }
+        Some(SnapshotDirectory {
+            status,
+            entries,
+            ..Default::default()
+        })
+    }
+
+    /// Streams one directory to `sink` in batches of at most one kernel buffer
+    /// (or [`K_LOCAL_FALLBACK_FIND_BATCH`] entries), so a caller can stop between
+    /// batches instead of waiting for a very wide directory to be read in full.
+    ///
+    /// Returns `None` for an empty path. Entries already delivered when a non-success
+    /// status is returned are valid but incomplete.
+    #[must_use]
+    pub fn enum_directory_local_batched(
+        path: &str,
+        sink: &mut dyn FnMut(&mut Vec<SnapshotDirectoryEntry>) -> ControlFlow<()>,
+    ) -> Option<DirectoryEnumerationStatus> {
         if path.is_empty() {
             return None;
         }
@@ -2818,22 +2847,16 @@ impl EngineClient {
             Ok(raw) => match Win32OwnedHandle::from_raw(raw) {
                 Some(h) => h,
                 None => {
-                    return Some(SnapshotDirectory {
-                        status: DirectoryEnumerationStatus::IoError,
-                        ..Default::default()
-                    });
+                    return Some(DirectoryEnumerationStatus::IoError);
                 }
             },
             Err(_) => {
                 // SAFETY: Reads Win32 error from failed `CreateFileW`.
                 let err = unsafe { GetLastError() };
                 if is_local_fallback_dir_info_error(err) {
-                    return Some(enumerate_local_fallback_find_first(&entry_prefix));
+                    return Some(enumerate_local_fallback_find_first(&entry_prefix, sink));
                 }
-                return Some(SnapshotDirectory {
-                    status: classify_local_fallback_error(err),
-                    ..Default::default()
-                });
+                return Some(classify_local_fallback_error(err));
             }
         };
 
@@ -2844,7 +2867,8 @@ impl EngineClient {
         let mut buffer = Box::new(AlignedDirBuf {
             bytes: [0u8; K_LOCAL_FALLBACK_ENUM_BUFFER_SIZE],
         });
-        let mut directory = SnapshotDirectory::default();
+        let mut batch: Vec<SnapshotDirectoryEntry> = Vec::new();
+        let mut delivered = false;
         let min_record_bytes = offset_of!(FILE_FULL_DIR_INFO, FileName);
         let record_align = std::mem::align_of::<FILE_FULL_DIR_INFO>();
 
@@ -2862,16 +2886,15 @@ impl EngineClient {
                 // SAFETY: Reads Win32 error from `GetFileInformationByHandleEx`.
                 let err = unsafe { GetLastError() };
                 if err == ERROR_NO_MORE_FILES {
-                    directory.status = DirectoryEnumerationStatus::Success;
-                    break;
+                    return Some(DirectoryEnumerationStatus::Success);
                 }
-                if is_local_fallback_dir_info_error(err) {
+                // Switching APIs restarts the listing, so it is only safe before the
+                // first batch has been handed out.
+                if !delivered && is_local_fallback_dir_info_error(err) {
                     drop(dir_handle);
-                    return Some(enumerate_local_fallback_find_first(&entry_prefix));
+                    return Some(enumerate_local_fallback_find_first(&entry_prefix, sink));
                 }
-                directory.entries.clear();
-                directory.status = classify_local_fallback_error(err);
-                break;
+                return Some(classify_local_fallback_error(err));
             }
 
             let mut offset = 0usize;
@@ -2879,9 +2902,7 @@ impl EngineClient {
                 if offset > K_LOCAL_FALLBACK_ENUM_BUFFER_SIZE
                     || K_LOCAL_FALLBACK_ENUM_BUFFER_SIZE - offset < min_record_bytes
                 {
-                    directory.entries.clear();
-                    directory.status = DirectoryEnumerationStatus::IoError;
-                    return Some(directory);
+                    return Some(DirectoryEnumerationStatus::IoError);
                 }
                 // SAFETY: `offset` is aligned and `K_LOCAL_FALLBACK_ENUM_BUFFER_SIZE - offset >= min_record_bytes`.
                 let info: &FILE_FULL_DIR_INFO = unsafe {
@@ -2898,9 +2919,7 @@ impl EngineClient {
                         || !next.is_multiple_of(record_align)
                         || next > remaining
                     {
-                        directory.entries.clear();
-                        directory.status = DirectoryEnumerationStatus::IoError;
-                        return Some(directory);
+                        return Some(DirectoryEnumerationStatus::IoError);
                     }
                     next
                 } else {
@@ -2912,9 +2931,7 @@ impl EngineClient {
                     || !name_bytes.is_multiple_of(2)
                     || name_bytes > record_limit - min_record_bytes
                 {
-                    directory.entries.clear();
-                    directory.status = DirectoryEnumerationStatus::IoError;
-                    return Some(directory);
+                    return Some(DirectoryEnumerationStatus::IoError);
                 }
 
                 let name_chars = name_bytes / 2;
@@ -2943,7 +2960,7 @@ impl EngineClient {
                         };
                         (eof, alloc, alloc_known)
                     };
-                    directory.entries.push(SnapshotDirectoryEntry {
+                    batch.push(SnapshotDirectoryEntry {
                         name: name_slice.to_vec(),
                         is_directory,
                         size_bytes,
@@ -2961,9 +2978,15 @@ impl EngineClient {
                 }
                 offset += info.NextEntryOffset as usize;
             }
-        }
 
-        Some(directory)
+            if !batch.is_empty() {
+                delivered = true;
+                if sink(&mut batch).is_break() {
+                    return Some(DirectoryEnumerationStatus::Success);
+                }
+                batch.clear();
+            }
+        }
     }
 }
 
@@ -3210,8 +3233,12 @@ fn classify_local_fallback_error(
     }
 }
 
-fn enumerate_local_fallback_find_first(entry_prefix: &str) -> SnapshotDirectory {
-    let mut directory = SnapshotDirectory::default();
+fn enumerate_local_fallback_find_first(
+    entry_prefix: &str,
+    sink: &mut dyn FnMut(&mut Vec<SnapshotDirectoryEntry>) -> ControlFlow<()>,
+) -> DirectoryEnumerationStatus {
+    let mut batch: Vec<SnapshotDirectoryEntry> = Vec::new();
+    let mut stopped = false;
     let search_wide = to_wide_null(&format!("{entry_prefix}*"));
     let mut find_data = WIN32_FIND_DATAW::default();
 
@@ -3228,8 +3255,7 @@ fn enumerate_local_fallback_find_first(entry_prefix: &str) -> SnapshotDirectory 
     }) else {
         // SAFETY: Reads Win32 error from `FindFirstFileExW`.
         let err = unsafe { GetLastError() };
-        directory.status = classify_local_fallback_error(err);
-        return directory;
+        return classify_local_fallback_error(err);
     };
 
     loop {
@@ -3250,7 +3276,7 @@ fn enumerate_local_fallback_find_first(entry_prefix: &str) -> SnapshotDirectory 
                 | u64::from(find_data.ftCreationTime.dwLowDateTime);
             let modified = (u64::from(find_data.ftLastWriteTime.dwHighDateTime) << 32)
                 | u64::from(find_data.ftLastWriteTime.dwLowDateTime);
-            directory.entries.push(SnapshotDirectoryEntry {
+            batch.push(SnapshotDirectoryEntry {
                 name: name_slice.to_vec(),
                 is_directory: is_dir,
                 size_bytes,
@@ -3261,6 +3287,13 @@ fn enumerate_local_fallback_find_first(entry_prefix: &str) -> SnapshotDirectory 
                 last_modified_time: modified,
                 ..Default::default()
             });
+            if batch.len() >= K_LOCAL_FALLBACK_FIND_BATCH {
+                if sink(&mut batch).is_break() {
+                    stopped = true;
+                    break;
+                }
+                batch.clear();
+            }
         }
         // SAFETY: `handle` is valid and `find_data` is valid stack storage.
         if unsafe { FindNextFileW(handle, &mut find_data).is_err() } {
@@ -3274,13 +3307,17 @@ fn enumerate_local_fallback_find_first(entry_prefix: &str) -> SnapshotDirectory 
     unsafe {
         let _ = FindClose(handle);
     }
-    if final_err == ERROR_NO_MORE_FILES {
-        directory.status = DirectoryEnumerationStatus::Success;
-    } else {
-        directory.entries.clear();
-        directory.status = classify_local_fallback_error(final_err);
+    if stopped {
+        return DirectoryEnumerationStatus::Success;
     }
-    directory
+    if !batch.is_empty() && sink(&mut batch).is_break() {
+        return DirectoryEnumerationStatus::Success;
+    }
+    if final_err == ERROR_NO_MORE_FILES {
+        DirectoryEnumerationStatus::Success
+    } else {
+        classify_local_fallback_error(final_err)
+    }
 }
 
 #[cfg(test)]

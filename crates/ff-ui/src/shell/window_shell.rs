@@ -190,6 +190,9 @@ const K_WM_APP_SETTINGS_CHANGED: u32 = WM_APP + 83;
 const K_TIMER_NOTICE_CLEAR: usize = 2;
 const K_TIMER_MARQUEE_SCROLL: usize = 3;
 const K_TIMER_STORAGE_SCAN_POLL: usize = 4;
+/// Collects worker results whose wake message could not be posted (Q6).
+const K_TIMER_WORKER_DELIVERY_POLL: usize = 5;
+const K_WORKER_DELIVERY_POLL_MS: u32 = 250;
 const K_MK_CONTROL: usize = 0x0008;
 const K_MK_SHIFT: usize = 0x0004;
 
@@ -369,6 +372,9 @@ struct ActiveSearchContext {
     used_hidden_filter_clause: bool,
     scope_coverage: ScopeCoverage,
 }
+
+/// Wire scope of a search that must not leave its folder.
+const K_SCOPE_CURRENT_DIRECTORY: u8 = 0;
 
 /// Maps UI sort selection onto the engine wire sort field (`0..=6`) and reports
 /// whether the engine natively orders by that field before applying `max_results`.
@@ -814,6 +820,7 @@ pub struct WindowShell {
     engine_has_coverage: bool,
     local_search_delivery: Arc<LocalSearchDeliverySlot>,
     local_search: Option<LocalSearchCoordinator>,
+    worker_delivery_poll_active: bool,
     folder_worker: Option<AsyncFolderWorker>,
     icon_cache: Option<IconCache>,
     thumbnail_cache: Option<ThumbnailCache>,
@@ -976,6 +983,7 @@ impl WindowShell {
             engine_has_coverage: false,
             local_search_delivery: Arc::new(LocalSearchDeliverySlot::new()),
             local_search: None,
+            worker_delivery_poll_active: false,
             folder_worker: None,
             icon_cache: None,
             thumbnail_cache: None,
@@ -3366,9 +3374,12 @@ impl WindowShell {
             trimmed_query: ctx.trimmed_query.clone(),
             scope_path: ctx.scope_path.clone(),
             everywhere: ctx.everywhere,
+            recursive: ctx.scope_code != K_SCOPE_CURRENT_DIRECTORY,
             show_hidden: ctx.show_hidden,
             sort_field: ctx.sort_field,
             sort_ascending: ctx.sort_ascending,
+            folders_first: self.settings.folders_first,
+            natural_sort: self.settings.natural_sort,
             max_results: 500,
             snapshot: self.engine.read_snapshot_cached(),
             drive_roots: self.drives.iter().map(|d| d.root_path.clone()).collect(),
@@ -3377,10 +3388,82 @@ impl WindowShell {
             let gen_id = coord.submit(req);
             ctx.local_gen = gen_id;
             self.panes[idx].active_search = Some(ctx);
+            self.sync_worker_delivery_poll_timer();
         } else {
             self.panes[idx].search_state.searching = false;
             self.panes[idx].file_list.set_loading(false);
             self.set_transient_status("Local search worker unavailable.");
+        }
+    }
+
+    fn has_outstanding_worker_delivery(&self) -> bool {
+        self.panes.iter().any(|pane| {
+            pane.search_state.searching
+                && pane
+                    .active_search
+                    .as_ref()
+                    .is_some_and(|ctx| ctx.local_gen != 0)
+        })
+    }
+
+    /// Keeps the recovery poll running only while a worker result is outstanding.
+    fn sync_worker_delivery_poll_timer(&mut self) {
+        let wanted = self.has_outstanding_worker_delivery();
+        if wanted == self.worker_delivery_poll_active || self.hwnd.0.is_null() {
+            return;
+        }
+        // SAFETY: Starting or stopping a timer owned by this live window.
+        unsafe {
+            if wanted {
+                self.worker_delivery_poll_active = SetTimer(
+                    Some(self.hwnd),
+                    K_TIMER_WORKER_DELIVERY_POLL,
+                    K_WORKER_DELIVERY_POLL_MS,
+                    None,
+                ) != 0;
+            } else {
+                let _ = KillTimer(Some(self.hwnd), K_TIMER_WORKER_DELIVERY_POLL);
+                self.worker_delivery_poll_active = false;
+            }
+        }
+    }
+
+    /// Applies the pane's queued local search update, if any. Safe to call repeatedly:
+    /// each update is handed out once, whether a wake message or the poll asks for it.
+    fn drain_local_search_delivery(&mut self, pane_idx: usize) {
+        let idx = pane_idx.min(1);
+        if let Some(msg) = self.local_search_delivery.take_pending(idx)
+            && let Some(ctx) = self.panes[idx].active_search.as_ref()
+            && msg.pane_epoch == self.panes[idx].pane_epoch
+            && msg.generation == ctx.local_gen
+            && msg.sort_field == ctx.sort_field
+            && msg.sort_ascending == ctx.sort_ascending
+            && msg.show_hidden == ctx.show_hidden
+            && self.panes[idx].search_state.active
+        {
+            if msg.failed {
+                self.panes[idx].search_state.searching = false;
+                self.panes[idx].file_list.set_loading(false);
+                self.set_transient_status("Local search failed to start.");
+                self.request_repaint();
+            } else {
+                // Results are already ordered by `LocalSearchCoordinator` using the
+                // requested sort/direction and pre-cap visibility; never overwrite with
+                // an implicit alphabetical sort (Q3/Q4).
+                self.panes[idx].search_state.searching = !msg.final_batch;
+                self.panes[idx].file_list.set_loading(!msg.final_batch);
+                self.panes[idx].search_state.result_count = msg.items.len();
+                // Unexamined folders can hide matches just like the result cap, so both
+                // show the count as a lower bound.
+                self.panes[idx].search_state.truncated = msg.truncated || msg.coverage_limited;
+                self.panes[idx].search_state.elapsed_ms = msg.elapsed_ms;
+                self.panes[idx].is_partial_fallback = true;
+                self.panes[idx].file_list.set_items(msg.items, false);
+                self.update_inspector_selection();
+                self.mark_or_refresh_uia_structure(false);
+                self.notify_uia_event(UiaEventKind::StructureChanged);
+                self.request_repaint();
+            }
         }
     }
 
@@ -4396,13 +4479,27 @@ impl WindowShell {
     }
 
     fn reload_settings_from_disk(&mut self) {
-        let prev_show_hidden = self.settings.show_hidden_files;
-        self.settings = load_settings(false);
+        let next = load_settings(false);
+        self.apply_reloaded_settings(next);
+    }
+
+    fn apply_reloaded_settings(&mut self, next: Settings) {
+        let hidden_changed = self.settings.show_hidden_files != next.show_hidden_files;
+        let order_changed = self.settings.folders_first != next.folders_first
+            || self.settings.natural_sort != next.natural_sort;
+        self.settings = next;
         self.apply_settings_to_views();
         let pane_count = if self.workspace.is_dual_pane() { 2 } else { 1 };
         for idx in 0..pane_count {
             if self.panes[idx].search_state.active {
-                if prev_show_hidden != self.settings.show_hidden_files {
+                // A capped fallback page was selected under the old ordering, so
+                // re-sorting it cannot bring back rows that now belong on it.
+                let page_ordering_changed = order_changed
+                    && self.panes[idx]
+                        .active_search
+                        .as_ref()
+                        .is_some_and(|ctx| ctx.local_gen != 0);
+                if hidden_changed || page_ordering_changed {
                     let q = self.panes[idx].search_state.query.clone();
                     if !q.is_empty() {
                         self.execute_pane_search(idx, &q);
@@ -5459,6 +5556,7 @@ impl WindowShell {
                 let _ = KillTimer(Some(self.hwnd), K_TIMER_NOTICE_CLEAR);
                 let _ = KillTimer(Some(self.hwnd), K_TIMER_MARQUEE_SCROLL);
                 let _ = KillTimer(Some(self.hwnd), K_TIMER_STORAGE_SCAN_POLL);
+                let _ = KillTimer(Some(self.hwnd), K_TIMER_WORKER_DELIVERY_POLL);
                 let _ = RevokeDragDrop(self.hwnd);
             }
         }
@@ -6669,6 +6767,10 @@ impl WindowShell {
                     if self.active_storage_scan_scope.is_none() {
                         self.stop_storage_scan_poll_timer();
                     }
+                } else if wparam.0 == K_TIMER_WORKER_DELIVERY_POLL {
+                    self.drain_local_search_delivery(0);
+                    self.drain_local_search_delivery(1);
+                    self.sync_worker_delivery_poll_timer();
                 }
                 LRESULT(0)
             }
@@ -7044,38 +7146,8 @@ impl WindowShell {
                 LRESULT(0)
             }
             K_WM_APP_LOCAL_SEARCH_READY => {
-                let idx = wparam.0.min(1);
-                if let Some(msg) = self.local_search_delivery.take_pending(idx)
-                    && let Some(ctx) = self.panes[idx].active_search.as_ref()
-                    && msg.pane_epoch == self.panes[idx].pane_epoch
-                    && msg.generation == ctx.local_gen
-                    && msg.sort_field == ctx.sort_field
-                    && msg.sort_ascending == ctx.sort_ascending
-                    && msg.show_hidden == ctx.show_hidden
-                    && self.panes[idx].search_state.active
-                {
-                    if msg.failed {
-                        self.panes[idx].search_state.searching = false;
-                        self.panes[idx].file_list.set_loading(false);
-                        self.set_transient_status("Local search failed to start.");
-                        self.request_repaint();
-                    } else {
-                        // Results are already ordered by `LocalSearchCoordinator` using the
-                        // requested sort/direction and pre-cap visibility; never overwrite with
-                        // an implicit alphabetical sort (Q3/Q4).
-                        self.panes[idx].search_state.searching = !msg.final_batch;
-                        self.panes[idx].file_list.set_loading(!msg.final_batch);
-                        self.panes[idx].search_state.result_count = msg.items.len();
-                        self.panes[idx].search_state.truncated = msg.truncated;
-                        self.panes[idx].search_state.elapsed_ms = msg.elapsed_ms;
-                        self.panes[idx].is_partial_fallback = true;
-                        self.panes[idx].file_list.set_items(msg.items, false);
-                        self.update_inspector_selection();
-                        self.mark_or_refresh_uia_structure(false);
-                        self.notify_uia_event(UiaEventKind::StructureChanged);
-                        self.request_repaint();
-                    }
-                }
+                self.drain_local_search_delivery(wparam.0);
+                self.sync_worker_delivery_poll_timer();
                 LRESULT(0)
             }
             K_WM_APP_ENGINE_FOLDER_AGGREGATE => {
@@ -8236,6 +8308,7 @@ mod tests {
             engine_has_coverage: false,
             local_search_delivery: Arc::new(LocalSearchDeliverySlot::new()),
             local_search: None,
+            worker_delivery_poll_active: false,
             folder_worker: None,
             icon_cache: None,
             thumbnail_cache: None,
@@ -8756,5 +8829,181 @@ mod tests {
                 .name,
             "inflight_paper.pdf"
         );
+    }
+
+    fn local_ctx(scope_code: u8, engine_request_id: u64) -> ActiveSearchContext {
+        ActiveSearchContext {
+            pane_epoch: 0,
+            engine_request_id,
+            local_gen: 0,
+            trimmed_query: "hit".to_owned(),
+            effective_query: "hit".to_owned(),
+            scope_code,
+            scope_path: r"C:\Root".to_owned(),
+            everywhere: false,
+            show_hidden: false,
+            sort_field: ExplorerSortField::Name,
+            sort_ascending: true,
+            sort_supported_by_engine: true,
+            used_hidden_filter_clause: true,
+            scope_coverage: ScopeCoverage::Uncertain,
+        }
+    }
+
+    /// Headless shell with a real coordinator over a virtual folder whose only match lies
+    /// in a child folder. Wake messages go nowhere, as when `PostMessageW` fails.
+    fn shell_with_local_search(posted: bool) -> WindowShell {
+        use crate::shell::search_worker::LocalSearchConfig;
+        use ff_protocol::snapshot_format::SnapshotDirectoryEntry;
+
+        let mut shell = new_headless_shell_for_uia_test();
+        let make = |name: &str, dir: bool| SnapshotDirectoryEntry {
+            name: name.encode_utf16().collect(),
+            is_directory: dir,
+            attributes: if dir { 0x10 } else { 0 },
+            ..Default::default()
+        };
+        let root = vec![make("child", true)];
+        let child = vec![make("hit.txt", false)];
+        shell.local_search = Some(LocalSearchCoordinator::with_config(
+            Arc::clone(&shell.local_search_delivery),
+            Arc::new(move |_| posted),
+            Arc::new(move |path, sink| {
+                let entries = match path {
+                    r"C:\Root" => &root,
+                    r"C:\Root\child" => &child,
+                    _ => return None,
+                };
+                let _ = sink(entries);
+                Some(DirectoryEnumerationStatus::Success)
+            }),
+            2,
+            LocalSearchConfig::default(),
+        ));
+        shell
+    }
+
+    fn begin_search(shell: &mut WindowShell, pane: usize, ctx: ActiveSearchContext) {
+        let mut ctx = ctx;
+        ctx.pane_epoch = shell.panes[pane].pane_epoch;
+        shell.panes[pane].search_state.active = true;
+        shell.panes[pane].search_state.searching = true;
+        shell.panes[pane].search_state.query = "hit".to_owned();
+        shell.panes[pane].file_list.set_loading(true);
+        shell.panes[pane].active_search = Some(ctx);
+    }
+
+    fn wait_for_local_jobs(shell: &WindowShell, jobs: usize) {
+        let deadline = Instant::now() + std::time::Duration::from_secs(20);
+        while shell
+            .local_search
+            .as_ref()
+            .is_some_and(|c| c.work_stats().finished_jobs < jobs)
+        {
+            assert!(Instant::now() < deadline, "local search did not finish");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    fn poll_worker_delivery(shell: &mut WindowShell) {
+        shell.handle_message(
+            HWND::default(),
+            WM_TIMER,
+            WPARAM(K_TIMER_WORKER_DELIVERY_POLL),
+            LPARAM(0),
+        );
+    }
+
+    #[test]
+    fn q6_lost_final_wake_settles_each_pane_through_the_poll() {
+        let mut shell = shell_with_local_search(false);
+        for pane in 0..2 {
+            begin_search(&mut shell, pane, local_ctx(1, 0));
+            shell.submit_local_fallback_search(pane, local_ctx(1, 0).with_epoch(&shell, pane));
+        }
+        assert!(shell.has_outstanding_worker_delivery());
+        wait_for_local_jobs(&shell, 2);
+
+        poll_worker_delivery(&mut shell);
+        for pane in 0..2 {
+            assert!(!shell.panes[pane].search_state.searching, "pane {pane}");
+            assert_eq!(shell.panes[pane].file_list.items().len(), 1);
+        }
+        assert!(!shell.has_outstanding_worker_delivery(), "poll can stop");
+
+        // The payload was consumed once: a repeated poll or a late wake changes nothing.
+        shell.panes[0].file_list.set_items(Vec::new(), false);
+        poll_worker_delivery(&mut shell);
+        shell.handle_message(
+            HWND::default(),
+            K_WM_APP_LOCAL_SEARCH_READY,
+            WPARAM(0),
+            LPARAM(0),
+        );
+        assert!(shell.panes[0].file_list.items().is_empty());
+    }
+
+    #[test]
+    fn q7_scope_survives_every_route_into_local_fallback() {
+        for (status, scope_code, expected) in [
+            (IndexedSearchStatus::Unavailable, 0u8, 0usize),
+            (IndexedSearchStatus::Unavailable, 1, 1),
+            (IndexedSearchStatus::InvalidRequest, 0, 0),
+            (IndexedSearchStatus::InvalidRequest, 1, 1),
+            // Not indexed: the engine answers with nothing.
+            (IndexedSearchStatus::Completed, 0, 0),
+            (IndexedSearchStatus::Completed, 1, 1),
+        ] {
+            let mut shell = shell_with_local_search(true);
+            begin_search(&mut shell, 0, local_ctx(scope_code, 77));
+            let resp = IndexedSearchResponse {
+                request_id: 77,
+                status,
+                ..Default::default()
+            };
+            shell.handle_message(
+                HWND::default(),
+                K_WM_APP_ENGINE_SEARCH_READY,
+                WPARAM(0),
+                LPARAM(Box::into_raw(Box::new((0usize, resp))) as isize),
+            );
+            wait_for_local_jobs(&shell, 1);
+            shell.handle_message(
+                HWND::default(),
+                K_WM_APP_LOCAL_SEARCH_READY,
+                WPARAM(0),
+                LPARAM(0),
+            );
+            assert!(!shell.panes[0].search_state.searching);
+            assert_eq!(
+                shell.panes[0].file_list.items().len(),
+                expected,
+                "{status:?} scope {scope_code}"
+            );
+        }
+    }
+
+    #[test]
+    fn q8_changed_ordering_reselects_a_capped_fallback_page() {
+        let mut shell = shell_with_local_search(false);
+        begin_search(&mut shell, 0, local_ctx(1, 0));
+        shell.submit_local_fallback_search(0, local_ctx(1, 0).with_epoch(&shell, 0));
+        wait_for_local_jobs(&shell, 1);
+        poll_worker_delivery(&mut shell);
+        let before = shell.panes[0].active_search.as_ref().map(|c| c.local_gen);
+
+        let mut next = shell.settings.clone();
+        next.natural_sort = !next.natural_sort;
+        shell.apply_reloaded_settings(next);
+        let after = shell.panes[0].active_search.as_ref().map(|c| c.local_gen);
+        assert_ne!(before, after, "the page was only re-sorted");
+        shell.cancel_pane_search_work(0);
+    }
+
+    impl ActiveSearchContext {
+        fn with_epoch(mut self, shell: &WindowShell, pane: usize) -> Self {
+            self.pane_epoch = shell.panes[pane].pane_epoch;
+            self
+        }
     }
 }

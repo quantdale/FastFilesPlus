@@ -8,7 +8,9 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-use ff_ui_core::explorer_types::{ExplorerFileItem, ExplorerSortField, FileDisplayMode};
+use ff_ui_core::explorer_types::{
+    ExplorerFileItem, ExplorerSortField, FileDisplayMode, SearchMatchTier,
+};
 use ff_ui_core::preview_model::K_CLOUD_PLACEHOLDER_ATTRIBUTES;
 use ff_ui_core::seams::uia_identity::{uia_hash_str, uia_item_identity_hash};
 use ff_ui_core::selection_model::{
@@ -1023,52 +1025,13 @@ impl FileListView {
             apply_permutation_in_place(items, &mut order);
             return;
         }
-        items.sort_by(|a, b| {
-            if field == ExplorerSortField::Relevance {
-                let tier_cmp = (a.match_tier as u8).cmp(&(b.match_tier as u8));
-                if tier_cmp != std::cmp::Ordering::Equal {
-                    return tier_cmp;
-                }
-                return compare_sort_text(&a.name, &b.name, natural_sort);
-            }
-            if folders_first {
-                let dir_cmp = b.is_directory.cmp(&a.is_directory);
-                if dir_cmp != std::cmp::Ordering::Equal {
-                    return dir_cmp;
-                }
-            }
-            let ord = match field {
-                ExplorerSortField::Name | ExplorerSortField::Relevance => {
-                    compare_sort_text(&a.name, &b.name, natural_sort)
-                }
-                ExplorerSortField::DateModified => a.modified_time.cmp(&b.modified_time),
-                ExplorerSortField::Type => {
-                    let t = compare_sort_text(&a.type_label, &b.type_label, natural_sort);
-                    if t == std::cmp::Ordering::Equal {
-                        compare_sort_text(&a.name, &b.name, natural_sort)
-                    } else {
-                        t
-                    }
-                }
-                ExplorerSortField::Size => {
-                    let sa = if a.is_directory {
-                        a.folder_size_bytes
-                    } else {
-                        a.size_bytes
-                    };
-                    let sb = if b.is_directory {
-                        b.folder_size_bytes
-                    } else {
-                        b.size_bytes
-                    };
-                    sa.cmp(&sb)
-                }
-                ExplorerSortField::Path => {
-                    compare_sort_text(&a.full_path, &b.full_path, natural_sort)
-                }
-            };
-            if ascending { ord } else { ord.reverse() }
-        });
+        let order = ListSortOrder {
+            field,
+            ascending,
+            folders_first,
+            natural_sort,
+        };
+        items.sort_by(|a, b| order.compare(&SortRowRef::from(a), &SortRowRef::from(b)));
     }
 
     pub fn set_search_mode(&mut self, search_mode: bool, query_text: &str, scope_everywhere: bool) {
@@ -3938,6 +3901,74 @@ fn compare_sort_text(left: &str, right: &str, natural_sort: bool) -> std::cmp::O
     }
 }
 
+/// The list ordering contract: every path that orders or caps explorer rows must
+/// compare through this type so a preselected page agrees with the displayed sort.
+///
+/// Ties are deliberately left as `Equal`; callers keep them in input order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ListSortOrder {
+    pub field: ExplorerSortField,
+    pub ascending: bool,
+    pub folders_first: bool,
+    pub natural_sort: bool,
+}
+
+/// The parts of a row that participate in ordering, borrowed so a candidate can be
+/// ranked before an [`ExplorerFileItem`] is built for it.
+#[derive(Debug, Clone, Copy)]
+pub struct SortRowRef<'a> {
+    pub is_directory: bool,
+    pub match_tier: SearchMatchTier,
+    pub name: &'a str,
+    pub full_path: &'a str,
+    pub type_label: &'a str,
+    pub effective_size: u64,
+    pub modified_time: u64,
+}
+
+impl<'a> From<&'a ExplorerFileItem> for SortRowRef<'a> {
+    fn from(item: &'a ExplorerFileItem) -> Self {
+        Self {
+            is_directory: item.is_directory,
+            match_tier: item.match_tier,
+            name: &item.name,
+            full_path: &item.full_path,
+            type_label: &item.type_label,
+            effective_size: if item.is_directory {
+                item.folder_size_bytes
+            } else {
+                item.size_bytes
+            },
+            modified_time: item.modified_time,
+        }
+    }
+}
+
+impl ListSortOrder {
+    #[must_use]
+    pub fn compare(&self, a: &SortRowRef<'_>, b: &SortRowRef<'_>) -> std::cmp::Ordering {
+        let text = |l: &str, r: &str| compare_sort_text(l, r, self.natural_sort);
+        if self.field == ExplorerSortField::Relevance {
+            return (a.match_tier as u8)
+                .cmp(&(b.match_tier as u8))
+                .then_with(|| text(a.name, b.name));
+        }
+        if self.folders_first && a.is_directory != b.is_directory {
+            return b.is_directory.cmp(&a.is_directory);
+        }
+        let ord = match self.field {
+            ExplorerSortField::Name | ExplorerSortField::Relevance => text(a.name, b.name),
+            ExplorerSortField::Path => text(a.full_path, b.full_path),
+            ExplorerSortField::DateModified => a.modified_time.cmp(&b.modified_time),
+            ExplorerSortField::Size => a.effective_size.cmp(&b.effective_size),
+            ExplorerSortField::Type => {
+                text(a.type_label, b.type_label).then_with(|| text(a.name, b.name))
+            }
+        };
+        if self.ascending { ord } else { ord.reverse() }
+    }
+}
+
 fn compute_sort_permutation(
     items: &[ExplorerFileItem],
     field: ExplorerSortField,
@@ -3973,50 +4004,19 @@ fn compute_sort_permutation(
     }
 
     let mut order: Vec<u32> = (0..items.len() as u32).collect();
+    let sort_order = ListSortOrder {
+        field,
+        ascending,
+        folders_first,
+        natural_sort,
+    };
     order.sort_unstable_by(|&ai, &bi| {
-        let a = &items[ai as usize];
-        let b = &items[bi as usize];
-        if field == ExplorerSortField::Relevance {
-            return (a.match_tier as u8)
-                .cmp(&(b.match_tier as u8))
-                .then_with(|| compare_sort_text(&a.name, &b.name, natural_sort))
-                .then_with(|| ai.cmp(&bi));
-        }
-        if folders_first {
-            let dir_cmp = b.is_directory.cmp(&a.is_directory);
-            if dir_cmp != std::cmp::Ordering::Equal {
-                return dir_cmp;
-            }
-        }
-        let ord = match field {
-            ExplorerSortField::DateModified => a.modified_time.cmp(&b.modified_time),
-            ExplorerSortField::Type => {
-                let t = compare_sort_text(&a.type_label, &b.type_label, natural_sort);
-                if t == std::cmp::Ordering::Equal {
-                    compare_sort_text(&a.name, &b.name, natural_sort)
-                } else {
-                    t
-                }
-            }
-            ExplorerSortField::Size => {
-                let sa = if a.is_directory {
-                    a.folder_size_bytes
-                } else {
-                    a.size_bytes
-                };
-                let sb = if b.is_directory {
-                    b.folder_size_bytes
-                } else {
-                    b.size_bytes
-                };
-                sa.cmp(&sb)
-            }
-            ExplorerSortField::Name | ExplorerSortField::Relevance | ExplorerSortField::Path => {
-                std::cmp::Ordering::Equal
-            }
-        };
-        let directed = if ascending { ord } else { ord.reverse() };
-        directed.then_with(|| ai.cmp(&bi))
+        sort_order
+            .compare(
+                &SortRowRef::from(&items[ai as usize]),
+                &SortRowRef::from(&items[bi as usize]),
+            )
+            .then_with(|| ai.cmp(&bi))
     });
     order
 }

@@ -1283,3 +1283,117 @@ fn bench_s4_s7_ranking_accuracy_and_perf() {
         stats.cache_hits,
     );
 }
+
+/// Q5-Q9 benchmark: first and final latency of a local fallback search and its peak
+/// retained scratch as the number of matches grows (virtual folders, no disk I/O).
+#[test]
+#[ignore]
+fn bench_q5_q9_local_search_latency_and_scratch() {
+    use ff_protocol::snapshot_format::{
+        DirectoryEnumerationStatus, SnapshotDirectory, SnapshotDirectoryEntry,
+    };
+    use ff_ui::shell::search_worker::{
+        LocalSearchCoordinator, LocalSearchDeliverySlot, LocalSearchRequest,
+    };
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    const FOLDERS: usize = 20;
+    for hits in [1_000usize, 5_000, 20_000] {
+        let folders: Arc<Vec<Vec<SnapshotDirectoryEntry>>> = Arc::new(
+            (0..FOLDERS)
+                .map(|d| {
+                    (0..hits / FOLDERS)
+                        .map(|i| {
+                            let k = (i * 7919 + d) % (hits / FOLDERS);
+                            SnapshotDirectoryEntry {
+                                name: format!("project_hit_report_{d:02}_{k:06}.txt")
+                                    .encode_utf16()
+                                    .collect(),
+                                size_bytes: k as u64,
+                                ..Default::default()
+                            }
+                        })
+                        .collect()
+                })
+                .collect(),
+        );
+        let root: Vec<SnapshotDirectoryEntry> = (0..FOLDERS)
+            .map(|d| SnapshotDirectoryEntry {
+                name: format!("sub_{d:02}").encode_utf16().collect(),
+                is_directory: true,
+                attributes: 0x10,
+                ..Default::default()
+            })
+            .collect();
+        let (tx, rx) = mpsc::channel::<Instant>();
+        let tx = parking_lot::Mutex::new(tx);
+        let delivery = Arc::new(LocalSearchDeliverySlot::new());
+        let coord = LocalSearchCoordinator::with_options(
+            Arc::clone(&delivery),
+            Arc::new(move |_| tx.lock().send(Instant::now()).is_ok()),
+            Arc::new(move |path| {
+                let entries = if path == r"C:\Bench" {
+                    root.clone()
+                } else {
+                    let d: usize = path.rsplit('_').next()?.parse().ok()?;
+                    folders.get(d)?.clone()
+                };
+                Some(SnapshotDirectory {
+                    status: DirectoryEnumerationStatus::Success,
+                    entries,
+                    ..Default::default()
+                })
+            }),
+            1,
+        );
+        for sort_field in [ExplorerSortField::Name, ExplorerSortField::Size] {
+            let mut first_ms = Vec::new();
+            let mut final_ms = Vec::new();
+            for trial in 0..24usize {
+                let started = Instant::now();
+                let _ = coord.submit(LocalSearchRequest {
+                    pane_idx: 0,
+                    pane_epoch: 1,
+                    effective_query: "hit".to_owned(),
+                    trimmed_query: "hit".to_owned(),
+                    scope_path: r"C:\Bench".to_owned(),
+                    everywhere: false,
+                    recursive: true,
+                    show_hidden: false,
+                    sort_field,
+                    sort_ascending: false,
+                    folders_first: true,
+                    natural_sort: true,
+                    max_results: 500,
+                    snapshot: None,
+                    drive_roots: Vec::new(),
+                });
+                let mut first = None;
+                let done = loop {
+                    let at = rx
+                        .recv_timeout(Duration::from_secs(30))
+                        .expect("search wake");
+                    first.get_or_insert(at);
+                    if delivery.take_pending(0).is_some_and(|u| u.final_batch) {
+                        break at;
+                    }
+                };
+                // The first four trials are warmup.
+                if trial >= 4 {
+                    let first = first.expect("first wake");
+                    first_ms.push((first - started).as_secs_f64() * 1000.0);
+                    final_ms.push((done - started).as_secs_f64() * 1000.0);
+                }
+            }
+            println!(
+                "BENCH_METRIC track=Q name=local_fallback hits={hits} sort={sort_field:?} trials=20 warmup=4 first_p50_ms={:.2} first_p95_ms={:.2} final_p50_ms={:.2} final_p95_ms={:.2} peak_scratch_bytes={}",
+                percentile(&mut first_ms.clone(), 0.50),
+                percentile(&mut first_ms, 0.95),
+                percentile(&mut final_ms.clone(), 0.50),
+                percentile(&mut final_ms, 0.95),
+                coord.work_stats().peak_scratch_bytes
+            );
+        }
+    }
+}
