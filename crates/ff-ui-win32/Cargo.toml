@@ -43,5 +43,9 @@ windows = { workspace = true, features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[dev-dependencies]
+# `Display` and `Debug` for `VARIANT`, so this crate's tests build on their own.
+windows = { workspace = true, features = ["Win32_System_Com_StructuredStorage"] }
+
 [lints]
 workspace = true

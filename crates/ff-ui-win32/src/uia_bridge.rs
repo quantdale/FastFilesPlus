@@ -236,7 +236,16 @@ pub enum UiaQueuedMutation {
 pub struct UiaMutationChannel {
     hwnd: isize,
     wm_app_msg: u32,
-    queue: Mutex<VecDeque<(u64, UiaQueuedMutation)>>,
+    queue: Mutex<VecDeque<UiaPostedMutation>>,
+}
+
+/// A queued mutation with the provider it came from, so the UI thread can tell whether
+/// that element still stands for the same item.
+#[derive(Debug, Clone)]
+pub struct UiaPostedMutation {
+    /// Element and snapshot generation the caller acted on, if it came from a provider.
+    pub source: Option<(UiaNodeKey, u64)>,
+    pub mutation: UiaQueuedMutation,
 }
 
 impl UiaMutationChannel {
@@ -258,8 +267,13 @@ impl UiaMutationChannel {
         HWND(self.hwnd as *mut c_void)
     }
 
-    /// Enqueues `mutation` tagged with `generation` and wakes the UI thread via `PostMessageW`.
-    pub fn post_for_generation(&self, generation: u64, mutation: UiaQueuedMutation) -> bool {
+    /// Enqueues `mutation` tagged with the element it came from and wakes the UI thread
+    /// via `PostMessageW`.
+    pub fn post_from(
+        &self,
+        source: Option<(UiaNodeKey, u64)>,
+        mutation: UiaQueuedMutation,
+    ) -> bool {
         let hwnd = self.hwnd();
         if hwnd.0.is_null() {
             return false;
@@ -270,7 +284,7 @@ impl UiaMutationChannel {
         }
         {
             let mut q = self.queue.lock();
-            q.push_back((generation, mutation));
+            q.push_back(UiaPostedMutation { source, mutation });
         }
         // SAFETY: `PostMessageW` wakes the UI window procedure with no raw pointer in `LPARAM`.
         unsafe { PostMessageW(Some(hwnd), self.wm_app_msg, WPARAM(0), LPARAM(0)).is_ok() }
@@ -278,17 +292,17 @@ impl UiaMutationChannel {
 
     /// Enqueues `mutation` and wakes the UI thread via `PostMessageW`.
     pub fn post(&self, mutation: UiaQueuedMutation) -> bool {
-        self.post_for_generation(0, mutation)
+        self.post_from(None, mutation)
     }
 
-    /// Drains all queued mutations on the UI thread (discarding generation tags).
+    /// Drains all queued mutations on the UI thread (discarding their sources).
     pub fn drain(&self) -> Vec<UiaQueuedMutation> {
         let mut q = self.queue.lock();
-        q.drain(..).map(|(_, m)| m).collect()
+        q.drain(..).map(|p| p.mutation).collect()
     }
 
-    /// Drains all queued mutations along with the snapshot generation at dispatch time.
-    pub fn drain_with_generation(&self) -> Vec<(u64, UiaQueuedMutation)> {
+    /// Drains all queued mutations along with the element each one came from.
+    pub fn drain_posted(&self) -> Vec<UiaPostedMutation> {
         let mut q = self.queue.lock();
         q.drain(..).collect()
     }
@@ -299,7 +313,7 @@ impl UiaMutationChannel {
 }
 
 /// Optional semantic link from a UIA node back to a `UiaSurface` browse/home/search action.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UiaActionBinding {
     NodeOnly,
     Browse {
@@ -399,6 +413,51 @@ impl Default for UiaNodeDescriptor {
     }
 }
 
+impl UiaNodeDescriptor {
+    /// Whether `other` stands for the same item offering the same actions, so a provider
+    /// made for one may act on the other. Position, bounds and selection may differ.
+    fn is_same_element(&self, other: &Self) -> bool {
+        self.key == other.key
+            && self.control_type == other.control_type
+            && self.name == other.name
+            && self.help_text == other.help_text
+            && self.supports_invoke == other.supports_invoke
+            && self.supports_selection_item == other.supports_selection_item
+            && self.supports_expand_collapse == other.supports_expand_collapse
+            && match (&self.action_binding, &other.action_binding) {
+                (
+                    UiaActionBinding::Browse {
+                        pane: a,
+                        path_hash: b,
+                        item_hash: c,
+                        ..
+                    },
+                    UiaActionBinding::Browse {
+                        pane: x,
+                        path_hash: y,
+                        item_hash: z,
+                        ..
+                    },
+                ) => (a, b, c) == (x, y, z),
+                (
+                    UiaActionBinding::SearchItem {
+                        pane: a,
+                        scope_hash: b,
+                        identity: c,
+                        ..
+                    },
+                    UiaActionBinding::SearchItem {
+                        pane: x,
+                        scope_hash: y,
+                        identity: z,
+                        ..
+                    },
+                ) => (a, b, c) == (x, y, z),
+                (a, b) => a == b,
+            }
+    }
+}
+
 /// Shared immutable node reference paired with live dynamic selection/focus state.
 #[derive(Debug, Clone)]
 pub struct UiaResolvedNode {
@@ -457,7 +516,7 @@ impl AtomicUiaMetrics {
 /// Outcome of an indexed neighbor navigation query against a [`UiaProviderModel`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiaNavigateOutcome {
-    /// The source node is missing or its structural generation is stale.
+    /// The source node is missing or no longer stands for the item it was made for.
     Stale,
     /// The source node is live, with an optional neighbor in the requested direction
     /// and the current snapshot structural generation.
@@ -473,6 +532,10 @@ pub trait UiaProviderModel: Send + Sync {
     fn dpi_scale(&self) -> f32;
     fn owner_state(&self) -> &UiaOwnerStatePtr;
     fn generation(&self) -> u64;
+    /// Whether the element published as `key` in `generation` still stands for the same
+    /// item. Rebuilding the tree alone does not detach a provider: assistive tools focus an
+    /// element, which rebuilds the tree, and then act on it.
+    fn is_same_since(&self, key: UiaNodeKey, generation: u64) -> bool;
     fn root_key(&self) -> UiaNodeKey;
     fn focus_key(&self) -> Option<UiaNodeKey>;
     fn resolve_node(&self, key: UiaNodeKey) -> Option<Arc<UiaNodeDescriptor>>;
@@ -491,6 +554,8 @@ pub trait UiaProviderModel: Send + Sync {
 #[derive(Debug)]
 struct IndexedNode {
     desc: Arc<UiaNodeDescriptor>,
+    /// Generation since which this key has stood for the same item without a gap.
+    since: u64,
     prev_sibling: Option<UiaNodeKey>,
     next_sibling: Option<UiaNodeKey>,
     first_child: Option<UiaNodeKey>,
@@ -535,6 +600,7 @@ impl UiaTreeSnapshot {
                     is_keyboard_focusable: true,
                     ..Default::default()
                 }),
+                since: 1,
                 prev_sibling: None,
                 next_sibling: None,
                 first_child: None,
@@ -593,6 +659,7 @@ impl UiaTreeSnapshot {
             root_key,
             IndexedNode {
                 desc: Arc::new(root_desc),
+                since: 0,
                 prev_sibling: None,
                 next_sibling: None,
                 first_child: None,
@@ -610,6 +677,7 @@ impl UiaTreeSnapshot {
                 key,
                 IndexedNode {
                     desc: Arc::new(node),
+                    since: 0,
                     prev_sibling: None,
                     next_sibling: None,
                     first_child: None,
@@ -664,7 +732,14 @@ impl UiaTreeSnapshot {
         let validated_focus = focus_key.filter(|k| nodes.contains_key(k));
 
         let mut guard = self.data.write();
-        guard.generation = guard.generation.wrapping_add(1).max(1);
+        let generation = guard.generation.wrapping_add(1).max(1);
+        for (key, node) in &mut nodes {
+            node.since = match guard.nodes.get(key) {
+                Some(prev) if prev.desc.is_same_element(&node.desc) => prev.since,
+                _ => generation,
+            };
+        }
+        guard.generation = generation;
         guard.dpi_scale = if dpi_scale > 0.0 { dpi_scale } else { 1.0 };
         guard.root_key = root_key;
         guard.focus_key = validated_focus;
@@ -983,6 +1058,14 @@ impl UiaProviderModel for UiaTreeSnapshot {
         self.data.read().generation
     }
 
+    fn is_same_since(&self, key: UiaNodeKey, generation: u64) -> bool {
+        self.data
+            .read()
+            .nodes
+            .get(&key)
+            .is_some_and(|n| n.since <= generation)
+    }
+
     fn root_key(&self) -> UiaNodeKey {
         self.data.read().root_key
     }
@@ -1027,14 +1110,12 @@ impl UiaProviderModel for UiaTreeSnapshot {
         direction: NavigateDirection,
     ) -> UiaNavigateOutcome {
         let guard = self.data.read();
-        if let Some(expected) = expected_generation
-            && guard.generation != expected
-        {
-            return UiaNavigateOutcome::Stale;
-        }
         let Some(entry) = guard.nodes.get(&key) else {
             return UiaNavigateOutcome::Stale;
         };
+        if expected_generation.is_some_and(|expected| entry.since > expected) {
+            return UiaNavigateOutcome::Stale;
+        }
         self.metrics.navigate_steps.fetch_add(1, Ordering::Relaxed);
         let target = if direction == NavigateDirection_Parent {
             entry.desc.parent
@@ -1416,7 +1497,7 @@ fn dispatch_mutation(
             kind,
         },
     };
-    let _ = channel.post_for_generation(generation, mutation);
+    let _ = channel.post_from(Some((desc.key, generation)), mutation);
     Ok(())
 }
 
@@ -1661,7 +1742,7 @@ impl UiaElementProvider {
         if !self.model.owner_state().is_alive() || !self.fragment_lifetime.is_alive() {
             return err_not_available();
         }
-        if self.model.generation() != self.generation {
+        if !self.model.is_same_since(self.key, self.generation) {
             return err_not_available();
         }
         let Some(node) = self.model.resolve_node_state(self.key) else {
@@ -2520,5 +2601,46 @@ mod tests {
                 .expect_err("old provider must be rejected after structural replacement");
             assert_eq!(stale_err.code(), K_UIA_E_ELEMENTNOTAVAILABLE);
         }
+    }
+
+    #[test]
+    fn provider_survives_a_rebuild_only_while_it_stands_for_the_same_item() {
+        let owner = Arc::new(UiaOwnerState::new());
+        let snapshot = UiaTreeSnapshot::new(HWND::default(), owner, 1.0);
+        let root_key = UiaNodeKey::root();
+        let key = UiaNodeKey::new(UiaSurfaceNamespace::Home, uia_hash_str("recent.0"), 0);
+        let publish = |path: &str, top: f32| {
+            snapshot.replace_tree(
+                1.0,
+                UiaNodeDescriptor {
+                    key: root_key,
+                    children: vec![key],
+                    ..Default::default()
+                },
+                vec![UiaNodeDescriptor {
+                    key,
+                    name: "notes.txt".to_owned(),
+                    help_text: path.to_owned(),
+                    bounds_dip: RectF::new(0.0, top, 10.0, top + 10.0),
+                    supports_invoke: true,
+                    parent: Some(root_key),
+                    ..Default::default()
+                }],
+                None,
+            );
+            snapshot.generation()
+        };
+        let first = publish(r"C:\a\notes.txt", 0.0);
+        // Moving or republishing the same item keeps it.
+        publish(r"C:\a\notes.txt", 40.0);
+        assert!(snapshot.is_same_since(key, first));
+        // Another file with the same name in the same position does not.
+        let second = publish(r"C:\b\notes.txt", 40.0);
+        assert!(!snapshot.is_same_since(key, first));
+        assert!(snapshot.is_same_since(key, second));
+        // Coming back later is a new appearance.
+        let third = publish(r"C:\a\notes.txt", 0.0);
+        assert!(!snapshot.is_same_since(key, first));
+        assert!(snapshot.is_same_since(key, third));
     }
 }

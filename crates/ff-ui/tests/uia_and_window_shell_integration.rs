@@ -1281,10 +1281,11 @@ fn uia_t1_t3_linear_bidirectional_traversal_search_focus_and_stale_removal() {
             // Queue an Invoke on match_0.txt BEFORE deleting it.
             let inv: IInvokeProvider = focused.cast().expect("IInvokeProvider");
             inv.Invoke().expect("queue invoke");
-            let queued = channel.drain_with_generation();
+            let queued = channel.drain_posted();
             assert_eq!(queued.len(), 1);
-            let (queued_gen, queued_mut) = &queued[0];
-            assert_eq!(*queued_gen, snap.generation());
+            let queued_mut = &queued[0].mutation;
+            let (queued_key, queued_gen) = queued[0].source.expect("source element");
+            assert_eq!(queued_gen, snap.generation());
 
             // Delete match_0.txt so match_1.txt shifts into index 0.
             flv.set_items(
@@ -1310,7 +1311,8 @@ fn uia_t1_t3_linear_bidirectional_traversal_search_focus_and_stale_removal() {
             snap.replace_tree(1.0, root_desc2, nodes2, focus_key2);
 
             // Generation bumped, focus cleared, old provider rejected, and queued mutation fails identity + generation check.
-            assert_ne!(*queued_gen, snap.generation());
+            assert_ne!(queued_gen, snap.generation());
+            assert!(!snap.is_same_since(queued_key, queued_gen));
             assert!(snap.focus_key().is_none());
             assert!(root_com.GetFocus().is_err());
             let stale_err = inv
@@ -1610,4 +1612,112 @@ fn settings_e1_e2_round_trip_partial_failure_retry_stale_window_and_sorting() {
         names,
         vec!["a_file.txt", "file10.txt", "file2.txt", "z_dir"]
     );
+}
+
+/// Drives a real window through a UI Automation client the way assistive tools do: focus an
+/// element, then act on it.
+#[test]
+fn uia_client_can_focus_then_invoke_shell_elements() {
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+        CoUninitialize,
+    };
+    use windows::Win32::UI::Accessibility::{
+        CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
+        TreeScope_Descendants, UIA_AutomationIdPropertyId, UIA_InvokePatternId,
+    };
+
+    use windows::Win32::System::Variant::VARIANT;
+    use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, SW_SHOWNOACTIVATE};
+
+    let _window = acquire_ui_test_window_guard();
+    let _ole = OleInitGuard::new();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let start = dir.path().join("start");
+    std::fs::create_dir(&start).expect("start folder");
+    let hwnd = WindowShell::create(start.to_str(), SW_SHOWNOACTIVATE.0).expect("window");
+    let raw = hwnd.0 as isize;
+
+    let client = std::thread::spawn(move || {
+        let hwnd = HWND(raw as *mut core::ffi::c_void);
+        let element = |auto: &IUIAutomation, id: &str| -> Option<IUIAutomationElement> {
+            // SAFETY: Client calls on this thread's own automation object and a live window.
+            unsafe {
+                let root = auto.ElementFromHandle(hwnd).ok()?;
+                let cond = auto
+                    .CreatePropertyCondition(UIA_AutomationIdPropertyId, &VARIANT::from(id))
+                    .ok()?;
+                root.FindFirst(TreeScope_Descendants, &cond).ok()
+            }
+        };
+        let tab_name = |auto: &IUIAutomation| {
+            element(auto, "Chrome.Tab.0")
+                // SAFETY: Reads a property of a live element.
+                .and_then(|e| unsafe { e.CurrentName() }.ok())
+                .map(|n| String::from_utf16_lossy(&n))
+                .unwrap_or_default()
+        };
+        let wait_for_tab = |auto: &IUIAutomation, want: &str| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < deadline {
+                if tab_name(auto) == want {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            false
+        };
+        // SAFETY: COM is initialized for this thread before use and released after it.
+        unsafe {
+            CoInitializeEx(None, COINIT_MULTITHREADED)
+                .ok()
+                .expect("com");
+            let result = {
+                let auto: IUIAutomation =
+                    CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).expect("client");
+                let started = wait_for_tab(&auto, "start");
+
+                // Focusing a toolbar button must not press it.
+                let up = element(&auto, "Chrome.Up").expect("up button");
+                let _ = up.SetFocus();
+                std::thread::sleep(Duration::from_millis(300));
+                let after_focus = tab_name(&auto);
+
+                // The element that was focused must still accept the action.
+                let home = element(&auto, "Sidebar.Item.0").expect("home item");
+                let focused = home.SetFocus();
+                let invoked = home
+                    .GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                    .and_then(|p| p.Invoke());
+                let navigated = wait_for_tab(&auto, "Home");
+                (started, after_focus, focused, invoked, navigated)
+            };
+            CoUninitialize();
+            result
+        }
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut msg = MSG::default();
+    while !client.is_finished() && Instant::now() < deadline {
+        // SAFETY: Pumps this thread's messages so the window can answer the client.
+        unsafe {
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                let _ = DispatchMessageW(&msg);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(client.is_finished(), "automation client is stuck");
+    let (started, after_focus, focused, invoked, navigated) = client.join().expect("client");
+    // SAFETY: Destroys the window this test created.
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+    }
+    assert!(started, "window did not open the start folder");
+    assert_eq!(after_focus, "start", "focusing the Up button pressed it");
+    assert!(focused.is_ok(), "{focused:?}");
+    assert!(invoked.is_ok(), "{invoked:?}");
+    assert!(navigated, "invoking Home did not open it");
 }

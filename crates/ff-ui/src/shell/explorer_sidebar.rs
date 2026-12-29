@@ -942,9 +942,9 @@ impl ExplorerSidebar {
                     false
                 }
             }
+            UiaNodeMutationKind::RemoveFromSelection => false,
             UiaNodeMutationKind::Select
             | UiaNodeMutationKind::AddToSelection
-            | UiaNodeMutationKind::RemoveFromSelection
             | UiaNodeMutationKind::Invoke => {
                 self.ensure_row_visible(row_idx, self.last_bounds);
                 let item = self.nodes[node_id].item.clone();

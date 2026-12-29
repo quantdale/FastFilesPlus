@@ -1590,6 +1590,13 @@ impl ExplorerChrome {
         ) {
             return false;
         }
+        // Focusing a button or tab must not activate it. Only the edit boxes take focus.
+        if kind == UiaNodeMutationKind::SetFocus
+            && item_hash != uia_hash_str("Chrome.AddressBar")
+            && item_hash != uia_hash_str("Chrome.SearchBox")
+        {
+            return false;
+        }
         for (idx, tab) in tabs.iter().enumerate() {
             if uia_hash_str(&format!("tab:{idx}:{}", tab.id)) == item_hash {
                 if let Some(ref cb) = self.callbacks.on_select_tab {

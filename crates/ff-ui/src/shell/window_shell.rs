@@ -5373,21 +5373,23 @@ impl WindowShell {
     }
 
     fn process_uia_mutations(&mut self) {
-        let muts = self.uia_channel.drain_with_generation();
+        let muts = self.uia_channel.drain_posted();
         if muts.is_empty() {
             return;
         }
-        let current_gen = self.uia_snapshot.generation();
         let tabs = self.build_tab_infos();
         let mut any_changed = false;
         let mut structure_changed = false;
         let mut last_event: Option<UiaEventKind> = None;
 
-        for (mutation_gen, m) in muts {
-            if mutation_gen != 0 && mutation_gen != current_gen {
+        for posted in muts {
+            if posted
+                .source
+                .is_some_and(|(key, generation)| !self.uia_snapshot.is_same_since(key, generation))
+            {
                 continue;
             }
-            match m {
+            match posted.mutation {
                 UiaQueuedMutation::Browse(req) => {
                     if req.owner_lifetime.as_ref().is_some_and(|l| !l.is_alive())
                         || req
@@ -7656,6 +7658,8 @@ fn convert_surface_nodes(
             control_type: n.control_type,
             name: n.name.clone(),
             automation_id: n.automation_id.clone(),
+            // The path also tells apart items that reuse a position-based key.
+            help_text: n.value.clone(),
             bounds_dip: n.bounds_dip,
             is_keyboard_focusable: true,
             supports_selection_item: n.control_type == UIA_CONTROL_LIST_ITEM,
