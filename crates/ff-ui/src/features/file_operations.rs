@@ -30,23 +30,24 @@ use ff_ui_win32::util::{from_wide_null, to_wide_null};
 use parking_lot::{Condvar, Mutex};
 use windows::Win32::Foundation::{
     E_ACCESSDENIED, E_FAIL, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_BUSY, ERROR_CANCELLED,
-    ERROR_CANNOT_MAKE, ERROR_DISK_FULL, ERROR_FILE_EXISTS, ERROR_FILE_NOT_FOUND,
-    ERROR_FILENAME_EXCED_RANGE, ERROR_HANDLE_DISK_FULL, ERROR_HANDLE_EOF, ERROR_INVALID_FUNCTION,
-    ERROR_INVALID_NAME, ERROR_INVALID_PARAMETER, ERROR_LOCK_VIOLATION, ERROR_MORE_DATA,
-    ERROR_NO_MORE_FILES, ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_SAME_DEVICE, ERROR_NOT_SUPPORTED,
-    ERROR_OPERATION_ABORTED, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, FILETIME, GENERIC_READ,
-    GENERIC_WRITE, GetLastError, HANDLE, HGLOBAL, HWND, INVALID_HANDLE_VALUE, LPARAM, MAX_PATH,
-    S_OK, WPARAM,
+    ERROR_CANNOT_MAKE, ERROR_DIR_NOT_EMPTY, ERROR_DISK_FULL, ERROR_FILE_EXISTS,
+    ERROR_FILE_NOT_FOUND, ERROR_FILENAME_EXCED_RANGE, ERROR_HANDLE_DISK_FULL, ERROR_HANDLE_EOF,
+    ERROR_INVALID_FUNCTION, ERROR_INVALID_LEVEL, ERROR_INVALID_NAME, ERROR_INVALID_PARAMETER,
+    ERROR_LOCK_VIOLATION, ERROR_MORE_DATA, ERROR_NO_MORE_FILES, ERROR_NOT_ENOUGH_MEMORY,
+    ERROR_NOT_SAME_DEVICE, ERROR_NOT_SUPPORTED, ERROR_OPERATION_ABORTED, ERROR_PATH_NOT_FOUND,
+    ERROR_SHARING_VIOLATION, ERROR_TOO_MANY_OPEN_FILES, FILETIME, GENERIC_READ, GENERIC_WRITE,
+    GetLastError, HANDLE, HGLOBAL, HWND, INVALID_HANDLE_VALUE, LPARAM, MAX_PATH, S_OK, WPARAM,
 };
 use windows::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW, DELETE, DeleteFileW,
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL,
     FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM, FILE_BASIC_INFO,
-    FILE_DISPOSITION_INFO, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_SEQUENTIAL_SCAN,
-    FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_RENAME_INFO_0, FILE_SHARE_DELETE, FILE_SHARE_NONE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STREAM_INFO, FILE_WRITE_ATTRIBUTES,
-    FIND_FIRST_EX_LARGE_FETCH, FileBasicInfo, FileDispositionInfo, FileRenameInfo,
-    FileRenameInfoEx, FileStreamInfo, FindClose, FindExInfoBasic, FindExSearchNameMatch,
+    FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_FLAG_SEQUENTIAL_SCAN, FILE_FLAGS_AND_ATTRIBUTES, FILE_LIST_DIRECTORY,
+    FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_RENAME_INFO_0, FILE_SHARE_DELETE, FILE_SHARE_MODE,
+    FILE_SHARE_NONE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_STREAM_INFO, FILE_WRITE_ATTRIBUTES,
+    FIND_FIRST_EX_LARGE_FETCH, FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx,
+    FileRenameInfo, FileStreamInfo, FindClose, FindExInfoBasic, FindExSearchNameMatch,
     FindFirstFileExW, FindNextFileW, GetFileAttributesW, GetFileInformationByHandle,
     GetFileInformationByHandleEx, GetVolumeInformationByHandleW, INVALID_FILE_ATTRIBUTES,
     MOVEFILE_REPLACE_EXISTING, MoveFileExW, OPEN_EXISTING, RemoveDirectoryW,
@@ -546,12 +547,17 @@ const K_DEFAULT_COPY_MANIFEST_MAX_BYTES: usize = 64 * 1024 * 1024;
 const K_FNV1A_OFFSET_BASIS: u64 = 0xCBF2_9CE4_8422_2325;
 const K_FNV1A_PRIME: u64 = 0x0000_0100_0000_01B3;
 const K_FILE_NAMED_STREAMS: u32 = 0x0004_0000;
-const K_FILE_RENAME_FLAG_REPLACE_IF_EXISTS: u32 = 0x0000_0001;
-const K_FILE_RENAME_FLAG_POSIX_SEMANTICS: u32 = 0x0000_0002;
-const K_FILE_RENAME_FLAG_IGNORE_READONLY_ATTRIBUTE: u32 = 0x0000_0040;
+const K_FILE_DISPOSITION_DO_NOT_DELETE: u32 = 0x0000_0000;
+/// `FILE_DISPOSITION_FLAG_DELETE | _POSIX_SEMANTICS | _IGNORE_READONLY_ATTRIBUTE`.
+const K_FILE_DISPOSITION_DELETE_VERIFIED: u32 = 0x0000_0001 | 0x0000_0002 | 0x0000_0010;
+/// Named streams guarded per file or directory side while its original is being removed. Items
+/// beyond this budget are refused before copying so evidence never depends on closed handles.
+const K_MAX_GUARDED_NAMED_STREAMS: usize = 128;
 const K_STREAM_INFO_INITIAL_BYTES: usize = 4 * 1024;
 const K_STREAM_INFO_MAX_BYTES: usize = 4 * 1024 * 1024;
 const K_STAGE_PREFIX: &str = ".ff_stage_";
+/// Name an approved destination holds between being set aside and the publication that replaces it.
+const K_PRIOR_PREFIX: &str = ".ff_prior_";
 
 static K_EXTENDED_STAGE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -565,6 +571,23 @@ struct ExtendedOpError {
 }
 
 impl ExtendedOpError {
+    fn add_note(&mut self, note: &str) {
+        if self.details.is_empty() {
+            self.details = note.to_owned();
+        } else {
+            self.details = format!("{}; {note}", self.details);
+        }
+    }
+
+    fn into_failure(self) -> BridgeFileOpFailure {
+        BridgeFileOpFailure {
+            path: self.path,
+            hresult: self.hresult,
+            cleanup_hresult: self.cleanup_hresult,
+            details: self.details,
+        }
+    }
+
     fn new(hresult: i32, path: &str) -> Self {
         Self {
             hresult,
@@ -596,6 +619,9 @@ struct TransferScratch {
     bytes_checksummed: u64,
     #[cfg(test)]
     bytes_reread: u64,
+    /// Largest number of file, directory and stream handles pinned at one removal.
+    #[cfg(test)]
+    peak_guard_handles: usize,
 }
 
 impl TransferScratch {
@@ -609,6 +635,8 @@ impl TransferScratch {
             bytes_checksummed: 0,
             #[cfg(test)]
             bytes_reread: 0,
+            #[cfg(test)]
+            peak_guard_handles: 0,
         }
     }
 
@@ -621,6 +649,14 @@ impl TransferScratch {
             self.copy_buf.resize(K_EXTENDED_COPY_BUFFER_BYTES, 0);
         }
         &mut self.copy_buf
+    }
+
+    #[cfg_attr(not(test), allow(clippy::unused_self))]
+    fn note_guard_handles(&mut self, _held: usize) {
+        #[cfg(test)]
+        {
+            self.peak_guard_handles = self.peak_guard_handles.max(_held);
+        }
     }
 
     fn stream_info_buffer(&mut self, min_bytes: usize) -> &mut [u8] {
@@ -697,9 +733,41 @@ struct CopiedFileEntry {
     named_streams: Vec<CopiedStreamIdentity>,
 }
 
+/// Stable identity of a directory. Timestamps are excluded because copying and cleaning up
+/// children legitimately changes them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DirectoryIdentity {
+    volume_serial: u32,
+    file_index_high: u32,
+    file_index_low: u32,
+    creation_time: u64,
+}
+
+/// Evidence recorded while a directory pair was held open during the copy phase.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CopiedDirPair {
+    src: DirectoryIdentity,
+    dst: DirectoryIdentity,
+    named_streams: Vec<CopiedStreamIdentity>,
+}
+
+#[derive(Debug, Clone)]
+struct CopiedDirEntry {
+    src_ext: String,
+    dst_ext: String,
+    pair: CopiedDirPair,
+}
+
+fn stream_identity_bytes(streams: &[CopiedStreamIdentity]) -> usize {
+    streams
+        .iter()
+        .map(|s| std::mem::size_of::<CopiedStreamIdentity>() + s.name.len())
+        .sum()
+}
+
 #[derive(Debug, Clone)]
 struct CopyManifest {
-    dirs: Vec<(String, String)>,
+    dirs: Vec<CopiedDirEntry>,
     files: Vec<CopiedFileEntry>,
     estimated_bytes: usize,
     max_bytes: usize,
@@ -719,10 +787,12 @@ impl CopyManifest {
         &mut self,
         src_dir_ext: String,
         dst_dir_ext: String,
+        pair: CopiedDirPair,
     ) -> std::result::Result<u32, ExtendedOpError> {
-        let add = std::mem::size_of::<(String, String)>()
+        let add = std::mem::size_of::<CopiedDirEntry>()
             + src_dir_ext.capacity()
-            + dst_dir_ext.capacity();
+            + dst_dir_ext.capacity()
+            + stream_identity_bytes(&pair.named_streams);
         if self.estimated_bytes.saturating_add(add) > self.max_bytes {
             return Err(ExtendedOpError::new(
                 hresult_from_win32(ERROR_NOT_ENOUGH_MEMORY.0),
@@ -732,7 +802,11 @@ impl CopyManifest {
         let idx = u32::try_from(self.dirs.len()).map_err(|_| {
             ExtendedOpError::new(hresult_from_win32(ERROR_NOT_ENOUGH_MEMORY.0), &src_dir_ext)
         })?;
-        self.dirs.push((src_dir_ext, dst_dir_ext));
+        self.dirs.push(CopiedDirEntry {
+            src_ext: src_dir_ext,
+            dst_ext: dst_dir_ext,
+            pair,
+        });
         self.estimated_bytes += add;
         Ok(idx)
     }
@@ -746,11 +820,7 @@ impl CopyManifest {
     ) -> std::result::Result<(), ExtendedOpError> {
         let boxed_name: Box<str> = name_or_src_path.into();
         let boxed_dst: Option<Box<str>> = dst_full_path.map(Into::into);
-        let stream_bytes: usize = pair
-            .named_streams
-            .iter()
-            .map(|s| std::mem::size_of::<CopiedStreamIdentity>() + s.name.len())
-            .sum();
+        let stream_bytes = stream_identity_bytes(&pair.named_streams);
         let add = std::mem::size_of::<CopiedFileEntry>()
             + boxed_name.len()
             + boxed_dst.as_ref().map_or(0, |d| d.len())
@@ -776,10 +846,10 @@ impl CopyManifest {
     fn resolve_file_paths(&self, entry: &CopiedFileEntry) -> (String, String) {
         match entry.parent_dir_idx {
             Some(idx) => {
-                let (src_dir, dst_dir) = &self.dirs[idx as usize];
+                let dir = &self.dirs[idx as usize];
                 (
-                    join_win32_path(src_dir, &entry.name_or_src_path),
-                    join_win32_path(dst_dir, &entry.name_or_src_path),
+                    join_win32_path(&dir.src_ext, &entry.name_or_src_path),
+                    join_win32_path(&dir.dst_ext, &entry.name_or_src_path),
                 )
             }
             None => (
@@ -809,6 +879,28 @@ trait DirEnum {
     fn next_entry(&mut self) -> std::result::Result<DirNext, u32>;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BasicInfoPurpose {
+    /// Every timestamp plus attributes on the staged file.
+    PublishAll,
+    /// Last-write time and attributes only, once the backend refused the full set.
+    PublishRequired,
+    /// Clears read-only on a verified original for backends without a read-only aware unlink.
+    ClearReadOnly,
+    /// Puts the original attributes back after a refused unlink.
+    RestoreAttributes,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Disposition {
+    /// Atomic unlink on close that ignores the read-only attribute.
+    DeleteVerified,
+    /// Plain delete-on-close for backends without the extended information class.
+    DeleteClassic,
+    /// Withdraws a pending unlink before the handle closes.
+    Keep { extended: bool },
+}
+
 trait ExtendedFsOps {
     fn get_file_attributes(&self, path_ext: &str) -> std::result::Result<u32, u32>;
     fn open_dir_enum(&self, dir_ext: &str) -> std::result::Result<Box<dyn DirEnum>, u32>;
@@ -830,6 +922,40 @@ trait ExtendedFsOps {
         write_file_chunk_win32(stage_handle, chunk)
     }
     fn before_publish_staged(&self, _src_ext: &str, _dst_ext: &str, _stage_ext: &str) {}
+    /// Diagnostic barrier after the approved occupant was validated and before the name exchange.
+    fn before_publish_commit(&self, _src_ext: &str, _dst_ext: &str) {}
+    /// Diagnostic barrier while the approved occupant is set aside and its name is vacant.
+    fn before_publish_into_vacancy(&self, _dst_ext: &str) {}
+    fn enumerate_streams(
+        &self,
+        _path_ext: &str,
+        handle: HANDLE,
+        scratch: &mut TransferScratch,
+    ) -> std::result::Result<Vec<NamedStreamSpec>, u32> {
+        enumerate_named_streams(handle, scratch)
+    }
+    fn set_basic_info(
+        &self,
+        handle: HANDLE,
+        info: &FILE_BASIC_INFO,
+        _purpose: BasicInfoPurpose,
+    ) -> std::result::Result<(), u32> {
+        set_handle_basic_info(handle, info)
+    }
+    fn set_disposition(
+        &self,
+        handle: HANDLE,
+        _path_ext: &str,
+        disposition: Disposition,
+    ) -> std::result::Result<(), u32> {
+        set_handle_disposition(handle, disposition)
+    }
+    /// Gives the staged file its final name. Never replaces an existing occupant.
+    fn publish_staged(&self, stage_handle: HANDLE, dst_ext: &str) -> std::result::Result<(), u32> {
+        rename_open_handle(stage_handle, dst_ext)
+    }
+    /// Diagnostic barrier after both sides were verified and before the source is unlinked.
+    fn before_unlink_verified(&self, _src_ext: &str, _dst_ext: &str) {}
     fn mark_staging_for_cleanup(
         &self,
         stage_handle: HANDLE,
@@ -1087,12 +1213,8 @@ fn enumerate_named_streams(
     Ok(streams)
 }
 
-fn rename_open_handle(
-    handle: HANDLE,
-    dst_ext: &str,
-    replace_if_exists: bool,
-    posix_ignore_readonly: bool,
-) -> std::result::Result<(), u32> {
+/// Renames the open file to `dst_ext`, failing when any occupant already holds that name.
+fn rename_open_handle(handle: HANDLE, dst_ext: &str) -> std::result::Result<(), u32> {
     let name_units: Vec<u16> = dst_ext.encode_utf16().collect();
     if name_units.is_empty() {
         return Err(ERROR_INVALID_NAME.0);
@@ -1103,26 +1225,10 @@ fn rename_open_handle(
     let qwords = total_bytes.div_ceil(std::mem::size_of::<u64>());
     let mut storage = vec![0u64; qwords];
 
-    let info_class = if posix_ignore_readonly {
-        FileRenameInfoEx
-    } else {
-        FileRenameInfo
-    };
-
     // SAFETY: `storage` is 8-byte aligned and large enough for `FILE_RENAME_INFO` plus `name_units` + NUL.
     unsafe {
         let info = storage.as_mut_ptr().cast::<FILE_RENAME_INFO>();
-        (*info).Anonymous = if posix_ignore_readonly {
-            FILE_RENAME_INFO_0 {
-                Flags: K_FILE_RENAME_FLAG_REPLACE_IF_EXISTS
-                    | K_FILE_RENAME_FLAG_POSIX_SEMANTICS
-                    | K_FILE_RENAME_FLAG_IGNORE_READONLY_ATTRIBUTE,
-            }
-        } else {
-            FILE_RENAME_INFO_0 {
-                ReplaceIfExists: u8::from(replace_if_exists),
-            }
-        };
+        (*info).Anonymous = FILE_RENAME_INFO_0 { ReplaceIfExists: 0 };
         (*info).RootDirectory = HANDLE::default();
         (*info).FileNameLength = name_bytes as u32;
         let dst_name = storage
@@ -1134,7 +1240,7 @@ fn rename_open_handle(
 
         if SetFileInformationByHandle(
             handle,
-            info_class,
+            FileRenameInfo,
             storage.as_ptr().cast::<c_void>(),
             total_bytes as u32,
         )
@@ -1277,17 +1383,14 @@ fn hash_open_file_handle(
     Ok(hash)
 }
 
-fn mark_handle_for_deletion(handle: HANDLE) -> std::result::Result<(), u32> {
-    let disposition = FILE_DISPOSITION_INFO {
-        DeleteFile: true.into(),
-    };
-    // SAFETY: `handle` was opened with `DELETE` access and `disposition` is valid stack storage.
+fn set_handle_basic_info(handle: HANDLE, info: &FILE_BASIC_INFO) -> std::result::Result<(), u32> {
+    // SAFETY: `handle` has `FILE_WRITE_ATTRIBUTES` access and `info` is valid for its full size.
     if unsafe {
         SetFileInformationByHandle(
             handle,
-            FileDispositionInfo,
-            (&raw const disposition).cast::<c_void>(),
-            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+            FileBasicInfo,
+            std::ptr::from_ref(info).cast::<c_void>(),
+            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
         )
         .is_ok()
     } {
@@ -1295,6 +1398,164 @@ fn mark_handle_for_deletion(handle: HANDLE) -> std::result::Result<(), u32> {
     } else {
         // SAFETY: Capturing immediate Win32 error.
         Err(unsafe { GetLastError().0 })
+    }
+}
+
+fn set_handle_disposition(
+    handle: HANDLE,
+    disposition: Disposition,
+) -> std::result::Result<(), u32> {
+    let extended_flags = match disposition {
+        Disposition::DeleteVerified => Some(K_FILE_DISPOSITION_DELETE_VERIFIED),
+        Disposition::Keep { extended: true } => Some(K_FILE_DISPOSITION_DO_NOT_DELETE),
+        Disposition::DeleteClassic | Disposition::Keep { extended: false } => None,
+    };
+    let applied = if let Some(flags) = extended_flags {
+        // SAFETY: `FILE_DISPOSITION_INFO_EX` is a single `u32` flags field, `handle` has `DELETE`.
+        unsafe {
+            SetFileInformationByHandle(
+                handle,
+                FileDispositionInfoEx,
+                (&raw const flags).cast::<c_void>(),
+                std::mem::size_of::<u32>() as u32,
+            )
+            .is_ok()
+        }
+    } else {
+        let info = FILE_DISPOSITION_INFO {
+            DeleteFile: (disposition == Disposition::DeleteClassic).into(),
+        };
+        // SAFETY: `handle` was opened with `DELETE` access and `info` is valid stack storage.
+        unsafe {
+            SetFileInformationByHandle(
+                handle,
+                FileDispositionInfo,
+                (&raw const info).cast::<c_void>(),
+                std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+            )
+            .is_ok()
+        }
+    };
+    if applied {
+        Ok(())
+    } else {
+        // SAFETY: Capturing immediate Win32 error.
+        Err(unsafe { GetLastError().0 })
+    }
+}
+
+fn is_unsupported_info_class(err: u32) -> bool {
+    [
+        ERROR_INVALID_PARAMETER.0,
+        ERROR_INVALID_FUNCTION.0,
+        ERROR_NOT_SUPPORTED.0,
+        ERROR_INVALID_LEVEL.0,
+    ]
+    .contains(&err)
+}
+
+/// Attribute-only update: zero timestamps mean "leave unchanged", and an empty attribute set has to
+/// be spelled `FILE_ATTRIBUTE_NORMAL` because zero also means "leave unchanged".
+fn attributes_only(file_attributes: u32) -> FILE_BASIC_INFO {
+    FILE_BASIC_INFO {
+        FileAttributes: if file_attributes == 0 {
+            FILE_ATTRIBUTE_NORMAL.0
+        } else {
+            file_attributes
+        },
+        ..Default::default()
+    }
+}
+
+/// Marks our own staging file for deletion, whatever attributes were already staged on it.
+fn mark_handle_for_deletion(handle: HANDLE) -> std::result::Result<(), u32> {
+    match set_handle_disposition(handle, Disposition::DeleteVerified) {
+        Err(err) if is_unsupported_info_class(err) => {
+            let _ = set_handle_basic_info(handle, &attributes_only(0));
+            set_handle_disposition(handle, Disposition::DeleteClassic)
+        }
+        res => res,
+    }
+}
+
+/// A pending unlink of a verified original. It commits when the handle closes and can be withdrawn
+/// until then.
+struct PendingUnlink {
+    extended: bool,
+    restore_attributes: Option<u32>,
+}
+
+impl PendingUnlink {
+    /// Marks the verified handle for deletion. A refused unlink leaves the attributes as they were
+    /// or reports that they could not be restored.
+    fn mark(
+        ops: &dyn ExtendedFsOps,
+        handle: HANDLE,
+        path_ext: &str,
+        attributes: u32,
+    ) -> std::result::Result<Self, ExtendedOpError> {
+        match ops.set_disposition(handle, path_ext, Disposition::DeleteVerified) {
+            Ok(()) => {
+                return Ok(Self {
+                    extended: true,
+                    restore_attributes: None,
+                });
+            }
+            Err(err) if is_unsupported_info_class(err) => {}
+            Err(err) => return Err(ExtendedOpError::new(hresult_from_win32(err), path_ext)),
+        }
+        let mut pending = Self {
+            extended: false,
+            restore_attributes: None,
+        };
+        if (attributes & FILE_ATTRIBUTE_READONLY.0) != 0 {
+            ops.set_basic_info(
+                handle,
+                &attributes_only(attributes & !FILE_ATTRIBUTE_READONLY.0),
+                BasicInfoPurpose::ClearReadOnly,
+            )
+            .map_err(|e| ExtendedOpError::new(hresult_from_win32(e), path_ext))?;
+            pending.restore_attributes = Some(attributes);
+        }
+        if let Err(err) = ops.set_disposition(handle, path_ext, Disposition::DeleteClassic) {
+            let mut out = ExtendedOpError::new(hresult_from_win32(err), path_ext);
+            pending.restore(ops, handle, &mut out);
+            return Err(out);
+        }
+        Ok(pending)
+    }
+
+    fn restore(&self, ops: &dyn ExtendedFsOps, handle: HANDLE, err: &mut ExtendedOpError) {
+        if let Some(attributes) = self.restore_attributes
+            && let Err(e) = ops.set_basic_info(
+                handle,
+                &attributes_only(attributes),
+                BasicInfoPurpose::RestoreAttributes,
+            )
+        {
+            err.cleanup_hresult = hresult_from_win32(e);
+            err.add_note("The original's attributes could not be restored");
+        }
+    }
+
+    fn withdraw(
+        &self,
+        ops: &dyn ExtendedFsOps,
+        handle: HANDLE,
+        path_ext: &str,
+        err: &mut ExtendedOpError,
+    ) {
+        if let Err(e) = ops.set_disposition(
+            handle,
+            path_ext,
+            Disposition::Keep {
+                extended: self.extended,
+            },
+        ) {
+            err.cleanup_hresult = hresult_from_win32(e);
+            err.add_note("The pending removal could not be withdrawn");
+        }
+        self.restore(ops, handle, err);
     }
 }
 
@@ -1316,12 +1577,7 @@ fn abort_with_staging_cleanup(
             };
             err.cleanup_hresult = cleanup_hr;
             let residue = strip_extended_length_prefix(stage_ext);
-            let note = format!("Owned staging residue remains at {residue}");
-            if err.details.is_empty() {
-                err.details = note;
-            } else {
-                err.details = format!("{}; {note}", err.details);
-            }
+            err.add_note(&format!("Owned staging residue remains at {residue}"));
         }
     }
     err
@@ -1468,70 +1724,141 @@ fn stream_handle_to_staged(
     Ok((copied_bytes, content_hash))
 }
 
-fn verify_named_streams_on_handle(
-    file_ext: &str,
+fn open_for_transfer(
+    path_ext: &str,
+    access: u32,
+    share: FILE_SHARE_MODE,
+    flags: FILE_FLAGS_AND_ATTRIBUTES,
+) -> std::result::Result<OwnedHandle, ExtendedOpError> {
+    let path_w = to_wide_null(path_ext);
+    // SAFETY: Opening an existing entry by NUL-terminated extended-length path.
+    let raw = unsafe {
+        CreateFileW(
+            PCWSTR(path_w.as_ptr()),
+            access,
+            share,
+            None,
+            OPEN_EXISTING,
+            flags,
+            None,
+        )
+    }
+    .map_err(|e| ExtendedOpError::new(e.code().0, path_ext))?;
+    OwnedHandle::from_raw(raw).ok_or_else(|| {
+        // SAFETY: Capturing immediate Win32 error.
+        ExtendedOpError::new(hresult_from_win32(unsafe { GetLastError().0 }), path_ext)
+    })
+}
+
+fn drift_error(path_ext: &str, details: String) -> ExtendedOpError {
+    ExtendedOpError::with_details(
+        hresult_from_win32(ERROR_OPERATION_ABORTED.0),
+        S_OK.0,
+        path_ext,
+        details,
+    )
+}
+
+/// Opens every expected named stream while refusing writers.
+///
+/// Windows tracks sharing per stream, so a handle on the base file or directory does not exclude an
+/// independent writer of `name:stream`. Callers keep these handles until the unlink is committed.
+/// `share_delete` is only needed when the caller's own base handle holds `DELETE` access.
+fn guard_named_streams(
+    base_ext: &str,
+    expected: &[CopiedStreamIdentity],
+    share_delete: bool,
+) -> std::result::Result<Vec<OwnedHandle>, ExtendedOpError> {
+    if expected.len() > K_MAX_GUARDED_NAMED_STREAMS {
+        return Err(too_many_streams_error(base_ext, expected.len()));
+    }
+    let share = if share_delete {
+        FILE_SHARE_READ | FILE_SHARE_DELETE
+    } else {
+        FILE_SHARE_READ
+    };
+    expected
+        .iter()
+        .map(|stream| {
+            open_for_transfer(
+                &format!("{base_ext}{}", stream.name),
+                GENERIC_READ.0 | FILE_READ_ATTRIBUTES.0,
+                share,
+                FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN,
+            )
+        })
+        .collect()
+}
+
+fn too_many_streams_error(path_ext: &str, count: usize) -> ExtendedOpError {
+    ExtendedOpError::with_details(
+        hresult_from_win32(ERROR_TOO_MANY_OPEN_FILES.0),
+        S_OK.0,
+        path_ext,
+        format!(
+            "{count} named data streams exceed the {K_MAX_GUARDED_NAMED_STREAMS} that can be \
+             protected while the original is removed"
+        ),
+    )
+}
+
+/// Requires the complete named-stream inventory of `handle` to match the copied one.
+fn verify_stream_inventory(
+    ops: &dyn ExtendedFsOps,
+    base_ext: &str,
     handle: HANDLE,
-    expected_streams: &[CopiedStreamIdentity],
+    expected: &[CopiedStreamIdentity],
     scratch: &mut TransferScratch,
 ) -> std::result::Result<(), ExtendedOpError> {
-    let actual_streams = enumerate_named_streams(handle, scratch)
-        .map_err(|e| ExtendedOpError::new(hresult_from_win32(e), file_ext))?;
-    if actual_streams.len() != expected_streams.len() {
-        return Err(ExtendedOpError::with_details(
-            hresult_from_win32(ERROR_OPERATION_ABORTED.0),
-            S_OK.0,
-            file_ext,
+    let actual = ops
+        .enumerate_streams(base_ext, handle, scratch)
+        .map_err(|e| {
+            ExtendedOpError::with_details(
+                hresult_from_win32(e),
+                S_OK.0,
+                base_ext,
+                "Named streams could not be enumerated, so preservation is unproven".to_owned(),
+            )
+        })?;
+    if actual.len() != expected.len() {
+        return Err(drift_error(
+            base_ext,
             "Named stream inventory drifted before cleanup".to_owned(),
         ));
     }
-    for (actual, expected) in actual_streams.iter().zip(expected_streams.iter()) {
+    for (actual, expected) in actual.iter().zip(expected) {
         if !actual.name.eq_ignore_ascii_case(&expected.name) || actual.size != expected.size {
-            return Err(ExtendedOpError::with_details(
-                hresult_from_win32(ERROR_OPERATION_ABORTED.0),
-                S_OK.0,
-                file_ext,
+            return Err(drift_error(
+                base_ext,
                 format!("Named stream {} drifted before cleanup", expected.name),
             ));
         }
-        if expected.hash_valid {
-            let stream_path = format!("{file_ext}{}", expected.name);
-            let stream_w = to_wide_null(&stream_path);
-            // SAFETY: Opening named data stream read-only without following reparse points.
-            // Sharing `FILE_SHARE_READ | FILE_SHARE_DELETE` is compatible with a caller-held
-            // `DELETE` handle on the base file while the base handle's `FILE_SHARE_READ` still
-            // blocks any external writer or deleter.
-            let raw = unsafe {
-                CreateFileW(
-                    PCWSTR(stream_w.as_ptr()),
-                    GENERIC_READ.0 | FILE_READ_ATTRIBUTES.0,
-                    FILE_SHARE_READ | FILE_SHARE_DELETE,
-                    None,
-                    OPEN_EXISTING,
-                    FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN,
-                    None,
-                )
-            }
-            .map_err(|e| ExtendedOpError::new(e.code().0, &stream_path))?;
-            let stream_handle = OwnedHandle::from_raw(raw).ok_or_else(|| {
-                // SAFETY: Capturing immediate Win32 error.
-                ExtendedOpError::new(
-                    hresult_from_win32(unsafe { GetLastError().0 }),
-                    &stream_path,
-                )
-            })?;
-            let actual_hash = hash_open_file_handle(stream_handle.as_raw(), expected.size, scratch)
-                .map_err(|e| ExtendedOpError::new(hresult_from_win32(e), &stream_path))?;
-            if actual_hash != expected.content_hash {
-                return Err(ExtendedOpError::with_details(
-                    hresult_from_win32(ERROR_OPERATION_ABORTED.0),
-                    S_OK.0,
-                    &stream_path,
-                    format!(
-                        "Named stream {} contents changed before cleanup",
-                        expected.name
-                    ),
-                ));
-            }
+    }
+    Ok(())
+}
+
+/// Compares the guarded streams with the hashes captured while copying.
+fn verify_guarded_stream_contents(
+    base_ext: &str,
+    guards: &[OwnedHandle],
+    expected: &[CopiedStreamIdentity],
+    scratch: &mut TransferScratch,
+) -> std::result::Result<(), ExtendedOpError> {
+    for (guard, stream) in guards.iter().zip(expected) {
+        if !stream.hash_valid {
+            continue;
+        }
+        let stream_path = format!("{base_ext}{}", stream.name);
+        let actual_hash = hash_open_file_handle(guard.as_raw(), stream.size, scratch)
+            .map_err(|e| ExtendedOpError::new(hresult_from_win32(e), &stream_path))?;
+        if actual_hash != stream.content_hash {
+            return Err(drift_error(
+                &stream_path,
+                format!(
+                    "Named stream {} contents changed before cleanup",
+                    stream.name
+                ),
+            ));
         }
     }
     Ok(())
@@ -1580,8 +1907,12 @@ fn copy_file_and_identify_staged(
         ));
     }
 
-    let source_streams = enumerate_named_streams(src_handle.as_raw(), scratch)
+    let source_streams = ops
+        .enumerate_streams(src_ext, src_handle.as_raw(), scratch)
         .map_err(|e| ExtendedOpError::new(hresult_from_win32(e), src_ext))?;
+    if need_manifest && source_streams.len() > K_MAX_GUARDED_NAMED_STREAMS {
+        return Err(too_many_streams_error(src_ext, source_streams.len()));
+    }
 
     if let Some(pos) = strip_extended_length_prefix(dst_ext).rfind(['\\', '/'])
         && pos > 2
@@ -1939,7 +2270,7 @@ fn copy_file_and_identify_staged(
         }
     }
     if need_manifest || !source_streams.is_empty() {
-        match enumerate_named_streams(src_handle.as_raw(), scratch) {
+        match ops.enumerate_streams(src_ext, src_handle.as_raw(), scratch) {
             Ok(after_streams) if after_streams == source_streams => {}
             Ok(_) => {
                 return Err(abort_with_staging_cleanup(
@@ -1965,7 +2296,23 @@ fn copy_file_and_identify_staged(
         }
     }
 
-    // Test/diagnostic hook right before atomic publication.
+    // Stage metadata before publication so a refusal leaves the destination name untouched.
+    if let Err(e) = stage_metadata(ops, stage_handle.as_raw(), &info_before) {
+        return Err(abort_with_staging_cleanup(
+            ops,
+            stage_handle,
+            &stage_ext,
+            ExtendedOpError::with_details(
+                hresult_from_win32(e),
+                S_OK.0,
+                dst_ext,
+                "Destination refused the last-write time or attributes; nothing was published"
+                    .to_owned(),
+            ),
+        ));
+    }
+
+    // Test/diagnostic hook right before publication.
     ops.before_publish_staged(src_ext, dst_ext, &stage_ext);
     if cancelled.load(Ordering::Acquire) {
         return Err(abort_with_staging_cleanup(
@@ -1976,165 +2323,56 @@ fn copy_file_and_identify_staged(
         ));
     }
 
-    // Publish staged file to destination while revalidating approved target state.
-    match approved_target {
-        ApprovedTargetState::Absent => {
-            if let Err(err) = rename_open_handle(stage_handle.as_raw(), dst_ext, false, false) {
-                let details = if err == ERROR_ALREADY_EXISTS.0 || err == ERROR_FILE_EXISTS.0 {
-                    "Destination appeared before publication; preserving current occupant"
-                        .to_owned()
-                } else {
-                    String::new()
-                };
-                return Err(abort_with_staging_cleanup(
-                    ops,
-                    stage_handle,
-                    &stage_ext,
-                    ExtendedOpError::with_details(
-                        hresult_from_win32(err),
-                        S_OK.0,
-                        dst_ext,
-                        details,
-                    ),
-                ));
-            }
+    let published = match approved_target {
+        ApprovedTargetState::Absent => ops
+            .publish_staged(stage_handle.as_raw(), dst_ext)
+            .map_err(|err| publication_error(err, dst_ext)),
+        ApprovedTargetState::Existing(expected_dst) => replace_approved_target(
+            ops,
+            stage_handle.as_raw(),
+            src_ext,
+            dst_ext,
+            &expected_dst,
+            scratch,
+        ),
+    };
+    let prior_residue = match published {
+        Ok(()) => None,
+        Err(PublishError::NotPublished(err)) => {
+            return Err(abort_with_staging_cleanup(
+                ops,
+                stage_handle,
+                &stage_ext,
+                *err,
+            ));
         }
-        ApprovedTargetState::Existing(expected_dst) => {
-            // Open destination blocking concurrent writers while allowing POSIX rename unlink.
-            let desired_access = if expected_dst.hash_valid {
-                GENERIC_READ.0 | FILE_READ_ATTRIBUTES.0
-            } else {
-                FILE_READ_ATTRIBUTES.0
-            };
-            // SAFETY: Opening approved destination without following reparse points; sharing only
-            // `FILE_SHARE_DELETE` prevents concurrent modification between check and POSIX publish.
-            let guard_raw = match unsafe {
-                CreateFileW(
-                    PCWSTR(dst_w.as_ptr()),
-                    desired_access,
-                    FILE_SHARE_DELETE,
-                    None,
-                    OPEN_EXISTING,
-                    FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN,
-                    None,
-                )
-            } {
-                Ok(raw) => raw,
-                Err(e) => {
-                    return Err(abort_with_staging_cleanup(
-                        ops,
-                        stage_handle,
-                        &stage_ext,
-                        ExtendedOpError::with_details(
-                            e.code().0,
-                            S_OK.0,
-                            dst_ext,
-                            "Approved destination changed or became unavailable before publication"
-                                .to_owned(),
-                        ),
-                    ));
-                }
-            };
-            let Some(target_guard) = OwnedHandle::from_raw(guard_raw) else {
-                // SAFETY: Capturing immediate Win32 error.
-                let err = unsafe { GetLastError().0 };
-                return Err(abort_with_staging_cleanup(
-                    ops,
-                    stage_handle,
-                    &stage_ext,
-                    ExtendedOpError::new(hresult_from_win32(err), dst_ext),
-                ));
-            };
+        Err(PublishError::PriorResidue(err)) => Some(*err),
+    };
 
-            let (cur_info, cur_basic) = match query_handle_file_info(target_guard.as_raw()) {
-                Ok(pair) => pair,
-                Err(e) => {
-                    drop(target_guard);
-                    return Err(abort_with_staging_cleanup(
-                        ops,
-                        stage_handle,
-                        &stage_ext,
-                        ExtendedOpError::new(hresult_from_win32(e), dst_ext),
-                    ));
-                }
-            };
-            let mut target_matches =
-                approved_target_matches(&cur_info, cur_basic.as_ref(), &expected_dst);
-            if target_matches && expected_dst.hash_valid {
-                match hash_open_file_handle(target_guard.as_raw(), expected_dst.file_size, scratch)
-                {
-                    Ok(actual_hash) if actual_hash == expected_dst.content_hash => {}
-                    _ => target_matches = false,
-                }
-            }
-            if !target_matches {
-                drop(target_guard);
-                return Err(abort_with_staging_cleanup(
-                    ops,
-                    stage_handle,
-                    &stage_ext,
-                    ExtendedOpError::with_details(
-                        hresult_from_win32(ERROR_ALREADY_EXISTS.0),
-                        S_OK.0,
-                        dst_ext,
-                        "Approved destination changed before publication; preserving current occupant"
-                            .to_owned(),
-                    ),
-                ));
-            }
-
-            // Atomically replace approved target via `FileRenameInfoEx` (POSIX + ignore read-only)
-            // while holding `target_guard` open so no writer can slip in between check and commit.
-            if let Err(err) = rename_open_handle(stage_handle.as_raw(), dst_ext, true, true) {
-                drop(target_guard);
-                let out_err = if err == ERROR_INVALID_PARAMETER.0
-                    || err == ERROR_INVALID_FUNCTION.0
-                    || err == ERROR_NOT_SUPPORTED.0
-                {
-                    ExtendedOpError::with_details(
-                        hresult_from_win32(ERROR_NOT_SUPPORTED.0),
-                        S_OK.0,
-                        dst_ext,
-                        "Destination filesystem does not support safe atomic replacement"
-                            .to_owned(),
-                    )
-                } else {
-                    ExtendedOpError::new(hresult_from_win32(err), dst_ext)
-                };
-                return Err(abort_with_staging_cleanup(
-                    ops,
-                    stage_handle,
-                    &stage_ext,
-                    out_err,
-                ));
-            }
-            drop(target_guard);
-        }
+    // NTFS name tunneling can hand the previous occupant's creation time to the published file.
+    // Creation time is optional metadata, so a refusal here is not a failed copy.
+    let _ = ops.set_basic_info(
+        stage_handle.as_raw(),
+        &FILE_BASIC_INFO {
+            CreationTime: filetime_to_i64(info_before.ftCreationTime),
+            ..Default::default()
+        },
+        BasicInfoPurpose::PublishAll,
+    );
+    if let Some(err) = prior_residue {
+        return Err(err);
     }
 
-    // Apply timestamps and safe non-reparse attributes ON THE OPEN PUBLISHED HANDLE (no post-close race).
-    let preserved_attrs = info_before.dwFileAttributes
-        & (FILE_ATTRIBUTE_READONLY.0 | FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0);
-    let basic_update = FILE_BASIC_INFO {
-        CreationTime: filetime_to_i64(info_before.ftCreationTime),
-        LastAccessTime: filetime_to_i64(info_before.ftLastAccessTime),
-        LastWriteTime: filetime_to_i64(info_before.ftLastWriteTime),
-        ChangeTime: 0,
-        FileAttributes: preserved_attrs,
-    };
-    // SAFETY: Updating timestamps and attributes on the open exclusive published file handle.
-    let _ = unsafe {
-        SetFileInformationByHandle(
-            stage_handle.as_raw(),
-            FileBasicInfo,
-            (&raw const basic_update).cast::<c_void>(),
-            std::mem::size_of::<FILE_BASIC_INFO>() as u32,
-        )
-    };
-
     let dst_identity = if need_manifest {
-        let (dst_info, dst_basic) = query_handle_file_info(stage_handle.as_raw())
-            .map_err(|e| ExtendedOpError::new(hresult_from_win32(e), dst_ext))?;
+        let (dst_info, dst_basic) = query_handle_file_info(stage_handle.as_raw()).map_err(|e| {
+            ExtendedOpError::with_details(
+                hresult_from_win32(e),
+                S_OK.0,
+                dst_ext,
+                "The copy was published but could not be identified; the source was kept"
+                    .to_owned(),
+            )
+        })?;
         CopiedFileIdentity {
             volume_serial: dst_info.dwVolumeSerialNumber,
             file_index_high: dst_info.nFileIndexHigh,
@@ -2182,7 +2420,450 @@ fn copy_file_and_identify_staged(
     })
 }
 
+enum PublishError {
+    /// The destination name holds what it held before (or a competitor's file).
+    NotPublished(Box<ExtendedOpError>),
+    /// The copy is published, but the previous occupant could not be removed from its spare name.
+    PriorResidue(Box<ExtendedOpError>),
+}
+
+fn publication_error(err: u32, dst_ext: &str) -> PublishError {
+    let details = if err == ERROR_ALREADY_EXISTS.0 || err == ERROR_FILE_EXISTS.0 {
+        "Destination appeared before publication; preserving current occupant"
+    } else if is_unsupported_info_class(err) {
+        "Destination filesystem does not support conditional publication"
+    } else {
+        ""
+    };
+    PublishError::NotPublished(Box::new(ExtendedOpError::with_details(
+        hresult_from_win32(err),
+        S_OK.0,
+        dst_ext,
+        details.to_owned(),
+    )))
+}
+
+/// Writes the source's timestamps and safe attributes to the staged file. Creation and last-access
+/// times are optional; last-write time and attributes are required.
+fn stage_metadata(
+    ops: &dyn ExtendedFsOps,
+    stage_handle: HANDLE,
+    source: &BY_HANDLE_FILE_INFORMATION,
+) -> std::result::Result<(), u32> {
+    let mut info = FILE_BASIC_INFO {
+        CreationTime: filetime_to_i64(source.ftCreationTime),
+        LastAccessTime: filetime_to_i64(source.ftLastAccessTime),
+        LastWriteTime: filetime_to_i64(source.ftLastWriteTime),
+        ChangeTime: 0,
+        FileAttributes: source.dwFileAttributes
+            & (FILE_ATTRIBUTE_READONLY.0 | FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0),
+    };
+    if ops
+        .set_basic_info(stage_handle, &info, BasicInfoPurpose::PublishAll)
+        .is_ok()
+    {
+        return Ok(());
+    }
+    info.CreationTime = 0;
+    info.LastAccessTime = 0;
+    ops.set_basic_info(stage_handle, &info, BasicInfoPurpose::PublishRequired)
+}
+
+/// Replaces the approved occupant of `dst_ext` without ever overwriting another file.
+///
+/// A replace-by-path rename destroys whatever holds the name at that instant, and it cannot target a
+/// file that is pinned against rename. So the approved file is pinned and verified, moved aside
+/// through the verified handle, and the staged file then takes the vacant name without replacement.
+/// Every step is conditional on an identity we hold open: a competitor that claims the vacant name
+/// wins, and the approved file is put back or reported under its spare name.
+fn replace_approved_target(
+    ops: &dyn ExtendedFsOps,
+    stage_handle: HANDLE,
+    src_ext: &str,
+    dst_ext: &str,
+    expected: &ApprovedTargetSnapshot,
+    scratch: &mut TransferScratch,
+) -> std::result::Result<(), PublishError> {
+    let not_published = |err: ExtendedOpError| PublishError::NotPublished(Box::new(err));
+    let read_access = if expected.hash_valid {
+        GENERIC_READ.0
+    } else {
+        0
+    };
+    // `DELETE` access makes this open count for sharing (attribute-only opens do not), and omitting
+    // `FILE_SHARE_DELETE` keeps the name bound to this file until we move it ourselves.
+    let guard = open_for_transfer(
+        dst_ext,
+        read_access | DELETE.0 | FILE_READ_ATTRIBUTES.0 | FILE_WRITE_ATTRIBUTES.0,
+        FILE_SHARE_READ,
+        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN,
+    )
+    .map_err(|mut err| {
+        err.add_note("Approved destination changed or became unavailable before publication");
+        not_published(err)
+    })?;
+    let (info, basic) = query_handle_file_info(guard.as_raw())
+        .map_err(|e| not_published(ExtendedOpError::new(hresult_from_win32(e), dst_ext)))?;
+    let unchanged = approved_target_matches(&info, basic.as_ref(), expected)
+        && (!expected.hash_valid
+            || hash_open_file_handle(guard.as_raw(), expected.file_size, scratch)
+                .is_ok_and(|hash| hash == expected.content_hash));
+    if !unchanged {
+        return Err(not_published(ExtendedOpError::with_details(
+            hresult_from_win32(ERROR_ALREADY_EXISTS.0),
+            S_OK.0,
+            dst_ext,
+            "Approved destination changed before publication; preserving current occupant"
+                .to_owned(),
+        )));
+    }
+    ops.before_publish_commit(src_ext, dst_ext);
+
+    let prior_ext = set_approved_target_aside(guard.as_raw(), dst_ext).map_err(|err| {
+        let mut out = ExtendedOpError::new(hresult_from_win32(err), dst_ext);
+        if is_unsupported_info_class(err) {
+            out.hresult = hresult_from_win32(ERROR_NOT_SUPPORTED.0);
+            out.add_note("Destination filesystem does not support safe replacement");
+        }
+        not_published(out)
+    })?;
+    ops.before_publish_into_vacancy(dst_ext);
+    if let Err(err) = ops.publish_staged(stage_handle, dst_ext) {
+        let mut failure = publication_error(err, dst_ext);
+        if let Err(restore_err) = rename_open_handle(guard.as_raw(), dst_ext)
+            && let PublishError::NotPublished(out) = &mut failure
+        {
+            out.cleanup_hresult = hresult_from_win32(restore_err);
+            out.add_note(&format!(
+                "The previous destination file is preserved at {}",
+                strip_extended_length_prefix(&prior_ext)
+            ));
+        }
+        return Err(failure);
+    }
+
+    match PendingUnlink::mark(ops, guard.as_raw(), &prior_ext, info.dwFileAttributes) {
+        Ok(_) => Ok(()),
+        Err(err) => {
+            let mut out = ExtendedOpError::with_details(
+                err.hresult,
+                err.hresult,
+                dst_ext,
+                format!(
+                    "The copy was published, but the file it replaced remains at {}",
+                    strip_extended_length_prefix(&prior_ext)
+                ),
+            );
+            if !err.details.is_empty() {
+                out.add_note(&err.details);
+            }
+            Err(PublishError::PriorResidue(Box::new(out)))
+        }
+    }
+}
+
+/// Moves the verified, pinned occupant to a spare sibling name and returns that name.
+fn set_approved_target_aside(guard: HANDLE, dst_ext: &str) -> std::result::Result<String, u32> {
+    let parent_ext =
+        extended_length_path(&parent_dir_trimmed(&strip_extended_length_prefix(dst_ext)));
+    // SAFETY: Querying process ID for unique sibling names.
+    let pid = unsafe { GetCurrentProcessId() };
+    let mut last_err = ERROR_FILE_EXISTS.0;
+    for _ in 0..64 {
+        let seq = K_EXTENDED_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let prior_ext = join_win32_path(&parent_ext, &format!("{K_PRIOR_PREFIX}{pid}_{seq}.tmp"));
+        match rename_open_handle(guard, &prior_ext) {
+            Ok(()) => return Ok(prior_ext),
+            Err(err) if err == ERROR_FILE_EXISTS.0 || err == ERROR_ALREADY_EXISTS.0 => {
+                last_err = err;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err)
+}
+
+/// Opens a directory so that its name stays bound to it. `FILE_LIST_DIRECTORY` makes the open count
+/// for sharing; children can still be created and removed.
+fn open_pinned_directory(
+    dir_ext: &str,
+    extra_access: u32,
+    follow_reparse: bool,
+) -> std::result::Result<(OwnedHandle, DirectoryIdentity, u32), ExtendedOpError> {
+    let mut flags = FILE_FLAG_BACKUP_SEMANTICS;
+    if !follow_reparse {
+        flags |= FILE_FLAG_OPEN_REPARSE_POINT;
+    }
+    let handle = open_for_transfer(
+        dir_ext,
+        FILE_LIST_DIRECTORY.0 | FILE_READ_ATTRIBUTES.0 | extra_access,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        flags,
+    )?;
+    let (info, _) = query_handle_file_info(handle.as_raw())
+        .map_err(|e| ExtendedOpError::new(hresult_from_win32(e), dir_ext))?;
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) == 0
+        || (!follow_reparse && (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0)
+    {
+        return Err(drift_error(
+            dir_ext,
+            "Expected an ordinary directory at this path".to_owned(),
+        ));
+    }
+    let identity = DirectoryIdentity {
+        volume_serial: info.dwVolumeSerialNumber,
+        file_index_high: info.nFileIndexHigh,
+        file_index_low: info.nFileIndexLow,
+        creation_time: filetime_to_u64(info.ftCreationTime),
+    };
+    Ok((handle, identity, info.dwFileAttributes))
+}
+
+struct PinnedDirectories {
+    pair: CopiedDirPair,
+    _src: OwnedHandle,
+    _dst: OwnedHandle,
+}
+
+/// Creates the destination directory, copies directory-owned named streams and records the evidence
+/// that later allows the original to be removed.
+fn copy_directory_shell(
+    ctx: &ExtendedCopyCtx<'_>,
+    src_ext: &str,
+    dst_ext: &str,
+    need_manifest: bool,
+    scratch: &mut TransferScratch,
+) -> std::result::Result<PinnedDirectories, ExtendedOpError> {
+    let (src_handle, src_identity, _) = open_pinned_directory(src_ext, 0, false)?;
+    let streams = ctx
+        .ops
+        .enumerate_streams(src_ext, src_handle.as_raw(), scratch)
+        .map_err(|e| {
+            ExtendedOpError::with_details(
+                hresult_from_win32(e),
+                S_OK.0,
+                src_ext,
+                "Named streams of this directory could not be enumerated".to_owned(),
+            )
+        })?;
+    if need_manifest && streams.len() > K_MAX_GUARDED_NAMED_STREAMS {
+        return Err(too_many_streams_error(src_ext, streams.len()));
+    }
+
+    let dst_existed = ctx.ops.get_file_attributes(dst_ext).is_ok();
+    let dir_hr = ctx.ops.create_dir_all(dst_ext);
+    if dir_hr < 0 {
+        return Err(ExtendedOpError::new(dir_hr, dst_ext));
+    }
+    let (dst_handle, dst_identity, _) = open_pinned_directory(dst_ext, 0, true)?;
+
+    if !streams.is_empty()
+        && !matches!(
+            ctx.ops
+                .destination_supports_named_streams(dst_ext, dst_handle.as_raw()),
+            Ok(true)
+        )
+    {
+        drop(dst_handle);
+        if !dst_existed {
+            let _ = ctx.ops.remove_empty_dir(dst_ext);
+        }
+        return Err(ExtendedOpError::with_details(
+            hresult_from_win32(ERROR_NOT_SUPPORTED.0),
+            S_OK.0,
+            src_ext,
+            "Destination volume cannot preserve named data streams".to_owned(),
+        ));
+    }
+    let named_streams = streams
+        .iter()
+        .map(|stream| copy_directory_stream(ctx, src_ext, dst_ext, stream, scratch))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(PinnedDirectories {
+        pair: CopiedDirPair {
+            src: src_identity,
+            dst: dst_identity,
+            named_streams,
+        },
+        _src: src_handle,
+        _dst: dst_handle,
+    })
+}
+
+/// Copies one directory-owned stream. The content is always hashed: a directory's timestamps move
+/// whenever its children do, so they cannot reveal a later edit of a large stream.
+fn copy_directory_stream(
+    ctx: &ExtendedCopyCtx<'_>,
+    src_ext: &str,
+    dst_ext: &str,
+    stream: &NamedStreamSpec,
+    scratch: &mut TransferScratch,
+) -> std::result::Result<CopiedStreamIdentity, ExtendedOpError> {
+    let src_path = format!("{src_ext}{}", stream.name);
+    let dst_path = format!("{dst_ext}{}", stream.name);
+    let read_flags = FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN;
+    let src_handle = open_for_transfer(&src_path, GENERIC_READ.0, FILE_SHARE_READ, read_flags)?;
+    let identity = |content_hash| CopiedStreamIdentity {
+        name: stream.name.as_str().into(),
+        size: stream.size,
+        content_hash,
+        hash_valid: true,
+    };
+
+    let dst_w = to_wide_null(&dst_path);
+    // SAFETY: Creating a new named stream on the pinned destination directory.
+    let created = unsafe {
+        CreateFileW(
+            PCWSTR(dst_w.as_ptr()),
+            GENERIC_WRITE.0,
+            FILE_SHARE_NONE,
+            None,
+            CREATE_NEW,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+            None,
+        )
+    };
+    let dst_handle = match created {
+        Ok(raw) => OwnedHandle::from_raw(raw).ok_or_else(|| {
+            // SAFETY: Capturing immediate Win32 error.
+            ExtendedOpError::new(hresult_from_win32(unsafe { GetLastError().0 }), &dst_path)
+        })?,
+        Err(e) => {
+            let win32 = (e.code().0 as u32) & 0xFFFF;
+            if win32 != ERROR_FILE_EXISTS.0 && win32 != ERROR_ALREADY_EXISTS.0 {
+                return Err(ExtendedOpError::new(e.code().0, &dst_path));
+            }
+            // Merging into an existing directory (for example a retried move) is fine when the
+            // stream already matches. Anything else belongs to the destination's owner.
+            let hash = hash_open_file_handle(src_handle.as_raw(), stream.size, scratch)
+                .map_err(|e| ExtendedOpError::new(hresult_from_win32(e), &src_path))?;
+            let existing =
+                open_for_transfer(&dst_path, GENERIC_READ.0, FILE_SHARE_READ, read_flags)?;
+            return match hash_open_file_handle(existing.as_raw(), stream.size, scratch) {
+                Ok(existing_hash) if existing_hash == hash => Ok(identity(hash)),
+                _ => Err(ExtendedOpError::with_details(
+                    hresult_from_win32(ERROR_ALREADY_EXISTS.0),
+                    S_OK.0,
+                    &dst_path,
+                    "The destination directory already owns a different stream with this name"
+                        .to_owned(),
+                )),
+            };
+        }
+    };
+    let copied = stream_handle_to_staged(
+        ctx.ops,
+        &StreamCopyArgs {
+            src_handle: src_handle.as_raw(),
+            stage_handle: dst_handle.as_raw(),
+            src_label: &src_path,
+            dst_ext,
+            stage_ext: &dst_path,
+            compute_hash: true,
+        },
+        ctx.cancelled,
+        scratch,
+    )
+    .and_then(|(size, hash)| {
+        if size == stream.size {
+            Ok(identity(hash))
+        } else {
+            Err(drift_error(
+                &src_path,
+                "Directory stream changed size during copy".to_owned(),
+            ))
+        }
+    });
+    drop(dst_handle);
+    if copied.is_err() {
+        // This call created the partial stream, so removing it cannot touch anyone else's data.
+        let _ = ctx.ops.delete_file(&dst_path);
+    }
+    copied
+}
+
+/// Removes one source directory while both identities and all directory-owned data are pinned.
+fn remove_verified_dir(
+    ops: &dyn ExtendedFsOps,
+    entry: &CopiedDirEntry,
+    scratch: &mut TransferScratch,
+) -> std::result::Result<(), ExtendedOpError> {
+    let (src_ext, dst_ext) = (entry.src_ext.as_str(), entry.dst_ext.as_str());
+    let expected = &entry.pair;
+    let unproven = |mut err: ExtendedOpError| {
+        err.add_note(&format!(
+            "The original directory was kept because {} could not be verified",
+            strip_extended_length_prefix(dst_ext)
+        ));
+        err.path = strip_extended_length_prefix(src_ext);
+        err
+    };
+
+    let (_dst_handle, dst_identity, _) =
+        open_pinned_directory(dst_ext, 0, true).map_err(unproven)?;
+    if dst_identity != expected.dst {
+        return Err(unproven(drift_error(
+            dst_ext,
+            "The destination directory was replaced".to_owned(),
+        )));
+    }
+    let dst_guards =
+        guard_named_streams(dst_ext, &expected.named_streams, false).map_err(unproven)?;
+    verify_guarded_stream_contents(dst_ext, &dst_guards, &expected.named_streams, scratch)
+        .map_err(unproven)?;
+
+    let (src_handle, src_identity, src_attributes) =
+        open_pinned_directory(src_ext, DELETE.0 | FILE_WRITE_ATTRIBUTES.0, false)?;
+    if src_identity != expected.src {
+        return Err(drift_error(
+            src_ext,
+            "This directory replaced the one that was copied, so it was kept".to_owned(),
+        ));
+    }
+    let src_guards = guard_named_streams(src_ext, &expected.named_streams, true)?;
+    verify_stream_inventory(
+        ops,
+        src_ext,
+        src_handle.as_raw(),
+        &expected.named_streams,
+        scratch,
+    )?;
+    verify_guarded_stream_contents(src_ext, &src_guards, &expected.named_streams, scratch)?;
+    scratch.note_guard_handles(2 + dst_guards.len() + src_guards.len());
+    ops.before_unlink_verified(src_ext, dst_ext);
+    commit_verified_unlink(
+        ops,
+        src_ext,
+        src_handle,
+        src_attributes,
+        &expected.named_streams,
+        scratch,
+    )
+}
+
+/// Unlinks a verified original. A new stream can be attached until the unlink is pending, so the
+/// inventory is checked again afterwards and the removal withdrawn if anything was added.
+fn commit_verified_unlink(
+    ops: &dyn ExtendedFsOps,
+    src_ext: &str,
+    src_handle: OwnedHandle,
+    src_attributes: u32,
+    expected_streams: &[CopiedStreamIdentity],
+    scratch: &mut TransferScratch,
+) -> std::result::Result<(), ExtendedOpError> {
+    let pending = PendingUnlink::mark(ops, src_handle.as_raw(), src_ext, src_attributes)?;
+    if let Err(mut err) =
+        verify_stream_inventory(ops, src_ext, src_handle.as_raw(), expected_streams, scratch)
+    {
+        pending.withdraw(ops, src_handle.as_raw(), src_ext, &mut err);
+        return Err(err);
+    }
+    drop(src_handle);
+    Ok(())
+}
+
 fn delete_verified_file_win32(
+    ops: &dyn ExtendedFsOps,
     src_ext: &str,
     dst_ext: &str,
     expected_src: &CopiedFileIdentity,
@@ -2190,48 +2871,46 @@ fn delete_verified_file_win32(
     expected_streams: &[CopiedStreamIdentity],
     scratch: &mut TransferScratch,
 ) -> std::result::Result<(), ExtendedOpError> {
-    // 1. Open and pin published destination FIRST with `FILE_SHARE_READ` (blocking writes and deletes)
-    //    so it remains protected throughout source verification and unlink.
-    let dst_w = to_wide_null(dst_ext);
-    // SAFETY: Pinning published destination read-only without following reparse points.
-    let dst_raw = unsafe {
-        CreateFileW(
-            PCWSTR(dst_w.as_ptr()),
-            GENERIC_READ.0 | FILE_READ_ATTRIBUTES.0,
-            FILE_SHARE_READ,
-            None,
-            OPEN_EXISTING,
-            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN,
-            None,
-        )
-    }
-    .map_err(|e| {
-        ExtendedOpError::with_details(
-            e.code().0,
+    let preserving = format!(
+        "preserving source {}",
+        strip_extended_length_prefix(src_ext)
+    );
+    // Streams too large to hash are covered by the file's change time. Without one there is no
+    // evidence that they still match.
+    if expected_streams.iter().any(|s| !s.hash_valid)
+        && !(expected_src.change_time_valid && expected_dst.change_time_valid)
+    {
+        return Err(ExtendedOpError::with_details(
+            hresult_from_win32(ERROR_NOT_SUPPORTED.0),
             S_OK.0,
-            dst_ext,
-            format!(
-                "Published destination missing or inaccessible before cleanup; preserving source {}",
-                strip_extended_length_prefix(src_ext)
-            ),
-        )
-    })?;
-    let dst_guard = OwnedHandle::from_raw(dst_raw).ok_or_else(|| {
-        // SAFETY: Capturing immediate Win32 error.
-        ExtendedOpError::new(hresult_from_win32(unsafe { GetLastError().0 }), dst_ext)
-    })?;
+            src_ext,
+            "A large named stream cannot be verified on this filesystem; the source was kept"
+                .to_owned(),
+        ));
+    }
 
+    // 1. Pin the published destination and each of its streams FIRST, then compare. Pinning before
+    //    reading the timestamps means any earlier writer has closed and is visible in them.
+    let read_flags = FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN;
+    let dst_guard = open_for_transfer(
+        dst_ext,
+        GENERIC_READ.0 | FILE_READ_ATTRIBUTES.0,
+        FILE_SHARE_READ,
+        read_flags,
+    )
+    .map_err(|mut err| {
+        err.add_note(&format!(
+            "Published destination missing or inaccessible before cleanup; {preserving}"
+        ));
+        err
+    })?;
+    let dst_stream_guards = guard_named_streams(dst_ext, expected_streams, false)?;
     let (dst_info, dst_basic) = query_handle_file_info(dst_guard.as_raw())
         .map_err(|e| ExtendedOpError::new(hresult_from_win32(e), dst_ext))?;
     if !handle_identity_matches(&dst_info, dst_basic.as_ref(), expected_dst) {
-        return Err(ExtendedOpError::with_details(
-            hresult_from_win32(ERROR_OPERATION_ABORTED.0),
-            S_OK.0,
+        return Err(drift_error(
             dst_ext,
-            format!(
-                "Published destination changed before cleanup; preserving source {}",
-                strip_extended_length_prefix(src_ext)
-            ),
+            format!("Published destination changed before cleanup; {preserving}"),
         ));
     }
     if expected_dst.hash_valid {
@@ -2239,88 +2918,56 @@ fn delete_verified_file_win32(
             hash_open_file_handle(dst_guard.as_raw(), expected_dst.file_size, scratch)
                 .map_err(|e| ExtendedOpError::new(hresult_from_win32(e), dst_ext))?;
         if actual_dst_hash != expected_dst.content_hash {
-            return Err(ExtendedOpError::with_details(
-                hresult_from_win32(ERROR_OPERATION_ABORTED.0),
-                S_OK.0,
+            return Err(drift_error(
                 dst_ext,
-                format!(
-                    "Published destination content changed before cleanup; preserving source {}",
-                    strip_extended_length_prefix(src_ext)
-                ),
+                format!("Published destination content changed before cleanup; {preserving}"),
             ));
         }
     }
-    verify_named_streams_on_handle(dst_ext, dst_guard.as_raw(), expected_streams, scratch)?;
+    verify_stream_inventory(ops, dst_ext, dst_guard.as_raw(), expected_streams, scratch)?;
+    verify_guarded_stream_contents(dst_ext, &dst_stream_guards, expected_streams, scratch)?;
 
-    // 2. While `dst_guard` remains pinned open, open exact source blocking writes and external
-    //    deletes (`FILE_SHARE_READ` when verifying named streams, `FILE_SHARE_NONE` otherwise).
-    let src_w = to_wide_null(src_ext);
-    let src_share = if expected_streams.is_empty() {
-        FILE_SHARE_NONE
-    } else {
-        FILE_SHARE_READ
-    };
-    // SAFETY: Opening exact source entry without following reparse points so
-    // verification and `FileDispositionInfo` unlink execute on the same handle without TOCTOU.
-    let raw = unsafe {
-        CreateFileW(
-            PCWSTR(src_w.as_ptr()),
-            GENERIC_READ.0 | DELETE.0 | FILE_READ_ATTRIBUTES.0 | FILE_WRITE_ATTRIBUTES.0,
-            src_share,
-            None,
-            OPEN_EXISTING,
-            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN,
-            None,
-        )
-    }
-    .map_err(|e| ExtendedOpError::new(e.code().0, src_ext))?;
-    let handle = OwnedHandle::from_raw(raw).ok_or_else(|| {
-        // SAFETY: Capturing immediate Win32 error.
-        ExtendedOpError::new(hresult_from_win32(unsafe { GetLastError().0 }), src_ext)
-    })?;
-
+    // 2. With the destination pinned, open the exact source exclusively. Verification and unlink run
+    //    on this handle, so the path is never resolved again.
+    let handle = open_for_transfer(
+        src_ext,
+        GENERIC_READ.0 | DELETE.0 | FILE_READ_ATTRIBUTES.0 | FILE_WRITE_ATTRIBUTES.0,
+        FILE_SHARE_NONE,
+        read_flags,
+    )?;
+    let src_stream_guards = guard_named_streams(src_ext, expected_streams, true)?;
     let (info, basic) = query_handle_file_info(handle.as_raw())
         .map_err(|e| ExtendedOpError::new(hresult_from_win32(e), src_ext))?;
     if !handle_identity_matches(&info, basic.as_ref(), expected_src) {
-        return Err(ExtendedOpError::new(
-            hresult_from_win32(ERROR_OPERATION_ABORTED.0),
+        return Err(drift_error(
             src_ext,
+            "The source changed after it was copied, so it was kept".to_owned(),
         ));
     }
-
     if expected_src.hash_valid {
         let actual_hash = hash_open_file_handle(handle.as_raw(), expected_src.file_size, scratch)
             .map_err(|e| ExtendedOpError::new(hresult_from_win32(e), src_ext))?;
         if actual_hash != expected_src.content_hash {
-            return Err(ExtendedOpError::new(
-                hresult_from_win32(ERROR_OPERATION_ABORTED.0),
+            return Err(drift_error(
                 src_ext,
+                "The source changed after it was copied, so it was kept".to_owned(),
             ));
         }
     }
-    verify_named_streams_on_handle(src_ext, handle.as_raw(), expected_streams, scratch)?;
+    verify_stream_inventory(ops, src_ext, handle.as_raw(), expected_streams, scratch)?;
+    verify_guarded_stream_contents(src_ext, &src_stream_guards, expected_streams, scratch)?;
+    scratch.note_guard_handles(2 + dst_stream_guards.len() + src_stream_guards.len());
 
-    if (info.dwFileAttributes & FILE_ATTRIBUTE_READONLY.0) != 0
-        && let Some(mut cleared) = basic
-    {
-        cleared.FileAttributes &= !FILE_ATTRIBUTE_READONLY.0;
-        // SAFETY: Clearing read-only bit on the verified exclusive handle before unlink.
-        let _ = unsafe {
-            SetFileInformationByHandle(
-                handle.as_raw(),
-                FileBasicInfo,
-                (&raw const cleared).cast::<c_void>(),
-                std::mem::size_of::<FILE_BASIC_INFO>() as u32,
-            )
-        };
-    }
-
-    mark_handle_for_deletion(handle.as_raw())
-        .map_err(|e| ExtendedOpError::new(hresult_from_win32(e), src_ext))?;
-    // Close source handle (completing unlink) BEFORE releasing `dst_guard`.
-    drop(handle);
-    drop(dst_guard);
-    Ok(())
+    ops.before_unlink_verified(src_ext, dst_ext);
+    // The source handle closes (committing the unlink) before any destination guard is released.
+    commit_verified_unlink(
+        ops,
+        src_ext,
+        handle,
+        info.dwFileAttributes,
+        expected_streams,
+        scratch,
+    )
 }
 
 struct Win32ExtendedFs;
@@ -2414,6 +3061,7 @@ impl ExtendedFsOps for Win32ExtendedFs {
         scratch: &mut TransferScratch,
     ) -> std::result::Result<(), ExtendedOpError> {
         delete_verified_file_win32(
+            self,
             src_ext,
             dst_ext,
             expected_src,
@@ -2642,12 +3290,10 @@ fn copy_tree_extended_inner(
         .open_dir_enum(src_ext)
         .map_err(|e| ExtendedOpError::new(hresult_from_win32(e), src_ext))?;
 
-    let dir_hr = ctx.ops.create_dir_all(dst_ext);
-    if dir_hr < 0 {
-        return Err(ExtendedOpError::new(dir_hr, dst_ext));
-    }
+    // Both directories stay pinned against rename and removal until their children are copied.
+    let pinned = copy_directory_shell(ctx, src_ext, dst_ext, manifest.is_some(), scratch)?;
     let this_dir_idx = if let Some(m) = manifest.as_deref_mut() {
-        Some(m.push_dir(src_ext.to_owned(), dst_ext.to_owned())?)
+        Some(m.push_dir(src_ext.to_owned(), dst_ext.to_owned(), pinned.pair.clone())?)
     } else {
         None
     };
@@ -2747,17 +3393,43 @@ fn cleanup_copied_manifest(
     ops: &dyn ExtendedFsOps,
     scratch: &mut TransferScratch,
 ) -> std::result::Result<(), ExtendedOpError> {
+    fn record(first_err: &mut Option<ExtendedOpError>, err: ExtendedOpError) {
+        if let Some(primary) = first_err.as_mut() {
+            primary.extra_failures.push(err.into_failure());
+        } else {
+            *first_err = Some(err);
+        }
+    }
+    // Cancelling part-way leaves a mix of moved and kept items, so say what already happened.
+    fn interrupted(
+        path_ext: &str,
+        removed: usize,
+        first_err: Option<ExtendedOpError>,
+    ) -> ExtendedOpError {
+        let mut err = ExtendedOpError::new(hresult_from_win32(ERROR_CANCELLED.0), path_ext);
+        if removed > 0 {
+            err.add_note(&format!(
+                "Cancelled after {removed} verified originals were removed; their copies remain \
+                 at the destination"
+            ));
+        }
+        if let Some(mut prior) = first_err {
+            let extra = std::mem::take(&mut prior.extra_failures);
+            err.extra_failures.push(prior.into_failure());
+            err.extra_failures.extend(extra);
+        }
+        err
+    }
+
     let mut first_err: Option<ExtendedOpError> = None;
+    let mut removed = 0usize;
 
     for entry in &manifest.files {
         let (src_ext, dst_ext) = manifest.resolve_file_paths(entry);
         if cancelled.load(Ordering::Acquire) {
-            return Err(ExtendedOpError::new(
-                hresult_from_win32(ERROR_CANCELLED.0),
-                &src_ext,
-            ));
+            return Err(interrupted(&src_ext, removed, first_err));
         }
-        if let Err(err) = ops.delete_verified_file(
+        match ops.delete_verified_file(
             &src_ext,
             &dst_ext,
             &entry.src_identity,
@@ -2765,30 +3437,23 @@ fn cleanup_copied_manifest(
             &entry.named_streams,
             scratch,
         ) {
-            if let Some(primary) = first_err.as_mut() {
-                primary.extra_failures.push(BridgeFileOpFailure {
-                    path: err.path,
-                    hresult: err.hresult,
-                    cleanup_hresult: err.cleanup_hresult,
-                    details: err.details,
-                });
-            } else {
-                first_err = Some(err);
-            }
+            Ok(()) => removed += 1,
+            Err(err) => record(&mut first_err, err),
         }
     }
 
     // Remove directories in reverse (post-order) only when completely empty.
-    for (src_dir_ext, _dst_dir_ext) in manifest.dirs.iter().rev() {
+    for entry in manifest.dirs.iter().rev() {
         if cancelled.load(Ordering::Acquire) {
-            return Err(ExtendedOpError::new(
-                hresult_from_win32(ERROR_CANCELLED.0),
-                src_dir_ext,
-            ));
+            return Err(interrupted(&entry.src_ext, removed, first_err));
         }
-        let hr = ops.remove_empty_dir(src_dir_ext);
-        if hr < 0 && first_err.is_none() {
-            first_err = Some(ExtendedOpError::new(hr, src_dir_ext));
+        match remove_verified_dir(ops, entry, scratch) {
+            Ok(()) => removed += 1,
+            // An ancestor that still holds an already reported item adds no information.
+            Err(err)
+                if first_err.is_some()
+                    && err.hresult == hresult_from_win32(ERROR_DIR_NOT_EMPTY.0) => {}
+            Err(err) => record(&mut first_err, err),
         }
     }
 
@@ -2829,7 +3494,15 @@ fn move_extended_with_ops_scratch(
                 scratch,
             )?;
             ops.before_move_cleanup(&src_ext, &dst_ext);
-            cleanup_copied_manifest(&manifest, cancelled, ops, scratch)?;
+            cleanup_copied_manifest(&manifest, cancelled, ops, scratch).map_err(|mut err| {
+                if err.details.is_empty() {
+                    err.add_note(&format!(
+                        "The copy at {} is complete; items that could not be verified were kept",
+                        strip_extended_length_prefix(&dst_ext)
+                    ));
+                }
+                err
+            })?;
             Ok(Some(manifest))
         }
         Err(err) => Err(ExtendedOpError::new(hresult_from_win32(err), &src_ext)),
@@ -2902,7 +3575,11 @@ fn populate_lock_attribution(failures: &mut [BridgeFileOpFailure], extra_candida
     }
     for f in failures.iter_mut() {
         if is_lock_sharing_error_code(f.hresult) {
-            f.details = msg.clone();
+            f.details = if f.details.is_empty() {
+                msg.clone()
+            } else {
+                format!("{}; {msg}", f.details)
+            };
         }
     }
 }
@@ -6253,7 +6930,7 @@ fn post_setup_failure(ctx: &WorkerCtx, req: &QueuedRequest, skipped: u32, err: i
 mod tests {
     use std::sync::atomic::AtomicUsize;
 
-    use windows::Win32::Storage::FileSystem::{FILE_FLAGS_AND_ATTRIBUTES, SetFileAttributesW};
+    use windows::Win32::Storage::FileSystem::SetFileAttributesW;
 
     use super::*;
 
@@ -6344,6 +7021,7 @@ mod tests {
         }
     }
 
+    type VacancyHook = Box<dyn Fn(&str) + Send + Sync>;
     type CleanupHook = Box<dyn Fn(&str, &str) + Send + Sync>;
     type PublishHook = Box<dyn Fn(&str, &str, &str) + Send + Sync>;
 
@@ -6366,6 +7044,17 @@ mod tests {
         write_chunks_seen: AtomicUsize,
         before_publish: Option<PublishHook>,
         before_cleanup: Option<CleanupHook>,
+        before_commit: Option<CleanupHook>,
+        before_unlink: Option<CleanupHook>,
+        in_vacancy: Option<VacancyHook>,
+        fail_publish: Option<u32>,
+        fail_streams_suffix: Option<String>,
+        /// Refuses the listed metadata writes.
+        fail_basic_info: Vec<BasicInfoPurpose>,
+        /// Simulates a backend without `FileDispositionInfoEx`.
+        no_extended_disposition: bool,
+        /// Refuses unlinking paths with this suffix.
+        fail_unlink_suffix: Option<String>,
     }
 
     impl Default for FaultInjectingExtendedFs {
@@ -6383,6 +7072,14 @@ mod tests {
                 write_chunks_seen: AtomicUsize::new(0),
                 before_publish: None,
                 before_cleanup: None,
+                before_commit: None,
+                before_unlink: None,
+                in_vacancy: None,
+                fail_publish: None,
+                fail_streams_suffix: None,
+                fail_basic_info: Vec::new(),
+                no_extended_disposition: false,
+                fail_unlink_suffix: None,
             }
         }
     }
@@ -6515,7 +7212,8 @@ mod tests {
             expected_streams: &[CopiedStreamIdentity],
             scratch: &mut TransferScratch,
         ) -> std::result::Result<(), ExtendedOpError> {
-            Win32ExtendedFs.delete_verified_file(
+            delete_verified_file_win32(
+                self,
                 src_ext,
                 dst_ext,
                 expected_src,
@@ -6546,6 +7244,83 @@ mod tests {
                 return Err(ERROR_NOT_SAME_DEVICE.0);
             }
             Win32ExtendedFs.move_file_ex(src_ext, dst_ext, replace_existing)
+        }
+
+        fn before_publish_commit(&self, src_ext: &str, dst_ext: &str) {
+            if let Some(ref hook) = self.before_commit {
+                hook(src_ext, dst_ext);
+            }
+        }
+
+        fn before_publish_into_vacancy(&self, dst_ext: &str) {
+            if let Some(ref hook) = self.in_vacancy {
+                hook(dst_ext);
+            }
+        }
+
+        fn enumerate_streams(
+            &self,
+            path_ext: &str,
+            handle: HANDLE,
+            scratch: &mut TransferScratch,
+        ) -> std::result::Result<Vec<NamedStreamSpec>, u32> {
+            if self
+                .fail_streams_suffix
+                .as_ref()
+                .is_some_and(|suffix| path_ext.ends_with(suffix.as_str()))
+            {
+                return Err(ERROR_ACCESS_DENIED.0);
+            }
+            enumerate_named_streams(handle, scratch)
+        }
+
+        fn set_basic_info(
+            &self,
+            handle: HANDLE,
+            info: &FILE_BASIC_INFO,
+            purpose: BasicInfoPurpose,
+        ) -> std::result::Result<(), u32> {
+            if self.fail_basic_info.contains(&purpose) {
+                return Err(ERROR_NOT_SUPPORTED.0);
+            }
+            set_handle_basic_info(handle, info)
+        }
+
+        fn set_disposition(
+            &self,
+            handle: HANDLE,
+            path_ext: &str,
+            disposition: Disposition,
+        ) -> std::result::Result<(), u32> {
+            if disposition == Disposition::DeleteVerified && self.no_extended_disposition {
+                return Err(ERROR_INVALID_PARAMETER.0);
+            }
+            if !matches!(disposition, Disposition::Keep { .. })
+                && self
+                    .fail_unlink_suffix
+                    .as_ref()
+                    .is_some_and(|suffix| path_ext.contains(suffix.as_str()))
+            {
+                return Err(ERROR_ACCESS_DENIED.0);
+            }
+            set_handle_disposition(handle, disposition)
+        }
+
+        fn publish_staged(
+            &self,
+            stage_handle: HANDLE,
+            dst_ext: &str,
+        ) -> std::result::Result<(), u32> {
+            match self.fail_publish {
+                Some(err) => Err(err),
+                None => rename_open_handle(stage_handle, dst_ext),
+            }
+        }
+
+        fn before_unlink_verified(&self, src_ext: &str, dst_ext: &str) {
+            if let Some(ref hook) = self.before_unlink {
+                hook(src_ext, dst_ext);
+            }
         }
 
         fn before_move_cleanup(&self, src_ext: &str, dst_ext: &str) {
@@ -7436,6 +8211,633 @@ mod tests {
         assert_eq!(reread, 0, "move >4MiB must not reread file");
     }
 
+    fn fallback_fixture(tag: &str) -> (tempfile::TempDir, String) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let long_base = dir.path().join("x".repeat(115)).join(tag.repeat(115));
+        let ext_base = extended_length_path(&long_base.to_string_lossy());
+        std::fs::create_dir_all(&ext_base).expect("mkdir base");
+        (dir, ext_base)
+    }
+
+    fn forced_move(
+        src: &str,
+        dst: &str,
+        replace: bool,
+        fs: &FaultInjectingExtendedFs,
+    ) -> std::result::Result<Option<CopyManifest>, ExtendedOpError> {
+        move_extended_with_ops(
+            &strip_extended_length_prefix(src),
+            &strip_extended_length_prefix(dst),
+            replace,
+            &AtomicBool::new(false),
+            fs,
+            K_DEFAULT_COPY_MANIFEST_MAX_BYTES,
+        )
+    }
+
+    fn reported_paths(err: &ExtendedOpError) -> Vec<String> {
+        std::iter::once(err.path.clone())
+            .chain(err.extra_failures.iter().map(|f| f.path.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn fallback_x5_directory_pairs_are_verified_before_removal() {
+        let (_dir, base) = fallback_fixture("5");
+        let src = format!(r"{base}\src");
+        let dst = format!(r"{base}\dst");
+        for sub in ["rebound", "lost_target", r"plain\deep_empty"] {
+            std::fs::create_dir_all(format!(r"{src}\{sub}")).expect("mkdir");
+        }
+        let parked = format!(r"{base}\parked_original");
+        let (s, d, k) = (src.clone(), dst.clone(), parked.clone());
+        let fs = FaultInjectingExtendedFs {
+            before_cleanup: Some(Box::new(move |_, _| {
+                std::fs::rename(format!(r"{s}\rebound"), &k).expect("park original");
+                std::fs::create_dir(format!(r"{s}\rebound")).expect("rebind source name");
+                std::fs::remove_dir(format!(r"{d}\lost_target")).expect("lose target");
+            })),
+            ..Default::default()
+        };
+        let res = forced_move(&src, &dst, false, &fs);
+        assert!(
+            Path::new(&format!(r"{src}\rebound")).is_dir(),
+            "a replacement directory must never be removed"
+        );
+        assert!(
+            Path::new(&format!(r"{src}\lost_target")).is_dir(),
+            "the surviving original must remain once its destination vanished"
+        );
+        let err = res.expect_err("changed pairs must be reported");
+        assert!(Path::new(&parked).is_dir());
+        assert!(
+            !Path::new(&format!(r"{src}\plain")).exists(),
+            "verified directories are still removed in post-order"
+        );
+        assert!(Path::new(&format!(r"{dst}\plain\deep_empty")).is_dir());
+        let paths = reported_paths(&err);
+        assert!(paths.iter().any(|p| p.ends_with("rebound")), "{paths:?}");
+        assert!(
+            paths.iter().any(|p| p.ends_with("lost_target")),
+            "{paths:?}"
+        );
+    }
+
+    #[test]
+    fn fallback_x5_directory_owned_streams_are_preserved() {
+        let (_dir, base) = fallback_fixture("6");
+        let src = format!(r"{base}\src");
+        let nested = format!(r"{src}\nested_empty");
+        std::fs::create_dir_all(&nested).expect("mkdir");
+        std::fs::write(format!("{nested}:owned"), b"DIRECTORY_STREAM").expect("dir stream");
+
+        let dst = format!(r"{base}\dst");
+        let res = forced_move(&src, &dst, false, &FaultInjectingExtendedFs::default());
+        let at_src = std::fs::read(format!("{nested}:owned")).ok();
+        let at_dst = std::fs::read(format!(r"{dst}\nested_empty:owned")).ok();
+        assert!(
+            at_src.as_deref() == Some(b"DIRECTORY_STREAM")
+                || at_dst.as_deref() == Some(b"DIRECTORY_STREAM"),
+            "directory-owned data vanished: ok={}",
+            res.is_ok()
+        );
+    }
+
+    #[test]
+    fn fallback_x6_last_instant_occupant_is_never_destroyed() {
+        let (_dir, base) = fallback_fixture("7");
+        let src = format!(r"{base}\src.txt");
+        let dst = format!(r"{base}\dst.txt");
+        let parked = format!(r"{base}\approved_moved_away.txt");
+        std::fs::write(&src, b"INCOMING").expect("src");
+        std::fs::write(&dst, b"APPROVED").expect("dst");
+        let swapped = Arc::new(AtomicBool::new(false));
+        let (d, w) = (dst.clone(), Arc::clone(&swapped));
+        let fs = FaultInjectingExtendedFs {
+            before_commit: Some(Box::new(move |_, _| {
+                if std::fs::rename(&d, &parked).is_ok() {
+                    std::fs::write(&d, b"COMPETITOR").expect("competitor");
+                    w.store(true, Ordering::Release);
+                }
+            })),
+            ..Default::default()
+        };
+        let res = forced_move(&src, &dst, true, &fs);
+        if swapped.load(Ordering::Acquire) {
+            assert_eq!(
+                std::fs::read(&dst).expect("dst"),
+                b"COMPETITOR",
+                "an exchanged occupant must be preserved"
+            );
+            assert!(res.is_err(), "an exchanged occupant must be a conflict");
+            assert_eq!(std::fs::read(&src).expect("src"), b"INCOMING");
+        } else {
+            res.expect("exchange was excluded, so the replacement succeeds");
+            assert_eq!(std::fs::read(&dst).expect("dst"), b"INCOMING");
+            assert!(!Path::new(&src).exists());
+        }
+    }
+
+    #[test]
+    fn fallback_x7_stream_edits_are_excluded_or_preserve_the_source() {
+        let limit = K_EXTENDED_HASH_VERIFY_MAX_BYTES as usize;
+        let mut unsafe_cases = Vec::new();
+        for size in [16usize, limit - 1, limit, limit + 1] {
+            for side in ["src", "dst"] {
+                let (_dir, base) = fallback_fixture("8");
+                let src = format!(r"{base}\src.txt");
+                let dst = format!(r"{base}\dst.txt");
+                std::fs::write(&src, b"primary").expect("src");
+                std::fs::write(format!("{src}:s"), vec![b'A'; size]).expect("stream");
+                let target = format!(r"{base}\{side}.txt:s");
+                let edited = Arc::new(AtomicBool::new(false));
+                let w = Arc::clone(&edited);
+                let fs = FaultInjectingExtendedFs {
+                    before_unlink: Some(Box::new(move |_, _| {
+                        if std::fs::write(&target, vec![b'B'; size]).is_ok() {
+                            w.store(true, Ordering::Release);
+                        }
+                    })),
+                    ..Default::default()
+                };
+                let res = forced_move(&src, &dst, false, &fs);
+                let late_edit = edited.load(Ordering::Acquire);
+                println!("PROBE X7 size={size} side={side} late_edit_allowed={late_edit}");
+                if late_edit {
+                    if res.is_ok() || !Path::new(&src).exists() {
+                        unsafe_cases.push((size, side));
+                    }
+                } else {
+                    res.expect("excluded edit leaves a clean move");
+                    assert_eq!(
+                        std::fs::read(format!("{dst}:s")).expect("dst stream"),
+                        vec![b'A'; size]
+                    );
+                }
+            }
+        }
+        assert!(
+            unsafe_cases.is_empty(),
+            "late stream edits lost the source: {unsafe_cases:?}"
+        );
+    }
+
+    fn count_prior_files_in(dir_ext: &str) -> usize {
+        std::fs::read_dir(dir_ext)
+            .expect("read_dir")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with(K_PRIOR_PREFIX))
+            .count()
+    }
+
+    fn attributes_of(path_ext: &str) -> u32 {
+        Win32ExtendedFs
+            .get_file_attributes(path_ext)
+            .expect("attributes")
+    }
+
+    fn set_attributes(path_ext: &str, attributes: u32) {
+        let w = to_wide_null(path_ext);
+        // SAFETY: Setting attributes on a disposable fixture.
+        unsafe {
+            SetFileAttributesW(PCWSTR(w.as_ptr()), FILE_FLAGS_AND_ATTRIBUTES(attributes))
+                .expect("set attributes");
+        }
+    }
+
+    #[test]
+    fn fallback_x5_directory_stream_outcomes() {
+        // Preserved at the destination, including a stream beyond the file hash limit.
+        let (_dir, base) = fallback_fixture("a");
+        let src = format!(r"{base}\src");
+        let dst = format!(r"{base}\dst");
+        let large = vec![7u8; K_EXTENDED_HASH_VERIFY_MAX_BYTES as usize + 1];
+        std::fs::create_dir_all(format!(r"{src}\empty")).expect("mkdir");
+        std::fs::write(format!("{src}:root_note"), b"ROOT").expect("root stream");
+        std::fs::write(format!(r"{src}\empty:large"), &large).expect("large stream");
+        // Folders customised in Explorer carry the read-only attribute.
+        set_attributes(&format!(r"{src}\empty"), FILE_ATTRIBUTE_READONLY.0);
+        forced_move(&src, &dst, false, &FaultInjectingExtendedFs::default()).expect("move");
+        assert!(!Path::new(&src).exists());
+        assert_eq!(
+            std::fs::read(format!("{dst}:root_note")).expect("root stream"),
+            b"ROOT"
+        );
+        assert!(std::fs::read(format!(r"{dst}\empty:large")).expect("large") == large);
+
+        // A backend without streams, or one that cannot enumerate them, keeps the original whole.
+        for fs in [
+            FaultInjectingExtendedFs {
+                named_stream_cap: Some(NamedStreamCapOverride::Unsupported),
+                ..Default::default()
+            },
+            FaultInjectingExtendedFs {
+                fail_streams_suffix: Some("src".to_owned()),
+                ..Default::default()
+            },
+        ] {
+            let (_dir, base) = fallback_fixture("b");
+            let src = format!(r"{base}\src");
+            let dst = format!(r"{base}\dst");
+            std::fs::create_dir_all(&src).expect("mkdir");
+            std::fs::write(format!("{src}:note"), b"NOTE").expect("stream");
+            let err = forced_move(&src, &dst, false, &fs).expect_err("must refuse");
+            assert!(err.path.ends_with("src"), "{err:?}");
+            assert!(!err.details.is_empty());
+            assert!(!Path::new(&dst).exists(), "no empty shell is left behind");
+            assert_eq!(
+                std::fs::read(format!("{src}:note")).expect("stream"),
+                b"NOTE"
+            );
+        }
+
+        // Drift on either side after the copy, and a stream attached at the last moment.
+        for (stage, victim) in [("cleanup", "src"), ("cleanup", "dst"), ("unlink", "src")] {
+            let (_dir, base) = fallback_fixture("c");
+            let src = format!(r"{base}\src");
+            let dst = format!(r"{base}\dst");
+            std::fs::create_dir_all(&src).expect("mkdir");
+            std::fs::write(format!("{src}:note"), b"NOTE").expect("stream");
+            let name = if stage == "unlink" { "late" } else { "note" };
+            let target = format!(r"{base}\{victim}:{name}");
+            let hook: CleanupHook = Box::new(move |_, _| {
+                std::fs::write(&target, b"EDIT").expect("edit stream");
+            });
+            let mut fs = FaultInjectingExtendedFs::default();
+            if stage == "unlink" {
+                fs.before_unlink = Some(hook);
+            } else {
+                fs.before_cleanup = Some(hook);
+            }
+            forced_move(&src, &dst, false, &fs).expect_err("drift must be reported");
+            assert!(
+                Path::new(&src).is_dir(),
+                "{stage}/{victim}: original must remain"
+            );
+            assert!(
+                std::fs::read(format!("{src}:note")).is_ok(),
+                "{stage}/{victim}: original data must stay readable"
+            );
+        }
+
+        // A destination directory that already owns a different stream is a conflict; a retry of an
+        // identical one is not.
+        for (existing, ok) in [(b"MINE".as_slice(), false), (b"NOTE".as_slice(), true)] {
+            let (_dir, base) = fallback_fixture("d");
+            let src = format!(r"{base}\src");
+            let dst = format!(r"{base}\dst");
+            std::fs::create_dir_all(&src).expect("mkdir");
+            std::fs::create_dir_all(&dst).expect("mkdir");
+            std::fs::write(format!("{src}:note"), b"NOTE").expect("stream");
+            std::fs::write(format!("{dst}:note"), existing).expect("stream");
+            let res = forced_move(&src, &dst, true, &FaultInjectingExtendedFs::default());
+            assert_eq!(res.is_ok(), ok);
+            assert_eq!(Path::new(&src).exists(), !ok);
+            assert_eq!(
+                std::fs::read(format!("{dst}:note")).expect("stream"),
+                existing
+            );
+        }
+    }
+
+    #[test]
+    fn fallback_x6_vacancy_competitor_and_failed_publication() {
+        // A competitor that claims the vacant name wins; the approved bytes stay recoverable.
+        let (_dir, base) = fallback_fixture("e");
+        let src = format!(r"{base}\src.txt");
+        let dst = format!(r"{base}\dst.txt");
+        std::fs::write(&src, b"INCOMING").expect("src");
+        std::fs::write(&dst, b"APPROVED").expect("dst");
+        let fs = FaultInjectingExtendedFs {
+            in_vacancy: Some(Box::new(|dst| {
+                std::fs::write(dst, b"COMPETITOR").expect("claim vacant name");
+            })),
+            ..Default::default()
+        };
+        let err = forced_move(&src, &dst, true, &fs).expect_err("conflict");
+        assert_eq!(err.hresult, hresult_from_win32(ERROR_ALREADY_EXISTS.0));
+        assert!(err.cleanup_hresult < 0);
+        assert_eq!(std::fs::read(&dst).expect("dst"), b"COMPETITOR");
+        assert_eq!(std::fs::read(&src).expect("src"), b"INCOMING");
+        assert_eq!(count_stage_files_in(&base), 0);
+        let kept = err
+            .details
+            .split("preserved at ")
+            .nth(1)
+            .expect("details name the preserved file");
+        assert_eq!(
+            std::fs::read(extended_length_path(kept)).expect("approved bytes"),
+            b"APPROVED"
+        );
+
+        // A refused publication puts the approved file back under its own name.
+        let (_dir, base) = fallback_fixture("f");
+        let src = format!(r"{base}\src.txt");
+        let dst = format!(r"{base}\dst.txt");
+        std::fs::write(&src, b"INCOMING").expect("src");
+        std::fs::write(&dst, b"APPROVED").expect("dst");
+        let fs = FaultInjectingExtendedFs {
+            fail_publish: Some(ERROR_NOT_SUPPORTED.0),
+            ..Default::default()
+        };
+        let err = forced_move(&src, &dst, true, &fs).expect_err("unsupported");
+        assert_eq!(err.hresult, hresult_from_win32(ERROR_NOT_SUPPORTED.0));
+        assert_eq!(err.cleanup_hresult, S_OK.0);
+        assert_eq!(std::fs::read(&dst).expect("dst"), b"APPROVED");
+        assert_eq!(std::fs::read(&src).expect("src"), b"INCOMING");
+        assert_eq!(count_stage_files_in(&base) + count_prior_files_in(&base), 0);
+
+        // Rebinding the parent while the stage is open is refused by NTFS, so the publication cannot
+        // land in a different directory.
+        let (_dir, base) = fallback_fixture("9");
+        let src = format!(r"{base}\src.txt");
+        let parent = format!(r"{base}\parent");
+        let dst = format!(r"{parent}\dst.txt");
+        std::fs::create_dir(&parent).expect("mkdir");
+        std::fs::write(&src, b"INCOMING").expect("src");
+        std::fs::write(&dst, b"APPROVED").expect("dst");
+        let rebound = Arc::new(AtomicBool::new(false));
+        let (from, to, w) = (
+            parent.clone(),
+            format!(r"{base}\elsewhere"),
+            Arc::clone(&rebound),
+        );
+        let fs = FaultInjectingExtendedFs {
+            before_commit: Some(Box::new(move |_, _| {
+                w.store(std::fs::rename(&from, &to).is_ok(), Ordering::Release);
+            })),
+            ..Default::default()
+        };
+        forced_move(&src, &dst, true, &fs).expect("replacement");
+        assert!(!rebound.load(Ordering::Acquire));
+        assert_eq!(std::fs::read(&dst).expect("dst"), b"INCOMING");
+        assert_eq!(count_prior_files_in(&parent), 0);
+    }
+
+    #[test]
+    fn fallback_x7_between_copy_and_cleanup_and_stream_budget() {
+        // Same-length edits after the copy, below and above the hashing limit.
+        let limit = K_EXTENDED_HASH_VERIFY_MAX_BYTES as usize;
+        for size in [32usize, limit + 1] {
+            for side in ["src", "dst"] {
+                let (_dir, base) = fallback_fixture("h");
+                let src = format!(r"{base}\src.txt");
+                let dst = format!(r"{base}\dst.txt");
+                std::fs::write(&src, b"primary").expect("src");
+                std::fs::write(format!("{src}:s"), vec![b'A'; size]).expect("stream");
+                let target = format!(r"{base}\{side}.txt:s");
+                let fs = FaultInjectingExtendedFs {
+                    before_cleanup: Some(Box::new(move |_, _| {
+                        std::fs::write(&target, vec![b'B'; size]).expect("edit");
+                    })),
+                    ..Default::default()
+                };
+                forced_move(&src, &dst, false, &fs).expect_err("drift");
+                let survivor = std::fs::read(format!("{src}:s")).expect("source stream");
+                let expected = if side == "src" { b'B' } else { b'A' };
+                assert!(survivor.iter().all(|&b| b == expected), "{size}/{side}");
+            }
+        }
+
+        // A stream attached after the inventory check must not disappear with the source.
+        let (_dir, base) = fallback_fixture("i");
+        let src = format!(r"{base}\src.txt");
+        let dst = format!(r"{base}\dst.txt");
+        std::fs::write(&src, b"primary").expect("src");
+        let late = format!("{src}:late");
+        let hook_late = late.clone();
+        let fs = FaultInjectingExtendedFs {
+            before_unlink: Some(Box::new(move |_, _| {
+                std::fs::write(&hook_late, b"LATE").expect("attach stream");
+            })),
+            ..Default::default()
+        };
+        forced_move(&src, &dst, false, &fs).expect_err("late stream");
+        assert_eq!(std::fs::read(&late).expect("late stream"), b"LATE");
+
+        // At the budget every stream is guarded on both sides; one more is refused before copying.
+        for (count, ok) in [
+            (K_MAX_GUARDED_NAMED_STREAMS, true),
+            (K_MAX_GUARDED_NAMED_STREAMS + 1, false),
+        ] {
+            let (_dir, base) = fallback_fixture("j");
+            let src = format!(r"{base}\src.txt");
+            let dst = format!(r"{base}\dst.txt");
+            std::fs::write(&src, b"primary").expect("src");
+            for i in 0..count {
+                std::fs::write(format!("{src}:s{i:03}"), b"x").expect("stream");
+            }
+            let mut scratch = TransferScratch::new();
+            let res = move_extended_with_ops_scratch(
+                &strip_extended_length_prefix(&src),
+                &strip_extended_length_prefix(&dst),
+                false,
+                &AtomicBool::new(false),
+                &FaultInjectingExtendedFs::default(),
+                K_DEFAULT_COPY_MANIFEST_MAX_BYTES,
+                &mut scratch,
+            );
+            println!(
+                "MEASURE X7 streams={count} moved={} peak_guard_handles={}",
+                res.is_ok(),
+                scratch.peak_guard_handles
+            );
+            assert_eq!(res.is_ok(), ok);
+            assert_eq!(Path::new(&src).exists(), !ok);
+            assert_eq!(Path::new(&dst).exists(), ok);
+            assert!(scratch.peak_guard_handles <= 2 + 2 * K_MAX_GUARDED_NAMED_STREAMS);
+        }
+    }
+
+    #[test]
+    fn fallback_x8_metadata_and_unlink_outcomes() {
+        let read_only_hidden = FILE_ATTRIBUTE_READONLY.0 | FILE_ATTRIBUTE_HIDDEN.0;
+        let setup = |tag: &str| {
+            let (dir, base) = fallback_fixture(tag);
+            let src = format!(r"{base}\src.txt");
+            let dst = format!(r"{base}\dst.txt");
+            std::fs::write(&src, b"INCOMING").expect("src");
+            std::fs::write(&dst, b"APPROVED").expect("dst");
+            set_attributes(&src, read_only_hidden);
+            (dir, base, src, dst)
+        };
+
+        // Required metadata refused: nothing is published and both originals are untouched.
+        let (_dir, base, src, dst) = setup("k");
+        let fs = FaultInjectingExtendedFs {
+            fail_basic_info: vec![
+                BasicInfoPurpose::PublishAll,
+                BasicInfoPurpose::PublishRequired,
+            ],
+            ..Default::default()
+        };
+        let err = forced_move(&src, &dst, true, &fs).expect_err("required metadata");
+        assert!(err.details.contains("nothing was published"), "{err:?}");
+        assert_eq!(std::fs::read(&dst).expect("dst"), b"APPROVED");
+        assert_eq!(std::fs::read(&src).expect("src"), b"INCOMING");
+        assert_eq!(attributes_of(&src) & read_only_hidden, read_only_hidden);
+        assert_eq!(count_stage_files_in(&base) + count_prior_files_in(&base), 0);
+        set_attributes(&src, FILE_ATTRIBUTE_NORMAL.0);
+
+        // Only the optional timestamps refused: the move completes with the required metadata.
+        let (_dir, _base, src, dst) = setup("l");
+        let modified = std::fs::metadata(&src)
+            .expect("metadata")
+            .modified()
+            .expect("mtime");
+        let fs = FaultInjectingExtendedFs {
+            fail_basic_info: vec![BasicInfoPurpose::PublishAll],
+            ..Default::default()
+        };
+        forced_move(&src, &dst, true, &fs).expect("optional metadata is not a failure");
+        assert!(!Path::new(&src).exists());
+        assert_eq!(attributes_of(&dst) & read_only_hidden, read_only_hidden);
+        assert_eq!(
+            std::fs::metadata(&dst)
+                .expect("metadata")
+                .modified()
+                .expect("mtime"),
+            modified
+        );
+        set_attributes(&dst, FILE_ATTRIBUTE_NORMAL.0);
+
+        // A replacement keeps the source's creation time despite NTFS name tunneling.
+        let (_dir, _base, src, dst) = setup("m");
+        let old = filetime_ticks_days_ago(400);
+        set_creation_time(&dst, old);
+        let created = std::fs::metadata(&src)
+            .expect("metadata")
+            .created()
+            .expect("ctime");
+        forced_move(&src, &dst, true, &FaultInjectingExtendedFs::default()).expect("move");
+        assert_eq!(
+            std::fs::metadata(&dst)
+                .expect("metadata")
+                .created()
+                .expect("ctime"),
+            created
+        );
+        set_attributes(&dst, FILE_ATTRIBUTE_NORMAL.0);
+
+        // Unlink refused, with and without the read-only aware unlink: the copy is reported as
+        // published and the original keeps its attributes.
+        for legacy in [false, true] {
+            let (_dir, _base, src, dst) = setup("n");
+            let fs = FaultInjectingExtendedFs {
+                no_extended_disposition: legacy,
+                fail_unlink_suffix: Some("src.txt".to_owned()),
+                ..Default::default()
+            };
+            let err = forced_move(&src, &dst, true, &fs).expect_err("unlink refused");
+            assert_eq!(err.hresult, hresult_from_win32(ERROR_ACCESS_DENIED.0));
+            assert_eq!(err.cleanup_hresult, S_OK.0);
+            assert!(err.details.contains("dst.txt is complete"), "{err:?}");
+            assert_eq!(std::fs::read(&dst).expect("dst"), b"INCOMING");
+            assert_eq!(std::fs::read(&src).expect("src"), b"INCOMING");
+            assert_eq!(attributes_of(&src) & read_only_hidden, read_only_hidden);
+            set_attributes(&src, FILE_ATTRIBUTE_NORMAL.0);
+            set_attributes(&dst, FILE_ATTRIBUTE_NORMAL.0);
+        }
+
+        // A failed restoration is reported rather than hidden.
+        let (_dir, _base, src, dst) = setup("o");
+        let fs = FaultInjectingExtendedFs {
+            no_extended_disposition: true,
+            fail_unlink_suffix: Some("src.txt".to_owned()),
+            fail_basic_info: vec![BasicInfoPurpose::RestoreAttributes],
+            ..Default::default()
+        };
+        let err = forced_move(&src, &dst, true, &fs).expect_err("restore refused");
+        assert!(err.cleanup_hresult < 0);
+        assert!(err.details.contains("could not be restored"), "{err:?}");
+        set_attributes(&dst, FILE_ATTRIBUTE_NORMAL.0);
+
+        // The classic unlink still removes a read-only original.
+        let (_dir, _base, src, dst) = setup("p");
+        let fs = FaultInjectingExtendedFs {
+            no_extended_disposition: true,
+            ..Default::default()
+        };
+        forced_move(&src, &dst, true, &fs).expect("classic unlink");
+        assert!(!Path::new(&src).exists());
+        set_attributes(&dst, FILE_ATTRIBUTE_NORMAL.0);
+
+        // The replaced file cannot be removed: published copy and residue are both reported, and a
+        // move keeps its source.
+        let (_dir, base, src, dst) = setup("q");
+        let fs = FaultInjectingExtendedFs {
+            fail_unlink_suffix: Some(K_PRIOR_PREFIX.to_owned()),
+            ..Default::default()
+        };
+        let err = forced_move(&src, &dst, true, &fs).expect_err("residue");
+        assert!(err.cleanup_hresult < 0);
+        assert!(err.details.contains(K_PRIOR_PREFIX), "{err:?}");
+        assert_eq!(std::fs::read(&dst).expect("dst"), b"INCOMING");
+        assert_eq!(std::fs::read(&src).expect("src"), b"INCOMING");
+        assert_eq!(count_prior_files_in(&base), 1);
+        set_attributes(&src, FILE_ATTRIBUTE_NORMAL.0);
+        set_attributes(&dst, FILE_ATTRIBUTE_NORMAL.0);
+    }
+
+    #[test]
+    fn fallback_cancel_during_cleanup_reports_partial_outcome() {
+        let (_dir, base) = fallback_fixture("r");
+        let src = format!(r"{base}\src");
+        let dst = format!(r"{base}\dst");
+        std::fs::create_dir_all(&src).expect("mkdir");
+        for name in ["a.txt", "b.txt"] {
+            std::fs::write(format!(r"{src}\{name}"), name).expect("file");
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancel);
+        let fs = FaultInjectingExtendedFs {
+            before_unlink: Some(Box::new(move |_, _| flag.store(true, Ordering::Release))),
+            ..Default::default()
+        };
+        let err = move_extended_with_ops(
+            &strip_extended_length_prefix(&src),
+            &strip_extended_length_prefix(&dst),
+            false,
+            &cancel,
+            &fs,
+            K_DEFAULT_COPY_MANIFEST_MAX_BYTES,
+        )
+        .expect_err("cancelled");
+        assert_eq!(err.hresult, hresult_from_win32(ERROR_CANCELLED.0));
+        assert!(err.details.contains("1 verified originals"), "{err:?}");
+        for name in ["a.txt", "b.txt"] {
+            assert!(Path::new(&format!(r"{dst}\{name}")).exists());
+        }
+        assert_eq!(std::fs::read_dir(&src).expect("src").count(), 1);
+    }
+
+    fn filetime_ticks_days_ago(days: u64) -> i64 {
+        let since_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_secs()
+            - days * 86_400;
+        ((since_unix + 11_644_473_600) * 10_000_000) as i64
+    }
+
+    fn set_creation_time(path_ext: &str, ticks: i64) {
+        let handle = open_for_transfer(
+            path_ext,
+            FILE_WRITE_ATTRIBUTES.0,
+            FILE_SHARE_READ,
+            FILE_FLAG_OPEN_REPARSE_POINT,
+        )
+        .expect("open");
+        set_handle_basic_info(
+            handle.as_raw(),
+            &FILE_BASIC_INFO {
+                CreationTime: ticks,
+                ..Default::default()
+            },
+        )
+        .expect("set creation time");
+    }
+
     #[test]
     fn delivery_o1_o2_readiness_bounded_admission_and_teardown_reconciliation() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -7595,5 +8997,68 @@ mod tests {
             ops_o2.undo_history_snapshot().len(),
             ops_dup.undo_history_snapshot().len()
         );
+    }
+
+    /// Fallback move throughput on tiny and large transfers. Run explicitly with `--ignored`.
+    #[test]
+    #[ignore = "measurement"]
+    fn bench_fallback_move_throughput() {
+        const K_WARMUP: usize = 2;
+        const K_TRIALS: usize = 9;
+        let fs = FaultInjectingExtendedFs::default();
+        let cancel = AtomicBool::new(false);
+        // (name, directories, files per directory, bytes per file, replace existing file)
+        let cases = [
+            ("tiny_1000x4k", 40usize, 25usize, 4096usize, false),
+            ("large_1x256m", 0, 1, 256 * 1024 * 1024, false),
+            ("replace_1x64k", 0, 1, 64 * 1024, true),
+        ];
+        for (name, dirs, per_dir, size, replace) in cases {
+            let mut samples = Vec::new();
+            let mut manifest_bytes = 0;
+            for trial in 0..K_WARMUP + K_TRIALS {
+                let dir = tempfile::tempdir().expect("tempdir");
+                let src = dir.path().join("src");
+                let dst = dir.path().join("dst");
+                let payload = vec![(trial as u8).wrapping_add(1); size];
+                if dirs == 0 {
+                    std::fs::write(&src, &payload).expect("write");
+                } else {
+                    for d in 0..dirs {
+                        let sub = src.join(format!("d{d:02}"));
+                        std::fs::create_dir_all(&sub).expect("mkdir");
+                        for f in 0..per_dir {
+                            std::fs::write(sub.join(format!("f{f:02}")), &payload).expect("write");
+                        }
+                    }
+                }
+                if replace {
+                    std::fs::write(&dst, b"prior").expect("write");
+                }
+                let start = std::time::Instant::now();
+                let manifest = move_extended_with_ops(
+                    &src.to_string_lossy(),
+                    &dst.to_string_lossy(),
+                    replace,
+                    &cancel,
+                    &fs,
+                    K_DEFAULT_COPY_MANIFEST_MAX_BYTES,
+                )
+                .expect("move")
+                .expect("manifest");
+                let elapsed = start.elapsed().as_secs_f64() * 1000.0;
+                manifest_bytes = manifest.estimated_memory_bytes();
+                assert!(!src.exists() && dst.exists());
+                if trial >= K_WARMUP {
+                    samples.push(elapsed);
+                }
+            }
+            samples.sort_by(f64::total_cmp);
+            println!(
+                "BENCH_METRIC track=X name=fallback_{name} median_ms={:.2} p95_ms={:.2} trials={K_TRIALS} warmup={K_WARMUP} manifest_bytes={manifest_bytes}",
+                samples[K_TRIALS / 2],
+                samples[K_TRIALS - 1],
+            );
+        }
     }
 }
