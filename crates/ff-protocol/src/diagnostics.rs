@@ -251,6 +251,9 @@ fn panic_event(location: Option<&std::panic::Location<'_>>) -> DiagnosticEvent {
 }
 
 fn app_directory() -> Option<String> {
+    if !crate::user_profile::is_enabled() {
+        return None;
+    }
     let base = get_environment_variable("LOCALAPPDATA")
         .or_else(|| get_environment_variable("PROGRAMDATA"))?;
     Some(format!("{base}\\FastFiles"))

@@ -1,6 +1,7 @@
 //! Special Explorer views (`HomeView`, `ThisPcView`, `GalleryView`) and
 //! shared Fluent 2 draggable scrollbar (`ExplorerSpecialViews.*`).
 
+use crate::app_messages::WM_APP_GALLERY_ITEMS_READY;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -37,7 +38,7 @@ use windows::Win32::UI::Shell::{
     FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Downloads, FOLDERID_Music, FOLDERID_Pictures,
     FOLDERID_Videos,
 };
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows_core::{Interface, PCWSTR};
 
 use super::helpers::{
@@ -48,9 +49,6 @@ use super::helpers::{
 };
 use super::icon_cache::{IconCache, K_FOLDER_ICON_KEY, icon_key_for_extension};
 use super::thumbnail_cache::{ContentRevision, ThumbnailCache, is_dehydrated_cloud_placeholder};
-
-/// Posted to the host window when [`GalleryView`]'s background scan finishes.
-pub const WM_APP_GALLERY_ITEMS_READY: u32 = WM_APP + 72;
 
 const K_GLYPH_CHEVRON_DOWN: &str = "\u{E70D}";
 const K_GLYPH_CHEVRON_RIGHT: &str = "\u{E76C}";

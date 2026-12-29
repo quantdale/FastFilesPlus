@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use ff_ui::app_messages::K_WM_APP_UIA_MUTATION;
 use ff_ui::features::{CommandPalette, QuickLookWindow, SettingsDialog};
 use ff_ui::shell::window_shell::WindowShell;
 use ff_ui::shell_bridge::{
@@ -109,8 +110,6 @@ fn acquire_ui_test_window_guard() -> CrossProcessWindowGuard {
 unsafe extern "system" {
     fn GetGuiResources(hprocess: HANDLE, uiflags: u32) -> u32;
 }
-
-const K_WM_APP_TEST_UIA_MUTATION: u32 = WM_APP + 75;
 
 struct UiaTestHost {
     owner_state: Arc<UiaOwnerState>,
@@ -286,7 +285,7 @@ fn uia_bridge_live_com_navigation_physical_bounds_invoke_and_retirement() {
         Arc::clone(&owner_state),
         dpi_scale,
     ));
-    let channel = Arc::new(UiaMutationChannel::new(hwnd, K_WM_APP_TEST_UIA_MUTATION));
+    let channel = Arc::new(UiaMutationChannel::new(hwnd, K_WM_APP_UIA_MUTATION));
     let advised = Arc::new(UiaAdvisedEvents::new());
     let mut router = UiaEventRouter::new();
     bind_uia_event_router(
@@ -521,14 +520,14 @@ fn uia_bridge_live_com_navigation_physical_bounds_invoke_and_retirement() {
         let sub_scroll: IScrollItemProvider = sub_frag.cast().expect("IScrollItemProvider");
         sub_scroll.ScrollIntoView().expect("ScrollIntoView");
 
-        // Verify `PostMessageW` posted `K_WM_APP_TEST_UIA_MUTATION` onto `hwnd`'s message queue.
+        // Verify `PostMessageW` posted `K_WM_APP_UIA_MUTATION` onto `hwnd`'s message queue.
         let mut msg = MSG::default();
         assert!(
             PeekMessageW(
                 &mut msg,
                 Some(hwnd),
-                K_WM_APP_TEST_UIA_MUTATION,
-                K_WM_APP_TEST_UIA_MUTATION,
+                K_WM_APP_UIA_MUTATION,
+                K_WM_APP_UIA_MUTATION,
                 PM_REMOVE,
             )
             .as_bool(),
@@ -613,7 +612,7 @@ fn owned_message_drain_on_real_hwnd_preserves_wm_quit_and_frees_payloads() {
     let handle = std::thread::spawn(|| {
         let hwnd_guard = create_positioned_uia_test_hwnd(0, 0, 200, 200);
         let hwnd = hwnd_guard.as_raw();
-        let msg_id = WM_APP + 123;
+        let msg_id = WM_APP;
         let freed_count = Arc::new(Mutex::new(Vec::new()));
 
         struct Payload(usize, Arc<Mutex<Vec<usize>>>);
@@ -953,7 +952,7 @@ fn uia_snapshot_leaf_priority_when_leaves_inserted_before_parents() {
 
     let owner_state = Arc::new(UiaOwnerState::new());
     let snapshot = Arc::new(UiaTreeSnapshot::new(hwnd, Arc::clone(&owner_state), 1.0));
-    let channel = Arc::new(UiaMutationChannel::new(hwnd, K_WM_APP_TEST_UIA_MUTATION));
+    let channel = Arc::new(UiaMutationChannel::new(hwnd, K_WM_APP_UIA_MUTATION));
     let advised = Arc::new(UiaAdvisedEvents::new());
 
     let root_key = UiaNodeKey::root();
@@ -1247,7 +1246,7 @@ fn uia_t1_t3_linear_bidirectional_traversal_search_focus_and_stale_removal() {
         assert!(focus_key.is_some());
 
         let snap = Arc::new(UiaTreeSnapshot::new(hwnd, Arc::clone(&owner_state), 1.0));
-        let channel = Arc::new(UiaMutationChannel::new(hwnd, K_WM_APP_TEST_UIA_MUTATION));
+        let channel = Arc::new(UiaMutationChannel::new(hwnd, K_WM_APP_UIA_MUTATION));
         let advised = Arc::new(UiaAdvisedEvents::new());
         let root_desc = UiaNodeDescriptor {
             key: root_key,
@@ -1384,7 +1383,7 @@ fn uia_t1_t3_linear_bidirectional_traversal_search_focus_and_stale_removal() {
             m_before_sel.selection_updates + 1
         );
 
-        let channel = Arc::new(UiaMutationChannel::new(hwnd, K_WM_APP_TEST_UIA_MUTATION));
+        let channel = Arc::new(UiaMutationChannel::new(hwnd, K_WM_APP_UIA_MUTATION));
         let advised = Arc::new(UiaAdvisedEvents::new());
         let root_com: IRawElementProviderFragmentRoot = UiaRootProvider::new(
             Arc::clone(&snap) as Arc<dyn UiaProviderModel>,

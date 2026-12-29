@@ -11,9 +11,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
+use ff_ui::app_messages::{
+    K_MSG_PREVIEW_READY, K_WM_APP_FILE_OPERATION_CONFLICT, K_WM_APP_FILE_OPERATION_EVENT,
+};
 use ff_ui::features::file_operations::{
-    FileOpPostedEvent, FileOperations, FileOpsTestHooks, K_WM_APP_FILE_OPERATION_CONFLICT,
-    K_WM_APP_FILE_OPERATION_EVENT, format_file_op_terminal_status,
+    FileOpPostedEvent, FileOperations, FileOpsTestHooks, format_file_op_terminal_status,
 };
 use ff_ui::features::{
     NewFileWriter, PreviewController, PreviewDelivery, PreviewDeliverySlot, PreviewProvider,
@@ -61,8 +63,6 @@ use windows_core::{PCWSTR, Result, implement};
 use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
 
-const K_WM_APP_TEST_PREVIEW_READY: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 61;
-
 struct TestHostWindow {
     hwnd: OwnedHwnd,
     state: Box<TestHostState>,
@@ -100,7 +100,7 @@ unsafe extern "system" fn test_host_wnd_proc(
                 });
                 return LRESULT(0);
             }
-            if msg == K_WM_APP_TEST_PREVIEW_READY {
+            if msg == K_MSG_PREVIEW_READY {
                 if let Some(delivery) = st.preview_slot.take_latest() {
                     st.preview_events
                         .lock()
@@ -150,7 +150,7 @@ impl TestHostWindow {
         };
         let preview_slot = Arc::new(PreviewDeliverySlot::new_open(
             BridgeHwnd(raw_hwnd.0 as isize),
-            K_WM_APP_TEST_PREVIEW_READY,
+            K_MSG_PREVIEW_READY,
             1,
         ));
         let state = Box::new(TestHostState {

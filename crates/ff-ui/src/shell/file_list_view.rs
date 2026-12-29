@@ -6,6 +6,7 @@
 //! scrollbar; rubber-band marquee; inline F2 `EDIT` rename; Unicode type-ahead;
 //! OLE drag initiation & drop-target highlighting; and UIA node export.
 
+use crate::app_messages::K_WM_APP_RENAME_EDIT_ACTION;
 use std::collections::{BTreeSet, HashMap};
 
 use ff_ui_core::explorer_types::{
@@ -57,12 +58,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, ES_AUTOHSCROLL, ES_CENTER, ES_LEFT, GetWindowTextLengthW,
     GetWindowTextW, HCURSOR, HMENU, IDC_ARROW, IDC_SIZEWE, IsWindow, LoadCursorW, MoveWindow,
-    PostMessageW, SW_SHOW, SendMessageW, ShowWindow, WM_APP, WM_CHAR, WM_GETDLGCODE, WM_KEYDOWN,
+    PostMessageW, SW_SHOW, SendMessageW, ShowWindow, WM_CHAR, WM_GETDLGCODE, WM_KEYDOWN,
     WM_KILLFOCUS, WM_SETFONT, WS_BORDER, WS_CHILD, WS_VISIBLE,
 };
 use windows_core::{HSTRING, Interface, PCWSTR};
-
-pub const K_WM_APP_RENAME_EDIT_ACTION: u32 = WM_APP + 80;
 
 use crate::shell::explorer_chrome::ScreenPoint;
 use crate::shell::helpers::{

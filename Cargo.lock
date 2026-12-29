@@ -230,6 +230,7 @@ dependencies = [
 name = "ff-ipc"
 version = "0.1.0"
 dependencies = [
+ "ff-ipc",
  "ff-protocol",
  "parking_lot",
  "thiserror",

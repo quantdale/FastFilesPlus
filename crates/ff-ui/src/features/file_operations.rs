@@ -5,6 +5,10 @@
 //! rollback, `RestartManagerAttribution`, and `OperationHistory` Undo/Redo
 //! (`FileOperations.*`).
 
+use crate::app_messages::{
+    K_WM_APP_FILE_OPERATION_AVAILABILITY, K_WM_APP_FILE_OPERATION_CONFLICT,
+    K_WM_APP_FILE_OPERATION_EVENT, K_WM_APP_FILE_OPERATION_REQUEST,
+};
 use std::collections::{BTreeSet, VecDeque};
 use std::ffi::c_void;
 use std::path::Path;
@@ -102,7 +106,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, MSG, MsgWaitForMultipleObjects, PM_NOREMOVE, PM_REMOVE, PeekMessageW,
-    PostMessageW, PostThreadMessageW, QS_ALLINPUT, TranslateMessage, WM_APP, WM_QUIT, WM_USER,
+    PostMessageW, PostThreadMessageW, QS_ALLINPUT, TranslateMessage, WM_QUIT, WM_USER,
 };
 use windows_core::{BOOL, HRESULT, Interface, PCWSTR, Ref, Result, implement};
 
@@ -116,10 +120,6 @@ use crate::shell_bridge::{
     BridgeFileOpRequest, BridgeHwnd, BridgePreMutationHook, FileOpsHost,
 };
 
-pub const K_WM_APP_FILE_OPERATION_EVENT: u32 = WM_APP + 2;
-pub const K_WM_APP_FILE_OPERATION_CONFLICT: u32 = WM_APP + 8;
-pub const K_WM_APP_FILE_OPERATION_AVAILABILITY: u32 = WM_APP + 14;
-const K_WM_APP_FILE_OPERATION_REQUEST: u32 = WM_APP + 41;
 const K_PROGRESS_POST_INTERVAL: Duration = Duration::from_millis(34);
 const K_DEFAULT_MAX_QUEUED_FILE_OPS: usize = 256;
 const K_WORKER_RETRY_POLL_MS: u32 = 25;

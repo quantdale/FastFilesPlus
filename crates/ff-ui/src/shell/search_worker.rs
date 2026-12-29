@@ -29,7 +29,7 @@ use super::helpers::{
     describe_type_label, extract_extension_lower, is_directory_on_disk, join_path,
     normalize_folder_path, snapshot_entry_to_explorer_item,
 };
-use super::worker_lane::{
+use crate::worker_lane::{
     K_WORKER_ADMISSION_TIMEOUT, LaneFailure, LaneHooks, WorkerLane, WorkerLifetimeConfig,
 };
 

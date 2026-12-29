@@ -2,6 +2,7 @@
 //! bounding queued requests, active in-flight extraction, pending native `HICON` handles,
 //! and converted Direct2D bitmaps through teardown (H1-H2).
 
+use crate::app_messages::WM_APP_ICON_READY;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
@@ -13,7 +14,7 @@ use ff_ui_win32::guards::{CoInitGuard, OwnedHicon};
 use ff_ui_win32::util::{dpi_scale_for_window, to_wide_null};
 use parking_lot::{Condvar, Mutex};
 
-use super::worker_lane::WorkerPool;
+use crate::worker_lane::WorkerPool;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT,
@@ -36,11 +37,8 @@ use windows::Win32::UI::Shell::{
     SHGetStockIconInfo, SHSTOCKICONID, SHSTOCKICONINFO, SIID_DRIVECD, SIID_DRIVEFIXED,
     SIID_DRIVENET, SIID_DRIVEREMOVE, SIID_FOLDER,
 };
-use windows::Win32::UI::WindowsAndMessaging::{IsWindow, PostMessageW, WM_APP};
+use windows::Win32::UI::WindowsAndMessaging::{IsWindow, PostMessageW};
 use windows_core::{Interface, PCWSTR};
-
-/// Posted to the owner `HWND` when the background worker finishes resolving an icon.
-pub const WM_APP_ICON_READY: u32 = WM_APP + 27;
 
 /// Cache key for the generic folder icon.
 pub const K_FOLDER_ICON_KEY: &str = "folder";

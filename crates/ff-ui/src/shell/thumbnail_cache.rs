@@ -2,6 +2,7 @@
 //! (`ThumbnailCache.*`). Strictly cloud-placeholder safe (never triggers OneDrive hydration),
 //! bounded across queued, active, pending native `HBITMAP`, and converted Direct2D resources (H1-H3).
 
+use crate::app_messages::WM_APP_THUMBNAIL_READY;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
@@ -17,7 +18,7 @@ use ff_ui_win32::guards::{CoInitGuard, OwnedHandle, OwnedHbitmap};
 use ff_ui_win32::util::to_wide_null;
 use parking_lot::{Condvar, Mutex};
 
-use super::worker_lane::WorkerPool;
+use crate::worker_lane::WorkerPool;
 use windows::Win32::Foundation::{HWND, LPARAM, SIZE, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT,
@@ -50,11 +51,8 @@ use windows::Win32::UI::Shell::{
     IShellItem, IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK,
     SIIGBF_ICONONLY, SIIGBF_INCACHEONLY, SIIGBF_THUMBNAILONLY,
 };
-use windows::Win32::UI::WindowsAndMessaging::{IsWindow, PostMessageW, WM_APP};
+use windows::Win32::UI::WindowsAndMessaging::{IsWindow, PostMessageW};
 use windows_core::{Interface, PCWSTR};
-
-/// Posted to owner `HWND` when a background Windows Shell thumbnail finishes loading.
-pub const WM_APP_THUMBNAIL_READY: u32 = WM_APP + 58;
 
 pub const K_MAX_CACHED_THUMBNAILS: usize = 256;
 pub const K_MAX_PENDING_QUEUE: usize = 128;

@@ -1295,8 +1295,14 @@ impl Inner {
         false
     }
 
+    /// The session engine serves the user's live profile, so only a program that opted in
+    /// may contact it. A pipe named by the caller is always allowed.
+    fn may_connect(&self) -> bool {
+        self.is_isolated_pipe.load(Ordering::Acquire) || ff_protocol::user_profile::is_enabled()
+    }
+
     fn launch_engine_if_not_running(&self, pipe_name: &str) {
-        if !self.running.load(Ordering::Acquire) {
+        if !ff_protocol::user_profile::is_enabled() || !self.running.load(Ordering::Acquire) {
             return;
         }
         let pipe_wide = to_wide_null(pipe_name);
@@ -2002,7 +2008,10 @@ impl Inner {
 
             let mut connected_session: Option<Arc<ClientSession>> = None;
             let mut attempts = 0usize;
-            while self.running.load(Ordering::Acquire) && attempts < K_MAX_CONNECT_ATTEMPTS {
+            while self.may_connect()
+                && self.running.load(Ordering::Acquire)
+                && attempts < K_MAX_CONNECT_ATTEMPTS
+            {
                 attempts += 1;
                 if let Some(session) = self.connect_and_subscribe() {
                     connected_session = Some(session);
@@ -3389,6 +3398,30 @@ mod tests {
     /// 2. Bounded outbound queue rejects excess frames cleanly with exact once-only callback settlement.
     /// 3. `stop()` interrupts a stalled write immediately (lock-free `shutdown_event`) and settles
     ///    every pending callback exactly once.
+    #[test]
+    fn session_engine_is_out_of_reach_until_the_program_opts_in() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let client = EngineClient::new();
+        client.start(
+            Arc::new(|_| {}),
+            Arc::new(move |state, _| {
+                let _ = tx.send(state);
+            }),
+            Arc::new(|_, _| {}),
+            None,
+        );
+        loop {
+            let state = rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the client must settle as unavailable");
+            assert!(state != EngineConnectionState::Connected);
+            if state == EngineConnectionState::Unavailable {
+                break;
+            }
+        }
+        client.stop();
+    }
+
     #[test]
     fn l3_async_bounded_writes_stalled_stop_and_exact_once_callback_settlement() {
         let token = format!(

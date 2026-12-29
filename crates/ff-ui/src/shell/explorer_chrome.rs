@@ -7,6 +7,7 @@
 //! - Zone C2: Contextual Search Scope & Quick Filter Chip Strip
 //! - Zone G: Status Bar (summary, transient notice, clickable live index badge, view toggles)
 
+use crate::app_messages::K_WM_APP_CHROME_EDIT_ACTION;
 use std::sync::Arc;
 
 use ff_ui_core::explorer_types::{
@@ -57,7 +58,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, EN_CHANGE, EN_KILLFOCUS, EN_SETFOCUS, ES_AUTOHSCROLL, ES_LEFT,
     GetWindowTextLengthW, GetWindowTextW, HMENU, IsWindow, MoveWindow, PostMessageW, SW_HIDE,
-    SW_SHOW, SendMessageW, SetWindowTextW, ShowWindow, WM_APP, WM_CHAR, WM_GETDLGCODE, WM_KEYDOWN,
+    SW_SHOW, SendMessageW, SetWindowTextW, ShowWindow, WM_CHAR, WM_GETDLGCODE, WM_KEYDOWN,
     WM_SETFONT,
 };
 use windows_core::{Interface, PCWSTR};
@@ -66,8 +67,6 @@ use crate::shell::helpers::{
     K_GLYPH_FOLDER, K_GLYPH_GALLERY, K_GLYPH_HOME, K_GLYPH_STORAGE, K_GLYPH_THIS_PC, file_name_of,
     format_size, format_with_commas, normalize_folder_path, resolve_effective_theme,
 };
-
-pub const K_WM_APP_CHROME_EDIT_ACTION: u32 = WM_APP + 79;
 
 const K_ADDRESS_EDIT_ID: usize = 4101;
 const K_SEARCH_EDIT_ID: usize = 4102;

@@ -1201,6 +1201,7 @@ fn c3_probe_engine_restart_persistence_without_rebuild_all_and_real_exe() {
     let pid = std::process::id().to_string();
 
     let mut child = Command::new(&exe_path)
+        .env("LOCALAPPDATA", tmp.path())
         .args([
             "--ui-owned",
             &pid,

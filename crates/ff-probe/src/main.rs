@@ -800,6 +800,7 @@ fn main() {
     unsafe {
         let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
     }
+    ff_protocol::user_profile::enable();
 
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 2 {

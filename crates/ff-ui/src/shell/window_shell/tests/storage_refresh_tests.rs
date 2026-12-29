@@ -13,7 +13,7 @@ use ff_ui_core::storage::{
 use super::*;
 use crate::features::parallel_storage_scanner::ScanEvent;
 use crate::features::storage_classifier::StorageClassifier;
-use crate::shell::worker_lane::test_support::{Gate, OpenOnDrop, lifetime_with_failures, wait_for};
+use crate::worker_lane::test_support::{Gate, OpenOnDrop, lifetime_with_failures, wait_for};
 
 const EXTENSIONS: [&str; 8] = [
     ".pdf", ".rs", ".mp4", ".zip", ".png", ".mp3", ".iso", ".xyzzy",

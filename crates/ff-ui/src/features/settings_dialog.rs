@@ -3,6 +3,9 @@
 //! `ff_ui_core::commands::ShortcutMap`, `ff_ui_core::seams::settings_pages`,
 //! and `Arc<dyn EngineControlBridge>`.
 
+use crate::app_messages::{
+    K_WM_FINISH_CATEGORY_EDIT, K_WM_FINISH_SHORTCUT_EDIT, K_WM_VOLUME_STATUS_READY,
+};
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -67,11 +70,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LoadCursorW, MB_ICONWARNING, MB_OK, MB_YESNO, MessageBoxW, PostMessageW, RegisterClassExW,
     SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetForegroundWindow,
     SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
-    WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_KILLFOCUS, WM_NCCREATE, WM_NOTIFY, WM_SETFONT, WM_SETTINGCHANGE, WM_SYSKEYDOWN,
-    WM_THEMECHANGED, WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
-    WS_EX_CLIENTEDGE, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX,
+    WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS,
+    WM_NCCREATE, WM_NOTIFY, WM_SETFONT, WM_SETTINGCHANGE, WM_SYSKEYDOWN, WM_THEMECHANGED,
+    WNDCLASSEXW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CLIENTEDGE, WS_POPUP,
+    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 use windows_core::PCWSTR;
 
@@ -81,8 +84,6 @@ const K_LVN_KEYDOWN: u32 = (-155i32) as u32;
 const K_LVM_GETSUBITEMRECT: u32 = 0x1038;
 const K_WM_GETDLGCODE: u32 = 0x0087;
 const K_DLGC_WANTALLKEYS: isize = 0x0004;
-const K_WM_FINISH_CATEGORY_EDIT: u32 = WM_APP + 101;
-const K_WM_FINISH_SHORTCUT_EDIT: u32 = WM_APP + 102;
 
 /// Per-destination persistence outcome returned when committing staged settings and shortcuts (E1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -390,7 +391,6 @@ const K_REMOVE_CATEGORY_ID: usize = 3022;
 const K_SHORTCUT_LIST_ID: usize = 3030;
 const K_RESET_SHORTCUTS_ID: usize = 3031;
 const K_STARTUP_BROWSE_ID: usize = 3040;
-const K_WM_VOLUME_STATUS_READY: u32 = WM_APP + 91;
 
 const K_SHORTCUT_EDIT_SUBCLASS_ID: usize = 0x4653_4531;
 const K_CATEGORY_EDIT_SUBCLASS_ID: usize = 0x4643_4531;

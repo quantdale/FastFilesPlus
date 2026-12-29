@@ -79,6 +79,38 @@ function Test-ForbidUnsafeMarkers {
     Write-Host '    #![forbid(unsafe_code)] verified on ff-ntfs-parser and ff-ui-core.' -ForegroundColor Green
 }
 
+function Test-SourceRules {
+    $rules = @(
+        @{
+            Path = 'crates\ff-ui'; Pattern = '\bWM_APP\s*\+'; Allow = @('crates\ff-ui\src\app_messages.rs')
+            Fix = 'Declare the message in crates\ff-ui\src\app_messages.rs, which rejects repeated offsets, and import it.'
+        }
+        @{
+            Path = 'crates\ff-ui\src\features'; Pattern = '\b(crate|super)::shell::'; Allow = @()
+            Fix = 'features\ reaches the shell through a trait in shell_bridge.rs. Move code both sides need to the crate root, like worker_lane.rs.'
+        }
+        @{
+            Path = 'crates'; Pattern = '\buser_profile::enable\b'
+            Allow = @('ff-ui', 'ff-engine', 'ff-indexsvc', 'ff-probe' | ForEach-Object { "crates\$_\src\main.rs" })
+            Fix = 'Only main may open the live user profile. In a test, use a temp directory and a unique pipe name.'
+        }
+    )
+    $violations = foreach ($rule in $rules) {
+        Get-ChildItem -LiteralPath (Join-Path $repoRoot $rule.Path) -Recurse -File -Filter '*.rs' |
+            Select-String -Pattern $rule.Pattern -CaseSensitive |
+            ForEach-Object {
+                $relPath = [IO.Path]::GetRelativePath($repoRoot, $_.Path)
+                if ($relPath -notin $rule.Allow) {
+                    "${relPath}:$($_.LineNumber): $($_.Line.Trim())`n    $($rule.Fix)"
+                }
+            }
+    }
+    if ($violations) {
+        throw "Source rule violation:`n$($violations -join "`n")"
+    }
+    Write-Host '    Message IDs, features/shell boundary and profile opt-in verified.' -ForegroundColor Green
+}
+
 function Get-LocalWorkstationPaths {
     $localDir = Join-Path $repoRoot '.local'
     $releaseDir = Join-Path $repoRoot 'target\local-release'
@@ -426,6 +458,7 @@ try {
         'check' {
             Invoke-Step 'Verify UI/store isolation via cargo tree' { Test-UiStoreIsolation; $global:LASTEXITCODE = 0 }
             Invoke-Step 'Verify #![forbid(unsafe_code)] crate markers' { Test-ForbidUnsafeMarkers; $global:LASTEXITCODE = 0 }
+            Invoke-Step 'Verify source rules' { Test-SourceRules; $global:LASTEXITCODE = 0 }
             Invoke-Step 'cargo fmt --all -- --check' { & cargo fmt --all -- --check }
             Invoke-Step 'cargo clippy --workspace --all-targets -- -D warnings' {
                 & cargo clippy --workspace --all-targets -- -D warnings

@@ -50,6 +50,7 @@ fn report_startup_failure(code: DiagnosticCode, state: &str, message: &str) {
 }
 
 fn main() {
+    ff_protocol::user_profile::enable();
     record_panics();
 
     // Hardening invariant: restrict default DLL search path to System32 first.

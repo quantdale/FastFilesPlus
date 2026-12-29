@@ -26,5 +26,9 @@ windows-sys = { workspace = true, features = [
     "Win32_System_Threading",
 ] }
 
+[dev-dependencies]
+# Turns the gated tests on for every `cargo test`, instead of skipping them silently.
+ff-ipc = { path = ".", features = ["ipc-testing"] }
+
 [lints]
 workspace = true

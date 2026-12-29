@@ -1,5 +1,6 @@
 //! Floating Spacebar Fluent 2 Quick Look viewer (`QuickLookWindow.*`).
 
+use crate::app_messages::K_MSG_PREVIEW_READY;
 use std::ffi::c_void;
 use std::path::Path;
 use std::sync::Arc;
@@ -51,10 +52,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetClientRect,
     GetWindowLongPtrW, GetWindowRect, IDC_ARROW, IsWindow, IsWindowVisible, LoadCursorW,
-    RegisterClassExW, SW_SHOW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, WM_APP,
-    WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_PAINT, WM_SIZE,
-    WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
+    RegisterClassExW, SW_SHOW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, WM_CLOSE,
+    WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_PAINT, WM_SIZE, WNDCLASSEXW,
+    WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
 };
 use windows_core::{HSTRING, Interface, PCWSTR};
 
@@ -68,7 +69,6 @@ use crate::shell_bridge::{
     BridgePreviewState, PreviewHost,
 };
 
-const K_MSG_PREVIEW_READY: u32 = WM_APP + 61;
 const K_D2DERR_RECREATE_TARGET: i32 = 0x8899_000Cu32 as i32;
 const K_HEADER_H: f32 = 44.0;
 const K_GUTTER_W: f32 = 52.0;

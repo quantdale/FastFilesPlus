@@ -430,6 +430,7 @@ fn privileged_path_status_from_connection(
 }
 
 fn main() {
+    ff_protocol::user_profile::enable();
     ff_protocol::diagnostics::record_panics();
 
     // First statement: harden DLL search order before any delayed/COM/crypto DLL loads.

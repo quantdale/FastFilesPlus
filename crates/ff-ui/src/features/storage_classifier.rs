@@ -10,7 +10,7 @@ use ff_ui_core::storage::{
 };
 use parking_lot::Mutex;
 
-use crate::shell::worker_lane::{WorkerLifetimeConfig, WorkerSpawner};
+use crate::worker_lane::{WorkerLifetimeConfig, WorkerSpawner};
 
 /// Finished classifications kept for trees that are still in memory.
 const K_MAX_RETAINED: usize = 4;
@@ -219,9 +219,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
-    use crate::shell::worker_lane::test_support::{
-        Gate, OpenOnDrop, lifetime_with_failures, wait_for,
-    };
+    use crate::worker_lane::test_support::{Gate, OpenOnDrop, lifetime_with_failures, wait_for};
 
     fn tree() -> Arc<StorageTree> {
         let mut tree = StorageTree::new();

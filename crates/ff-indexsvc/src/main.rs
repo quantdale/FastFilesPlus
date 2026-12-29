@@ -302,6 +302,7 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
 fn main() {
     // First statement in main(): DLL search-order hardening before any COM/LoadLibrary call.
     harden_dll_search_path();
+    ff_protocol::user_profile::enable();
 
     if !cfg!(debug_assertions) && !IS_RELEASE_TEST_BUILD && !are_pinned_signatures_configured() {
         let event = DiagnosticEvent::new(

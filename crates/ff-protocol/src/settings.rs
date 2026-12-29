@@ -702,6 +702,9 @@ fn read_categories(section: &JsonValue, out: &mut Vec<(String, String)>) -> bool
 }
 
 fn app_directory() -> Option<String> {
+    if !crate::user_profile::is_enabled() {
+        return None;
+    }
     let base = get_environment_variable("LOCALAPPDATA")?;
     let dir = format!("{base}\\FastFiles");
     let _ = std::fs::create_dir_all(file_api_path(&dir));

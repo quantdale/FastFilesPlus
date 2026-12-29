@@ -12,6 +12,7 @@ pub mod settings;
 pub mod snapshot_format;
 pub mod storage_snapshot;
 pub mod ui_protocol;
+pub mod user_profile;
 pub mod version;
 pub mod win32_io;
 pub mod windows_path;

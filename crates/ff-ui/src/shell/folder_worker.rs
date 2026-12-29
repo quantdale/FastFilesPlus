@@ -16,7 +16,7 @@ use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN;
 use super::engine_client::{EngineClient, SnapshotReadResult};
 use super::file_list_view::ListSortOrder;
 use super::helpers::{normalize_folder_path, snapshot_entry_to_explorer_item};
-use super::worker_lane::{
+use crate::worker_lane::{
     K_WORKER_ADMISSION_TIMEOUT, LaneFailure, LaneHooks, WorkerLane, WorkerLifetimeConfig,
 };
 
@@ -680,10 +680,8 @@ mod tests {
 
     use ff_protocol::snapshot_format::{DirectoryEnumerationStatus, SnapshotDirectoryEntry};
 
-    use super::super::worker_lane::test_support::{
-        Gate, OpenOnDrop, lifetime_with_failures, wait_for,
-    };
     use super::*;
+    use crate::worker_lane::test_support::{Gate, OpenOnDrop, lifetime_with_failures, wait_for};
     use ff_ui_core::explorer_types::ExplorerSortField;
     use parking_lot::Condvar;
 

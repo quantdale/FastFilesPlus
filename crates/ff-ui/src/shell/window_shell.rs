@@ -10,6 +10,17 @@
 //! `ShellContextMenu`, `OleDragDrop`, `BatchRenameDialog`, `ConflictDialog`,
 //! `ArchiveWorker`, `ParallelStorageScanner`, `QuickActions`).
 
+use crate::app_messages::{
+    K_WM_APP_ARCHIVE_DONE, K_WM_APP_CHROME_EDIT_ACTION, K_WM_APP_ENGINE_DIRECTORY_ERROR,
+    K_WM_APP_ENGINE_FOLDER_AGGREGATE, K_WM_APP_ENGINE_SEARCH_READY,
+    K_WM_APP_ENGINE_SNAPSHOT_CHANGED, K_WM_APP_ENGINE_STATUS_CHANGED,
+    K_WM_APP_FILE_OPERATION_AVAILABILITY, K_WM_APP_FILE_OPERATION_CONFLICT,
+    K_WM_APP_FILE_OPERATION_EVENT, K_WM_APP_FOLDER_WORKER_READY, K_WM_APP_LOCAL_SEARCH_READY,
+    K_WM_APP_PREVIEW_READY, K_WM_APP_QUERY_DROP_TARGET, K_WM_APP_RENAME_EDIT_ACTION,
+    K_WM_APP_SESSION_CHANGED, K_WM_APP_SETTINGS_CHANGED, K_WM_APP_SHELL_ACTION,
+    K_WM_APP_STORAGE_SCAN_EVENT, K_WM_APP_UIA_MUTATION, K_WM_APP_UPDATE_DROP_FEEDBACK,
+    WM_APP_GALLERY_ITEMS_READY, WM_APP_ICON_READY, WM_APP_THUMBNAIL_READY,
+};
 use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
 use std::ffi::c_void;
@@ -99,7 +110,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetForegroundWindow,
     SetTimer, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow, TPM_LEFTALIGN,
     TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenu, WINDOW_EX_STYLE, WINDOWPLACEMENT, WM_ACTIVATE,
-    WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED,
+    WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED,
     WM_ENDSESSION, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY,
     WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_PAINT,
@@ -118,9 +129,7 @@ use crate::features::conflict_dialog::{
 };
 use crate::features::disk_map_view::DiskMapView;
 use crate::features::file_operations::{
-    FileOpPostedEvent, FileOperations, K_WM_APP_FILE_OPERATION_AVAILABILITY,
-    K_WM_APP_FILE_OPERATION_CONFLICT, K_WM_APP_FILE_OPERATION_EVENT,
-    format_file_op_terminal_status,
+    FileOpPostedEvent, FileOperations, format_file_op_terminal_status,
 };
 use crate::features::parallel_storage_scanner::{
     ParallelStorageScanner, ScanOptions, ScanTerminalState, StorageScanDeliverySlot,
@@ -148,13 +157,11 @@ use crate::shell_bridge::{
 use super::engine_client::{EngineClient, FolderAggregateDelivery, ScopeCoverage};
 use super::engine_status_policy::get_engine_status_presentation;
 use super::explorer_chrome::{
-    ChromeCommandId, ExplorerChrome, ExplorerChromeCallbacks, K_WM_APP_CHROME_EDIT_ACTION,
-    ScreenPoint, SearchChipCategory,
+    ChromeCommandId, ExplorerChrome, ExplorerChromeCallbacks, ScreenPoint, SearchChipCategory,
 };
 use super::explorer_sidebar::{ExplorerSidebar, SidebarItemKind, is_shell_uri};
 use super::file_list_view::{
-    FileListCallbacks, FileListView, K_WM_APP_RENAME_EDIT_ACTION, ListRefreshOutcome,
-    ListReplaceMode, ListSortOrder,
+    FileListCallbacks, FileListView, ListRefreshOutcome, ListReplaceMode, ListSortOrder,
 };
 use super::folder_worker::{
     AsyncFolderWorker, DirectoryRenderSignature, FolderFilterRequest, FolderFilterResult,
@@ -168,36 +175,18 @@ use super::helpers::{
     parent_directory_of, path_exists_on_disk, resolve_effective_theme,
     snapshot_entry_to_explorer_item, system_prefers_dark_mode,
 };
-use super::icon_cache::{IconCache, WM_APP_ICON_READY};
+use super::icon_cache::IconCache;
 use super::inspector_pane::{
     ExplorerInspectorPane, InspectorCallbacks, InspectorMultiSelectionSummary,
 };
 use super::search_worker::{LocalSearchCoordinator, LocalSearchDeliverySlot, LocalSearchRequest};
 use super::special_views::{
-    GalleryView, GalleryViewCallbacks, HomeView, HomeViewCallbacks, ThisPcView,
-    ThisPcViewCallbacks, WM_APP_GALLERY_ITEMS_READY,
+    GalleryView, GalleryViewCallbacks, HomeView, HomeViewCallbacks, ThisPcView, ThisPcViewCallbacks,
 };
-use super::thumbnail_cache::{ContentRevision, ThumbnailCache, WM_APP_THUMBNAIL_READY};
+use super::thumbnail_cache::{ContentRevision, ThumbnailCache};
 use crate::shell::session_store::{self, SaveScope};
 
 const K_SHELL_CLASS_NAME: &str = "FastFilesMainWindow";
-const K_WM_APP_ENGINE_SNAPSHOT_CHANGED: u32 = WM_APP + 50;
-const K_WM_APP_ENGINE_STATUS_CHANGED: u32 = WM_APP + 51;
-const K_WM_APP_ENGINE_SEARCH_READY: u32 = WM_APP + 52;
-const K_WM_APP_ENGINE_FOLDER_AGGREGATE: u32 = WM_APP + 53;
-const K_WM_APP_LOCAL_SEARCH_READY: u32 = WM_APP + 54;
-const K_WM_APP_ENGINE_DIRECTORY_ERROR: u32 = WM_APP + 55;
-const K_WM_APP_FOLDER_WORKER_READY: u32 = WM_APP + 56;
-const K_WM_APP_PREVIEW_READY: u32 = WM_APP + 60;
-const K_WM_APP_UIA_MUTATION: u32 = WM_APP + 75;
-const K_WM_APP_SHELL_ACTION: u32 = WM_APP + 76;
-const K_WM_APP_STORAGE_SCAN_EVENT: u32 = WM_APP + 77;
-const K_WM_APP_ARCHIVE_DONE: u32 = WM_APP + 78;
-const K_WM_APP_QUERY_DROP_TARGET: u32 = WM_APP + 81;
-const K_WM_APP_UPDATE_DROP_FEEDBACK: u32 = WM_APP + 82;
-const K_WM_APP_SETTINGS_CHANGED: u32 = WM_APP + 83;
-/// Another window saved pinned folders; `wParam` 1 means it also cleared the recent ones.
-const K_WM_APP_SESSION_CHANGED: u32 = WM_APP + 84;
 
 const K_TIMER_NOTICE_CLEAR: usize = 2;
 const K_TIMER_MARQUEE_SCROLL: usize = 3;
@@ -9681,7 +9670,7 @@ mod tests {
         use crate::shell::{file_list_view::ROW_COMPARISONS, folder_worker::SIGNATURE_ENTRIES};
         ROW_COMPARISONS.set(0);
         SIGNATURE_ENTRIES.set(0);
-        crate::shell::worker_lane::test_support::wait_for("folder work", || {
+        crate::worker_lane::test_support::wait_for("folder work", || {
             poll_worker_delivery(shell);
             !shell.has_outstanding_worker_delivery()
         });
@@ -9733,13 +9722,13 @@ mod tests {
 
     #[test]
     fn r4_failed_filter_reports_and_leaves_the_indexed_search_in_charge() {
-        use crate::shell::worker_lane::test_support::lifetime_with_failures;
+        use crate::worker_lane::test_support::lifetime_with_failures;
         let mut shell = new_headless_shell_for_uia_test();
         let failing = Arc::new(std::sync::atomic::AtomicUsize::new(usize::MAX));
         shell.folder_worker = Some(AsyncFolderWorker::with_lifetimes(
             Arc::new(|_| None),
             Arc::new(|_| false),
-            crate::shell::worker_lane::WorkerLifetimeConfig::default(),
+            crate::worker_lane::WorkerLifetimeConfig::default(),
             lifetime_with_failures(16, &failing),
         ));
         begin_filter(&mut shell, &Arc::new(folder_fixture(600)));
@@ -9913,7 +9902,7 @@ mod tests {
     #[test]
     fn r6_shell_teardown_does_not_wait_for_blocked_loads_or_searches() {
         use crate::shell::search_worker::LocalSearchConfig;
-        use crate::shell::worker_lane::test_support::{Gate, OpenOnDrop, wait_for};
+        use crate::worker_lane::test_support::{Gate, OpenOnDrop, wait_for};
         let gate = Arc::new(Gate::default());
         let _open = OpenOnDrop(Arc::clone(&gate));
         for round in 0..2 {

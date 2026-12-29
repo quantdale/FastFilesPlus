@@ -34,11 +34,11 @@ use windows::Win32::Graphics::Direct2D::{ID2D1Brush, ID2D1DeviceContext};
 use windows::Win32::Graphics::Gdi::{ClientToScreen, InvalidateRect};
 use windows_core::Interface;
 
-use crate::shell::worker_lane::{WorkerLifetimeConfig, WorkerSpawner};
 use crate::shell_bridge::{
     BridgeDriveMetadata, BridgeFileItem, BridgeHwnd, BridgePoint, BridgeRectF,
     StorageAnalysisCallbacks, StorageAnalysisHost,
 };
+use crate::worker_lane::{WorkerLifetimeConfig, WorkerSpawner};
 
 const K_MAX_LEADERBOARD_ROWS: usize = 200;
 /// Maximum number of `(tree_generation, ruleset_revision, category_filter, use_allocated)`
@@ -3103,7 +3103,7 @@ mod tests {
 
     #[test]
     fn s10_failed_worker_start_settles_and_the_same_request_can_be_retried() {
-        use crate::shell::worker_lane::test_support::lifetime_with_failures;
+        use crate::worker_lane::test_support::lifetime_with_failures;
         use std::sync::atomic::AtomicUsize;
 
         let failing = Arc::new(AtomicUsize::new(3));
@@ -3163,7 +3163,7 @@ mod tests {
 
     #[test]
     fn s10_crash_on_a_superseded_request_leaves_the_newer_one_alone() {
-        use crate::shell::worker_lane::test_support::{Gate, OpenOnDrop, wait_for};
+        use crate::worker_lane::test_support::{Gate, OpenOnDrop, wait_for};
         let gate = Arc::new(Gate::default());
         let _open = OpenOnDrop(Arc::clone(&gate));
         let mut view = StorageAnalysisView::new();
@@ -3206,7 +3206,7 @@ mod tests {
 
     #[test]
     fn s10_switching_tabs_while_a_filter_is_pending_shows_no_rows_of_the_old_filter() {
-        use crate::shell::worker_lane::test_support::{Gate, OpenOnDrop};
+        use crate::worker_lane::test_support::{Gate, OpenOnDrop};
         let gate = Arc::new(Gate::default());
         let _open = OpenOnDrop(Arc::clone(&gate));
         let mut view = StorageAnalysisView::new();

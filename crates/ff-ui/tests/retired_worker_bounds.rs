@@ -7,16 +7,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use ff_ui::app_messages::{WM_APP_ICON_READY, WM_APP_THUMBNAIL_READY};
 use ff_ui::features::{PreviewController, PreviewDeliverySlot, PreviewProvider, QuickLookWindow};
-use ff_ui::shell::icon_cache::{IconCache, IconCacheBudget, WM_APP_ICON_READY};
+use ff_ui::shell::icon_cache::{IconCache, IconCacheBudget};
 use ff_ui::shell::thumbnail_cache::{
     ContentRevision, ThumbnailCache, ThumbnailCacheBudget, ThumbnailCacheMetrics,
-    WM_APP_THUMBNAIL_READY,
-};
-use ff_ui::shell::worker_lane::{
-    K_MAX_IMAGE_WORKERS, K_MAX_PREVIEW_WORKERS, WorkerLifetimeConfig, WorkerPool,
 };
 use ff_ui::shell_bridge::{BridgeHwnd, BridgePreviewDescriptor, BridgePreviewState, PreviewHost};
+use ff_ui::worker_lane::{
+    K_MAX_IMAGE_WORKERS, K_MAX_PREVIEW_WORKERS, WorkerLifetimeConfig, WorkerPool,
+};
 use ff_ui_core::preview_model::{MatchResult, PreviewKind, PreviewResult, PreviewState};
 use ff_ui_win32::guards::{OwnedHbitmap, OwnedHicon};
 use parking_lot::{Condvar, Mutex, MutexGuard};

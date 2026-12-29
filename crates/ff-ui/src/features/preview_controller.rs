@@ -29,7 +29,7 @@ use ff_ui_win32::guards::{CoInitGuard, OwnedHandle, OwnedHbitmap};
 use ff_ui_win32::util::{from_wide, to_wide_null};
 use parking_lot::{Condvar, Mutex};
 
-use crate::shell::worker_lane::WorkerPool;
+use crate::worker_lane::WorkerPool;
 use windows::Win32::Foundation::{
     ERROR_ACCESS_DENIED, GENERIC_READ, GetLastError, HWND, INVALID_HANDLE_VALUE, LPARAM, SIZE,
     WPARAM,
