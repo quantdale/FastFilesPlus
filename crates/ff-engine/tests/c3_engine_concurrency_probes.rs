@@ -5096,3 +5096,70 @@ fn p8_retry_exhaustion_still_delivers_the_last_state() {
         committed
     );
 }
+
+/// A change made after a folder is listed but before its watch runs must still reach clients.
+#[test]
+fn change_between_listing_and_watching_is_published() {
+    use ff_engine::ui_server::UiServerDirectoryHookPoint;
+    use ff_protocol::windows_path::windows_path_equal_u16;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let dir = tmp.path().join("watched");
+    fs::create_dir_all(&dir).expect("dir");
+    fs::write(dir.join("before.txt"), b"1").expect("before");
+    let dir_u16 = to_u16(&dir.to_string_lossy());
+
+    let pipeline = Arc::new(IndexPipeline::new());
+    assert!(pipeline.open(&tmp.path().join("gap.db").to_string_lossy(), None));
+    let harness = UiHarness::start("watch_gap", Arc::clone(&pipeline));
+    let client = connect_pipe_client(&harness.pipe_name);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let send = |kind: UiMessageType, payload: &[u8]| {
+        assert!(PipeFraming::write_frame_overlapped(
+            &client,
+            kind.to_u16(),
+            payload,
+            None,
+            Some(deadline),
+        ));
+    };
+    send(UiMessageType::Subscribe, &[]);
+    let ack_frame = read_ui_frame_timeout(&client, Duration::from_secs(2)).expect("SubscribeAck");
+    let ack = SubscribeAckPayload::decode(&ack_frame.payload).expect("decode SubscribeAck");
+    let prefix = String::from_utf16_lossy(&ack.section_name);
+
+    let hooked_dir = dir.clone();
+    let hooked_path = dir_u16.clone();
+    harness
+        .server
+        .set_directory_hook_for_testing(Some(Arc::new(move |point, path| {
+            if point == UiServerDirectoryHookPoint::AfterInsertBeforeWatchRegister
+                && windows_path_equal_u16(path, &hooked_path)
+            {
+                fs::write(hooked_dir.join("in_the_gap.txt"), b"2").expect("gap file");
+            }
+        })));
+    let request = RequestDirectoryPayload {
+        path: dir_u16.clone(),
+    };
+    send(UiMessageType::RequestDirectory, &request.encode().unwrap());
+
+    let listed = || {
+        let g = harness.snapshot_publisher.current_generation();
+        read_mapped_snapshot_section(&format!("{prefix}.{g}"), g).is_some_and(|snap| {
+            snap.iter().any(|(p, d)| {
+                windows_path_equal_u16(p, &dir_u16)
+                    && d.entries
+                        .iter()
+                        .any(|e| String::from_utf16_lossy(&e.name) == "in_the_gap.txt")
+            })
+        })
+    };
+    while !listed() {
+        assert!(
+            Instant::now() < deadline,
+            "a file created before the watch ran was never listed"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}

@@ -3024,6 +3024,11 @@ impl UiServer {
                 let _ = self.watcher.unwatch_if_token(&work.path_u16, owner_token);
                 return;
             }
+            // The folder was listed before its watch was running, so a change in between was
+            // never reported. Read it again now that later changes are.
+            if installed && self.refresh_if_changed_since_listing(&work.path_u16, owner_token) {
+                return;
+            }
         }
 
         // Free if clients can already read this listing.
@@ -3069,6 +3074,23 @@ impl UiServer {
         if evicted && self.running.load(Ordering::Acquire) {
             self.publish_snapshot();
         }
+    }
+
+    /// Lists `path_u16` again and publishes it if it no longer matches what `owner_token` holds.
+    fn refresh_if_changed_since_listing(&self, path_u16: &[u16], owner_token: u64) -> bool {
+        let key: Vec<u16> = path_u16.iter().map(|&c| fold_ascii_char(c)).collect();
+        let (fresh, _) = self.enumerate_degraded_to_snapshot(path_u16);
+        let changed = self
+            .working_set
+            .lock()
+            .directories
+            .get(&key)
+            .is_some_and(|e| e.owner_token == owner_token && e.directory != fresh);
+        if changed {
+            // Lists once more under the ordinary change path, which also reports failures.
+            self.on_watched_directory_changed(path_u16, owner_token, true);
+        }
+        changed
     }
 
     fn on_watched_directory_changed(
