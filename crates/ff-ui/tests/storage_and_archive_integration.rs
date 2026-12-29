@@ -907,6 +907,7 @@ fn s4_s5_s6_s7_end_to_end_scanner_custom_categories_views_and_concurrent_replace
 
     // Reclassify BOTH views in-memory with zero rescan.
     disk_map.set_category_ruleset(Arc::clone(&committed_rs_v2));
+    assert!(disk_map.wait_for_classification(Duration::from_secs(5)));
     analysis.set_category_ruleset(Arc::clone(&committed_rs_v2));
     analysis.set_active_category_filter(moved_idx as i8);
     analysis.set_active_tab(LeaderboardTab::FileExtensions);

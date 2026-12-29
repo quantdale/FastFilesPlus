@@ -2,6 +2,7 @@
 
 pub mod category_engine;
 pub mod ranking;
+mod shared;
 pub mod tree;
 pub mod treemap;
 
@@ -15,6 +16,7 @@ pub use ranking::{
     StorageRankingKey, StorageRankingSnapshot, compute_storage_ranking_snapshot,
     compute_storage_ranking_snapshot_cancellable,
 };
+pub use shared::Shared;
 pub use tree::{
     AllocationCoverage, CategorySummary, ExtensionSummary, K_STORAGE_CATEGORY_APPS,
     K_STORAGE_CATEGORY_ARCHIVES, K_STORAGE_CATEGORY_AUDIO, K_STORAGE_CATEGORY_CODE,
@@ -23,8 +25,8 @@ pub use tree::{
     K_STORAGE_CATEGORY_VMS, K_STORAGE_FLAG_ALLOCATED_KNOWN, K_STORAGE_FLAG_ALLOCATED_PARTIAL,
     K_STORAGE_FLAG_CLOUD_PLACEHOLDER, K_STORAGE_FLAG_DIR, K_STORAGE_FLAG_HARD_LINK_ALIAS,
     K_STORAGE_FLAG_IDENTITY_UNCERTAIN, K_STORAGE_FLAG_PARTIAL, K_STORAGE_FLAG_SPARSE_OR_COMPRESSED,
-    ScanCoverageStatus, StorageFileIdentity, StorageNode, StorageTree, format_node_allocated_label,
-    format_summary_allocated_label,
+    ScanCoverageStatus, StorageClassification, StorageFileIdentity, StorageNode, StorageTree,
+    StorageTreePayload, format_node_allocated_label, format_summary_allocated_label,
 };
 pub use treemap::{
     CushionSurface, CushionTreemap, K_TREEMAP_MAX_DIMENSION, K_TREEMAP_MAX_PIXELS,
@@ -97,27 +99,30 @@ impl BoundedStorageTreeCache {
         self.entries.push_back((scope_key, tree));
     }
 
-    /// Updates an existing cached entry for `scope_key` (if present) by marking it
-    /// incomplete with `status` so cancelled or failed cached results never look complete.
-    pub fn mark_incomplete(&mut self, scope_key: &str, status: ScanCoverageStatus) {
-        if let Some((_, existing)) = self.entries.iter_mut().find(|(k, _)| k == scope_key) {
-            let mut updated = (**existing).clone();
-            updated.mark_coverage_status(status);
-            *existing = Arc::new(updated);
-        }
+    /// Marks the cached entry for `scope_key` (if present) incomplete with `status` so
+    /// cancelled or failed cached results never look complete. The new revision shares its
+    /// bulk data with the old one and is returned for the views to adopt (S8).
+    pub fn mark_incomplete(
+        &mut self,
+        scope_key: &str,
+        status: ScanCoverageStatus,
+    ) -> Option<Arc<StorageTree>> {
+        let (_, existing) = self.entries.iter_mut().find(|(k, _)| k == scope_key)?;
+        Arc::make_mut(existing).mark_coverage_status(status);
+        Some(Arc::clone(existing))
     }
 
-    /// Reclassifies all cached trees in-memory using `ruleset` without re-scanning the filesystem.
-    pub fn reclassify_with_ruleset(
-        &mut self,
-        ruleset: &StorageCategoryRuleset,
-        use_allocated_for_order: bool,
-    ) {
-        for (_, existing) in &mut self.entries {
-            let mut updated = (**existing).clone();
-            updated.reclassify_with_ruleset(ruleset, use_allocated_for_order);
-            *existing = Arc::new(updated);
+    /// Replaces the cached revision of `scope_key` when `tree` is a newer revision of the
+    /// same scanned data. Entries holding other data are left alone.
+    pub fn adopt_revision(&mut self, scope_key: &str, tree: &Arc<StorageTree>) -> bool {
+        let Some((_, existing)) = self.entries.iter_mut().find(|(k, _)| k == scope_key) else {
+            return false;
+        };
+        if !Shared::ptr_eq(&existing.nodes, &tree.nodes) {
+            return false;
         }
+        *existing = Arc::clone(tree);
+        true
     }
 
     pub fn clear(&mut self) {

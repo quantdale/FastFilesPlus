@@ -5,15 +5,15 @@
 
 use std::collections::VecDeque;
 use std::ffi::c_void;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use ff_protocol::windows_path::windows_path_equal;
 use ff_ui_core::seams::treemap_semantics::treemap_format_size;
 use ff_ui_core::storage::{
-    AllocationCoverage, CategorySummary, CushionTreemap, ScanCoverageStatus,
+    AllocationCoverage, CategorySummary, CushionTreemap, ScanCoverageStatus, Shared,
     StorageCategoryRuleset, StorageRankingKey, StorageRankingSnapshot, StorageTree,
     compute_storage_ranking_snapshot_cancellable, format_node_allocated_label,
     format_summary_allocated_label,
@@ -33,6 +33,7 @@ use windows::Win32::Graphics::Direct2D::{ID2D1Brush, ID2D1DeviceContext};
 use windows::Win32::Graphics::Gdi::{ClientToScreen, InvalidateRect};
 use windows_core::Interface;
 
+use crate::shell::worker_lane::{WorkerLifetimeConfig, WorkerSpawner};
 use crate::shell_bridge::{
     BridgeDriveMetadata, BridgeFileItem, BridgeHwnd, BridgePoint, BridgeRectF,
     StorageAnalysisCallbacks, StorageAnalysisHost,
@@ -74,6 +75,8 @@ pub struct StorageRankingStats {
     pub cached_variants: usize,
     pub cached_bytes: usize,
     pub pending: bool,
+    /// Rankings that could not be computed because no worker started or the worker failed.
+    pub failed_jobs: u64,
 }
 
 struct RankingRequest {
@@ -88,6 +91,11 @@ struct RankingWorkerShared {
     pending_request: Option<RankingRequest>,
     active_cancel: Option<Arc<AtomicBool>>,
     ready_snapshot: Option<StorageRankingSnapshot>,
+    /// The request whose computation failed while it was still wanted.
+    failed_key: Option<StorageRankingKey>,
+    /// Whether a worker exists that will look at `pending_request` again.
+    worker_live: bool,
+    failed_jobs: u64,
     callbacks: Option<Arc<StorageAnalysisCallbacks>>,
     stop: bool,
     completed_jobs: u64,
@@ -122,6 +130,7 @@ enum HitKind {
     ClearCategoryFilter,
     LeaderboardTabBtn,
     LeaderboardRow,
+    RetryRanking,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -319,6 +328,97 @@ impl ScrollbarState {
     }
 }
 
+/// Computes requests until none is left, then exits. A panic ends only the request that
+/// caused it; a newer request still runs, and the failed one is reported if it is current.
+fn run_ranking_worker(
+    sync: &(Mutex<RankingWorkerShared>, Condvar),
+    hwnd_raw: &AtomicIsize,
+    before: impl Fn(StorageRankingKey),
+) {
+    let (lock, cv) = sync;
+    loop {
+        let req = {
+            let mut st = lock.lock();
+            let next = if st.stop {
+                None
+            } else {
+                st.pending_request.take()
+            };
+            let Some(r) = next else {
+                st.worker_live = false;
+                cv.notify_all();
+                return;
+            };
+            st.active_cancel = Some(Arc::clone(&r.cancel));
+            r
+        };
+
+        let RankingRequest {
+            key,
+            tree,
+            ruleset,
+            cancel,
+        } = req;
+        let computed = catch_unwind(AssertUnwindSafe(|| {
+            before(key);
+            compute_storage_ranking_snapshot_cancellable(
+                &tree,
+                &ruleset,
+                key.category_filter,
+                key.use_allocated,
+                K_MAX_LEADERBOARD_ROWS,
+                || cancel.load(Ordering::Relaxed),
+            )
+        }));
+        // Drop heavy tree & ruleset references before locking.
+        drop(tree);
+        drop(ruleset);
+
+        let cb_to_notify = {
+            let mut st = lock.lock();
+            st.active_cancel = None;
+            let wanted = !cancel.load(Ordering::Acquire) && !st.stop;
+            let settled = match computed {
+                Ok(Some(mut snap)) if wanted => {
+                    st.completed_jobs = st.completed_jobs.saturating_add(1);
+                    st.last_scratch_bytes = snap.scratch_bytes;
+                    st.peak_scratch_bytes = st.peak_scratch_bytes.max(snap.scratch_bytes);
+                    snap.key = Some(key);
+                    st.ready_snapshot = Some(snap);
+                    true
+                }
+                Ok(_) => {
+                    st.cancelled_jobs = st.cancelled_jobs.saturating_add(1);
+                    false
+                }
+                Err(_) => {
+                    st.failed_jobs = st.failed_jobs.saturating_add(1);
+                    if wanted {
+                        st.failed_key = Some(key);
+                    }
+                    wanted
+                }
+            };
+            cv.notify_all();
+            settled.then(|| st.callbacks.clone()).flatten()
+        };
+
+        if let Some(cb) = cb_to_notify {
+            (cb.on_request_repaint)();
+        }
+        let raw = hwnd_raw.load(Ordering::Acquire);
+        if raw != 0 {
+            // SAFETY: Waking the owner window asynchronously from the ranking worker.
+            unsafe {
+                let _ = InvalidateRect(Some(HWND(raw as *mut c_void)), None, false);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+type RankingHook = Arc<dyn Fn(StorageRankingKey) + Send + Sync>;
+
 /// Fluent 2 Storage Analytics dashboard view.
 pub struct StorageAnalysisView {
     callbacks: Option<Arc<StorageAnalysisCallbacks>>,
@@ -349,7 +449,12 @@ pub struct StorageAnalysisView {
     ranking_pending: bool,
     in_flight_ranking_key: Option<StorageRankingKey>,
     ranking_sync: Arc<(Mutex<RankingWorkerShared>, Condvar)>,
-    ranking_worker: Option<JoinHandle<()>>,
+    /// The current request, when it ended without a result. Only an explicit retry or a
+    /// different request leaves this state; painting never does.
+    failed_ranking_key: Option<StorageRankingKey>,
+    ranking_spawner: WorkerSpawner,
+    #[cfg(test)]
+    before_ranking: Option<RankingHook>,
     cache_hits: u64,
     cache_misses: u64,
     full_tree_passes_on_paint: u64,
@@ -390,21 +495,18 @@ pub struct StorageAnalysisView {
 
 impl Drop for StorageAnalysisView {
     fn drop(&mut self) {
-        {
-            let (lock, cv) = &*self.ranking_sync;
-            let mut st = lock.lock();
-            st.stop = true;
-            if let Some(cancel) = st.active_cancel.as_ref() {
-                cancel.store(true, Ordering::Release);
-            }
-            st.pending_request = None;
-            st.ready_snapshot = None;
-            st.callbacks = None;
-            cv.notify_all();
+        // A running worker notices the cancellation within a few thousand nodes and exits.
+        let (lock, cv) = &*self.ranking_sync;
+        let mut st = lock.lock();
+        st.stop = true;
+        if let Some(cancel) = st.active_cancel.as_ref() {
+            cancel.store(true, Ordering::Release);
         }
-        if let Some(handle) = self.ranking_worker.take() {
-            let _ = handle.join();
-        }
+        let dropped = (st.pending_request.take(), st.ready_snapshot.take());
+        st.callbacks = None;
+        cv.notify_all();
+        drop(st);
+        drop(dropped);
     }
 }
 
@@ -442,7 +544,10 @@ impl StorageAnalysisView {
             ranking_pending: false,
             in_flight_ranking_key: None,
             ranking_sync: Arc::new((Mutex::new(RankingWorkerShared::default()), Condvar::new())),
-            ranking_worker: None,
+            failed_ranking_key: None,
+            ranking_spawner: WorkerLifetimeConfig::default().spawner,
+            #[cfg(test)]
+            before_ranking: None,
             cache_hits: 0,
             cache_misses: 0,
             full_tree_passes_on_paint: 0,
@@ -585,6 +690,21 @@ impl StorageAnalysisView {
         self.ranking_pending
     }
 
+    /// Whether the current ranking ended without a result and waits for a retry (S10).
+    #[must_use]
+    pub fn has_ranking_failed(&self) -> bool {
+        self.failed_ranking_key.is_some()
+    }
+
+    /// Requests the current ranking again after it failed. Needs no new tree or selection.
+    pub fn retry_ranking(&mut self) {
+        if self.failed_ranking_key.take().is_some() {
+            self.request_or_apply_ranking();
+            self.layout_dirty = true;
+            self.notify_repaint();
+        }
+    }
+
     #[must_use]
     pub fn tab_counts(&self) -> [usize; 4] {
         self.tab_counts
@@ -647,29 +767,31 @@ impl StorageAnalysisView {
             cached_variants: self.ranking_cache.len(),
             cached_bytes,
             pending: self.ranking_pending,
+            failed_jobs: st.failed_jobs,
         }
     }
 
     /// Marks any displayed tree visibly incomplete when a scan is cancelled or fails
-    /// after an intermediate snapshot was already shown.
+    /// after an intermediate snapshot was already shown. Rankings do not depend on coverage
+    /// and stay valid (S8).
     pub fn mark_incomplete(&mut self, status: ScanCoverageStatus) {
         self.scanning = false;
-        if let Some(existing) = self.tree.as_ref() {
-            let mut updated = (**existing).clone();
-            updated.mark_coverage_status(status);
-            self.cancel_pending_ranking();
-            self.tree = Some(Arc::new(updated));
-            self.tree_generation = self.tree_generation.wrapping_add(1).max(1);
-            self.ranking_cache.clear();
-            self.active_snapshot = None;
-            self.leaderboard_rows.clear();
-            self.tab_counts = [0; 4];
-            self.largest_folder_node_idx = u32::MAX;
-            self.category_layouts.clear();
-            self.request_or_apply_ranking();
+        if let Some(existing) = self.tree.as_mut() {
+            Arc::make_mut(existing).mark_coverage_status(status);
+            self.materialize_rows_from_active_snapshot();
         }
         self.layout_dirty = true;
         self.notify_repaint();
+    }
+
+    /// Replaces the displayed tree by another revision of the same scanned data, keeping
+    /// rankings and selection. Other trees are ignored.
+    pub(crate) fn adopt_revision(&mut self, tree: &Arc<StorageTree>) {
+        if let Some(existing) = self.tree.as_mut()
+            && Shared::ptr_eq(&existing.nodes, &tree.nodes)
+        {
+            *existing = Arc::clone(tree);
+        }
     }
 
     /// Returns a concise coverage/accounting summary for the current tree (or empty if none).
@@ -724,6 +846,8 @@ impl StorageAnalysisView {
             self.request_or_apply_ranking();
             self.layout_dirty = true;
             self.notify_repaint();
+        } else {
+            self.retry_ranking();
         }
     }
 
@@ -736,6 +860,7 @@ impl StorageAnalysisView {
             self.layout_dirty = true;
             self.notify_repaint();
         }
+        self.retry_ranking();
     }
 
     /// Applies any completed off-thread ranking matching the current revision and returns
@@ -827,90 +952,55 @@ impl StorageAnalysisView {
         })
     }
 
-    fn ensure_ranking_worker(&mut self) {
-        if self.ranking_worker.is_some() {
-            return;
+    /// Hands `req` to the ranking worker, starting one if none exists. Returns `false` when
+    /// no worker can be started; nothing is left queued then.
+    fn submit_ranking(&self, req: RankingRequest) -> bool {
+        let (lock, _) = &*self.ranking_sync;
+        let dropped_old;
+        let start_worker = {
+            let mut st = lock.lock();
+            if let Some(active_cancel) = st.active_cancel.as_ref() {
+                active_cancel.store(true, Ordering::Release);
+            }
+            dropped_old = (st.pending_request.replace(req), st.ready_snapshot.take());
+            st.failed_key = None;
+            !std::mem::replace(&mut st.worker_live, true)
+        };
+        drop(dropped_old);
+        if !start_worker {
+            return true;
         }
         let sync = Arc::clone(&self.ranking_sync);
         let hwnd_raw = Arc::clone(&self.owner_hwnd_raw);
-        let handle = thread::Builder::new()
-            .name("ff-storage-ranking".to_owned())
-            .spawn(move || {
-                let (lock, cv) = &*sync;
-                loop {
-                    let req = {
-                        let mut st = lock.lock();
-                        while !st.stop && st.pending_request.is_none() {
-                            cv.wait(&mut st);
-                        }
-                        if st.stop {
-                            return;
-                        }
-                        let Some(r) = st.pending_request.take() else {
-                            continue;
-                        };
-                        st.active_cancel = Some(Arc::clone(&r.cancel));
-                        r
-                    };
-
-                    let RankingRequest {
-                        key,
-                        tree,
-                        ruleset,
-                        cancel,
-                    } = req;
-                    let computed = compute_storage_ranking_snapshot_cancellable(
-                        &tree,
-                        &ruleset,
-                        key.category_filter,
-                        key.use_allocated,
-                        K_MAX_LEADERBOARD_ROWS,
-                        || cancel.load(Ordering::Relaxed),
-                    );
-                    // Drop heavy tree & ruleset references before locking or parking.
-                    drop(tree);
-                    drop(ruleset);
-
-                    let was_cancelled = cancel.load(Ordering::Acquire);
-                    let cb_to_notify = {
-                        let mut st = lock.lock();
-                        st.active_cancel = None;
-                        if let Some(mut snap) = computed
-                            && !was_cancelled
-                            && !st.stop
-                        {
-                            st.completed_jobs = st.completed_jobs.saturating_add(1);
-                            st.last_scratch_bytes = snap.scratch_bytes;
-                            st.peak_scratch_bytes = st.peak_scratch_bytes.max(snap.scratch_bytes);
-                            snap.key = Some(key);
-                            st.ready_snapshot = Some(snap);
-                            cv.notify_all();
-                            st.callbacks.as_ref().map(Arc::clone)
-                        } else {
-                            st.cancelled_jobs = st.cancelled_jobs.saturating_add(1);
-                            cv.notify_all();
-                            None
-                        }
-                    };
-
-                    if let Some(cb) = cb_to_notify {
-                        (cb.on_request_repaint)();
+        #[cfg(test)]
+        let before = self.before_ranking.clone();
+        let started = (self.ranking_spawner)(
+            "ff-storage-ranking",
+            Box::new(move || {
+                run_ranking_worker(&sync, &hwnd_raw, |_key| {
+                    #[cfg(test)]
+                    if let Some(before) = before.as_ref() {
+                        before(_key);
                     }
-                    let raw = hwnd_raw.load(Ordering::Acquire);
-                    if raw != 0 {
-                        // SAFETY: Waking the owner window asynchronously from the ranking worker.
-                        unsafe {
-                            let _ = InvalidateRect(Some(HWND(raw as *mut c_void)), None, false);
-                        }
-                    }
-                }
-            })
-            .ok();
-        self.ranking_worker = handle;
+                });
+            }),
+        );
+        if started.is_ok() {
+            return true;
+        }
+        let refused = {
+            let mut st = lock.lock();
+            st.worker_live = false;
+            st.failed_jobs = st.failed_jobs.saturating_add(1);
+            st.pending_request.take()
+        };
+        drop(refused);
+        false
     }
 
     fn cancel_pending_ranking(&mut self) {
         self.in_flight_ranking_key = None;
+        self.failed_ranking_key = None;
         self.ranking_pending = false;
         let dropped_req;
         let dropped_snap;
@@ -922,6 +1012,7 @@ impl StorageAnalysisView {
             }
             dropped_req = st.pending_request.take();
             dropped_snap = st.ready_snapshot.take();
+            st.failed_key = None;
             cv.notify_all();
         }
         drop(dropped_req);
@@ -961,7 +1052,7 @@ impl StorageAnalysisView {
         };
 
         if self.active_snapshot.as_ref().and_then(|s| s.key) == Some(key) {
-            self.ranking_pending = false;
+            self.cancel_pending_ranking();
             self.materialize_rows_from_active_snapshot();
             return;
         }
@@ -990,45 +1081,38 @@ impl StorageAnalysisView {
             self.largest_folder_node_idx = u32::MAX;
             self.category_layouts.clear();
         }
-        self.ranking_pending = true;
-
         if self.in_flight_ranking_key == Some(key) {
+            self.ranking_pending = true;
             return;
         }
-        self.ensure_ranking_worker();
-
         let Some(tree) = self.tree.as_ref().map(Arc::clone) else {
             return;
         };
-        let ruleset = Arc::clone(&self.category_ruleset);
-        let cancel = Arc::new(AtomicBool::new(false));
-        let req = RankingRequest {
+        // Pending is published only once a worker is known to exist (S10).
+        let admitted = self.submit_ranking(RankingRequest {
             key,
             tree,
-            ruleset,
-            cancel,
-        };
-        self.in_flight_ranking_key = Some(key);
-        let dropped_old;
-        {
-            let (lock, cv) = &*self.ranking_sync;
-            let mut st = lock.lock();
-            if let Some(active_cancel) = st.active_cancel.as_ref() {
-                active_cancel.store(true, Ordering::Release);
-            }
-            dropped_old = st.pending_request.replace(req);
-            st.ready_snapshot = None;
-            cv.notify_one();
-        }
-        drop(dropped_old);
+            ruleset: Arc::clone(&self.category_ruleset),
+            cancel: Arc::new(AtomicBool::new(false)),
+        });
+        self.ranking_pending = admitted;
+        self.in_flight_ranking_key = admitted.then_some(key);
+        self.failed_ranking_key = (!admitted).then_some(key);
     }
 
     fn poll_ready_ranking(&mut self) -> bool {
-        let ready = {
+        let (ready, failed) = {
             let (lock, _) = &*self.ranking_sync;
             let mut st = lock.lock();
-            st.ready_snapshot.take()
+            (st.ready_snapshot.take(), st.failed_key.take())
         };
+        // A failure settles only the request it belongs to.
+        if failed.is_some() && failed == self.in_flight_ranking_key {
+            self.in_flight_ranking_key = None;
+            self.ranking_pending = false;
+            self.failed_ranking_key = failed;
+            self.layout_dirty = true;
+        }
         let Some(snap) = ready else {
             return false;
         };
@@ -1099,10 +1183,8 @@ impl StorageAnalysisView {
         if tree.nodes.is_empty() {
             return;
         }
-        if let Some(key) = snap.key
-            && (key.tree_generation != self.tree_generation
-                || key.ruleset_revision != self.category_ruleset.revision())
-        {
+        // Rows of another tree, ruleset, filter or metric must never become clickable.
+        if snap.key != self.desired_ranking_key() {
             return;
         }
 
@@ -1497,6 +1579,12 @@ impl StorageAnalysisView {
                     index: row as i32,
                 };
             }
+            if self.has_ranking_failed() && cy <= self.leaderboard_rows_top_y + 64.0 {
+                return HitTarget {
+                    kind: HitKind::RetryRanking,
+                    index: -1,
+                };
+            }
         }
         HitTarget::default()
     }
@@ -1595,6 +1683,7 @@ impl StorageAnalysisView {
                 let idx = hit.index as usize;
                 self.select_leaderboard_row(idx, false);
             }
+            HitKind::RetryRanking => self.retry_ranking(),
             HitKind::None => {}
         }
     }
@@ -2202,6 +2291,8 @@ impl StorageAnalysisView {
         if self.leaderboard_rows.is_empty() {
             let msg = if self.scanning {
                 "Scanning storage\u{2026}"
+            } else if self.has_ranking_failed() {
+                "Rankings could not be updated. Click here or press Enter to try again."
             } else if self.ranking_pending {
                 "Updating rankings\u{2026}"
             } else if self.tree.is_none() {
@@ -2475,6 +2566,10 @@ impl StorageAnalysisHost for StorageAnalysisView {
     }
 
     fn on_key_down(&mut self, vk: u16, _ctrl: bool, _shift: bool) -> bool {
+        if vk == 0x0D && self.has_ranking_failed() {
+            self.retry_ranking();
+            return true;
+        }
         if self.leaderboard_rows.is_empty() {
             return false;
         }
@@ -2905,5 +3000,158 @@ mod tests {
             view.leaderboard_row_summary(0).unwrap().name,
             "final_doc.pdf"
         );
+    }
+
+    fn small_tree() -> Arc<StorageTree> {
+        let mut tree = StorageTree::new();
+        tree.root_path = r"C:\Small".to_owned();
+        tree.nodes.push(StorageNode {
+            parent_idx: u32::MAX,
+            first_child_idx: 1,
+            child_count: 2,
+            flags: K_STORAGE_FLAG_DIR | K_STORAGE_FLAG_ALLOCATED_KNOWN,
+            ..Default::default()
+        });
+        for (name, bytes) in [("a.pdf", 300), ("b.rs", 200)] {
+            let (name_offset, name_len) = tree.append_name(name);
+            let (ext_id, category_index) = tree.intern_extension_for_name(name);
+            tree.nodes.push(StorageNode {
+                parent_idx: 0,
+                name_offset,
+                name_len,
+                ext_id,
+                category_index,
+                flags: K_STORAGE_FLAG_ALLOCATED_KNOWN,
+                logical_bytes: bytes,
+                allocated_bytes: bytes,
+                ..Default::default()
+            });
+        }
+        tree.finalize_rollups_at(false, 134_100_000_000_000_000);
+        Arc::new(tree)
+    }
+
+    const SETTLE: Duration = Duration::from_secs(10);
+
+    #[test]
+    fn s10_failed_worker_start_settles_and_the_same_request_can_be_retried() {
+        use crate::shell::worker_lane::test_support::lifetime_with_failures;
+        use std::sync::atomic::AtomicUsize;
+
+        let failing = Arc::new(AtomicUsize::new(3));
+        let mut view = StorageAnalysisView::new();
+        view.ranking_spawner = lifetime_with_failures(4, &failing).spawner;
+        view.set_bounds(BridgeRectF {
+            left: 0.0,
+            top: 0.0,
+            right: 1200.0,
+            bottom: 2000.0,
+        });
+        view.set_tree(Some(small_tree()));
+        let generation = view.tree_generation;
+        assert!(view.has_ranking_failed() && !view.is_ranking_pending());
+        assert_eq!(view.leaderboard_row_count(), 0);
+
+        // Painting and polling never start a worker again.
+        for _ in 0..100 {
+            let _ = view.poll_and_apply_ranking();
+        }
+        assert_eq!(failing.load(Ordering::SeqCst), 2);
+
+        // Selecting the same tab again retries, and so does the key.
+        view.set_active_tab(LeaderboardTab::LargestFiles);
+        assert_eq!(failing.load(Ordering::SeqCst), 1);
+        assert!(view.on_key_down(0x0D, false, false));
+        assert_eq!(failing.load(Ordering::SeqCst), 0);
+        assert!(view.has_ranking_failed());
+
+        // Clicking the message succeeds without a new tree or a different selection.
+        view.rebuild_layout();
+        let (x, y) = (view.content_left + 40.0, view.leaderboard_rows_top_y + 20.0);
+        assert!(view.on_lbutton_down(x, y));
+        assert!(view.wait_for_ranking_ready(SETTLE));
+        assert!(!view.has_ranking_failed());
+        assert_eq!(view.leaderboard_row_count(), 2);
+        assert_eq!(view.tree_generation, generation);
+        assert_eq!(view.ranking_stats().failed_jobs, 3);
+    }
+
+    #[test]
+    fn s10_worker_crash_fails_its_own_request_and_retries_recover() {
+        let mut view = StorageAnalysisView::new();
+        let crash = Arc::new(AtomicBool::new(true));
+        let left = Arc::clone(&crash);
+        view.before_ranking = Some(Arc::new(move |_| {
+            assert!(!left.swap(false, Ordering::SeqCst), "injected crash");
+        }));
+        view.set_tree(Some(small_tree()));
+        assert!(view.wait_for_ranking_ready(SETTLE));
+        assert!(view.has_ranking_failed());
+        view.retry_ranking();
+        assert!(view.wait_for_ranking_ready(SETTLE));
+        assert!(!view.has_ranking_failed());
+        assert_eq!(view.leaderboard_row_count(), 2);
+    }
+
+    #[test]
+    fn s10_crash_on_a_superseded_request_leaves_the_newer_one_alone() {
+        use crate::shell::worker_lane::test_support::{Gate, OpenOnDrop, wait_for};
+        let gate = Arc::new(Gate::default());
+        let _open = OpenOnDrop(Arc::clone(&gate));
+        let mut view = StorageAnalysisView::new();
+        let hold = Arc::clone(&gate);
+        view.before_ranking = Some(Arc::new(move |key| {
+            if key.category_filter < 0 {
+                hold.pass();
+                panic!("injected crash");
+            }
+        }));
+        view.set_tree(Some(small_tree()));
+        wait_for("the first request to run", || gate.entered() == 1);
+        let documents = ff_ui_core::storage::K_STORAGE_CATEGORY_DOCUMENTS as i8;
+        view.set_active_category_filter(documents);
+        gate.open();
+        assert!(view.wait_for_ranking_ready(SETTLE));
+        assert!(
+            !view.has_ranking_failed(),
+            "the stale crash reached a newer request"
+        );
+        assert_eq!(view.leaderboard_row_count(), 1);
+        assert_eq!(view.leaderboard_row_summary(0).unwrap().name, "a.pdf");
+    }
+
+    #[test]
+    fn s10_returning_to_an_abandoned_request_computes_it_again() {
+        let mut view = StorageAnalysisView::new();
+        view.set_tree(Some(small_tree()));
+        assert!(view.wait_for_ranking_ready(SETTLE));
+        let documents = ff_ui_core::storage::K_STORAGE_CATEGORY_DOCUMENTS as i8;
+        view.set_active_category_filter(documents);
+        view.set_active_category_filter(-1);
+        assert_eq!(view.leaderboard_row_count(), 2);
+        std::thread::sleep(Duration::from_millis(50));
+        let _ = view.poll_and_apply_ranking();
+        view.set_active_category_filter(documents);
+        assert!(view.wait_for_ranking_ready(SETTLE));
+        assert_eq!(view.leaderboard_row_count(), 1);
+    }
+
+    #[test]
+    fn s10_switching_tabs_while_a_filter_is_pending_shows_no_rows_of_the_old_filter() {
+        use crate::shell::worker_lane::test_support::{Gate, OpenOnDrop};
+        let gate = Arc::new(Gate::default());
+        let _open = OpenOnDrop(Arc::clone(&gate));
+        let mut view = StorageAnalysisView::new();
+        view.set_tree(Some(small_tree()));
+        assert!(view.wait_for_ranking_ready(SETTLE));
+        let hold = Arc::clone(&gate);
+        view.before_ranking = Some(Arc::new(move |_| hold.pass()));
+        view.set_active_category_filter(ff_ui_core::storage::K_STORAGE_CATEGORY_DOCUMENTS as i8);
+        view.set_active_tab(LeaderboardTab::FileExtensions);
+        view.mark_incomplete(ScanCoverageStatus::Cancelled);
+        assert_eq!(view.leaderboard_row_count(), 0);
+        gate.open();
+        assert!(view.wait_for_ranking_ready(SETTLE));
+        assert_eq!(view.leaderboard_row_count(), 1);
     }
 }

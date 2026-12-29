@@ -1024,7 +1024,7 @@ impl CushionTreemap {
                 cushion: tile_cushion,
                 bytes: item.bytes,
                 ext_id: child_node.ext_id,
-                category_index: child_node.category_index,
+                category_index: tree.file_category(&child_node),
                 depth: (depth + 1).min(255) as u8,
                 aggregated_count: 0,
                 is_dir: child_node.is_dir(),

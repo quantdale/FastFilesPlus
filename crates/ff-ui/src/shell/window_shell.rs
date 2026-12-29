@@ -1733,6 +1733,19 @@ impl WindowShell {
 
         let bridge_hwnd = BridgeHwnd(self.hwnd.0 as isize);
         self.disk_map.set_owner_hwnd(bridge_hwnd);
+        let raw_hwnd = bridge_hwnd.0;
+        self.disk_map.set_classification_wake(Arc::new(move || {
+            // SAFETY: Payload-free wake; the result is collected on the UI thread. The poll
+            // timer covers a failed post.
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(raw_hwnd as *mut c_void)),
+                    K_WM_APP_STORAGE_SCAN_EVENT,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }));
         self.disk_map.set_callbacks(DiskMapCallbacks {
             on_pick_drive: {
                 let qq = Arc::clone(&q);
@@ -2118,16 +2131,15 @@ impl WindowShell {
                     .invalidate(self.active_storage_scan_id);
                 self.scanner.cancel_and_detach();
                 self.stop_storage_scan_poll_timer();
-                if let Some(prev_scope) = self.active_storage_scan_scope.take() {
-                    self.storage_tree_cache.mark_incomplete(
-                        &prev_scope,
+                if let Some(scope) = self.active_storage_scan_scope.take() {
+                    self.mark_storage_scope_incomplete(
+                        &scope,
                         ff_ui_core::storage::ScanCoverageStatus::Cancelled,
                     );
                 }
-                self.disk_map
-                    .mark_incomplete(ff_ui_core::storage::ScanCoverageStatus::Cancelled);
-                self.storage_analysis
-                    .mark_incomplete(ff_ui_core::storage::ScanCoverageStatus::Cancelled);
+                self.disk_map.set_scan_progress(false, 0, 0, 0);
+                self.storage_analysis.set_scan_progress(false, 0, 0, 0);
+                self.follow_storage_classification();
                 self.request_repaint();
             }
             ShellAction::StorageMetricChanged(alloc) => {
@@ -2447,6 +2459,37 @@ impl WindowShell {
             self.disk_map.set_scan_progress(false, 0, 0, 0);
             self.storage_analysis.set_scan_progress(false, 0, 0, 0);
         }
+        self.follow_storage_classification();
+    }
+
+    /// Applies a terminal scan state to every holder of `scope_key` and to nothing else (S8).
+    fn mark_storage_scope_incomplete(
+        &mut self,
+        scope_key: &str,
+        status: ff_ui_core::storage::ScanCoverageStatus,
+    ) {
+        let _ = self.storage_tree_cache.mark_incomplete(scope_key, status);
+        if self.displayed_storage_scope == scope_key {
+            self.disk_map.mark_incomplete(status);
+            self.storage_analysis.mark_incomplete(status);
+        }
+    }
+
+    /// Hands a finished classification of the displayed tree to every holder of that tree,
+    /// and keeps the fallback timer running while one is outstanding (S9).
+    fn follow_storage_classification(&mut self) {
+        let _ = self.disk_map.adopt_ready_classification();
+        if !self.disk_map.is_classification_pending()
+            && let Some(tree) = self.disk_map.tree()
+        {
+            let _ = self
+                .storage_tree_cache
+                .adopt_revision(&self.displayed_storage_scope, tree);
+            self.storage_analysis.adopt_revision(tree);
+        }
+        if self.disk_map.is_classification_pending() {
+            self.start_storage_scan_poll_timer();
+        }
     }
 
     fn open_disk_map(&mut self, scope: &str, ext_id: u16) {
@@ -2531,19 +2574,9 @@ impl WindowShell {
                 self.active_storage_scan_scope = None;
             }
         }
-        if let Some(mut tree) = update.tree {
-            // Reclassify incoming progressive/final trees from scans started before a
-            // newer category ruleset committed (using `Arc::make_mut` to avoid cloning
-            // when this delivery owns the unique Arc) so cache and Disk Map never revert
-            // to an older category revision (S6/S7).
-            if tree.category_ruleset_revision != self.committed_category_ruleset.revision()
-                && (!self.committed_category_ruleset.is_default()
-                    || tree.category_ruleset_revision != 0)
-            {
-                let use_alloc = self.storage_analysis.use_allocated();
-                Arc::make_mut(&mut tree)
-                    .reclassify_with_ruleset(&self.committed_category_ruleset, use_alloc);
-            }
+        if let Some(tree) = update.tree {
+            // The tree may still carry the rules its scan started with. The Disk Map has it
+            // reclassified off this thread and shows nothing derived from the old rules (S9).
             self.storage_tree_cache
                 .insert(update.scope_key.clone(), Arc::clone(&tree));
             if scope_matches {
@@ -2585,22 +2618,14 @@ impl WindowShell {
             } else {
                 ff_ui_core::storage::ScanCoverageStatus::Cancelled
             };
-            self.storage_tree_cache
-                .mark_incomplete(&update.scope_key, status);
-            if scope_matches {
-                self.disk_map.mark_incomplete(status);
-                self.storage_analysis.mark_incomplete(status);
-            }
+            self.mark_storage_scope_incomplete(&update.scope_key, status);
         } else if update.final_tree_dropped && update.terminal == Some(ScanTerminalState::Completed)
         {
             // Final wake failed and the abandoned final tree was dropped to stay within
             // memory bounds; label any previously displayed progressive tree incomplete (U4).
             let status = ff_ui_core::storage::ScanCoverageStatus::Partial;
-            self.storage_tree_cache
-                .mark_incomplete(&update.scope_key, status);
+            self.mark_storage_scope_incomplete(&update.scope_key, status);
             if scope_matches {
-                self.disk_map.mark_incomplete(status);
-                self.storage_analysis.mark_incomplete(status);
                 self.set_transient_status(
                     "Storage scan finished; final update could not be delivered (partial results shown).",
                 );
@@ -2609,6 +2634,7 @@ impl WindowShell {
         if update.terminal == Some(ScanTerminalState::Failed) && scope_matches {
             self.set_transient_status("Storage scan failed.");
         }
+        self.follow_storage_classification();
         self.request_repaint();
         true
     }
@@ -4551,25 +4577,21 @@ impl WindowShell {
         if self.committed_category_ruleset.same_rules_as(&candidate) {
             return;
         }
-        let next = if candidate.revision() == self.committed_category_ruleset.revision() {
-            Arc::new(
-                candidate.with_revision(
-                    self.committed_category_ruleset
-                        .revision()
-                        .wrapping_add(1)
-                        .max(1),
-                ),
-            )
-        } else {
-            Arc::new(candidate)
-        };
+        // Trees and rankings are matched to rules by revision, so it must never repeat.
+        let newer = self
+            .committed_category_ruleset
+            .revision()
+            .wrapping_add(1)
+            .max(1);
+        let revision = candidate.revision().max(newer);
+        let next = Arc::new(candidate.with_revision(revision));
         self.committed_category_ruleset = Arc::clone(&next);
-        let use_alloc = self.storage_analysis.use_allocated();
-        self.storage_tree_cache
-            .reclassify_with_ruleset(&next, use_alloc);
+        // Cached trees of other scopes keep their old classification until they are shown;
+        // the Disk Map never accepts a tree whose rules are not current (S9).
         self.storage_analysis
             .set_category_ruleset(Arc::clone(&next));
         self.disk_map.set_category_ruleset(next);
+        self.follow_storage_classification();
     }
 
     fn reload_shortcuts_from_disk(&mut self) {
@@ -6871,7 +6893,10 @@ impl WindowShell {
                     }
                 } else if wparam.0 == K_TIMER_STORAGE_SCAN_POLL {
                     let _ = self.drain_storage_scan_delivery();
-                    if self.active_storage_scan_scope.is_none() {
+                    self.follow_storage_classification();
+                    if self.active_storage_scan_scope.is_none()
+                        && !self.disk_map.is_classification_pending()
+                    {
                         self.stop_storage_scan_poll_timer();
                     }
                 } else if wparam.0 == K_TIMER_WORKER_DELIVERY_POLL {
@@ -7255,6 +7280,7 @@ impl WindowShell {
             }
             K_WM_APP_STORAGE_SCAN_EVENT => {
                 let _ = self.drain_storage_scan_delivery();
+                self.follow_storage_classification();
                 LRESULT(0)
             }
             K_WM_APP_ARCHIVE_DONE => {
@@ -7680,6 +7706,8 @@ mod tests {
     use ff_protocol::snapshot_format::SnapshotDirectoryEntry;
     use tempfile::TempDir;
     use windows::Win32::UI::WindowsAndMessaging::MSG;
+
+    mod storage_refresh_tests;
 
     #[test]
     fn handle_filter_rejects_foreign_or_null_hwnd_without_crash() {
@@ -8643,6 +8671,8 @@ mod tests {
             StorageNode, StorageTree,
         };
 
+        let category_of =
+            |tree: &StorageTree, idx: usize| -> u8 { tree.file_category(&tree.nodes[idx]) };
         let mut shell = new_headless_shell_for_uia_test();
         let mut tree = StorageTree::new();
         tree.root_path = r"C:\ShellCats".to_owned();
@@ -8673,6 +8703,7 @@ mod tests {
         tree.finalize_rollups_at(false, 134_100_000_000_000_000);
         let arc_tree = Arc::new(tree);
 
+        shell.displayed_storage_scope = r"c:\shellcats".to_owned();
         shell
             .storage_tree_cache
             .insert(r"c:\shellcats".to_owned(), Arc::clone(&arc_tree));
@@ -8705,14 +8736,17 @@ mod tests {
             .committed_category_ruleset
             .find_category_index("Papers")
             .expect("Papers category");
+        assert!(
+            shell
+                .disk_map
+                .wait_for_classification(Duration::from_secs(5))
+        );
+        shell.follow_storage_classification();
         assert_eq!(
-            shell.storage_tree_cache.get(r"c:\shellcats").unwrap().nodes[1].category_index,
+            category_of(&shell.storage_tree_cache.get(r"c:\shellcats").unwrap(), 1),
             papers_idx
         );
-        assert_eq!(
-            shell.disk_map.tree().unwrap().nodes[1].category_index,
-            papers_idx
-        );
+        assert_eq!(category_of(shell.disk_map.tree().unwrap(), 1), papers_idx);
         shell
             .storage_analysis
             .set_active_category_filter(papers_idx as i8);
@@ -8767,14 +8801,16 @@ mod tests {
         shell
             .disk_map
             .set_tree(Some(Arc::new(stale_rev_tree.clone())));
+        assert!(
+            shell
+                .disk_map
+                .wait_for_classification(Duration::from_secs(5))
+        );
         assert_eq!(
             shell.disk_map.tree().unwrap().category_ruleset_revision,
             shell.committed_category_ruleset.revision()
         );
-        assert_eq!(
-            shell.disk_map.tree().unwrap().nodes[1].category_index,
-            papers_idx
-        );
+        assert_eq!(category_of(shell.disk_map.tree().unwrap(), 1), papers_idx);
 
         // 2. Full WindowShell::drain_storage_scan_delivery check
         shell.open_storage_analysis(r"C:\ShellCats");
@@ -8794,16 +8830,19 @@ mod tests {
             || true,
         );
         assert!(shell.drain_storage_scan_delivery());
+        assert!(
+            shell
+                .disk_map
+                .wait_for_classification(Duration::from_secs(5))
+        );
+        shell.follow_storage_classification();
         let cached_after = shell.storage_tree_cache.get(r"c:\shellcats").unwrap();
         assert_eq!(
             cached_after.category_ruleset_revision,
             shell.committed_category_ruleset.revision()
         );
-        assert_eq!(cached_after.nodes[1].category_index, papers_idx);
-        assert_eq!(
-            shell.disk_map.tree().unwrap().nodes[1].category_index,
-            papers_idx
-        );
+        assert_eq!(category_of(&cached_after, 1), papers_idx);
+        assert_eq!(category_of(shell.disk_map.tree().unwrap(), 1), papers_idx);
         assert!(
             shell
                 .storage_analysis

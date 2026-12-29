@@ -69,6 +69,7 @@ tempfile = { workspace = true }
 windows = { workspace = true, features = [
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
+    "Win32_System_ProcessStatus",
 ] }
 ff-ipc = { workspace = true, features = ["ipc-testing"] }
 

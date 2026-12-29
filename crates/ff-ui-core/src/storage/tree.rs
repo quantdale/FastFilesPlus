@@ -3,11 +3,13 @@
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::Weak;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::seams::treemap_semantics::treemap_format_size;
 
 use super::ranking::{K_MAX_STORAGE_CATEGORIES, StorageCategoryRuleset};
+use super::shared::Shared;
 
 #[derive(Default)]
 struct FastExtHasher(u64);
@@ -111,6 +113,8 @@ pub struct StorageNode {
     pub name_offset: u32,
     pub name_len: u16,
     pub ext_id: u16,
+    /// Category assigned while scanning. Later rule changes do not rewrite nodes; read the
+    /// current category through [`StorageTree::file_category`].
     pub category_index: u8,
     pub flags: u8,
     pub logical_bytes: u64,
@@ -744,26 +748,72 @@ fn drain_top_k_descending(heap: BinaryHeap<RankedNode>) -> Vec<u32> {
     items.into_iter().map(|i| i.node_idx).collect()
 }
 
+/// Identifies the scanned data of a tree across status and classification changes, without
+/// keeping that data alive.
+#[derive(Debug, Clone)]
+pub struct StorageTreePayload(Weak<Vec<StorageNode>>);
+
+impl StorageTreePayload {
+    #[must_use]
+    pub fn of(tree: &StorageTree) -> Self {
+        Self(Shared::downgrade(&tree.nodes))
+    }
+
+    #[must_use]
+    pub fn matches(&self, tree: &StorageTree) -> bool {
+        Shared::is(&tree.nodes, &self.0)
+    }
+
+    #[must_use]
+    pub fn is_alive(&self) -> bool {
+        self.0.strong_count() > 0
+    }
+}
+
+impl PartialEq for StorageTreePayload {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.ptr_eq(&other.0)
+    }
+}
+
+/// Everything in a tree that follows from the category rules (S9).
+///
+/// Deriving it reads the extension table and totals, never the nodes, and applying it to a
+/// tree shares the result instead of copying it.
+#[derive(Debug, Clone)]
+pub struct StorageClassification {
+    pub ruleset_revision: u64,
+    category_labels: Shared<Vec<(String, String)>>,
+    ext_categories: Shared<Vec<u8>>,
+    extension_breakdown: Shared<Vec<ExtensionSummary>>,
+    category_breakdown: Shared<Vec<CategorySummary>>,
+}
+
+/// A scanned storage tree.
+///
+/// Cloning is shallow: all bulk data is copy-on-write and stays shared until modified.
 #[derive(Debug, Clone, Default)]
 pub struct StorageTree {
     pub root_path: String,
-    pub nodes: Vec<StorageNode>,
-    pub name_pool: Vec<u16>,
-    pub extensions: Vec<String>,
-    ext_map: FastExtMap,
-    pub extension_breakdown: Vec<ExtensionSummary>,
-    pub category_breakdown: Vec<CategorySummary>,
-    pub top_largest_files: Vec<u32>,
-    pub top_largest_folders: Vec<u32>,
-    pub recent_large_files: Vec<u32>,
+    pub nodes: Shared<Vec<StorageNode>>,
+    pub name_pool: Shared<Vec<u16>>,
+    pub extensions: Shared<Vec<String>>,
+    ext_map: Shared<FastExtMap>,
+    pub extension_breakdown: Shared<Vec<ExtensionSummary>>,
+    pub category_breakdown: Shared<Vec<CategorySummary>>,
+    pub top_largest_files: Shared<Vec<u32>>,
+    pub top_largest_folders: Shared<Vec<u32>>,
+    pub recent_large_files: Shared<Vec<u32>>,
     /// 30-day cutoff timestamp (Windows FILETIME) captured during `finalize_rollups`.
     pub recent_cutoff_ft: u64,
     /// Revision of the committed [`StorageCategoryRuleset`] used to classify this tree (`0` = defaults).
     pub category_ruleset_revision: u64,
     /// `(id, label)` pairs indexed by `category_index`; empty means built-in defaults (`0..10`).
-    pub category_labels: Vec<(String, String)>,
+    pub category_labels: Shared<Vec<(String, String)>>,
     /// Cached `ext_id -> category_index` mapping matching the active classification ruleset.
-    pub ext_categories: Vec<u8>,
+    pub ext_categories: Shared<Vec<u8>>,
+    /// Whether `ext_categories` came from a committed ruleset and overrides the nodes.
+    categories_by_extension: bool,
     pub scan_elapsed_ms: u64,
     pub is_partial: bool,
     pub scan_complete: bool,
@@ -781,7 +831,7 @@ impl StorageTree {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            extensions: vec![String::new()],
+            extensions: vec![String::new()].into(),
             ..Default::default()
         }
     }
@@ -1248,28 +1298,58 @@ impl StorageTree {
         Self::category_id(cat)
     }
 
-    /// Reclassifies all file nodes, extension summaries, and category totals in-memory
-    /// using `ruleset` without re-enumerating the filesystem (S6).
+    /// Current category of a file node of this tree.
+    #[inline]
+    #[must_use]
+    pub fn file_category(&self, node: &StorageNode) -> u8 {
+        if self.categories_by_extension && !node.is_dir() {
+            self.ext_categories
+                .get(usize::from(node.ext_id))
+                .copied()
+                .unwrap_or(K_STORAGE_CATEGORY_OTHER)
+        } else {
+            node.category_index
+        }
+    }
+
+    /// Whether this tree already reflects `ruleset`.
+    #[must_use]
+    pub fn is_classified_by(&self, ruleset: &StorageCategoryRuleset) -> bool {
+        self.category_ruleset_revision == ruleset.revision()
+            || (ruleset.is_default() && self.category_ruleset_revision == 0)
+    }
+
+    /// Reclassifies extension summaries and category totals in-memory using `ruleset`
+    /// without re-enumerating the filesystem (S6).
     pub fn reclassify_with_ruleset(
         &mut self,
         ruleset: &StorageCategoryRuleset,
         use_allocated_for_order: bool,
     ) {
-        let ext_cats = ruleset.map_tree_extensions(&self.extensions);
-        let cat_count = ruleset.category_count().clamp(1, K_MAX_STORAGE_CATEGORIES);
-        self.category_ruleset_revision = ruleset.revision();
-        self.category_labels = ruleset.category_labels_table();
-        self.ext_categories = ext_cats;
+        let classification = self.classify(ruleset, use_allocated_for_order);
+        self.apply_classification(&classification);
+    }
 
-        for node in &mut self.nodes {
-            if !node.is_dir() {
-                node.category_index = self
-                    .ext_categories
-                    .get(usize::from(node.ext_id))
-                    .copied()
-                    .unwrap_or(K_STORAGE_CATEGORY_OTHER);
-            }
-        }
+    /// Adopts `classification`, which must have been derived from this tree's payload.
+    pub fn apply_classification(&mut self, classification: &StorageClassification) {
+        self.category_ruleset_revision = classification.ruleset_revision;
+        self.category_labels = classification.category_labels.clone();
+        self.ext_categories = classification.ext_categories.clone();
+        self.extension_breakdown = classification.extension_breakdown.clone();
+        self.category_breakdown = classification.category_breakdown.clone();
+        self.categories_by_extension = true;
+    }
+
+    /// Derives the classification of this tree under `ruleset` from its extension totals.
+    #[must_use]
+    pub fn classify(
+        &self,
+        ruleset: &StorageCategoryRuleset,
+        use_allocated_for_order: bool,
+    ) -> StorageClassification {
+        let ext_categories = ruleset.map_tree_extensions(&self.extensions);
+        let cat_count = ruleset.category_count().clamp(1, K_MAX_STORAGE_CATEGORIES);
+        let mut extension_breakdown = (*self.extension_breakdown).clone();
 
         let mut cat_totals: Vec<CategorySummary> = (0..cat_count)
             .map(|c| {
@@ -1284,9 +1364,8 @@ impl StorageTree {
             .collect();
         let mut cat_cov_flags = vec![(false, false); cat_count];
 
-        for ext in &mut self.extension_breakdown {
-            let cat = self
-                .ext_categories
+        for ext in &mut extension_breakdown {
+            let cat = ext_categories
                 .get(usize::from(ext.ext_id))
                 .copied()
                 .unwrap_or(K_STORAGE_CATEGORY_OTHER);
@@ -1320,11 +1399,11 @@ impl StorageTree {
             }
         }
 
-        self.category_breakdown = cat_totals
+        let mut category_breakdown: Vec<CategorySummary> = cat_totals
             .into_iter()
             .filter(|cs| cs.file_count > 0)
             .collect();
-        self.category_breakdown.sort_by(|a, b| {
+        category_breakdown.sort_by(|a, b| {
             let ma = if use_allocated_for_order {
                 a.effective_allocated_bytes()
             } else {
@@ -1340,6 +1419,13 @@ impl StorageTree {
                 .then_with(|| b.file_count.cmp(&a.file_count))
                 .then_with(|| a.category_index.cmp(&b.category_index))
         });
+        StorageClassification {
+            ruleset_revision: ruleset.revision(),
+            category_labels: ruleset.category_labels_table().into(),
+            ext_categories: ext_categories.into(),
+            extension_breakdown: extension_breakdown.into(),
+            category_breakdown: category_breakdown.into(),
+        }
     }
 
     pub fn finalize_rollups(&mut self, use_allocated_for_order: bool) {
@@ -1717,8 +1803,8 @@ impl StorageTree {
                         let g_start = child.first_child_idx as usize;
                         let g_count = child.child_count as usize;
                         if g_start < node_count && g_count <= node_count - g_start {
-                            for g in g_start..g_start + g_count {
-                                self.nodes[g].parent_idx = c as u32;
+                            for grandchild in &mut self.nodes[g_start..g_start + g_count] {
+                                grandchild.parent_idx = c as u32;
                             }
                         }
                     }
@@ -1731,8 +1817,8 @@ impl StorageTree {
         // keeping measured bytes and estimated totals distinct.
         let cat_count = if let Some(rs) = ruleset {
             self.category_ruleset_revision = rs.revision();
-            self.category_labels = rs.category_labels_table();
-            self.ext_categories = rs.map_tree_extensions(&self.extensions);
+            self.category_labels = rs.category_labels_table().into();
+            self.ext_categories = rs.map_tree_extensions(&self.extensions).into();
             rs.category_count().clamp(1, K_MAX_STORAGE_CATEGORIES)
         } else {
             self.ext_categories = self
@@ -1746,7 +1832,8 @@ impl StorageTree {
                         Self::classify_extension(ext)
                     }
                 })
-                .collect();
+                .collect::<Vec<u8>>()
+                .into();
             if self.category_labels.is_empty() {
                 K_STORAGE_CATEGORY_COUNT
             } else {
@@ -1797,6 +1884,7 @@ impl StorageTree {
         let mut min_recent_primary = 0u64;
 
         let apply_ruleset_to_nodes = ruleset.is_some();
+        self.categories_by_extension = apply_ruleset_to_nodes;
 
         for (idx, n) in self.nodes.iter_mut().enumerate() {
             if (idx & 1023) == 0 && is_cancelled() {
@@ -1940,7 +2028,8 @@ impl StorageTree {
         self.extension_breakdown = ext_totals
             .into_iter()
             .filter(|es| es.file_count > 0)
-            .collect();
+            .collect::<Vec<_>>()
+            .into();
         self.extension_breakdown.sort_by(|a, b| {
             let ma = if use_allocated_for_order {
                 a.effective_allocated_bytes()
@@ -1960,7 +2049,8 @@ impl StorageTree {
         self.category_breakdown = cat_totals
             .into_iter()
             .filter(|cs| cs.file_count > 0)
-            .collect();
+            .collect::<Vec<_>>()
+            .into();
         self.category_breakdown.sort_by(|a, b| {
             let ma = if use_allocated_for_order {
                 a.effective_allocated_bytes()
@@ -1977,9 +2067,9 @@ impl StorageTree {
                 .then_with(|| b.file_count.cmp(&a.file_count))
         });
 
-        self.top_largest_files = drain_top_k_descending(largest_file_heap);
-        self.top_largest_folders = drain_top_k_descending(largest_folder_heap);
-        self.recent_large_files = drain_top_k_descending(recent_large_heap);
+        self.top_largest_files = drain_top_k_descending(largest_file_heap).into();
+        self.top_largest_folders = drain_top_k_descending(largest_folder_heap).into();
+        self.recent_large_files = drain_top_k_descending(recent_large_heap).into();
 
         // Synchronize overall `coverage_status` without clobbering explicit `Cancelled`/`Failed`.
         if !matches!(

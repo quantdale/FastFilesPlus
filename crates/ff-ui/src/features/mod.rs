@@ -23,6 +23,7 @@ pub mod restart_manager;
 pub mod settings_dialog;
 pub mod shell_context_menu;
 pub mod storage_analysis_view;
+pub(crate) mod storage_classifier;
 
 pub use archive_operations::{ArchiveOperationResult, ArchiveOperations, ArchiveWorker};
 pub use batch_rename_dialog::BatchRenameDialog;

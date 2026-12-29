@@ -36,6 +36,7 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::Gdi::{ClientToScreen, InvalidateRect};
 use windows_core::Interface;
 
+use crate::features::storage_classifier::{ClassificationWake, StorageClassifier};
 use crate::shell_bridge::{
     BridgeFileItem, BridgeHwnd, BridgePoint, BridgeRectF, DiskMapCallbacks, DiskMapHost,
 };
@@ -329,6 +330,7 @@ pub struct DiskMapView {
     tree: Option<Arc<StorageTree>>,
     tree_generation: u64,
     category_ruleset: Arc<StorageCategoryRuleset>,
+    classifier: StorageClassifier,
     scanning: bool,
     scan_files: u64,
     scan_folders: u64,
@@ -433,6 +435,7 @@ impl DiskMapView {
             tree: None,
             tree_generation: 0,
             category_ruleset: Arc::new(StorageCategoryRuleset::from_defaults(0)),
+            classifier: StorageClassifier::default(),
             scanning: false,
             scan_files: 0,
             scan_folders: 0,
@@ -497,9 +500,10 @@ impl DiskMapView {
         }
     }
 
-    /// Updates the committed storage category ruleset and reclassifies any attached tree
-    /// in-memory (no filesystem rescan), invalidating the baked treemap so custom category
-    /// colors and legend swatches update immediately (S6).
+    /// Updates the committed storage category ruleset and has any attached tree reclassified
+    /// off the UI thread, without a filesystem rescan (S6, S9). Until
+    /// [`Self::adopt_ready_classification`] installs the result, the legend is empty and no
+    /// new treemap is baked, so colors of the previous rules are never presented as current.
     pub fn set_category_ruleset(&mut self, ruleset: Arc<StorageCategoryRuleset>) {
         if self.category_ruleset.revision() == ruleset.revision()
             && self.category_ruleset.same_rules_as(&ruleset)
@@ -512,17 +516,85 @@ impl DiskMapView {
             ruleset
         };
         self.category_ruleset = next_ruleset;
-        if let Some(existing) = self.tree.as_ref() {
-            let mut updated = (**existing).clone();
-            updated.reclassify_with_ruleset(&self.category_ruleset, self.use_allocated);
-            self.tree = Some(Arc::new(updated));
+        if self.tree.is_some() {
             self.tree_generation = self.tree_generation.wrapping_add(1).max(1);
             self.cancel_pending_bakes();
             self.baked_key = TreemapBakeKey::default();
             self.failed_upload_key = None;
-            self.ext_rows_dirty = true;
+            self.rebuild_extension_list();
+            let _ = self.adopt_ready_classification();
             self.notify_repaint();
         }
+    }
+
+    /// Whether the attached tree still waits to be classified under the committed rules.
+    #[must_use]
+    pub fn is_classification_pending(&self) -> bool {
+        self.tree
+            .as_ref()
+            .is_some_and(|t| !t.is_classified_by(&self.category_ruleset))
+    }
+
+    /// Installs the classification of the attached tree under the committed rules once it is
+    /// ready. While it is not, makes sure it is being derived. Returns `true` when the
+    /// attached tree became current on this call.
+    pub fn adopt_ready_classification(&mut self) -> bool {
+        if !self.is_classification_pending() {
+            return false;
+        }
+        let Some(tree) = self.tree.as_mut() else {
+            return false;
+        };
+        let Some(found) = self
+            .classifier
+            .request(tree, &self.category_ruleset, self.use_allocated)
+        else {
+            return false;
+        };
+        Arc::make_mut(tree).apply_classification(&found);
+        self.ext_rows_dirty = true;
+        self.notify_repaint();
+        true
+    }
+
+    /// Waits up to `timeout` for the attached tree to be classified under the committed
+    /// rules. Intended for deterministic tests and benchmarks.
+    pub fn wait_for_classification(&mut self, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let _ = self.adopt_ready_classification();
+            if !self.is_classification_pending() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            thread::sleep(Duration::from_micros(200));
+        }
+    }
+
+    /// Called from the worker whenever [`Self::adopt_ready_classification`] is worth calling.
+    pub(crate) fn set_classification_wake(&self, wake: ClassificationWake) {
+        self.classifier.set_wake(wake);
+    }
+
+    /// Classifications derived for this view so far.
+    #[must_use]
+    pub fn completed_classifications(&self) -> u64 {
+        self.classifier.completed()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn legend_row_count(&mut self) -> usize {
+        if self.ext_rows_dirty {
+            self.rebuild_extension_list();
+        }
+        self.sorted_extensions.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_classifier(&mut self, classifier: StorageClassifier) {
+        self.classifier = classifier;
     }
 
     #[must_use]
@@ -539,23 +611,13 @@ impl DiskMapView {
     /// - On **explicit scope changes** (different root path or `None`), bumps `scope_generation`,
     ///   cancels obsolete background bakes, and resets interaction context cleanly.
     pub fn set_tree(&mut self, tree: Option<Arc<StorageTree>>) {
-        let Some(mut new_tree) = tree else {
+        let Some(new_tree) = tree else {
             self.release_backing_buffers();
             self.rebuild_breadcrumb_layout();
             self.rebuild_header_layout();
             self.notify_repaint();
             return;
         };
-
-        // Defense-in-depth (S6/S7): if an incoming tree was classified under an older
-        // category ruleset revision (e.g., an in-flight scan started before a settings
-        // commit), reclassify it in-memory to match the committed ruleset before display.
-        if new_tree.category_ruleset_revision != self.category_ruleset.revision()
-            && (!self.category_ruleset.is_default() || new_tree.category_ruleset_revision != 0)
-        {
-            Arc::make_mut(&mut new_tree)
-                .reclassify_with_ruleset(&self.category_ruleset, self.use_allocated);
-        }
 
         let same_scope = self.tree.as_ref().is_some_and(|old| {
             !old.root_path.is_empty() && windows_path_equal(&old.root_path, &new_tree.root_path)
@@ -699,6 +761,10 @@ impl DiskMapView {
         self.ext_rows_dirty = true;
         self.hovered_hit = TreemapHitResult::default();
         self.selected_tile_rect = None;
+        // A scan that started before a settings commit delivers trees with older rules (S6).
+        if !self.adopt_ready_classification() && self.is_classification_pending() {
+            self.rebuild_extension_list();
+        }
         self.rebuild_breadcrumb_layout();
         self.rebuild_header_layout();
         self.notify_repaint();
@@ -710,6 +776,7 @@ impl DiskMapView {
     pub fn release_backing_buffers(&mut self) {
         self.scope_generation = self.scope_generation.wrapping_add(1).max(1);
         self.cancel_pending_bakes();
+        self.classifier.cancel_pending();
         self.tree = None;
         self.tree_generation = self.tree_generation.wrapping_add(1).max(1);
         self.scanning = false;
@@ -759,10 +826,8 @@ impl DiskMapView {
     /// after an intermediate snapshot was already shown.
     pub fn mark_incomplete(&mut self, status: ScanCoverageStatus) {
         self.scanning = false;
-        if let Some(existing) = self.tree.as_ref() {
-            let mut updated = (**existing).clone();
-            updated.mark_coverage_status(status);
-            self.tree = Some(Arc::new(updated));
+        if let Some(existing) = self.tree.as_mut() {
+            Arc::make_mut(existing).mark_coverage_status(status);
         }
         self.rebuild_header_layout();
         self.notify_repaint();
@@ -984,6 +1049,10 @@ impl DiskMapView {
         self.last_dpi_scale = dpi_scale.max(0.5);
         self.last_dark_theme = dark_theme;
 
+        let _ = self.adopt_ready_classification();
+        if self.is_classification_pending() {
+            return false;
+        }
         let Some(tree) = self.tree.as_ref().cloned() else {
             return false;
         };
@@ -1536,10 +1605,13 @@ impl DiskMapView {
     fn rebuild_extension_list(&mut self) {
         self.ext_rows_dirty = false;
         self.sorted_extensions.clear();
+        if self.is_classification_pending() {
+            return;
+        }
         let Some(tree) = self.tree.as_ref() else {
             return;
         };
-        self.sorted_extensions = tree.extension_breakdown.clone();
+        self.sorted_extensions = (*tree.extension_breakdown).clone();
         if self.use_allocated {
             self.sorted_extensions
                 .sort_by_key(|e| std::cmp::Reverse(e.effective_allocated_bytes()));
