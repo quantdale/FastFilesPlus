@@ -4327,13 +4327,12 @@ impl WindowShell {
 
         let summary = self.panes[pane_idx].file_list.summary();
         let total_items = summary.total_items;
-        let total_bytes = summary.total_file_bytes;
-        let title = match vk {
-            ExplorerViewKind::Home => "Home".to_owned(),
-            ExplorerViewKind::ThisPc => "This PC".to_owned(),
-            ExplorerViewKind::Gallery => "Gallery".to_owned(),
-            _ => file_name_of(loc.path()),
-        };
+        let total_bytes = summary
+            .total_file_bytes
+            .saturating_add(summary.total_known_folder_bytes);
+        let total_bytes_known = summary.total_unknown_folder_count == 0;
+        let is_searching = self.panes[pane_idx].search_state.active;
+        let (title, summary_path) = folder_summary_of(vk, loc.path(), is_searching);
 
         // Determine the current folder aggregate target (selected child folder OR open folder)
         // for both warm and cold paths.
@@ -4382,8 +4381,8 @@ impl WindowShell {
             &title,
             total_items,
             total_bytes,
-            true,
-            loc.path(),
+            total_bytes_known,
+            &summary_path,
         );
 
         match self
@@ -7471,6 +7470,21 @@ fn directory_error_reason_to_status(reason: DirectoryErrorReason) -> DirectoryEn
     }
 }
 
+/// Title of the details pane while nothing is selected, and the folder it sums up, if any.
+fn folder_summary_of(view: ExplorerViewKind, path: &str, is_searching: bool) -> (String, String) {
+    let title = match view {
+        ExplorerViewKind::Home => "Home",
+        ExplorerViewKind::ThisPc => "This PC",
+        ExplorerViewKind::Gallery => "Gallery",
+        ExplorerViewKind::DiskMap => "Disk Map",
+        ExplorerViewKind::StorageAnalysis => "Storage Analysis",
+        ExplorerViewKind::Search => "Search results",
+        ExplorerViewKind::Folder if is_searching => "Search results",
+        ExplorerViewKind::Folder => return (file_name_of(path), path.to_owned()),
+    };
+    (title.to_owned(), String::new())
+}
+
 fn directory_error_headline(status: DirectoryEnumerationStatus) -> &'static str {
     match status {
         DirectoryEnumerationStatus::AccessDenied => "Access denied to this folder.",
@@ -9016,6 +9030,31 @@ mod tests {
             location_of(shell.workspace.active_context()).path(),
             r"C:\Root\Folder"
         );
+    }
+
+    #[test]
+    fn details_pane_sums_up_only_real_folders() {
+        let folder = ExplorerViewKind::Folder;
+        assert_eq!(
+            folder_summary_of(folder, r"C:\Data\Docs", false),
+            ("Docs".to_owned(), r"C:\Data\Docs".to_owned())
+        );
+        for (view, path, searching, title) in [
+            (folder, r"C:\Data\Docs", true, "Search results"),
+            (ExplorerViewKind::DiskMap, "Disk Map|C:", false, "Disk Map"),
+            (
+                ExplorerViewKind::StorageAnalysis,
+                "Storage Analysis|C:",
+                false,
+                "Storage Analysis",
+            ),
+            (ExplorerViewKind::Home, "Home", false, "Home"),
+        ] {
+            assert_eq!(
+                folder_summary_of(view, path, searching),
+                (title.to_owned(), String::new())
+            );
+        }
     }
 
     #[test]

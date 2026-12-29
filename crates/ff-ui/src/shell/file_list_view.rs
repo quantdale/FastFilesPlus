@@ -112,6 +112,12 @@ struct ColumnLayout {
     checkbox_right: f32,
 }
 
+impl ColumnLayout {
+    fn is_shown(&self, column: usize) -> bool {
+        self.right[column] > self.left[column]
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct ScrollbarGeometry {
     visible: bool,
@@ -2417,6 +2423,9 @@ impl FileListView {
             let cols = self.compute_details_columns(self.last_bounds);
             let hdr_names = ["Name", "Date modified", "Type", "Size", "Path"];
             for (col_idx, name) in hdr_names.iter().enumerate().take(cols.visible_count) {
+                if !cols.is_shown(col_idx) {
+                    continue;
+                }
                 let col_hash = uia_hash_str(&format!("header:{col_idx}"));
                 let col_key = UiaNodeKey::new(UiaSurfaceNamespace::Browse, scope, col_hash);
                 children.push(col_key);
@@ -2638,13 +2647,15 @@ impl FileListView {
 
         let mut widths = self.col_widths;
         if !self.user_resized_columns {
-            let other =
-                widths[1] + widths[2] + widths[3] + if self.search_mode { widths[4] } else { 0.0 };
-            widths[0] = (total_avail - other).clamp(K_COL_MIN_WIDTHS[0], 680.0);
+            fit_column_widths(&mut widths[..layout.visible_count], total_avail);
         }
 
         for (i, &w) in widths.iter().enumerate().take(layout.visible_count) {
             layout.left[i] = x;
+            if w <= 0.0 {
+                layout.right[i] = x;
+                continue;
+            }
             layout.right[i] = (x + w).min(avail_right.max(x + 40.0));
             x = layout.right[i];
         }
@@ -2709,7 +2720,7 @@ impl FileListView {
             return (None, None);
         }
         let cols = self.compute_details_columns(bounds);
-        for i in 0..cols.visible_count {
+        for i in (0..cols.visible_count).filter(|&i| cols.is_shown(i)) {
             if (x - cols.right[i]).abs() <= K_DIVIDER_HIT_HALF_WIDTH {
                 return (None, Some(i));
             }
@@ -2844,7 +2855,7 @@ impl FileListView {
             );
         }
 
-        for i in 0..cols.visible_count {
+        for i in (0..cols.visible_count).filter(|&i| cols.is_shown(i)) {
             let cell = RectF::new(
                 cols.left[i],
                 hdr_rect.top + 2.0,
@@ -4170,6 +4181,39 @@ fn read_window_text(hwnd: HWND) -> String {
     }
 }
 
+/// Shares `available` among the details columns, which hold their preferred widths. Name takes
+/// what is left over. In a narrow pane the others shrink first, and then those that say least
+/// give up their place (width 0) so that none is cut off.
+fn fit_column_widths(widths: &mut [f32], available: f32) {
+    const K_DROP_ORDER: [usize; 4] = [2, 1, 4, 3];
+    let mut shown = [true; 5];
+    let sum = |shown: &[bool; 5], width: &dyn Fn(usize) -> f32| -> f32 {
+        (1..widths.len()).filter(|&i| shown[i]).map(width).sum()
+    };
+    for i in K_DROP_ORDER {
+        if K_COL_MIN_WIDTHS[0] + sum(&shown, &|i| K_COL_MIN_WIDTHS[i]) <= available {
+            break;
+        }
+        shown[i] = false;
+    }
+    let preferred = sum(&shown, &|i| widths[i]);
+    let least = sum(&shown, &|i| K_COL_MIN_WIDTHS[i]);
+    let room = (available - K_COL_MIN_WIDTHS[0]).clamp(least, preferred.max(least));
+    let share = if preferred > least {
+        (room - least) / (preferred - least)
+    } else {
+        0.0
+    };
+    for i in 1..widths.len() {
+        widths[i] = if shown[i] {
+            K_COL_MIN_WIDTHS[i] + (widths[i] - K_COL_MIN_WIDTHS[i]) * share
+        } else {
+            0.0
+        };
+    }
+    widths[0] = (available - room).clamp(K_COL_MIN_WIDTHS[0], 680.0);
+}
+
 fn draw_fmt_text(
     ctx: &ID2D1DeviceContext,
     renderer: &mut D2DRenderer,
@@ -4207,6 +4251,38 @@ fn draw_fmt_text(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn details_columns_always_fit_the_pane() {
+        let preferred = [340.0, 156.0, 136.0, 108.0, 240.0];
+        for count in [4, 5] {
+            for available in (200..1600).step_by(7) {
+                let available = available as f32;
+                let mut widths = preferred;
+                fit_column_widths(&mut widths[..count], available);
+                let used: f32 = widths[..count].iter().sum();
+                assert!(
+                    used <= available + 0.5,
+                    "{count} at {available}: {widths:?}"
+                );
+                for i in 0..count {
+                    assert!(
+                        widths[i] == 0.0 || widths[i] >= K_COL_MIN_WIDTHS[i] - 0.01,
+                        "{count} at {available}: {widths:?}"
+                    );
+                }
+                assert!(widths[0] > 0.0);
+            }
+        }
+        // With enough room, every column keeps its preferred width and Name gets the rest.
+        let mut wide = preferred;
+        fit_column_widths(&mut wide[..4], 900.0);
+        assert_eq!(wide[..4], [500.0, 156.0, 136.0, 108.0]);
+        // A narrow pane keeps the size and drops the type.
+        let mut narrow = preferred;
+        fit_column_widths(&mut narrow[..4], 290.0);
+        assert!(narrow[2] == 0.0 && narrow[3] > 0.0, "{narrow:?}");
+    }
 
     fn make_items(count: usize) -> Vec<ExplorerFileItem> {
         (0..count)

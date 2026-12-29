@@ -45,6 +45,9 @@ const K_MAX_LEADERBOARD_ROWS: usize = 200;
 pub const K_MAX_RANKING_CACHE_VARIANTS: usize = 8;
 const K_ROW_HEIGHT: f32 = 34.0;
 const K_HEADER_HEIGHT: f32 = 52.0;
+const K_SCOPE_PICKER_MIN_WIDTH: f32 = 110.0;
+const K_KPI_MIN_WIDTH: f32 = 132.0;
+const K_KPI_HEIGHT: f32 = 66.0;
 
 /// Public read-only summary of a materialized leaderboard row for verification & diagnostics.
 #[derive(Debug, Clone, PartialEq)]
@@ -474,7 +477,7 @@ pub struct StorageAnalysisView {
     drive_cards: Vec<DriveCardLayout>,
 
     kpi_strip_rect: RectF,
-    kpi_largest_folder_rect: RectF,
+    kpi_rects: [RectF; 5],
 
     cat_title_y: f32,
     clear_filter_rect: RectF,
@@ -563,7 +566,7 @@ impl StorageAnalysisView {
             drives_title_y: 0.0,
             drive_cards: Vec::new(),
             kpi_strip_rect: RectF::default(),
-            kpi_largest_folder_rect: RectF::default(),
+            kpi_rects: [RectF::default(); 5],
             cat_title_y: 0.0,
             clear_filter_rect: RectF::default(),
             cat_bar_rect: RectF::default(),
@@ -1331,14 +1334,21 @@ impl StorageAnalysisView {
 
         // 1. Header controls.
         let mut hx = left;
-        self.scope_picker_rect = RectF::new(hx, y, hx + 190.0, y + 32.0);
-        hx += 198.0;
+        // The other buttons need 402 DIPs in one row, 248 without the last one.
+        let one_row = width >= 402.0 + K_SCOPE_PICKER_MIN_WIDTH;
+        let others = if one_row { 402.0 } else { 248.0 };
+        let picker_w = (width - others).clamp(K_SCOPE_PICKER_MIN_WIDTH, 190.0);
+        self.scope_picker_rect = RectF::new(hx, y, hx + picker_w, y + 32.0);
+        hx += picker_w + 8.0;
         self.metric_logical_rect = RectF::new(hx, y, hx + 64.0, y + 32.0);
         hx += 66.0;
         self.metric_allocated_rect = RectF::new(hx, y, hx + 74.0, y + 32.0);
         hx += 82.0;
         self.scan_button_rect = RectF::new(hx, y, hx + 92.0, y + 32.0);
-        self.open_disk_map_rect = RectF::new((right - 146.0).max(hx + 100.0), y, right, y + 32.0);
+        if !one_row {
+            y += 40.0;
+        }
+        self.open_disk_map_rect = RectF::new(right - 146.0, y, right, y + 32.0);
         y += K_HEADER_HEIGHT;
 
         // 2. Drives & Volumes grid (1..4 columns).
@@ -1377,11 +1387,17 @@ impl StorageAnalysisView {
             y += 16.0;
         }
 
-        // 3. 5-column KPI strip.
-        self.kpi_strip_rect = RectF::new(left, y, right, y + 66.0);
-        let kpi_w = width / 5.0;
-        self.kpi_largest_folder_rect = RectF::new(left + 4.0 * kpi_w, y, right, y + 66.0);
-        y += 84.0;
+        // 3. KPI strip: five columns, or three when their titles would run into each other.
+        let kpi_cols = if width >= 5.0 * K_KPI_MIN_WIDTH { 5 } else { 3 };
+        let kpi_w = width / kpi_cols as f32;
+        for (i, cell) in self.kpi_rects.iter_mut().enumerate() {
+            let x = left + (i % kpi_cols) as f32 * kpi_w;
+            let cell_y = y + (i / kpi_cols) as f32 * K_KPI_HEIGHT;
+            *cell = RectF::new(x, cell_y, x + kpi_w, cell_y + K_KPI_HEIGHT);
+        }
+        let kpi_bottom = self.kpi_rects[4].bottom;
+        self.kpi_strip_rect = RectF::new(left, y, right, kpi_bottom);
+        y = kpi_bottom + 18.0;
 
         // 4. Category Breakdown stacked bar + wrapping chips.
         self.cat_title_y = y;
@@ -1463,13 +1479,17 @@ impl StorageAnalysisView {
 
         // 5. Leaderboard tabs + virtualized rows.
         self.leaderboard_tabs_y = y;
-        let mut tx = left;
-        for i in 0..4 {
-            let tw = 148.0;
-            self.tab_rects[i] = RectF::new(tx, y, (tx + tw).min(right), y + 28.0);
-            tx += tw + 8.0;
+        let tab_cols = if width >= 4.0 * (148.0 + 8.0) - 8.0 {
+            4
+        } else {
+            2
+        };
+        for (i, tab) in self.tab_rects.iter_mut().enumerate() {
+            let x = left + (i % tab_cols) as f32 * (148.0 + 8.0);
+            let tab_y = y + (i / tab_cols) as f32 * 36.0;
+            *tab = RectF::new(x, tab_y, x + 148.0, tab_y + 28.0);
         }
-        y += 36.0;
+        y = self.tab_rects[3].bottom + 8.0;
         self.leaderboard_header_rect = RectF::new(left, y, right, y + 24.0);
         y += 26.0;
         self.leaderboard_rows_top_y = y;
@@ -1532,9 +1552,7 @@ impl StorageAnalysisView {
                 };
             }
         }
-        if self.largest_folder_node_idx != u32::MAX
-            && self.kpi_largest_folder_rect.contains(x_dip, cy)
-        {
+        if self.largest_folder_node_idx != u32::MAX && self.kpi_rects[4].contains(x_dip, cy) {
             return HitTarget {
                 kind: HitKind::KpiLargestFolder,
                 index: -1,
@@ -2116,9 +2134,17 @@ impl StorageAnalysisView {
             ("FOLDERS", folders),
             ("LARGEST FOLDER", largest_name),
         ];
-        let col_w = sr.width() / 5.0;
         for (i, (title, val)) in items.iter().enumerate() {
-            let x = sr.left + i as f32 * col_w + 14.0;
+            let sr = Self::shift_y(self.kpi_rects[i], scroll_y);
+            let x = sr.left + 14.0;
+            let clip = to_d2d_rect(RectF::new(sr.left, sr.top, sr.right - 6.0, sr.bottom));
+            // SAFETY: `ctx` is drawing, and the matching pop ends this iteration.
+            unsafe {
+                ctx.PushAxisAlignedClip(
+                    &clip,
+                    windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                );
+            }
             if let Some(tb) = renderer
                 .solid_brush(to_d2d_color(theme.text_tertiary))
                 .and_then(|b| b.cast::<ID2D1Brush>().ok())
@@ -2136,6 +2162,10 @@ impl StorageAnalysisView {
                 .and_then(|b| b.cast::<ID2D1Brush>().ok())
             {
                 draw_text_at(ctx, &val_fmt, val, x, sr.top + 28.0, sr.bottom - 8.0, &tb);
+            }
+            // SAFETY: Pops the clip pushed above.
+            unsafe {
+                ctx.PopAxisAlignedClip();
             }
         }
     }
@@ -2604,6 +2634,43 @@ mod tests {
         K_STORAGE_CATEGORY_CODE, K_STORAGE_CATEGORY_VIDEOS, K_STORAGE_FLAG_ALLOCATED_KNOWN,
         K_STORAGE_FLAG_DIR, StorageNode, compute_storage_ranking_snapshot,
     };
+
+    #[test]
+    fn controls_fit_and_never_overlap_at_any_width() {
+        let mut view = StorageAnalysisView::new();
+        for width in (420..1800).step_by(13) {
+            view.set_bounds(BridgeRectF {
+                left: 300.0,
+                top: 100.0,
+                right: 300.0 + width as f32,
+                bottom: 900.0,
+            });
+            view.rebuild_layout();
+            let mut rects = vec![
+                view.scope_picker_rect,
+                view.metric_logical_rect,
+                view.metric_allocated_rect,
+                view.scan_button_rect,
+                view.open_disk_map_rect,
+            ];
+            rects.extend(view.kpi_rects);
+            rects.extend(view.tab_rects);
+            for (i, a) in rects.iter().enumerate() {
+                assert!(a.width() >= 64.0, "{width}: {a:?}");
+                assert!(
+                    a.left >= view.content_left - 0.1 && a.right <= view.content_right + 0.1,
+                    "{width}: {a:?}"
+                );
+                for b in &rects[i + 1..] {
+                    let apart = a.right <= b.left + 0.1
+                        || b.right <= a.left + 0.1
+                        || a.bottom <= b.top + 0.1
+                        || b.bottom <= a.top + 0.1;
+                    assert!(apart, "{width}: {a:?} overlaps {b:?}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn compute_top_category_folders_ranks_and_breaks_ties_identically() {

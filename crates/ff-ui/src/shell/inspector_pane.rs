@@ -112,6 +112,11 @@ fn point_in_rect(r: RectF, x: f32, y: f32) -> bool {
     x >= r.left && x < r.right && y >= r.top && y < r.bottom
 }
 
+fn count_label(count: u64, noun: &str) -> String {
+    let plural = if count == 1 { "" } else { "s" };
+    format!("{} {noun}{plural}", format_with_commas(count))
+}
+
 fn draw_clipped(
     ctx: &ID2D1DeviceContext,
     renderer: &mut D2DRenderer,
@@ -883,25 +888,35 @@ impl ExplorerInspectorPane {
                 theme.text,
             );
             y += 34.0;
+            if self.folder_summary_path.is_empty() {
+                draw_clipped(
+                    ctx,
+                    renderer,
+                    &body_fmt,
+                    "Select an item to see its details.",
+                    RectF::new(left, y, right, y + 22.0),
+                    theme.text_secondary,
+                );
+                self.details_content_height = (y + 26.0 - base_y) + 20.0;
+                return;
+            }
             let count_text = match self.folder_agg_state {
                 InspectorFolderAggregateState::Resolved {
                     item_count,
                     incomplete: false,
                     ..
-                } => format!("{} items", format_with_commas(item_count)),
+                } => count_label(item_count, "item"),
                 InspectorFolderAggregateState::Resolved {
                     item_count,
                     incomplete: true,
                     ..
-                } => format!("{} items (incomplete)", format_with_commas(item_count)),
-                InspectorFolderAggregateState::Unavailable => format!(
-                    "{} direct items",
-                    format_with_commas(self.folder_item_count as u64)
-                ),
-                InspectorFolderAggregateState::Pending => format!(
-                    "{} items",
-                    format_with_commas(self.folder_item_count as u64)
-                ),
+                } => format!("{} (incomplete)", count_label(item_count, "item")),
+                InspectorFolderAggregateState::Unavailable => {
+                    count_label(self.folder_item_count as u64, "direct item")
+                }
+                InspectorFolderAggregateState::Pending => {
+                    count_label(self.folder_item_count as u64, "item")
+                }
             };
             draw_clipped(
                 ctx,

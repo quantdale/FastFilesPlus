@@ -4,6 +4,7 @@
 
 use ff_protocol::diagnostics::{
     DiagnosticCategory, DiagnosticCode, DiagnosticEvent, DiagnosticFormat, append_diagnostic,
+    record_panics,
 };
 use ff_ui::shell::window_shell::WindowShell;
 use ff_ui_win32::guards::OleInitGuard;
@@ -20,15 +21,35 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GA_ROOT, GetAncestor, GetMessageW, IsDialogMessageW, MSG, SW_SHOW,
-    TranslateMessage,
+    DispatchMessageW, GA_ROOT, GetAncestor, GetMessageW, IsDialogMessageW, MB_ICONERROR, MB_OK,
+    MSG, MessageBoxW, SW_SHOW, TranslateMessage,
 };
+use windows::core::{HSTRING, w};
 
 fn parse_startup_path() -> Option<String> {
     std::env::args().skip(1).find(|arg| !arg.starts_with('-'))
 }
 
+/// A windowed program that cannot start has no other way to say why.
+fn report_startup_failure(code: DiagnosticCode, state: &str, message: &str) {
+    let _ = append_diagnostic(
+        &DiagnosticEvent::new(DiagnosticCategory::UiInteraction, code, "", "", state, 0, 0),
+        DiagnosticFormat::Json,
+    );
+    // SAFETY: Both strings are NUL-terminated and outlive this modal call.
+    unsafe {
+        MessageBoxW(
+            None,
+            &HSTRING::from(message),
+            w!("FastFiles+"),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+}
+
 fn main() {
+    record_panics();
+
     // Hardening invariant: restrict default DLL search path to System32 first.
     // SAFETY: `SetDefaultDllDirectories` must run before loading any delay-loaded/COM DLLs.
     unsafe {
@@ -40,16 +61,13 @@ fn main() {
         && !ff_setup::IS_RELEASE_TEST_BUILD
         && !ff_setup::are_pinned_signatures_configured()
     {
-        let ev = DiagnosticEvent::new(
-            DiagnosticCategory::UiInteraction,
+        report_startup_failure(
             DiagnosticCode::AuthenticodePinsUnconfigured,
-            "",
-            "",
             "authenticode-pins-unconfigured",
-            0,
-            0,
+            "This copy of FastFiles+ was built without the signing certificate it must check \
+             its own components against, so it cannot start.\n\nInstall a signed release, or \
+             build one as described under \u{201c}Building\u{201d} in the README.",
         );
-        let _ = append_diagnostic(&ev, DiagnosticFormat::Json);
         std::process::exit(1);
     }
 
@@ -73,7 +91,14 @@ fn main() {
 
     let startup_path = parse_startup_path();
     let Some(main_hwnd) = WindowShell::create(startup_path.as_deref(), SW_SHOW.0) else {
-        return;
+        report_startup_failure(
+            DiagnosticCode::UiStartupFailed,
+            "window-creation-failed",
+            "FastFiles+ could not open its window. Update your graphics driver or restart \
+             Windows, then try again.\n\nDetails are in \
+             %LOCALAPPDATA%\\FastFiles\\logs\\diagnostics.log.",
+        );
+        std::process::exit(1);
     };
     let _ = main_hwnd;
 

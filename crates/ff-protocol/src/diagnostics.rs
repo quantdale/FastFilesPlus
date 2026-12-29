@@ -29,6 +29,7 @@ pub enum DiagnosticCategory {
     VolumeStateTransition,
     DatabaseError,
     UiInteraction,
+    ProcessFailure,
 }
 
 impl DiagnosticCategory {
@@ -40,11 +41,12 @@ impl DiagnosticCategory {
             Self::VolumeStateTransition => "volume-state",
             Self::DatabaseError => "database-error",
             Self::UiInteraction => "ui-interaction",
+            Self::ProcessFailure => "process-failure",
         }
     }
 }
 
-/// Stable append-only diagnostic codes (`0..=47`).
+/// Stable append-only diagnostic codes (`0..=49`).
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum DiagnosticCode {
@@ -97,6 +99,8 @@ pub enum DiagnosticCode {
     ReconciliationDeferred = 45,
     DbIntegrityInconclusive = 46,
     UiShutdownPhase = 47,
+    ProcessPanicked = 48,
+    UiStartupFailed = 49,
 }
 
 #[must_use]
@@ -152,6 +156,8 @@ pub const fn diagnostic_code_name(code: DiagnosticCode) -> &'static str {
         DiagnosticCode::ReconciliationDeferred => "FFDIAG_RECONCILIATION_DEFERRED",
         DiagnosticCode::DbIntegrityInconclusive => "FFDIAG_DB_INTEGRITY_INCONCLUSIVE",
         DiagnosticCode::UiShutdownPhase => "FFDIAG_UI_SHUTDOWN_PHASE",
+        DiagnosticCode::ProcessPanicked => "FFDIAG_PROCESS_PANICKED",
+        DiagnosticCode::UiStartupFailed => "FFDIAG_UI_STARTUP_FAILED",
     }
 }
 
@@ -209,6 +215,39 @@ impl DiagnosticEvent {
             ..Default::default()
         }
     }
+}
+
+/// Records every panic of this process, which otherwise leaves no trace in a windowed program.
+///
+/// Only the thread and the place in the source are kept. A panic message can quote file names.
+pub fn record_panics() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = append_diagnostic(&panic_event(info.location()), DiagnosticFormat::Text);
+        previous(info);
+    }));
+}
+
+fn panic_event(location: Option<&std::panic::Location<'_>>) -> DiagnosticEvent {
+    // The directories only describe the machine that built the program.
+    let place = location.map_or_else(
+        || "unknown".to_owned(),
+        |at| {
+            let file = at.file().rsplit(['\\', '/']).next().unwrap_or_default();
+            format!("{file}:{}", at.line())
+        },
+    );
+    let current = std::thread::current();
+    let thread = current.name().unwrap_or("unnamed");
+    DiagnosticEvent::new(
+        DiagnosticCategory::ProcessFailure,
+        DiagnosticCode::ProcessPanicked,
+        "",
+        "",
+        format!("panicked-at={place},thread={thread}"),
+        0,
+        0,
+    )
 }
 
 fn app_directory() -> Option<String> {
@@ -743,6 +782,25 @@ mod tests {
         assert!(!hashed.contains("SecretProject"));
         assert_eq!(hashed.split('\\').count(), 4);
         assert_eq!(hash_path_component("Alice").len(), 8);
+    }
+
+    #[test]
+    fn panic_events_name_the_place_but_no_directories() {
+        let here = std::panic::Location::caller();
+        let line = here.line();
+        let event = std::thread::Builder::new()
+            .name("ff-worker".to_owned())
+            .spawn(move || panic_event(Some(here)))
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(event.code, DiagnosticCode::ProcessPanicked);
+        assert_eq!(
+            event.state,
+            format!("panicked-at=diagnostics.rs:{line},thread=ff-worker")
+        );
+        assert!(event.path.is_empty());
+        assert!(panic_event(None).state.starts_with("panicked-at=unknown,"));
     }
 
     #[test]
