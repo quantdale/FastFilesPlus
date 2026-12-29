@@ -27,6 +27,7 @@ use ff_protocol::ui_protocol::{
     DirectoryErrorReason, FolderAggregateStatus, IndexedSearchResponse, IndexedSearchStatus,
 };
 use ff_protocol::windows_path::windows_path_equal;
+use ff_search::query::{FilterRegistry, parse_query};
 use ff_ui_core::commands::{
     CommandRegistry, KeyChord, KeyModifiers, ShortcutMap, ShortcutScope, noop_handler,
     register_baseline_commands,
@@ -2948,6 +2949,9 @@ impl WindowShell {
         self.panes[pane_idx]
             .file_list
             .set_search_mode(false, "", false);
+        if !same_folder_refresh {
+            self.panes[pane_idx].file_list.set_empty_state("", "");
+        }
 
         let show_hidden = self.settings.show_hidden_files;
         let show_ext = true;
@@ -3340,6 +3344,10 @@ impl WindowShell {
         self.panes[pane_idx]
             .file_list
             .set_search_mode(true, &trimmed, everywhere);
+        let (headline, action) = search_empty_state(&trimmed, everywhere);
+        self.panes[pane_idx]
+            .file_list
+            .set_empty_state(&headline, action);
         self.panes[pane_idx].file_list.set_loading(true);
 
         let mut effective_query = trimmed.clone();
@@ -3625,6 +3633,10 @@ impl WindowShell {
 
     fn on_search_submit(&mut self) {
         let pane_idx = self.workspace.active_pane_index().min(1);
+        // Without a query the list holds the folder itself, where nothing was searched for.
+        if !self.panes[pane_idx].search_state.active {
+            return;
+        }
         if let Some(first) = self.panes[pane_idx]
             .file_list
             .selected_items()
@@ -7468,6 +7480,19 @@ fn directory_error_headline(status: DirectoryEnumerationStatus) -> &'static str 
     }
 }
 
+/// Headline and action for a search that finds nothing.
+fn search_empty_state(query: &str, everywhere: bool) -> (String, &'static str) {
+    let parsed = parse_query(query, FilterRegistry::with_defaults());
+    if let Some(filter) = parsed.invalid_filters.first() {
+        return (
+            format!("The \u{201c}{filter}:\u{201d} filter is incomplete or not valid."),
+            "",
+        );
+    }
+    let action = if everywhere { "" } else { "Search everywhere" };
+    ("No matching items found.".to_owned(), action)
+}
+
 fn apply_terminal_directory_error(
     file_list: &mut FileListView,
     status: DirectoryEnumerationStatus,
@@ -8966,6 +8991,46 @@ mod tests {
             WPARAM(K_TIMER_WORKER_DELIVERY_POLL),
             LPARAM(0),
         );
+    }
+
+    #[test]
+    fn enter_in_an_empty_search_box_opens_nothing() {
+        let mut shell = shell_with_local_search(false);
+        let folder = ExplorerFileItem {
+            name: "Folder".to_owned(),
+            full_path: r"C:\Root\Folder".to_owned(),
+            is_directory: true,
+            ..Default::default()
+        };
+        shell.panes[0].file_list.set_items(vec![folder], false);
+        let before = location_of(shell.workspace.active_context())
+            .path()
+            .to_owned();
+
+        shell.on_search_submit();
+        assert_eq!(location_of(shell.workspace.active_context()).path(), before);
+
+        shell.panes[0].search_state.active = true;
+        shell.on_search_submit();
+        assert_eq!(
+            location_of(shell.workspace.active_context()).path(),
+            r"C:\Root\Folder"
+        );
+    }
+
+    #[test]
+    fn a_search_without_matches_explains_itself() {
+        for broken in ["regex:([", "size:>", "ext:"] {
+            let (headline, action) = search_empty_state(broken, false);
+            let filter = broken.split(':').next().unwrap();
+            assert!(headline.contains(&format!("{filter}:")), "{headline}");
+            assert_eq!(action, "", "searching more places cannot help {broken}");
+        }
+        assert_eq!(
+            search_empty_state("report", false),
+            ("No matching items found.".to_owned(), "Search everywhere")
+        );
+        assert_eq!(search_empty_state("report", true).1, "");
     }
 
     #[test]
