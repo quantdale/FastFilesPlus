@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use ff_engine::abandoned_scratch::remove_abandoned_scratch;
 use ff_engine::background_crawler::BackgroundVolumeCrawler;
 use ff_engine::directory_watcher::DirectoryWatcher;
 use ff_engine::idle_manager::IdleManager;
@@ -478,6 +479,7 @@ fn main() {
         .clone()
         .unwrap_or_else(default_data_dir);
     let _ = std::fs::create_dir_all(&data_dir);
+    remove_abandoned_scratch(&data_dir, is_process_alive);
     let db_path = data_dir.join("fastfiles.db");
     let compact_cache_path = data_dir.join("fastfiles.ffidx");
 

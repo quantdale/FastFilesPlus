@@ -325,6 +325,10 @@ impl Projection {
     }
 
     pub fn set_bulk_scan_active(&mut self, active: bool) {
+        // Callers repeat the current state, and rebuilding the filename index takes seconds.
+        if active == self.bulk_scan_active && active != self.filename_index_valid {
+            return;
+        }
         if active {
             self.invalidate_filename_index();
             self.enforcing_memory_limit = false;
@@ -1812,5 +1816,22 @@ mod tests {
             proj.estimated_memory_bytes(),
             proj.get_memory_breakdown().modeled_category_bytes
         );
+    }
+
+    #[test]
+    fn repeating_the_bulk_scan_state_keeps_the_filename_index() {
+        let mut proj = Projection::new();
+        proj.set_bulk_scan_active(false);
+        assert!(proj.filename_index_valid);
+        proj.set_bulk_scan_active(true);
+        proj.set_bulk_scan_active(true);
+        assert!(!proj.filename_index_valid);
+        proj.set_bulk_scan_active(false);
+        assert!(proj.filename_index_valid);
+
+        // An index that was given up is rebuilt when a scan is reported over again.
+        proj.invalidate_filename_index();
+        proj.set_bulk_scan_active(false);
+        assert!(proj.filename_index_valid);
     }
 }

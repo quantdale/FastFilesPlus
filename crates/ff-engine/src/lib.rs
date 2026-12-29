@@ -2,6 +2,7 @@
 
 mod win32_util;
 
+pub mod abandoned_scratch;
 pub mod background_crawler;
 pub mod compact_search;
 pub mod degraded_enumerator;

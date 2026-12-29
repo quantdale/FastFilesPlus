@@ -4056,11 +4056,15 @@ impl IndexPipeline {
                 + size_of::<EntryKey>()
                 + size_of::<u32>()
                 + 16;
+            // Loading a volume holds `state` until every row is in memory, which takes seconds for
+            // a whole drive. That is only worth it when it is not much more than what is exported.
+            const K_MAX_ROWS_LOADED_PER_DIRECTORY: u64 = 64;
             let max_extra_rows = if current_bytes < low_watermark {
                 ((low_watermark - current_bytes) / K_MIN_BYTES_PER_ENTRY) as u64
             } else {
                 0
-            };
+            }
+            .min((max_directories as u64).saturating_mul(K_MAX_ROWS_LOADED_PER_DIRECTORY));
 
             let mut reloaded = false;
             // When `CompactSearchIndex` is already the active hot search structure in RAM,

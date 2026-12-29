@@ -739,6 +739,38 @@ fn smoke_sqlite_wal_pipeline_bfs_snapshot_export_keeps_shallow_directories() {
     pipeline.close();
 }
 
+/// Loading a volume blocks every other index user, so a small export must not trigger it.
+#[test]
+fn small_snapshot_export_does_not_load_a_large_volume() {
+    let tmp = TempDir::new().expect("tempdir");
+    let db_utf8 = tmp.path().join("index.db").to_string_lossy().into_owned();
+    let pipeline = IndexPipeline::new();
+    assert!(pipeline.open(&db_utf8, None));
+    let vol_id = pipeline.resolve_volume(&VolumeKey::new([0x32; 16], 0x3344_5577));
+    let mut records = vec![
+        make_mft_v2(5, 5, "C:", 0, 0, K_FILE_ATTRIBUTE_DIRECTORY),
+        make_mft_v2(6, 5, "Users", 0, 0, K_FILE_ATTRIBUTE_DIRECTORY),
+    ];
+    for id in 100..1100u64 {
+        records.push(make_mft_v2(id, 6, &format!("f{id}.txt"), 1, 1, 0));
+    }
+    assert!(pipeline.apply_mft_batch_v2(vol_id, &records));
+    assert!(pipeline.mark_scan_complete(vol_id));
+    pipeline.unload_volume_from_projection(vol_id);
+
+    let root = pipeline.export_directory_snapshot_bounded_pooled(vol_id, &to_u16("C:"), 1);
+    assert_eq!(root.len(), 1);
+    assert!(root.contains_key(&to_u16("C:")));
+    assert!(pipeline.is_volume_evicted(vol_id));
+
+    // An export of comparable size still keeps the volume in memory for the next one.
+    let all = pipeline.export_directory_snapshot_bounded_pooled(vol_id, &to_u16("C:"), 64);
+    assert_eq!(all.len(), 2);
+    assert!(!pipeline.is_volume_evicted(vol_id));
+
+    pipeline.close();
+}
+
 #[test]
 fn smoke_sqlite_wal_pipeline_subtree_scoped_search_matches_exact_folder_and_respects_exclusions() {
     let tmp = TempDir::new().expect("tempdir");
