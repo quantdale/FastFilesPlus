@@ -2646,7 +2646,8 @@ impl FileListView {
         let total_avail = (avail_right - x).max(200.0);
 
         let mut widths = self.col_widths;
-        if !self.user_resized_columns {
+        // Before its first layout the pane has no width that columns could be fitted to.
+        if !self.user_resized_columns && bounds.width() > 0.0 {
             fit_column_widths(&mut widths[..layout.visible_count], total_avail);
         }
 
