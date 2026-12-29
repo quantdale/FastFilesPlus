@@ -1260,3 +1260,140 @@ fn bench_m1_m3_cold_search_and_cancel_profile() {
         pipe.close();
     }
 }
+
+/// Search latency in the window between a committed file change and the next compact rebuild, for a
+/// volume whose projection is cold (the normal state after the engine restarts), plus the cost of
+/// committing one-file changes.
+#[test]
+#[ignore]
+fn bench_search_after_a_file_change() {
+    const N: usize = 200_000;
+    let tmp = TempDir::new().expect("tempdir");
+    let db_path = tmp.path().join("after_change.db");
+    let pipe = IndexPipeline::new();
+    assert!(pipe.open(&db_path.to_string_lossy(), None));
+    let vol_id = pipe.resolve_volume(&VolumeKey::new([0xE1; 16], 0xE1));
+    assert!(pipe.set_volume_available(vol_id, true, 1));
+    pipe.set_volume_rules(
+        vol_id,
+        VolumeSetting {
+            key: r"C:\".to_owned(),
+            enabled: true,
+            rules: Vec::new(),
+        },
+    );
+    let exts = ["rs", "txt", "dll", "png", "json", "log", "cpp", "md"];
+    let mut recs = Vec::with_capacity(N);
+    recs.push(make_mft_v2(5, 5, "C:", 0, true));
+    for d in 0..4_000u64 {
+        let parent = if d < 40 { 5 } else { 10 + d / 8 };
+        recs.push(make_mft_v2(
+            10 + d,
+            parent,
+            &format!("Folder_{d:04}"),
+            0,
+            true,
+        ));
+    }
+    for i in 0..(N as u64 - 4_001) {
+        recs.push(make_mft_v2(
+            10_000 + i,
+            10 + (i * 7919) % 4_000,
+            &format!("item_{}_{i:06}.{}", i % 977, exts[i as usize % exts.len()]),
+            1024 + (i * 31) % 50_000_000,
+            false,
+        ));
+    }
+    let t = Instant::now();
+    for chunk in recs.chunks(4096) {
+        assert!(pipe.apply_mft_batch_v2(vol_id, chunk));
+    }
+    println!(
+        "BENCH_METRIC track=L name=ingest_200k total_ms={:.0}",
+        t.elapsed().as_secs_f64() * 1000.0
+    );
+    assert!(pipe.mark_scan_complete(vol_id));
+    pipe.unload_volume_from_projection(vol_id);
+    assert!(pipe.rebuild_compact_index(None));
+
+    let run = |label: &str| {
+        for (name, query, scope, scope_path) in [
+            ("short_2char", "rs", 3u8, ""),
+            ("broad_4char", "item", 3, ""),
+            ("literal", "item_12_000989", 3, ""),
+            ("ext", "ext:rs", 3, ""),
+            ("size", "size:>49mb", 3, ""),
+            ("regex", "regex:^item_9[0-9]+_0001", 3, ""),
+            ("scoped", "item", 1, r"C:\Folder_0001"),
+        ] {
+            let req = IndexedSearchRequest {
+                request_id: 1,
+                scope,
+                sort_field: 0,
+                descending: false,
+                max_results: 500,
+                query: query.encode_utf16().collect(),
+                scope_path: scope_path.encode_utf16().collect(),
+            };
+            let mut samples = Vec::new();
+            let mut hits = 0;
+            for _ in 0..5 {
+                let t = Instant::now();
+                let resp = pipe.search_indexed(&req, None, None);
+                samples.push(t.elapsed().as_secs_f64() * 1000.0);
+                assert_eq!(resp.status, IndexedSearchStatus::Completed);
+                hits = resp.candidates.len();
+            }
+            println!(
+                "BENCH_METRIC track=L name={label}_{name} median_ms={:.2} hits={hits}",
+                median(&mut samples)
+            );
+        }
+    };
+    run("fresh");
+
+    // One file at a time, as the folder watcher and an idle journal deliver them.
+    let mut commit_ms = Vec::new();
+    for i in 0..200u64 {
+        let name = format!("item_new_{i:03}.rs");
+        let rec = make_mft_v2(900_000 + i, 10 + i % 40, &name, 4096, false);
+        let t = Instant::now();
+        assert!(pipe.apply_mft_batch_v2(vol_id, &[rec]));
+        commit_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+    }
+    println!(
+        "BENCH_METRIC track=L name=commit_one_file median_ms={:.3}",
+        median(&mut commit_ms)
+    );
+    run("changed");
+
+    // Each commit followed by one search, as when a folder is searched while files are written.
+    let mut first_ms = Vec::new();
+    for i in 0..9u64 {
+        let name = format!("item_late_{i:03}.rs");
+        assert!(pipe.apply_mft_batch_v2(vol_id, &[make_mft_v2(950_000 + i, 20, &name, 1, false)]));
+        let req = IndexedSearchRequest {
+            request_id: 1,
+            scope: 3,
+            sort_field: 0,
+            descending: false,
+            max_results: 500,
+            query: "rs".encode_utf16().collect(),
+            scope_path: Vec::new(),
+        };
+        let t = Instant::now();
+        let resp = pipe.search_indexed(&req, None, None);
+        first_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+        assert_eq!(resp.status, IndexedSearchStatus::Completed);
+    }
+    println!(
+        "BENCH_METRIC track=L name=first_search_after_commit median_ms={:.2}",
+        median(&mut first_ms)
+    );
+
+    // A volume that went away and came back is searched from the store until the next rebuild.
+    assert!(pipe.set_volume_available(vol_id, false, 2));
+    assert!(pipe.set_volume_available(vol_id, true, 3));
+    run("unindexed");
+    pipe.close();
+}

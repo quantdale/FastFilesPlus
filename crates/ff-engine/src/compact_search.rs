@@ -1766,14 +1766,138 @@ fn search_compact_index_inner(
     is_cancelled: &dyn Fn() -> bool,
     sync_cancelled: Option<&(dyn Fn() -> bool + Sync)>,
 ) -> Option<IndexedSearchResponse> {
+    let found = search_compact_hits(
+        index,
+        request,
+        query_str,
+        scope_path_str,
+        is_cancelled,
+        sync_cancelled,
+        0,
+        |hit| {
+            Some(IndexedSearchCandidate {
+                name: hit.name.encode_utf16().collect(),
+                folder: hit.folder.encode_utf16().collect(),
+                size_bytes: hit.rec.size_bytes,
+                modified_time: hit.rec.modified_time,
+                is_directory: hit.rec.is_dir(),
+                created_time: hit.rec.created_time,
+                volume_id: hit.volume_id,
+                id: hit.rec.frn_low,
+                parent_id: hit.parent_id,
+                persistent_indexed: true,
+                allocated_size_bytes: hit.rec.allocated_size_bytes,
+                allocated_size_known: hit.rec.allocated_known(),
+            })
+        },
+    )?;
+    Some(IndexedSearchResponse {
+        request_id: request.request_id,
+        status: if found.cancelled {
+            IndexedSearchStatus::Cancelled
+        } else {
+            IndexedSearchStatus::Completed
+        },
+        truncated: found.truncated,
+        candidates: found.candidates,
+    })
+}
+
+/// Searches `index` as if the records in `hidden` (ascending) were not in it.
+///
+/// The best `max_results` of the remaining hits are always included. More may be, so the caller
+/// has to cut the list again. When `truncated` is not set, every remaining hit is included.
+pub(crate) fn search_unchanged_entries(
+    index: &CompactSearchIndex,
+    request: &IndexedSearchRequest,
+    query_str: &str,
+    scope_path_str: &str,
+    hidden: &[u32],
+    is_cancelled: &dyn Fn() -> bool,
+) -> Option<CompactHits<Candidate>> {
+    // At most `hidden.len()` of the best `max_results + hidden.len()` hits are dropped below.
+    search_compact_hits(
+        index,
+        request,
+        query_str,
+        scope_path_str,
+        is_cancelled,
+        None,
+        hidden.len(),
+        |hit| {
+            if hidden.binary_search(&hit.rec_idx).is_ok() || hit.name.is_empty() {
+                return None;
+            }
+            Some(Candidate {
+                name: hit.name.to_owned(),
+                folder: if hit.rec.is_volume_root() {
+                    String::new()
+                } else {
+                    hit.folder.to_owned()
+                },
+                size_bytes: hit.rec.size_bytes,
+                modified_time: hit.rec.modified_time,
+                is_directory: hit.rec.is_dir(),
+                created_time: hit.rec.created_time,
+                volume_id: hit.volume_id,
+                id: hit.rec.frn_low,
+                parent_id: hit.parent_id,
+                persistent_indexed: true,
+                allocated_size_bytes: hit.rec.allocated_size_bytes,
+                allocated_size_known: hit.rec.allocated_known(),
+                is_hidden: hit.rec.is_hidden(),
+            })
+        },
+    )
+}
+
+pub(crate) struct CompactHits<T> {
+    pub(crate) candidates: Vec<T>,
+    pub(crate) truncated: bool,
+    pub(crate) cancelled: bool,
+}
+
+impl<T> CompactHits<T> {
+    const fn empty(cancelled: bool) -> Self {
+        Self {
+            candidates: Vec::new(),
+            truncated: false,
+            cancelled,
+        }
+    }
+}
+
+struct CompactHit<'a> {
+    rec_idx: u32,
+    rec: &'a CompactRecord,
+    volume_id: i64,
+    name: &'a str,
+    folder: &'a str,
+    parent_id: u64,
+}
+
+/// Finds the best `max_results + extra_results` hits and returns, in order, what `materialize`
+/// makes of them.
+#[allow(clippy::too_many_arguments)]
+fn search_compact_hits<T>(
+    index: &CompactSearchIndex,
+    request: &IndexedSearchRequest,
+    query_str: &str,
+    scope_path_str: &str,
+    is_cancelled: &dyn Fn() -> bool,
+    sync_cancelled: Option<&(dyn Fn() -> bool + Sync)>,
+    extra_results: usize,
+    mut materialize: impl FnMut(CompactHit<'_>) -> Option<T>,
+) -> Option<CompactHits<T>> {
     if index.is_empty() {
         return None;
     }
 
     let scope = SearchScope::from_u8(request.scope).unwrap_or(SearchScope::AllIndexedLocations);
     let sort_field = SortField::from_u8(request.sort_field).unwrap_or(SortField::Relevance);
-    let max_results =
-        (request.max_results as usize).clamp(1, K_MAX_INDEXED_SEARCH_RESULT_COUNT as usize);
+    let max_results = (request.max_results as usize)
+        .clamp(1, K_MAX_INDEXED_SEARCH_RESULT_COUNT as usize)
+        + extra_results;
 
     // Determine allowed volume bitmask (supports up to 64 volumes in O(1) bit test).
     let mut vol_mask = 0u64;
@@ -1808,12 +1932,7 @@ fn search_compact_index_inner(
 
     // Instant empty short-circuit for contradictory filters (e.g. `is:folder is:file`).
     if plan.as_ref().is_some_and(|p| p.impossible) {
-        return Some(IndexedSearchResponse {
-            request_id: request.request_id,
-            status: IndexedSearchStatus::Completed,
-            truncated: false,
-            candidates: Vec::new(),
-        });
+        return Some(CompactHits::empty(false));
     }
 
     // Lazily build canonical `Query` only when the byte-native plan cannot handle the query
@@ -1867,12 +1986,7 @@ fn search_compact_index_inner(
     );
 
     if is_cancelled() {
-        return Some(IndexedSearchResponse {
-            request_id: request.request_id,
-            status: IndexedSearchStatus::Cancelled,
-            truncated: false,
-            candidates: Vec::new(),
-        });
+        return Some(CompactHits::empty(true));
     }
 
     let primary_term: String = match &plan {
@@ -1946,12 +2060,7 @@ fn search_compact_index_inner(
     };
 
     if is_cancelled() {
-        return Some(IndexedSearchResponse {
-            request_id: request.request_id,
-            status: IndexedSearchStatus::Cancelled,
-            truncated: false,
-            candidates: Vec::new(),
-        });
+        return Some(CompactHits::empty(true));
     }
 
     let total_truncated = truncated || hits.len() > max_results;
@@ -2000,27 +2109,20 @@ fn search_compact_index_inner(
         } else {
             rec.frn_low
         };
-        out.push(IndexedSearchCandidate {
-            name: name_str.encode_utf16().collect(),
-            folder: folder_str.encode_utf16().collect(),
-            size_bytes: rec.size_bytes,
-            modified_time: rec.modified_time,
-            is_directory: rec.is_dir(),
-            created_time: rec.created_time,
+        out.extend(materialize(CompactHit {
+            rec_idx: hit.rec_idx,
+            rec,
             volume_id: vol.row_id.0,
-            id: rec.frn_low,
+            name: name_str,
+            folder: folder_str,
             parent_id: parent_frn,
-            persistent_indexed: true,
-            allocated_size_bytes: rec.allocated_size_bytes,
-            allocated_size_known: rec.allocated_known(),
-        });
+        }));
     }
 
-    Some(IndexedSearchResponse {
-        request_id: request.request_id,
-        status: IndexedSearchStatus::Completed,
-        truncated: total_truncated,
+    Some(CompactHits {
         candidates: out,
+        truncated: total_truncated,
+        cancelled: false,
     })
 }
 

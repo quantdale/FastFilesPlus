@@ -1,5 +1,6 @@
 //! Unprivileged per-session FastFiles index engine, snapshot publisher, and UI server.
 
+mod compact_overlay;
 mod win32_util;
 
 pub mod abandoned_scratch;

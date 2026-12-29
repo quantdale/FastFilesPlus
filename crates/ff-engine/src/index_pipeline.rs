@@ -64,6 +64,9 @@ use ff_search::search::{
 };
 use parking_lot::{Condvar, Mutex};
 
+use crate::compact_overlay::{
+    EntryIdentity, OverlayLog, OverlayRows, ResolvedOverlay, resolve_overlay,
+};
 use crate::volume_identity::resolve_drive_letter_for_volume_key;
 use crate::win32_util::normalize_volume_prefix_u16;
 
@@ -1092,6 +1095,7 @@ struct PipelineState {
     reconciliation_spill_hook: Option<ReconciliationSpillHook>,
     reconciliation_chunk_committed_hook: Option<ReconciliationChunkCommittedHook>,
     last_reconciliation_diagnostics: HashMap<VolumeRowId, ReconciliationDiagnostics>,
+    compact_overlay: OverlayLog,
 }
 
 struct PipelineCounters {
@@ -1199,6 +1203,7 @@ impl IndexPipeline {
                 reconciliation_spill_hook: None,
                 reconciliation_chunk_committed_hook: None,
                 last_reconciliation_diagnostics: HashMap::new(),
+                compact_overlay: OverlayLog::default(),
             }),
             counters: Arc::new(PipelineCounters::default()),
             compact_index: parking_lot::RwLock::new(None),
@@ -1216,6 +1221,36 @@ impl IndexPipeline {
                 .fetch_add(1, Ordering::AcqRel);
             self.compact_mutations_since_build
                 .fetch_add(count, Ordering::Release);
+        }
+    }
+
+    /// Records a commit that changed only `changes`, so a search can bring the published compact
+    /// index up to date without a rebuild. `count` is 0 for a commit that must not trigger one.
+    ///
+    /// Every commit to stored entries has to go through here, or advance the generation with
+    /// [`Self::note_compact_source_mutation_locked`] when it reaches beyond single entries.
+    fn note_compact_entry_changes_locked(
+        &self,
+        s: &mut PipelineState,
+        volume_id: VolumeRowId,
+        count: u64,
+        changes: &[EntryChange],
+    ) {
+        s.compact_overlay.record(
+            self.compact_source_generation.load(Ordering::Acquire),
+            self.compact_mutations_since_build.load(Ordering::Acquire) == 0,
+            count > 0,
+            changes.iter().map(|c| (volume_id, c.record.id)),
+        );
+        self.note_compact_source_mutation_locked(count);
+    }
+
+    /// Sends searches to the read plane after a failed build, until the next good one.
+    fn distrust_compact_index_locked(&self, s: &mut PipelineState) {
+        if self.compact_mutations_since_build.load(Ordering::Acquire) == 0 {
+            s.compact_overlay.clear();
+            self.compact_mutations_since_build
+                .store(1, Ordering::Release);
         }
     }
 
@@ -1461,7 +1496,7 @@ impl IndexPipeline {
         // flat staging rows from `Projection` / in-memory `Store`. Never hold `self.state`
         // across cold SQLite streaming or CPU-heavy DFS/trigram/extension finalization.
         let (extracted, file_stamp, build_gen, build_lifecycle, hooks, limits, was_cold_build) = {
-            let s = self.state.lock();
+            let mut s = self.state.lock();
             if !s.store.is_open() {
                 return CompactRebuildOutcome::default();
             }
@@ -1538,10 +1573,7 @@ impl IndexPipeline {
                         false,
                     ),
                     Err(err) => {
-                        if self.compact_mutations_since_build.load(Ordering::Acquire) == 0 {
-                            self.compact_mutations_since_build
-                                .store(1, Ordering::Release);
-                        }
+                        self.distrust_compact_index_locked(&mut s);
                         return CompactRebuildOutcome {
                             built: false,
                             published: false,
@@ -1632,10 +1664,7 @@ impl IndexPipeline {
                         }
                         Err(err) => {
                             s.store.shrink_memory();
-                            if self.compact_mutations_since_build.load(Ordering::Acquire) == 0 {
-                                self.compact_mutations_since_build
-                                    .store(1, Ordering::Release);
-                            }
+                            self.distrust_compact_index_locked(&mut s);
                             return CompactRebuildOutcome {
                                 built: false,
                                 published: false,
@@ -1675,10 +1704,7 @@ impl IndexPipeline {
                     session.compute_compact_freshness_digest_and_counts()
                 else {
                     drop(session);
-                    if self.compact_mutations_since_build.load(Ordering::Acquire) == 0 {
-                        self.compact_mutations_since_build
-                            .store(1, Ordering::Release);
-                    }
+                    self.distrust_compact_index_locked(&mut self.state.lock());
                     return CompactRebuildOutcome {
                         built: false,
                         published: false,
@@ -1705,10 +1731,7 @@ impl IndexPipeline {
                 match extracted_res {
                     Ok(staging) => (staging, entries_digest),
                     Err(err) => {
-                        if self.compact_mutations_since_build.load(Ordering::Acquire) == 0 {
-                            self.compact_mutations_since_build
-                                .store(1, Ordering::Release);
-                        }
+                        self.distrust_compact_index_locked(&mut self.state.lock());
                         return CompactRebuildOutcome {
                             built: false,
                             published: false,
@@ -1750,7 +1773,7 @@ impl IndexPipeline {
         // `state -> compact_index` lock order. Never allow an older generation to replace a
         // newer one or clear pending mutations committed after `build_gen` was captured.
         let (published, superseded) = {
-            let _s = self.state.lock();
+            let mut s = self.state.lock();
             let mut slot = self.compact_index.write();
             let cur_lifecycle = self.counters.lifecycle_epoch.load(Ordering::Acquire);
             let cur_gen = self.compact_source_generation.load(Ordering::Acquire);
@@ -1761,10 +1784,7 @@ impl IndexPipeline {
             {
                 (false, true)
             } else if cur_gen != build_gen {
-                if self.compact_mutations_since_build.load(Ordering::Acquire) == 0 {
-                    self.compact_mutations_since_build
-                        .store(1, Ordering::Release);
-                }
+                self.distrust_compact_index_locked(&mut s);
                 (false, true)
             } else {
                 *slot = Some(PublishedCompactIndex {
@@ -2452,6 +2472,8 @@ impl IndexPipeline {
                     s.projection.mark_volume_cold(meta.row_id);
                 }
             }
+            // Pruning above may have removed rows that the overlay was not told about.
+            s.compact_overlay.clear();
             maybe_report_projection_memory_pressure_locked(&mut s);
             for &vol_id in &rebuilt_ids {
                 advance_query_visible_epoch_locked(
@@ -2658,7 +2680,7 @@ impl IndexPipeline {
         };
         let effective_changes = stats.effective_changes();
         if effective_changes > 0 {
-            self.note_compact_source_mutation_locked(effective_changes as u64);
+            self.note_compact_entry_changes_locked(s, volume_id, effective_changes as u64, changes);
             note_bulk_insert_for_planner_stats_locked(
                 s,
                 stats.inserted + stats.renamed + stats.metadata_changed,
@@ -2786,7 +2808,12 @@ impl IndexPipeline {
             if let Some(p_stats) = secondary_stats {
                 prune_effective = p_stats.effective_changes();
                 if prune_effective > 0 {
-                    self.note_compact_source_mutation_locked(prune_effective as u64);
+                    self.note_compact_entry_changes_locked(
+                        s,
+                        volume_id,
+                        prune_effective as u64,
+                        &rule_excluded,
+                    );
                 }
                 if !skip_projection_for_cold && prune_effective > 0 {
                     let excluded_ids: Vec<FileId> =
@@ -2957,9 +2984,12 @@ impl IndexPipeline {
         // persisting `fastfiles.ffidx`, checkpointing `fastfiles.db`, or rotating
         // `diagnostics.log` never triggers a rebuild loop while user files with identical
         // basenames elsewhere always invalidate compact search results.
-        if usn_effective > 0 && non_internal_mutations > 0 {
-            self.note_compact_source_mutation_locked(
-                (non_internal_mutations.min(usn_effective)) as u64,
+        if usn_effective > 0 {
+            self.note_compact_entry_changes_locked(
+                s,
+                volume_id,
+                non_internal_mutations.min(usn_effective) as u64,
+                changes,
             );
         }
         let upsert_count = usn_stats.inserted + usn_stats.renamed + usn_stats.metadata_changed;
@@ -3110,7 +3140,12 @@ impl IndexPipeline {
             if let Some(p_stats) = secondary_stats {
                 prune_effective = p_stats.effective_changes();
                 if prune_effective > 0 {
-                    self.note_compact_source_mutation_locked(prune_effective as u64);
+                    self.note_compact_entry_changes_locked(
+                        s,
+                        volume_id,
+                        prune_effective as u64,
+                        &rule_excluded,
+                    );
                 }
                 if !skip_projection_for_cold && prune_effective > 0 {
                     let excluded_ids: Vec<FileId> =
@@ -3907,7 +3942,7 @@ impl IndexPipeline {
 
                     // Invalidate compact eligibility NO LATER THAN the first visible commit so
                     // no concurrent compact query can observe stale rows after SQLite COMMIT.
-                    self.note_compact_source_mutation_locked(1);
+                    self.note_compact_entry_changes_locked(&mut s, id, 1, &chunk_changes);
 
                     let Some(chunk_stats) = s.store.apply_batch_detailed(id, &chunk_changes) else {
                         s.reconciliation_seen.remove(&id);
@@ -3918,7 +3953,12 @@ impl IndexPipeline {
 
                     let effective = chunk_stats.effective_changes();
                     if effective > 1 {
-                        self.note_compact_source_mutation_locked((effective - 1) as u64);
+                        self.note_compact_entry_changes_locked(
+                            &mut s,
+                            id,
+                            (effective - 1) as u64,
+                            &[],
+                        );
                     }
                     let chunk_committed = chunk_stats.removed;
                     committed_removals += chunk_committed;
@@ -5025,7 +5065,160 @@ impl IndexPipeline {
                 return resp;
             }
         }
+        if !detailed
+            && !proj_only
+            && let Some(resp) =
+                self.search_compact_with_overlay(request, timings.as_deref_mut(), cancelled)
+        {
+            return resp;
+        }
         self.search_indexed_read_plane(request, timings, cancelled)
+    }
+
+    /// Serves a search from the published compact index after some entries changed.
+    ///
+    /// The index answers for every entry that did not change. The changed ones are read from a
+    /// store snapshot taken at the same generation, and both go through the same
+    /// [`SearchAccumulator`] the read plane uses, which decides matches, order and truncation.
+    ///
+    /// Returns `None` when the read plane has to answer instead.
+    fn search_compact_with_overlay(
+        &self,
+        request: &IndexedSearchRequest,
+        timings: Option<&mut SearchTimings>,
+        cancelled: Option<&dyn Fn() -> bool>,
+    ) -> Option<IndexedSearchResponse> {
+        if self.compact_bypass_active.load(Ordering::Acquire)
+            || request.request_id == 0
+            || !is_indexed_search_scope_valid(request.scope)
+            || !is_indexed_search_sort_valid(request.sort_field)
+            || request.query.is_empty()
+            || request.query.len() > K_MAX_INDEXED_SEARCH_QUERY_LENGTH_CHARS as usize
+            || request.scope_path.len() > K_MAX_PATH_LENGTH_CHARS as usize
+            || request.max_results == 0
+        {
+            return None;
+        }
+        let query_str = String::from_utf16(&request.query).ok()?;
+        let scope_path_str = String::from_utf16(&request.scope_path).ok()?;
+        let start = Instant::now();
+        let search_lifecycle_epoch = self.counters.lifecycle_epoch.load(Ordering::Acquire);
+        let is_cancelled = || -> bool {
+            self.counters.lifecycle_epoch.load(Ordering::Acquire) != search_lifecycle_epoch
+                || cancelled.is_some_and(|cb| cb())
+        };
+
+        let (index, overlay) = self.capture_compact_overlay(&is_cancelled)?;
+        let _lease =
+            CounterLease::new(&self.counters.active_searches, &self.counters.peak_searches);
+        let from_index = crate::compact_search::search_unchanged_entries(
+            &index,
+            request,
+            &query_str,
+            &scope_path_str,
+            &overlay.hidden,
+            &is_cancelled,
+        )?;
+        let search_request = build_search_request(request, &query_str, scope_path_str);
+        let mut accumulator = SearchAccumulator::new(&search_request, Some(&is_cancelled), None);
+        for candidate in from_index
+            .candidates
+            .into_iter()
+            .chain(overlay.current.iter().cloned())
+        {
+            if !accumulator.add(candidate, None) {
+                break;
+            }
+        }
+        let found = accumulator.finish();
+        let mut response = IndexedSearchResponse {
+            request_id: request.request_id,
+            status: IndexedSearchStatus::Cancelled,
+            truncated: false,
+            candidates: Vec::new(),
+        };
+        if from_index.cancelled || found.cancelled || is_cancelled() {
+            self.counters
+                .cancelled_searches
+                .fetch_add(1, Ordering::Relaxed);
+            if let Some(t) = timings {
+                t.cancelled = true;
+            }
+            return Some(response);
+        }
+        response.status = IndexedSearchStatus::Completed;
+        response.truncated = from_index.truncated || found.truncated;
+        response.candidates = found
+            .results
+            .into_iter()
+            .map(|r| to_indexed_candidate(r.candidate))
+            .collect();
+        self.counters
+            .completed_searches
+            .fetch_add(1, Ordering::Relaxed);
+        if let Some(t) = timings {
+            t.total_ms = start.elapsed().as_secs_f64() * 1000.0;
+            t.filename_index_used = true;
+        }
+        Some(response)
+    }
+
+    /// The published index and the changes that bring it up to the current generation.
+    fn capture_compact_overlay(
+        &self,
+        is_cancelled: &dyn Fn() -> bool,
+    ) -> Option<(Arc<CompactSearchIndex>, Arc<ResolvedOverlay>)> {
+        let mut s = self.state.lock();
+        // Injected read faults are meant for the read plane.
+        if !s.store.is_open()
+            || self.compact_bypass_active.load(Ordering::Acquire)
+            || s.read_session_fault_injector.is_some()
+        {
+            return None;
+        }
+        let generation = self.compact_source_generation.load(Ordering::Acquire);
+        let base_generation = s.compact_overlay.base_generation(generation)?;
+        let index = self
+            .compact_index
+            .read()
+            .as_ref()
+            .filter(|p| {
+                p.proven_fresh && p.covered_generation == base_generation && !p.index.is_empty()
+            })
+            .map(|p| Arc::clone(&p.index))?;
+        if !compact_volumes_are_current_locked(&s, &index) {
+            return None;
+        }
+        if let Some(resolved) = s.compact_overlay.resolved(&index) {
+            return Some((index, resolved));
+        }
+
+        let base = s.compact_overlay.base(&index);
+        let revision = s.compact_overlay.revision();
+        let changed = s.compact_overlay.changed();
+        // Pins the snapshot before the lock is released, so it shows exactly this generation.
+        let mut reader = s
+            .store
+            .open_read_session_with_options(make_read_session_options(&s, None))?;
+        drop(s);
+
+        let prefixes = index
+            .volumes
+            .iter()
+            .map(|v| (v.row_id, v.prefix.clone()))
+            .collect();
+        let mut rows = SnapshotRows {
+            reader: &mut reader,
+            ancestors: DurableAncestorCache::new(),
+            prefixes: &prefixes,
+            is_cancelled,
+        };
+        let resolved = Arc::new(resolve_overlay(&index, &base, &changed, &mut rows)?);
+        self.state
+            .lock()
+            .compact_overlay
+            .store_resolved(revision, &resolved);
+        Some((index, resolved))
     }
 
     fn search_indexed_read_plane(
@@ -5100,20 +5293,7 @@ impl IndexPipeline {
         }
 
         let query_start = timings.as_ref().map(|_| Instant::now());
-        let parsed_query = parse_query(&query_str, FilterRegistry::with_defaults());
-        let search_request = SearchRequest {
-            query: parsed_query,
-            scope: SearchScope::from_u8(request.scope).unwrap_or(SearchScope::AllIndexedLocations),
-            scope_path: scope_path_str,
-            sort_field: SortField::from_u8(request.sort_field).unwrap_or(SortField::Relevance),
-            descending: request.descending,
-            chunk_size: K_HOT_CANDIDATE_CHUNK_ROWS,
-            max_results: (request.max_results as usize)
-                .min(K_MAX_INDEXED_SEARCH_RESULT_COUNT as usize),
-            persistent_only: true,
-            candidate_filter: None,
-            candidate_filter_requires_folder: false,
-        };
+        let search_request = build_search_request(request, &query_str, scope_path_str);
         if let (Some(t), Some(qs)) = (timings.as_deref_mut(), query_start) {
             t.query_parse_ms = qs.elapsed().as_secs_f64() * 1000.0;
         }
@@ -6943,21 +7123,9 @@ impl IndexPipeline {
                 finish_total(timings);
                 return result;
             }
-            let c = matched.candidate;
-            result.candidates.push(IndexedSearchCandidate {
-                name: c.name.encode_utf16().collect(),
-                folder: c.folder.encode_utf16().collect(),
-                size_bytes: c.size_bytes,
-                modified_time: c.modified_time,
-                is_directory: c.is_directory,
-                created_time: c.created_time,
-                volume_id: c.volume_id,
-                id: c.id,
-                parent_id: c.parent_id,
-                persistent_indexed: c.persistent_indexed,
-                allocated_size_bytes: c.allocated_size_bytes,
-                allocated_size_known: c.allocated_size_known,
-            });
+            result
+                .candidates
+                .push(to_indexed_candidate(matched.candidate));
         }
         if is_cancelled() {
             result.status = IndexedSearchStatus::Cancelled;
@@ -6980,6 +7148,115 @@ impl IndexPipeline {
         }
         finish_total(timings);
         result
+    }
+}
+
+fn build_search_request(
+    request: &IndexedSearchRequest,
+    query_str: &str,
+    scope_path: String,
+) -> SearchRequest {
+    SearchRequest {
+        query: parse_query(query_str, FilterRegistry::with_defaults()),
+        scope: SearchScope::from_u8(request.scope).unwrap_or(SearchScope::AllIndexedLocations),
+        scope_path,
+        sort_field: SortField::from_u8(request.sort_field).unwrap_or(SortField::Relevance),
+        descending: request.descending,
+        chunk_size: K_HOT_CANDIDATE_CHUNK_ROWS,
+        max_results: (request.max_results as usize).min(K_MAX_INDEXED_SEARCH_RESULT_COUNT as usize),
+        persistent_only: true,
+        candidate_filter: None,
+        candidate_filter_requires_folder: false,
+    }
+}
+
+fn to_indexed_candidate(c: Candidate) -> IndexedSearchCandidate {
+    IndexedSearchCandidate {
+        name: c.name.encode_utf16().collect(),
+        folder: c.folder.encode_utf16().collect(),
+        size_bytes: c.size_bytes,
+        modified_time: c.modified_time,
+        is_directory: c.is_directory,
+        created_time: c.created_time,
+        volume_id: c.volume_id,
+        id: c.id,
+        parent_id: c.parent_id,
+        persistent_indexed: c.persistent_indexed,
+        allocated_size_bytes: c.allocated_size_bytes,
+        allocated_size_known: c.allocated_size_known,
+    }
+}
+
+/// `true` when `index` holds exactly the volumes the read plane would search, under the same
+/// drive letters.
+fn compact_volumes_are_current_locked(s: &PipelineState, index: &CompactSearchIndex) -> bool {
+    let mut searchable = 0usize;
+    for meta in s.store.get_all_volumes_without_entry_counts() {
+        let prefix = match s.volume_rules.get(&meta.row_id) {
+            Some(rule) if !rule.enabled => continue,
+            Some(rule) => Some(normalize_volume_prefix_u16(&rule.key)).filter(|p| !p.is_empty()),
+            None => None,
+        }
+        .or_else(|| s.cached_volume_prefixes.get(&meta.row_id).cloned())
+        .map(|p| String::from_utf16_lossy(&p))
+        .unwrap_or_default();
+        if prefix.is_empty() {
+            continue;
+        }
+        if !index
+            .volumes
+            .iter()
+            .any(|v| v.row_id == meta.row_id && v.available && v.prefix == prefix)
+        {
+            return false;
+        }
+        searchable += 1;
+    }
+    searchable == index.volumes.len()
+}
+
+/// Rows of one pinned store snapshot, in the form the read plane searches them.
+struct SnapshotRows<'a> {
+    reader: &'a mut StoreReadSession,
+    ancestors: DurableAncestorCache,
+    prefixes: &'a HashMap<VolumeRowId, String>,
+    is_cancelled: &'a dyn Fn() -> bool,
+}
+
+impl OverlayRows for SnapshotRows<'_> {
+    fn find(&mut self, (volume_id, id): EntryIdentity) -> Result<Option<EntryRecord>, ()> {
+        let row = self.reader.find_entry(volume_id, id);
+        if self.reader.failed() || (self.is_cancelled)() {
+            return Err(());
+        }
+        Ok(row)
+    }
+
+    fn candidate(
+        &mut self,
+        (volume_id, id): EntryIdentity,
+        row: &EntryRecord,
+    ) -> Result<Option<Candidate>, ()> {
+        let Some(prefix) = self.prefixes.get(&volume_id) else {
+            return Ok(None);
+        };
+        let mut candidate = make_durable_candidate(row, volume_id, prefix);
+        if candidate.name.is_empty() {
+            return Ok(None);
+        }
+        let has_path = materialize_candidate_folder_durable_known_parent(
+            self.reader,
+            &mut self.ancestors,
+            self.prefixes,
+            id,
+            row.parent_id,
+            &mut candidate,
+            self.is_cancelled,
+        );
+        if self.reader.failed() || (self.is_cancelled)() {
+            return Err(());
+        }
+        Ok(has_path.then_some(candidate))
     }
 }
 
