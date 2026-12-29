@@ -1,0 +1,10 @@
+schema: spec-driven
+
+context: |
+  FastFiles+ is a native Windows 10/11 file manager in a Rust 2024 workspace.
+  The optional privileged indexing service relays records to the unprivileged
+  engine. The engine owns SQLite, search and immutable directory snapshots.
+  Keep ff-ui, ff-ui-core and ff-ui-win32 independent of ff-indexstore.
+  Preserve the unsafe-code prohibitions in ff-ntfs-parser and ff-ui-core.
+  Keep folder-watch mode usable without elevation and preserve wire compatibility.
+  Repository checks are .\dev.ps1 check and .\dev.ps1 test on Windows.

@@ -1,4 +1,4 @@
-//! Atomic binary disk cache (`fastfiles.ffidx`) for [`CompactSearchIndex`] (format v4).
+//! Atomic binary disk cache (`fastfiles.ffidx`) for [`CompactSearchIndex`] (format `K_CACHE_VERSION`).
 //!
 //! Enables fast cold-start search readiness across 1M+ entries without waiting for SQLite
 //! `PRAGMA quick_check` or row-by-row projection rebuilds. Uses streaming bulk little-endian
@@ -393,7 +393,7 @@ pub fn read_db_file_stamp(db_path: &Path) -> Option<DbFileStamp> {
     })
 }
 
-/// Reads and validates the 64-byte header of a `fastfiles.ffidx` v3 file (< 0.1 ms).
+/// Reads and validates the 64-byte header of a `fastfiles.ffidx` file (< 0.1 ms).
 pub fn read_compact_cache_header(cache_path: &Path) -> Option<CompactCacheHeader> {
     let mut file = fs::File::open(cache_path).ok()?;
     let file_len = usize::try_from(file.metadata().ok()?.len()).ok()?;

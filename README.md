@@ -1,6 +1,6 @@
 # FastFiles+
 
-**FastFiles+** is a Windows 10/11 native daily-driver file manager built around a strict **three-process privilege split**, hardware-accelerated **Direct3D 11 / Direct2D 1.1 / DirectWrite / DirectComposition + Mica Alt** rendering, and a lock-free multi-core **UFFS-inspired `CompactSearchIndex`** with streaming `.ffidx` v3 binary cache persistence.
+**FastFiles+** is a Windows 10/11 native daily-driver file manager built around a strict **three-process privilege split**, hardware-accelerated **Direct3D 11 / Direct2D 1.1 / DirectWrite / DirectComposition + Mica Alt** rendering, and a lock-free multi-core **UFFS-inspired `CompactSearchIndex`** with streaming `.ffidx` v5 binary cache persistence.
 
 ## Architecture & Security Invariants
 
