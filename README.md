@@ -55,9 +55,10 @@ Search takes words and these filters. Put `-` before a term to exclude it.
 | --- | --- |
 | `ext:pdf` | Files with an extension |
 | `kind:image` | `document`, `image`, `video`, `audio`, `archive`, `code`, `executable`, `folder` or `file` |
-| `name:` `path:` `folder:` | Text in the name, the path or the folder |
+| `name:` `path:` | Text in the name or the path |
 | `size:` `ondisk:` | Size, for example `size:>100mb` |
 | `dm:` `created:` | Date modified or created |
+| `dir:photos` | Folders with that text in the name |
 | `is:` | `folder`, `file`, `empty` or `hidden` |
 | `regex:` `fuzzy:` | A regular expression, or a name with typos |
 
