@@ -461,15 +461,18 @@ try {
 & "$repoRoot\dev.ps1" verify-live-service
 "@
             [IO.File]::WriteAllText((Join-Path $destDir 'Enable-NtfsService.ps1'), $helperScript, [Text.UTF8Encoding]::new($false))
-            $quickStart = @"
-# FastFiles+ (Daily-Driver Bundle)
+            $quickStart = @'
+# FastFiles+
 
-1. Double-click `FastFiles.exe` to launch immediately in Degraded / Folder-Watch Mode (zero elevation or certificates required).
+1. Start `FastFiles.exe`. No administrator rights or certificates are needed.
    Keep `FastFiles.exe` and `FastFilesEngine.exe` together in this folder.
-2. Instant Search supports: literal terms, multi-token, `ext:`, `kind:`, `size:`, `ondisk:`, `dm:`, `created:`, `is:`, `regex:`, `fuzzy:`, and `-negation`.
-3. Optional instant full-drive NTFS MFT/USN indexing (Option A Local Service):
-   Run `.\Enable-NtfsService.ps1` (or from `D:\Documents\tryPython\FastFilesPlus`: `.\dev.ps1 install-local-service -Elevate` followed by `.\dev.ps1 verify-live-service`).
-"@
+2. Search accepts words plus the filters `ext:`, `kind:`, `size:`, `ondisk:`, `dm:`, `created:`,
+   `is:`, `regex:` and `fuzzy:`. Put `-` before a term to exclude it.
+3. Optional: `Enable-NtfsService.ps1` builds and installs the indexing service for whole NTFS
+   drives. It needs the source folder this copy was built from, and asks for administrator rights.
+
+These are unsigned builds for your own computer. Do not pass them on to other people.
+'@
             [IO.File]::WriteAllText((Join-Path $destDir 'QUICKSTART.md'), $quickStart, [Text.UTF8Encoding]::new($false))
             Write-Host "PASS: Staged FastFiles+ daily-driver bundle to '$destDir'." -ForegroundColor Green
         }
