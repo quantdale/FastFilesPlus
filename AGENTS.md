@@ -11,7 +11,7 @@ FastFiles+ is a native Windows 10/11 file manager: a Rust 2024 workspace (Rust 1
 ```powershell
 .\dev.ps1 check        # Isolation, forbid(unsafe) and source-rule gates, rustfmt, clippy -D warnings, git diff --check
 .\dev.ps1 fmt -Fix     # Apply rustfmt
-.\dev.ps1 test         # cargo test --workspace --features ff-ipc/ipc-testing
+.\dev.ps1 test         # cargo test --workspace --features ff-ipc/ipc-testing, programs side by side
 .\dev.ps1 bench        # Ignored perf_* suites, release-test profile
 .\dev.ps1 build        # Debug build; -Profile release-test for an optimized unsigned build
 ```
@@ -59,7 +59,7 @@ The app must stay fully usable without the service. In that mode `background_cra
 
 `index_pipeline.rs` is the authority. It owns the SQLite store (`ff-indexstore/src/store.rs`, WAL + FTS5) and the bounded in-memory `Projection`, and commits to SQLite before updating the projection.
 
-`search_indexed` tries `CompactSearchIndex` first (immutable, lock-free, cached on disk as `fastfiles.ffidx`). It is used only while proven fresh: any commit since the last compact build sends queries to the live projection/SQLite path until the rebuild finishes. All paths must return the same ordered IDs and truncation. A new write path must therefore advance the mutation and generation counters, or searches will go stale.
+`search_indexed` tries `CompactSearchIndex` first (immutable, lock-free, cached on disk as `fastfiles.ffidx`). It is used only while proven fresh. After a commit, `compact_overlay.rs` hides the changed entries' indexed versions and adds their current ones, if the write described its changes through `note_compact_entry_changes_locked`; otherwise queries take the live projection/SQLite path until the rebuild finishes. All paths must return the same ordered IDs and truncation (`tests/compact_overlay_parity.rs`). A new write path must therefore advance the mutation and generation counters, or searches will go stale.
 
 Query parsing, matching and ranking are in `ff-search`, which the engine and the UI fallback share.
 
