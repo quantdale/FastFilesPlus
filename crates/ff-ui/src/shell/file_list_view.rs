@@ -65,8 +65,8 @@ use windows_core::{HSTRING, Interface, PCWSTR};
 
 use crate::shell::explorer_chrome::ScreenPoint;
 use crate::shell::helpers::{
-    K_GLYPH_FILE, K_GLYPH_FOLDER, fit_rect, format_filetime, format_size,
-    is_thumbnail_eligible_extension,
+    K_GLYPH_FILE, K_GLYPH_FOLDER, NaturalSortKey, fit_rect, format_filetime, format_size,
+    is_thumbnail_eligible_extension, shared_natural_prefix,
 };
 use crate::shell::icon_cache::{IconCache, K_FOLDER_ICON_KEY, icon_key_for_extension};
 use crate::shell::thumbnail_cache::{ContentRevision, ThumbnailCache};
@@ -1032,33 +1032,8 @@ impl FileListView {
         // `ExplorerFileItem` structs, then apply the permutation in-place in O(N) swaps.
         if items.len() >= 128 && matches!(field, ExplorerSortField::Name | ExplorerSortField::Path)
         {
-            let mut order: Vec<u32> = {
-                let mut keys: Vec<(bool, &str, u32)> = items
-                    .iter()
-                    .enumerate()
-                    .map(|(i, it)| {
-                        let s = if field == ExplorerSortField::Path {
-                            it.full_path.as_str()
-                        } else {
-                            it.name.as_str()
-                        };
-                        (it.is_directory, s, i as u32)
-                    })
-                    .collect();
-                keys.sort_unstable_by(|a, b| {
-                    note_row_comparison();
-                    if folders_first {
-                        let dir_cmp = b.0.cmp(&a.0);
-                        if dir_cmp != std::cmp::Ordering::Equal {
-                            return dir_cmp;
-                        }
-                    }
-                    let ord = compare_sort_text(a.1, b.1, natural_sort);
-                    let directed = if ascending { ord } else { ord.reverse() };
-                    directed.then_with(|| a.2.cmp(&b.2))
-                });
-                keys.into_iter().map(|k| k.2).collect()
-            };
+            let mut order =
+                compute_text_sort_permutation(items, field, ascending, folders_first, natural_sort);
             apply_permutation_in_place(items, &mut order);
             return;
         }
@@ -4054,6 +4029,63 @@ impl ListSortOrder {
     }
 }
 
+/// The stable order of `items` by name or by path.
+fn compute_text_sort_permutation(
+    items: &[ExplorerFileItem],
+    field: ExplorerSortField,
+    ascending: bool,
+    folders_first: bool,
+    natural_sort: bool,
+) -> Vec<u32> {
+    struct Row<'a> {
+        key: Option<NaturalSortKey>,
+        text: &'a str,
+        index: u32,
+        is_directory: bool,
+    }
+    fn text_of(item: &ExplorerFileItem, field: ExplorerSortField) -> &str {
+        if field == ExplorerSortField::Path {
+            &item.full_path
+        } else {
+            &item.name
+        }
+    }
+    // Rows of one folder often start alike, and a key only covers about 16 characters, so it
+    // begins where the texts start to differ.
+    let skipped = if natural_sort {
+        shared_natural_prefix(items.iter().map(|item| text_of(item, field)))
+    } else {
+        0
+    };
+    let mut rows: Vec<Row<'_>> = items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| {
+            let text = text_of(item, field);
+            Row {
+                key: natural_sort.then(|| NaturalSortKey::new(&text[skipped..])),
+                text,
+                index: i as u32,
+                is_directory: item.is_directory,
+            }
+        })
+        .collect();
+    rows.sort_unstable_by(|a, b| {
+        note_row_comparison();
+        if folders_first && a.is_directory != b.is_directory {
+            return b.is_directory.cmp(&a.is_directory);
+        }
+        let ord = a
+            .key
+            .zip(b.key)
+            .and_then(|(ka, kb)| ka.compare(&kb))
+            .unwrap_or_else(|| compare_sort_text(a.text, b.text, natural_sort));
+        let directed = if ascending { ord } else { ord.reverse() };
+        directed.then_with(|| a.index.cmp(&b.index))
+    });
+    rows.into_iter().map(|row| row.index).collect()
+}
+
 fn compute_sort_permutation(
     items: &[ExplorerFileItem],
     field: ExplorerSortField,
@@ -4062,31 +4094,7 @@ fn compute_sort_permutation(
     natural_sort: bool,
 ) -> Vec<u32> {
     if matches!(field, ExplorerSortField::Name | ExplorerSortField::Path) {
-        let mut keys: Vec<(bool, &str, u32)> = items
-            .iter()
-            .enumerate()
-            .map(|(i, it)| {
-                let s = if field == ExplorerSortField::Path {
-                    it.full_path.as_str()
-                } else {
-                    it.name.as_str()
-                };
-                (it.is_directory, s, i as u32)
-            })
-            .collect();
-        keys.sort_unstable_by(|a, b| {
-            note_row_comparison();
-            if folders_first {
-                let dir_cmp = b.0.cmp(&a.0);
-                if dir_cmp != std::cmp::Ordering::Equal {
-                    return dir_cmp;
-                }
-            }
-            let ord = compare_sort_text(a.1, b.1, natural_sort);
-            let directed = if ascending { ord } else { ord.reverse() };
-            directed.then_with(|| a.2.cmp(&b.2))
-        });
-        return keys.into_iter().map(|k| k.2).collect();
+        return compute_text_sort_permutation(items, field, ascending, folders_first, natural_sort);
     }
 
     let mut order: Vec<u32> = (0..items.len() as u32).collect();

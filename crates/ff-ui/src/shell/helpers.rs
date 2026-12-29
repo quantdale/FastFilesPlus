@@ -701,6 +701,124 @@ pub fn compare_natural_wide(left: &str, right: &str) -> std::cmp::Ordering {
     lb.len().cmp(&rb.len())
 }
 
+/// The start of a string in a form that orders like [`compare_natural_wide`], so that sorting a
+/// long list rarely has to look at the strings again.
+///
+/// [`Self::compare`] gives an answer only where that function would give the same one without
+/// asking `StrCmpLogicalW`. Everything else is left to it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct NaturalSortKey {
+    /// One byte per letter or separator. A number is its digit count, its digits and its count
+    /// of leading zeros.
+    bytes: u128,
+    /// How many of the 16 bytes were filled in.
+    len: u8,
+}
+
+/// Most digits after leading zeros that [`compare_natural_wide`] compares itself.
+const K_MAX_NATURAL_DIGITS: usize = 8;
+
+impl NaturalSortKey {
+    const END: u8 = 0x01;
+    const LEADING_ZEROS: u8 = 0x10;
+
+    pub(crate) fn new(text: &str) -> Self {
+        let text = text.as_bytes();
+        let mut key = [0u8; 16];
+        let mut len = 0usize;
+        let mut i = 0usize;
+        while len < key.len() {
+            let Some(&b) = text.get(i) else {
+                key[len] = Self::END;
+                len += 1;
+                break;
+            };
+            if b.is_ascii_digit() {
+                let digits = count_while(&text[i..], |d| d.is_ascii_digit());
+                let zeros = count_while(&text[i..i + digits], |d| d == b'0');
+                let significant = &text[i + zeros..i + digits];
+                if significant.len() > K_MAX_NATURAL_DIGITS || zeros > 0x0f {
+                    break;
+                }
+                let token = std::iter::once(b'0' + significant.len() as u8)
+                    .chain(significant.iter().copied())
+                    .chain(std::iter::once(Self::LEADING_ZEROS + zeros as u8));
+                for (slot, byte) in key[len..].iter_mut().zip(token) {
+                    *slot = byte;
+                    len += 1;
+                }
+                i += digits;
+                continue;
+            }
+            key[len] = match b {
+                b'.' => 0x02,
+                b'_' => 0x03,
+                b'\\' => 0x04,
+                b':' => 0x05,
+                b' ' => 0x06,
+                _ if b.is_ascii_alphabetic() => b.to_ascii_lowercase(),
+                _ => break,
+            };
+            len += 1;
+            i += 1;
+        }
+        Self {
+            bytes: u128::from_be_bytes(key),
+            len: len as u8,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn compare(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        let at = (self.bytes ^ other.bytes).leading_zeros() / 8;
+        if at >= u32::from(self.len.min(other.len)) {
+            return None;
+        }
+        let shift = 120 - at * 8;
+        let (a, b) = ((self.bytes >> shift) as u8, (other.bytes >> shift) as u8);
+        // Two separators, or two spellings of the same number, are up to `StrCmpLogicalW`.
+        let undecided = |byte: u8| byte > Self::END && byte < b'0';
+        if undecided(a) && undecided(b) {
+            return None;
+        }
+        Some(a.cmp(&b))
+    }
+}
+
+fn count_while(bytes: &[u8], keep: impl Fn(u8) -> bool) -> usize {
+    bytes.iter().take_while(|b| keep(**b)).count()
+}
+
+/// Length of the start that all `texts` share and that [`compare_natural_wide`] steps over, so
+/// that comparing the rest of two texts decides the same way as comparing all of them.
+pub(crate) fn shared_natural_prefix<'a>(mut texts: impl Iterator<Item = &'a str>) -> usize {
+    let Some(first) = texts.next() else {
+        return 0;
+    };
+    let first = first.as_bytes();
+    let mut len = first.len();
+    for text in texts {
+        let same = first[..len].iter().zip(text.as_bytes());
+        len = same.take_while(|(a, b)| a == b).count();
+    }
+    let mut end = 0usize;
+    while end < len {
+        let digits = count_while(&first[end..len], |b| b.is_ascii_digit());
+        if digits > 0 {
+            // A number may go on in some of the texts, or be too long to compare here.
+            if end + digits == len || digits > K_MAX_NATURAL_DIGITS {
+                break;
+            }
+            end += digits;
+        } else if first[end].is_ascii_alphabetic() || is_safe_natural_punct(first[end]) {
+            end += 1;
+        } else {
+            break;
+        }
+    }
+    end
+}
+
 #[must_use]
 pub fn compare_ordinal_ignore_case(left: &str, right: &str) -> std::cmp::Ordering {
     let w1 = to_wide(left);
@@ -739,6 +857,7 @@ pub fn is_thumbnail_eligible_extension(ext_lower: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cmp::Ordering;
 
     #[test]
     fn environment_variables_expand_and_unknown_names_stay() {
@@ -749,6 +868,142 @@ mod tests {
         );
         for kept in [r"C:\100%", r"C:\50% off 20%", "%FF_NO_SUCH_VARIABLE%", "%%"] {
             assert_eq!(expand_environment_variables(kept), kept);
+        }
+    }
+
+    fn names_with_every_natural_sort_rule() -> Vec<String> {
+        let mut names: Vec<String> = [
+            "",
+            "a",
+            "A",
+            "a.txt",
+            "a txt",
+            "a_txt",
+            "a-txt",
+            "a'b",
+            "ab",
+            "a1",
+            "a01",
+            "a001",
+            "a1b",
+            "a01b",
+            "a10",
+            "a2",
+            "a 2",
+            "0",
+            "00",
+            "000",
+            "1",
+            "9",
+            "10",
+            "123456789",
+            "0123456789",
+            "12345678",
+            "00000000000000001",
+            "0000000000000000000000001",
+            "é",
+            "aé",
+            "a1é",
+            "日本",
+            "file (1).txt",
+            "file (2).txt",
+            "file 2.txt",
+            "file10.txt",
+            "file2.txt",
+            r"C:\",
+            r"C:\a",
+            r"c:\A",
+            r"C:\a\b",
+            r"C:\a b",
+            "abcdefghijklmnop",
+            "abcdefghijklmno",
+            "abcdefghijklmnopq",
+            "abcdefghijklmno1",
+            "abcdefghijklmno12",
+            "abcdefghijklmn123",
+            "ABCDEFGHIJKLMNOPQ",
+            "[a]",
+            "~a",
+            "#1",
+            "a\tb",
+        ]
+        .map(str::to_owned)
+        .into();
+        // Short strings over the characters with special rules, and longer ones that run past
+        // the end of a key.
+        let alphabet = ['a', 'B', '0', '1', '9', '.', '_', '-', ' ', '\\', 'é'];
+        let mut state = 0x2545_F491_4F6C_DD1D_u64;
+        for i in 0..400 {
+            let long = i % 3 == 0;
+            let len = if long { 14 + i % 7 } else { 1 + i % 6 };
+            let mut name = String::new();
+            for _ in 0..len {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                name.push(alphabet[(state % if long { 5 } else { 11 }) as usize]);
+            }
+            names.push(name);
+        }
+        names
+    }
+
+    /// A key may leave a pair undecided, but must never contradict the comparator.
+    #[test]
+    fn natural_sort_keys_agree_with_the_comparator() {
+        let names = names_with_every_natural_sort_rule();
+        let keys: Vec<_> = names.iter().map(|n| NaturalSortKey::new(n)).collect();
+        let mut decided = 0usize;
+        for (a, ka) in names.iter().zip(&keys) {
+            for (b, kb) in names.iter().zip(&keys) {
+                if let Some(ordering) = ka.compare(kb) {
+                    assert_eq!(ordering, compare_natural_wide(a, b), "{a:?} vs {b:?}");
+                    decided += 1;
+                }
+            }
+        }
+        assert!(decided > names.len() * names.len() / 2, "only {decided}");
+        let decides = |a: &str, b: &str| NaturalSortKey::new(a).compare(&NaturalSortKey::new(b));
+        assert_eq!(decides("file2.txt", "File10.txt"), Some(Ordering::Less));
+        assert_eq!(decides("same", "SAME"), None);
+        assert_eq!(decides("a.b", "a_b"), None);
+        assert_eq!(decides("a1", "a01"), None);
+        assert_eq!(decides("a-1", "a-2"), None);
+    }
+
+    #[test]
+    fn a_shared_prefix_never_changes_the_order() {
+        let prefix = |texts: &[&str]| shared_natural_prefix(texts.iter().copied());
+        assert_eq!(prefix(&[]), 0);
+        assert_eq!(prefix(&["same", "same"]), 4);
+        assert_eq!(prefix(&[r"C:\Data 7\a", r"C:\Data 7\b"]), 10);
+        assert_eq!(prefix(&["IMG_10.jpg", "IMG_12.jpg"]), 4, "inside a number");
+        assert_eq!(prefix(&["IMG_1", "IMG_12"]), 4, "a number that goes on");
+        assert_eq!(prefix(&["a-b1", "a-b2"]), 1, "StrCmpLogicalW decides");
+        assert_eq!(prefix(&["a123456789b", "a123456789c"]), 1);
+        assert_eq!(prefix(&["aé1", "aé2"]), 1);
+
+        let names = names_with_every_natural_sort_rule();
+        for start in [
+            r"C:\Users\",
+            "IMG_",
+            "report 07 ",
+            "x-",
+            "é",
+            "12",
+            "0000000001_",
+        ] {
+            for pair in names.windows(2) {
+                let (a, b) = (format!("{start}{}", pair[0]), format!("{start}{}", pair[1]));
+                let skipped = prefix(&[&a, &b]);
+                let (ka, kb) = (
+                    NaturalSortKey::new(&a[skipped..]),
+                    NaturalSortKey::new(&b[skipped..]),
+                );
+                if let Some(ordering) = ka.compare(&kb) {
+                    assert_eq!(ordering, compare_natural_wide(&a, &b), "{a:?} vs {b:?}");
+                }
+            }
         }
     }
 
