@@ -1986,6 +1986,15 @@ fn d3_release_during_registration_33_watch_eviction_and_degraded_to_indexed_race
         !server.is_path_watched_for_testing(w00_u16),
         "oldest watch w_00 must be evicted after 33rd watch"
     );
+    // The watcher reports evictions after it releases its table, so the working set follows.
+    let evicted_by = Instant::now() + Duration::from_secs(4);
+    while server
+        .current_watch_owner_token_for_testing(w00_u16)
+        .is_some()
+        && Instant::now() < evicted_by
+    {
+        thread::sleep(Duration::from_millis(2));
+    }
     assert!(
         server
             .current_watch_owner_token_for_testing(w00_u16)
@@ -2481,6 +2490,14 @@ fn g3_batched_nonblocking_aggregate_coalescing_cancel_writer_progress_cycles_and
         "same-connection dispatch took too long: {:?}",
         t_same_conn.elapsed()
     );
+
+    // Requests join a traversal of the revision they arrive at, so all must be admitted before the
+    // writer below moves it.
+    let admitted_by = Instant::now() + Duration::from_secs(5);
+    while server.aggregate_coordinator_stats_for_testing().1 < 3 {
+        assert!(Instant::now() < admitted_by, "requests were not coalesced");
+        thread::sleep(Duration::from_millis(1));
+    }
 
     // (c) Independent writer commits a batch while traversal is paused -> MUST NOT block!
     let t_writer = Instant::now();
@@ -3411,7 +3428,13 @@ fn z1_z2_late_watch_during_stop_and_repeated_graph_teardown_release_owners_and_h
     for cycle in 1..=5 {
         run_full_graph_cycle(cycle);
     }
-    let after_handles = z_current_process_handle_count();
+    // The count is process-wide and other tests run in parallel, so only a lasting excess is a leak.
+    let settled_by = Instant::now() + Duration::from_secs(10);
+    let mut after_handles = z_current_process_handle_count();
+    while after_handles > baseline_handles + 8 && Instant::now() < settled_by {
+        thread::sleep(Duration::from_millis(50));
+        after_handles = z_current_process_handle_count();
+    }
     assert!(
         after_handles <= baseline_handles + 8,
         "Z2 handle leak across repeated full-graph cycles: baseline={baseline_handles}, after={after_handles}"
@@ -3906,9 +3929,33 @@ fn z4_directory_queue_pressure_shared_failing_path_and_zero_worker_startup() {
 
     // 2) Queue `evicted_u16` (slot 1), then `shared_fail_u16` from BOTH c1 and c2 (slot 2),
     //    then 31 flood dirs (total 33 distinct queued paths -> evicts `evicted_u16`!).
+    // Two pipes have no common order, so an answered request on each proves what was dispatched.
+    let dispatched = |cli: &OwnedHandle| {
+        assert!(PipeFraming::write_frame_overlapped(
+            cli,
+            UiMessageType::RequestFolderAggregate.to_u16(),
+            &RequestFolderAggregatePayload {
+                request_id: 1,
+                volume_row_id: 0,
+                parent_frn_low: 0,
+                parent_frn_high: 0,
+            }
+            .to_le_bytes(),
+            None,
+            Some(dl),
+        ));
+        while read_ui_frame_timeout(cli, Duration::from_secs(2))
+            .expect("aggregate answer")
+            .header
+            .message_type
+            != UiMessageType::FolderAggregateResultV2.to_u16()
+        {}
+    };
     send_dir(&c1, &evicted_u16);
     send_dir(&c1, &shared_fail_u16);
+    dispatched(&c1);
     send_dir(&c2, &shared_fail_u16);
+    dispatched(&c2);
     for f in &flood_dirs {
         send_dir(&c1, f);
     }
@@ -4512,4 +4559,540 @@ fn y3_hot_key_bounds_waiters_preserves_independent_client_and_drains_on_recovery
 
     drop(c_other);
     drop(c_flood);
+}
+
+// --- P5-P8: publication of requested directories ---
+
+/// Long enough that only a missing outcome reaches it.
+const K_PUBLICATION_WATCHDOG: Duration = Duration::from_secs(10);
+/// Fits one of the test directories plus the drive listings, but never two of them.
+const K_TIGHT_PAYLOAD_BYTES: usize = 3_000;
+
+#[derive(Debug, PartialEq, Eq)]
+enum DirectoryOutcome {
+    Visible,
+    Error(ff_protocol::ui_protocol::DirectoryErrorReason),
+}
+
+struct PublicationClient {
+    pipe: OwnedHandle,
+    section_prefix: String,
+}
+
+impl PublicationClient {
+    fn connect(harness: &UiHarness) -> Self {
+        let pipe = connect_pipe_client(&harness.pipe_name);
+        assert!(PipeFraming::write_frame_overlapped(
+            &pipe,
+            UiMessageType::Subscribe.to_u16(),
+            &[],
+            None,
+            Some(Instant::now() + K_PUBLICATION_WATCHDOG),
+        ));
+        let ack = read_ui_frame_timeout(&pipe, Duration::from_secs(3)).expect("SubscribeAck");
+        let ack = SubscribeAckPayload::decode(&ack.payload).expect("decode SubscribeAck");
+        Self {
+            pipe,
+            section_prefix: String::from_utf16_lossy(&ack.section_name),
+        }
+    }
+
+    fn request(&self, path: &[u16]) {
+        assert!(PipeFraming::write_frame_overlapped(
+            &self.pipe,
+            UiMessageType::RequestDirectory.to_u16(),
+            &RequestDirectoryPayload {
+                path: path.to_vec(),
+            }
+            .encode()
+            .unwrap(),
+            None,
+            Some(Instant::now() + K_PUBLICATION_WATCHDOG),
+        ));
+    }
+
+    /// The entry count of `path` in the current mapping, as a client reads it.
+    fn visible_entries(&self, harness: &UiHarness, path: &[u16]) -> Option<usize> {
+        let generation = harness.snapshot_publisher.current_generation();
+        read_mapped_snapshot_section(&format!("{}.{generation}", self.section_prefix), generation)?
+            .iter()
+            .find(|(p, d)| {
+                ff_protocol::windows_path::windows_path_equal_u16(p, path)
+                    && d.status == ff_protocol::snapshot_format::DirectoryEnumerationStatus::Success
+            })
+            .map(|(_, d)| d.entries.len())
+    }
+
+    /// Waits until `path` is readable or an error names it.
+    fn outcome(&self, harness: &UiHarness, path: &[u16]) -> Option<DirectoryOutcome> {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            if let Some(reason) = self.next_error_for(path, Duration::from_millis(20)) {
+                return Some(DirectoryOutcome::Error(reason));
+            }
+            if self.visible_entries(harness, path).is_some() {
+                return Some(DirectoryOutcome::Visible);
+            }
+        }
+        None
+    }
+
+    fn next_error_for(
+        &self,
+        path: &[u16],
+        timeout: Duration,
+    ) -> Option<ff_protocol::ui_protocol::DirectoryErrorReason> {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if let Some(frame) = read_ui_frame_timeout(&self.pipe, timeout)
+                && frame.header.message_type == UiMessageType::DirectoryError.to_u16()
+                && let Some(err) =
+                    ff_protocol::ui_protocol::DirectoryErrorPayload::decode(&frame.payload)
+                && ff_protocol::windows_path::windows_path_equal_u16(&err.path, path)
+            {
+                return Some(err.reason);
+            }
+        }
+        None
+    }
+}
+
+struct PublicationFixture {
+    tmp: TempDir,
+    pipeline: Arc<IndexPipeline>,
+    volume: VolumeRowId,
+    harness: UiHarness,
+}
+
+impl PublicationFixture {
+    /// One indexed volume supplies optional warmup rows next to the requested real directories.
+    fn new(tag: &str) -> Self {
+        let tmp = TempDir::new().expect("tempdir");
+        let pipeline = Arc::new(IndexPipeline::new());
+        assert!(pipeline.open(&tmp.path().join("p.db").to_string_lossy(), None));
+        let volume = pipeline.resolve_volume(&VolumeKey {
+            volume_guid: [0xB5; 16],
+            serial_number: 0x5050,
+        });
+        assert!(pipeline.set_volume_available(volume, true, 1));
+        pipeline.set_volume_rules(
+            volume,
+            VolumeSetting {
+                key: "V:\\".to_owned(),
+                enabled: true,
+                rules: Vec::new(),
+            },
+        );
+        let mut records = vec![make_mft_v2(5, 5, "V:", 0, 0, 0x10)];
+        for d in 0..8u64 {
+            records.push(make_mft_v2(100 + d, 5, &format!("Warm_{d}"), 0, 0, 0x10));
+        }
+        assert!(pipeline.apply_mft_batch_v2(volume, &records));
+        let harness = UiHarness::start(tag, Arc::clone(&pipeline));
+        harness
+            .server
+            .set_publish_budgets_for_testing(64, K_TIGHT_PAYLOAD_BYTES);
+        Self {
+            tmp,
+            pipeline,
+            volume,
+            harness,
+        }
+    }
+
+    fn dir(&self, name: &str, files: usize) -> Vec<u16> {
+        let dir = self.tmp.path().join(name);
+        fs::create_dir_all(&dir).expect("dir");
+        for i in 0..files {
+            fs::write(dir.join(format!("{name}_file_{i:03}.txt")), b"x").expect("file");
+        }
+        to_u16(&dir.to_string_lossy())
+    }
+
+    /// Changes the index so that the next publish has something new to export.
+    fn touch_index(&self, frn: u64) {
+        assert!(self.pipeline.apply_mft_batch_v2(
+            self.volume,
+            &[make_mft_v2(frn, 5, &format!("Late_{frn}"), 0, 0, 0x10)]
+        ));
+    }
+
+    fn wait_for_publish_calls(&self, calls: u64) {
+        let deadline = Instant::now() + K_PUBLICATION_WATCHDOG;
+        while self
+            .harness
+            .server
+            .publish_stats_for_testing()
+            .publish_calls
+            < calls
+        {
+            assert!(Instant::now() < deadline, "request never reached publish");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    fn publish_calls(&self) -> u64 {
+        self.harness
+            .server
+            .publish_stats_for_testing()
+            .publish_calls
+    }
+
+    /// Runs `at_gate` once, on the publishing thread, when it reaches `point`.
+    fn at_publish_gate(
+        &self,
+        point: ff_engine::ui_server::UiServerPublishHookPoint,
+        at_gate: impl Fn() + Send + Sync + 'static,
+    ) -> Arc<AtomicBool> {
+        let fired = Arc::new(AtomicBool::new(false));
+        let hook_fired = Arc::clone(&fired);
+        self.harness
+            .server
+            .set_publish_hook_for_testing(Some(Arc::new(move |reached, _| {
+                if reached == point && !hook_fired.swap(true, Ordering::AcqRel) {
+                    at_gate();
+                }
+            })));
+        fired
+    }
+
+    /// Holds the first publisher at `point` until the returned sender fires.
+    fn hold_publisher(
+        &self,
+        point: ff_engine::ui_server::UiServerPublishHookPoint,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let gate = parking_lot::Mutex::new((held_tx, release_rx));
+        self.at_publish_gate(point, move || {
+            let gate = gate.lock();
+            gate.0.send(()).expect("test is waiting");
+            gate.1
+                .recv_timeout(K_PUBLICATION_WATCHDOG)
+                .expect("test must release the publisher");
+        });
+        (held_rx, release_tx)
+    }
+}
+
+/// Ignored by `outcome` checks: proves that nothing keeps publishing once demand stops.
+fn assert_publication_settles(fx: &PublicationFixture) {
+    let deadline = Instant::now() + K_PUBLICATION_WATCHDOG;
+    loop {
+        let before = fx.harness.server.publish_stats_for_testing();
+        thread::sleep(Duration::from_millis(150));
+        if fx.harness.server.publish_stats_for_testing() == before {
+            return;
+        }
+        assert!(Instant::now() < deadline, "publication never settles");
+    }
+}
+
+#[test]
+fn p5_unchanged_request_is_served_after_displacement() {
+    let fx = PublicationFixture::new("p5");
+    let (a, b) = (fx.dir("a", 25), fx.dir("b", 25));
+    let client = PublicationClient::connect(&fx.harness);
+    let start = fx.harness.server.publish_stats_for_testing();
+    for round in 0..4 {
+        for (shown, hidden) in [(&a, &b), (&b, &a)] {
+            client.request(shown);
+            assert_eq!(
+                client.outcome(&fx.harness, shown),
+                Some(DirectoryOutcome::Visible),
+                "round {round}"
+            );
+            assert_eq!(client.visible_entries(&fx.harness, hidden), None);
+        }
+    }
+    assert_publication_settles(&fx);
+    let stats = fx.harness.server.publish_stats_for_testing();
+    assert!(stats.last_encoded_bytes <= K_TIGHT_PAYLOAD_BYTES);
+    println!(
+        "BENCH_METRIC track=P5 name=alternating_requests requests=8 generations={} volume_exports={} encoded_bytes={} budget_bytes={K_TIGHT_PAYLOAD_BYTES}",
+        stats.committed_generations - start.committed_generations,
+        stats.volume_export_calls - start.volume_export_calls,
+        stats.last_encoded_bytes,
+    );
+    assert_eq!(
+        stats.committed_generations - start.committed_generations,
+        8,
+        "one generation per displaced request"
+    );
+
+    // `b` is visible, so asking for it again is free.
+    let calls = fx.publish_calls();
+    for _ in 0..30 {
+        client.request(&b);
+    }
+    fx.wait_for_publish_calls(calls + 1);
+    assert_publication_settles(&fx);
+    let after = fx.harness.server.publish_stats_for_testing();
+    assert_eq!(after.committed_generations, stats.committed_generations);
+    assert_eq!(after.volume_export_calls, stats.volume_export_calls);
+
+    // A client that reconnects gets the displaced directory as well.
+    drop(client);
+    let client = PublicationClient::connect(&fx.harness);
+    client.request(&a);
+    assert_eq!(
+        client.outcome(&fx.harness, &a),
+        Some(DirectoryOutcome::Visible)
+    );
+}
+
+#[test]
+fn p5_competing_clients_each_get_an_outcome() {
+    use ff_engine::ui_server::UiServerPublishHookPoint;
+    let fx = PublicationFixture::new("p5c");
+    let (a, b) = (fx.dir("a", 25), fx.dir("b", 25));
+    let first = PublicationClient::connect(&fx.harness);
+    let second = PublicationClient::connect(&fx.harness);
+    let (held, release) = fx.hold_publisher(UiServerPublishHookPoint::AfterExportBeforeCommit);
+    fx.touch_index(900);
+    let server = Arc::clone(&fx.harness.server);
+    let publisher = thread::spawn(move || server.publish_snapshot());
+    held.recv_timeout(K_PUBLICATION_WATCHDOG).expect("held");
+    let calls = fx.publish_calls();
+    first.request(&a);
+    second.request(&b);
+    fx.wait_for_publish_calls(calls + 2);
+    release.send(()).expect("publisher is waiting");
+    publisher.join().expect("publisher");
+
+    let outcomes = [
+        first.outcome(&fx.harness, &a),
+        second.outcome(&fx.harness, &b),
+    ];
+    assert!(
+        outcomes.contains(&Some(DirectoryOutcome::Visible)),
+        "{outcomes:?}"
+    );
+    assert!(
+        outcomes.iter().all(Option::is_some),
+        "a request that does not fit must not stay silent: {outcomes:?}"
+    );
+    assert_publication_settles(&fx);
+}
+
+#[test]
+fn p6_insertion_during_oversize_accounting_is_delivered() {
+    use ff_engine::ui_server::UiServerPublishHookPoint;
+    let fx = PublicationFixture::new("p6i");
+    let (big, small) = (fx.dir("big", 200), fx.dir("small", 5));
+    let first = PublicationClient::connect(&fx.harness);
+    let second = PublicationClient::connect(&fx.harness);
+    let (held, release) = fx.hold_publisher(UiServerPublishHookPoint::BeforeOversizeAccounting);
+    first.request(&big);
+    held.recv_timeout(K_PUBLICATION_WATCHDOG).expect("held");
+    let calls = fx.publish_calls();
+    second.request(&small);
+    fx.wait_for_publish_calls(calls + 1);
+    release.send(()).expect("publisher is waiting");
+
+    assert_eq!(
+        second.outcome(&fx.harness, &small),
+        Some(DirectoryOutcome::Visible),
+        "a generation that never contained the insertion was credited with it"
+    );
+    assert!(matches!(
+        first.outcome(&fx.harness, &big),
+        Some(DirectoryOutcome::Error(_))
+    ));
+}
+
+#[test]
+fn p6_replaced_oversized_directory_gets_no_stale_error() {
+    use ff_engine::ui_server::UiServerPublishHookPoint;
+    let fx = PublicationFixture::new("p6r");
+    let big = fx.dir("big", 200);
+    let client = PublicationClient::connect(&fx.harness);
+    let (held, release) = fx.hold_publisher(UiServerPublishHookPoint::BeforeOversizeAccounting);
+    client.request(&big);
+    held.recv_timeout(K_PUBLICATION_WATCHDOG).expect("held");
+    for i in 5..200 {
+        fs::remove_file(
+            fx.tmp
+                .path()
+                .join("big")
+                .join(format!("big_file_{i:03}.txt")),
+        )
+        .expect("remove");
+    }
+    // The watcher may report a half-deleted listing that is still too large. Let it finish or block
+    // behind the held publisher, so that the next publish call belongs to the request below.
+    let mut calls = fx.publish_calls();
+    loop {
+        thread::sleep(Duration::from_millis(400));
+        let now = fx.publish_calls();
+        if now == calls {
+            break;
+        }
+        calls = now;
+    }
+    client.request(&big);
+    fx.wait_for_publish_calls(calls + 1);
+    release.send(()).expect("publisher is waiting");
+
+    assert_eq!(
+        client.next_error_for(&big, Duration::from_millis(700)),
+        None
+    );
+    assert_eq!(client.visible_entries(&fx.harness, &big), Some(5));
+}
+
+#[test]
+fn p7_request_at_the_final_gate_is_serviced() {
+    use ff_engine::ui_server::UiServerPublishHookPoint;
+    let fx = PublicationFixture::new("p7");
+    let late = fx.dir("late", 5);
+    let client = PublicationClient::connect(&fx.harness);
+    let (held, release) = fx.hold_publisher(UiServerPublishHookPoint::BeforePublisherRetire);
+    fx.touch_index(900);
+    let server = Arc::clone(&fx.harness.server);
+    let publisher = thread::spawn(move || server.publish_snapshot());
+    held.recv_timeout(K_PUBLICATION_WATCHDOG).expect("held");
+    let calls = fx.publish_calls();
+    client.request(&late);
+    fx.wait_for_publish_calls(calls + 1);
+    release.send(()).expect("publisher is waiting");
+    publisher.join().expect("publisher");
+    assert_eq!(
+        client.outcome(&fx.harness, &late),
+        Some(DirectoryOutcome::Visible),
+        "no publisher was left for the last request"
+    );
+}
+
+#[test]
+fn p7_waiter_takes_over_from_a_panicking_publisher() {
+    use ff_engine::ui_server::UiServerPublishHookPoint;
+    let fx = PublicationFixture::new("p7p");
+    let late = fx.dir("late", 5);
+    let client = PublicationClient::connect(&fx.harness);
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let gate = parking_lot::Mutex::new((held_tx, release_rx));
+    fx.at_publish_gate(
+        UiServerPublishHookPoint::AfterExportBeforeCommit,
+        move || {
+            let gate = gate.lock();
+            gate.0.send(()).expect("test is waiting");
+            let _ = gate.1.recv_timeout(K_PUBLICATION_WATCHDOG);
+            panic!("injected publisher panic");
+        },
+    );
+    fx.touch_index(900);
+    let server = Arc::clone(&fx.harness.server);
+    let publisher = thread::spawn(move || server.publish_snapshot());
+    held_rx.recv_timeout(K_PUBLICATION_WATCHDOG).expect("held");
+    let calls = fx.publish_calls();
+    client.request(&late);
+    fx.wait_for_publish_calls(calls + 1);
+    release_tx.send(()).expect("publisher is waiting");
+    assert!(publisher.join().is_err(), "the panic was injected");
+    assert_eq!(
+        client.outcome(&fx.harness, &late),
+        Some(DirectoryOutcome::Visible)
+    );
+}
+
+#[test]
+fn p8_failed_publication_answers_every_waiting_request() {
+    use ff_engine::ui_server::UiServerPublishHookPoint;
+    use ff_protocol::ui_protocol::DirectoryErrorReason;
+    let fx = PublicationFixture::new("p8");
+    let (a, b) = (fx.dir("a", 4), fx.dir("b", 4));
+    let first = PublicationClient::connect(&fx.harness);
+    let second = PublicationClient::connect(&fx.harness);
+    let bystander = PublicationClient::connect(&fx.harness);
+    let (held, release) = fx.hold_publisher(UiServerPublishHookPoint::AfterExportBeforeCommit);
+    fx.touch_index(900);
+    let server = Arc::clone(&fx.harness.server);
+    let publisher = thread::spawn(move || server.publish_snapshot());
+    held.recv_timeout(K_PUBLICATION_WATCHDOG).expect("held");
+    let calls = fx.publish_calls();
+    first.request(&a);
+    second.request(&b);
+    fx.wait_for_publish_calls(calls + 2);
+    // Both the combined attempt and the one without warmup rows fail.
+    fx.harness.server.set_publish_failure_for_testing(true);
+    release.send(()).expect("publisher is waiting");
+    publisher.join().expect("publisher");
+
+    let failed = Some(DirectoryOutcome::Error(DirectoryErrorReason::PublishFailed));
+    assert_eq!(first.outcome(&fx.harness, &a), failed);
+    assert_eq!(second.outcome(&fx.harness, &b), failed);
+    for path in [&a, &b] {
+        assert_eq!(
+            bystander.next_error_for(path, Duration::from_millis(200)),
+            None,
+            "a client that asked for nothing must not be failed"
+        );
+    }
+
+    fx.harness.server.set_publish_failure_for_testing(false);
+    first.request(&a);
+    assert_eq!(
+        first.outcome(&fx.harness, &a),
+        Some(DirectoryOutcome::Visible),
+        "a retry recovers"
+    );
+}
+
+#[test]
+fn p8_retry_exhaustion_still_delivers_the_last_state() {
+    use ff_engine::ui_server::UiServerPublishHookPoint;
+    let fx = PublicationFixture::new("p8r");
+    let wanted = fx.dir("wanted", 5);
+    let client = PublicationClient::connect(&fx.harness);
+    // More changes than the publisher tolerates before it commits a superseded build.
+    let (pipeline, volume) = (Arc::clone(&fx.pipeline), fx.volume);
+    let passes = Arc::new(AtomicU64::new(0));
+    let hook_passes = Arc::clone(&passes);
+    fx.harness
+        .server
+        .set_publish_hook_for_testing(Some(Arc::new(move |point, _| {
+            if point == UiServerPublishHookPoint::AfterExportBeforeCommit {
+                let pass = hook_passes.fetch_add(1, Ordering::AcqRel);
+                if pass < 9 {
+                    assert!(pipeline.apply_mft_batch_v2(
+                        volume,
+                        &[make_mft_v2(
+                            900 + pass,
+                            5,
+                            &format!("Burst_{pass}"),
+                            0,
+                            0,
+                            0x10
+                        )]
+                    ));
+                }
+            }
+        })));
+    client.request(&wanted);
+    assert_eq!(
+        client.outcome(&fx.harness, &wanted),
+        Some(DirectoryOutcome::Visible)
+    );
+    assert_publication_settles(&fx);
+    assert!(passes.load(Ordering::Acquire) >= 10);
+    assert_eq!(
+        client.visible_entries(&fx.harness, &to_u16("V:\\")),
+        Some(8 + 9),
+        "the final generation holds the whole burst"
+    );
+    let committed = fx
+        .harness
+        .server
+        .publish_stats_for_testing()
+        .committed_generations;
+    fx.harness.server.publish_snapshot();
+    assert_eq!(
+        fx.harness
+            .server
+            .publish_stats_for_testing()
+            .committed_generations,
+        committed
+    );
 }
