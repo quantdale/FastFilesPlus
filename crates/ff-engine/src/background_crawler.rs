@@ -831,15 +831,18 @@ impl BackgroundVolumeCrawler {
                     let recon = self
                         .pipeline
                         .finish_crawl_reconciliation_pass(work.volume_row_id, pass_id);
+                    let now_secs = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs());
+                    // The crawl covered the whole volume and swept absent rows, so it also settles a
+                    // recovery that a privileged scan left pending.
                     if recon == crate::index_pipeline::ReconciliationPassOutcome::Completed
-                        && self.pipeline.mark_scan_complete(work.volume_row_id)
+                        && self.pipeline.complete_reconciliation_metadata(
+                            work.volume_row_id,
+                            now_secs,
+                            None,
+                        )
                     {
-                        let now_secs = SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .map_or(0, |d| d.as_secs());
-                        let _ = self
-                            .pipeline
-                            .set_last_reconciliation_time(work.volume_row_id, now_secs);
                         self.trigger_publish(true);
                         CrawlOutcome::Complete
                     } else {

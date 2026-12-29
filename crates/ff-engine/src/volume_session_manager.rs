@@ -95,6 +95,8 @@ struct VolumeSession {
     scan_batch_failed: bool,
     reconciling: bool,
     reconcile_failed: bool,
+    /// Mirrors the durable marker: only a full reconciliation may complete this volume.
+    recovery_pending: bool,
     journal_opening: bool,
     journal_active: bool,
     journal_generation: u64,
@@ -435,8 +437,9 @@ impl VolumeSessionManager {
                             cursor: Vec::new(),
                             protocol,
                         });
-                    } else if !session.scan_complete && !session.scan_active {
+                    } else if !session.scan_active {
                         enqueue_session_activation(
+                            &self.pipeline,
                             session,
                             protocol,
                             &mut attempt_seq,
@@ -504,6 +507,7 @@ impl VolumeSessionManager {
                     if !paused_drives.contains(&ascii_upper_u16(session.drive_letter)) {
                         session.journal_retry = RetryState::default();
                         enqueue_session_activation(
+                            &self.pipeline,
                             session,
                             protocol,
                             &mut attempt_seq,
@@ -562,7 +566,13 @@ impl VolumeSessionManager {
                     }
                 } else if active {
                     session.journal_retry = RetryState::default();
-                    enqueue_session_activation(session, protocol, &mut attempt_seq, &mut commands);
+                    enqueue_session_activation(
+                        &self.pipeline,
+                        session,
+                        protocol,
+                        &mut attempt_seq,
+                        &mut commands,
+                    );
                 }
             }
             guard.scan_attempt_seq = attempt_seq;
@@ -959,6 +969,7 @@ impl VolumeSessionManager {
                     scan_batch_failed: false,
                     reconciling: false,
                     reconcile_failed: false,
+                    recovery_pending: meta.as_ref().is_some_and(|m| m.recovery_pending),
                     journal_opening: false,
                     journal_active: false,
                     journal_generation: 0,
@@ -973,6 +984,7 @@ impl VolumeSessionManager {
                     globally_paused || paused_drives.contains(&ascii_upper_u16(drive_letter));
                 if !paused && session.setting.enabled {
                     enqueue_session_activation(
+                        &self.pipeline,
                         &mut session,
                         protocol,
                         &mut attempt_seq,
@@ -1033,7 +1045,7 @@ impl VolumeSessionManager {
         record_count: usize,
         apply_fn: impl FnOnce(VolumeRowId) -> bool,
     ) {
-        let (row_id, attempt_id) = {
+        let (row_id, attempt_id, reconciling) = {
             let mut guard = self.state.lock();
             let Some(session) = guard.sessions_by_ephemeral.get_mut(&ephemeral_id.0) else {
                 return;
@@ -1046,7 +1058,11 @@ impl VolumeSessionManager {
             }
             session.batch_count += 1;
             session.total_records_received += record_count as u64;
-            (session.volume_row_id, session.attempt_id)
+            (
+                session.volume_row_id,
+                session.attempt_id,
+                session.reconciling,
+            )
         };
 
         if !apply_fn(row_id) {
@@ -1060,6 +1076,9 @@ impl VolumeSessionManager {
             return;
         }
 
+        // Seen evidence lives in memory, so a reconciliation can only restart from the beginning and
+        // must not leave a cursor behind.
+        let cursor = if reconciling { Vec::new() } else { cursor };
         if !cursor.is_empty() && !self.pipeline.set_scan_cursor(row_id, &cursor) {
             let mut guard = self.state.lock();
             if let Some(session) = guard.sessions_by_ephemeral.get_mut(&ephemeral_id.0)
@@ -1167,6 +1186,7 @@ impl VolumeSessionManager {
                 session.reconciling = false;
                 if durable_ok {
                     session.reconcile_failed = false;
+                    session.recovery_pending = false;
                     session.scan_complete = true;
                     session.scan_cursor.clear();
                     session.retry = RetryState::default();
@@ -1213,6 +1233,7 @@ impl VolumeSessionManager {
                     }
                 } else {
                     session.scan_complete = false;
+                    session.reconcile_failed |= session.recovery_pending;
                     schedule_retry_locked(session, retry_interval);
                 }
             }
@@ -1424,6 +1445,7 @@ impl VolumeSessionManager {
                             session.pending_journal_baseline = None;
                             schedule_retry_locked(session, retry_interval);
                         } else {
+                            session.recovery_pending = true;
                             session.pending_journal_baseline =
                                 Some((journal_id, advertised_tail_usn));
                             if connected
@@ -1658,6 +1680,7 @@ impl VolumeSessionManager {
             if let Some(session) = guard.sessions_by_ephemeral.get_mut(&ephemeral_id.0)
                 && session.volume_row_id == row_id
             {
+                session.recovery_pending |= invalidated;
                 let eligible = connected
                     && !paused
                     && !paused_drives.contains(&ascii_upper_u16(session.drive_letter))
@@ -1772,7 +1795,8 @@ impl VolumeSessionManager {
                                     supports_scan_attempt_started(protocol);
                                 attempt_seq = attempt_seq.wrapping_add(1);
                                 session.attempt_id = attempt_seq;
-                                let cursor = if session.reconcile_failed {
+                                let cursor = if session.reconcile_failed || session.recovery_pending
+                                {
                                     session.reconciling = true;
                                     session.reconcile_failed = false;
                                     self.pipeline
@@ -2083,6 +2107,7 @@ fn enqueue_journal_open_locked(session: &mut VolumeSession, commands: &mut Vec<O
 }
 
 fn enqueue_session_activation(
+    pipeline: &IndexPipeline,
     session: &mut VolumeSession,
     protocol: ProtocolVersion,
     scan_attempt_seq: &mut u64,
@@ -2091,7 +2116,9 @@ fn enqueue_session_activation(
     if !session.setting.enabled {
         return;
     }
-    if session.scan_complete {
+    // A pause or reconnect ends the coverage of an unfinished reconciliation, so it starts over.
+    let reconcile = session.recovery_pending || session.reconciling || session.reconcile_failed;
+    if session.scan_complete && !reconcile {
         if !session.journal_active
             && !session.journal_opening
             && session.journal_retry.phase == RetryPhase::None
@@ -2104,6 +2131,12 @@ fn enqueue_session_activation(
         session.awaiting_attempt_start = supports_scan_attempt_started(protocol);
         *scan_attempt_seq = scan_attempt_seq.wrapping_add(1);
         session.attempt_id = *scan_attempt_seq;
+        if reconcile {
+            session.reconciling = true;
+            session.reconcile_failed = false;
+            session.scan_cursor.clear();
+            pipeline.begin_reconciliation_pass(session.volume_row_id);
+        }
         let cursor_len = session.scan_cursor.len().min(K_SCAN_CURSOR_CAPACITY);
         commands.push(OutboundCommand::StartScan {
             ephemeral_id: session.ephemeral_id,
@@ -2255,5 +2288,315 @@ mod tests {
         let _ = std::fs::remove_file(&temp_db);
         let _ = std::fs::remove_file(temp_db.with_extension("db-wal"));
         let _ = std::fs::remove_file(temp_db.with_extension("db-shm"));
+    }
+
+    const K_J5_VOLUME: VolumeId = VolumeId(42);
+    const K_J5_OLD_JOURNAL: u64 = 1001;
+    const K_J5_NEW_JOURNAL: u64 = 2002;
+    /// More than one removal chunk, so a restart can land between two committed chunks.
+    const K_J5_GONE_FILES: u64 = 5_200;
+
+    fn j5_key() -> VolumeKey {
+        VolumeKey::new([0x15; 16], 0x1515_0001)
+    }
+
+    fn j5_record(frn: u64, parent: u64, name: &str, dir: bool) -> MftRecordV2 {
+        let file_name: Vec<u16> = name.encode_utf16().collect();
+        MftRecordV2 {
+            fixed: MftRecordFixedV2 {
+                file_reference_number: frn,
+                parent_file_reference_number: parent,
+                file_attributes: if dir { 0x10 } else { 0x20 },
+                size_bytes: 64,
+                allocated_size_bytes: 4096,
+                file_name_length_chars: file_name.len() as u16,
+                ..Default::default()
+            },
+            file_name,
+        }
+    }
+
+    /// What the disk holds once the pre-gap files are gone, split into the two scan batches.
+    fn j5_present() -> [Vec<MftRecordV2>; 2] {
+        [
+            vec![
+                j5_record(5, 5, "Z:", true),
+                j5_record(10, 5, "Dir", true),
+                j5_record(11, 10, "keep_a.txt", false),
+            ],
+            vec![j5_record(12, 10, "keep_b.txt", false)],
+        ]
+    }
+
+    struct J5Engine {
+        pipeline: Arc<IndexPipeline>,
+        manager: VolumeSessionManager,
+        row: VolumeRowId,
+    }
+
+    impl J5Engine {
+        fn open(db: &std::path::Path) -> Self {
+            let pipeline = Arc::new(IndexPipeline::new());
+            assert!(pipeline.open(&db.to_string_lossy(), None));
+            let row = pipeline.resolve_volume(&j5_key());
+            let manager = VolumeSessionManager::new(
+                Arc::new(PrivilegedConnection::new()),
+                Arc::clone(&pipeline),
+            );
+            {
+                let mut guard = manager.state.lock();
+                guard.running = true;
+                guard.connection_state = ConnectionState::Active;
+                guard.negotiated_version = ProtocolVersion { major: 3, minor: 0 };
+            }
+            Self {
+                pipeline,
+                manager,
+                row,
+            }
+        }
+
+        fn connect(&self) {
+            self.manager.inject_volume_list_for_testing(
+                vec![VolumeInfo {
+                    id: K_J5_VOLUME,
+                    drive_letter: b'Z' as u16,
+                }],
+                j5_key(),
+            );
+        }
+
+        fn state(&self) -> SessionJournalSnapshot {
+            self.manager
+                .session_journal_state_for_testing(K_J5_VOLUME)
+                .expect("session")
+        }
+
+        fn session_cursor(&self) -> Vec<u8> {
+            self.manager.state.lock().sessions_by_ephemeral[&K_J5_VOLUME.0]
+                .scan_cursor
+                .clone()
+        }
+
+        /// Plays a service that honours the resume cursor: the cursor counts delivered batches.
+        fn serve_scan(&self, stop_after: Option<usize>) {
+            assert!(self.state().scan_active, "a scan must have been requested");
+            let start = self.session_cursor().first().copied().unwrap_or(0) as usize;
+            self.manager.on_scan_attempt_started(K_J5_VOLUME);
+            for (index, batch) in j5_present().into_iter().enumerate().skip(start) {
+                if stop_after == Some(index) {
+                    return;
+                }
+                self.manager
+                    .on_scan_batch_v2(K_J5_VOLUME, vec![index as u8 + 1], batch);
+            }
+            self.manager.on_scan_complete(K_J5_VOLUME);
+        }
+
+        fn names(&self) -> Vec<String> {
+            let req = ff_protocol::ui_protocol::IndexedSearchRequest {
+                request_id: 1,
+                scope: 3,
+                sort_field: 0,
+                descending: false,
+                max_results: 100,
+                query: ".txt".encode_utf16().collect(),
+                scope_path: Vec::new(),
+            };
+            let collect = |timings: Option<&mut crate::index_pipeline::SearchTimings>| {
+                let mut names: Vec<String> = self
+                    .pipeline
+                    .search_indexed(&req, timings, None)
+                    .candidates
+                    .iter()
+                    .map(|c| String::from_utf16_lossy(&c.name))
+                    .collect();
+                names.sort();
+                names
+            };
+            let live = collect(Some(&mut crate::index_pipeline::SearchTimings {
+                detailed_diagnostics: true,
+                ..Default::default()
+            }));
+            assert!(self.pipeline.rebuild_compact_index(None));
+            let compact = collect(None);
+            assert_eq!(live, compact, "live and compact results must agree");
+            live
+        }
+    }
+
+    /// Seeds a complete index that still lists files deleted during the journal gap, then reports
+    /// the replacement journal so recovery begins.
+    fn j5_begin_recovery(db: &std::path::Path) -> J5Engine {
+        let engine = J5Engine::open(db);
+        let mut seeded: Vec<MftRecordV2> = j5_present().concat();
+        seeded.extend(
+            (0..K_J5_GONE_FILES)
+                .map(|i| j5_record(1_000 + i, 10, &format!("gone_{i:05}.txt"), false)),
+        );
+        assert!(engine.pipeline.apply_mft_batch_v2(engine.row, &seeded));
+        assert!(engine.pipeline.mark_scan_complete(engine.row));
+        assert!(
+            engine
+                .pipeline
+                .set_journal_position(engine.row, K_J5_OLD_JOURNAL, 5_000)
+        );
+        engine.connect();
+        engine
+            .manager
+            .on_journal_opened(K_J5_VOLUME, K_J5_NEW_JOURNAL, 42);
+        assert!(engine.state().reconciling);
+        engine
+    }
+
+    fn j5_assert_recovers(db: &std::path::Path, case: &str) {
+        let engine = J5Engine::open(db);
+        let before = engine.pipeline.get_volume_metadata(engine.row).unwrap();
+        assert!(!before.scan_complete, "{case}: coverage is unproven");
+        engine.connect();
+        engine.serve_scan(None);
+        let after = engine.pipeline.get_volume_metadata(engine.row).unwrap();
+        assert!(after.scan_complete, "{case}: recovery must finish");
+
+        let clean_dir = tempfile::tempdir().expect("tempdir");
+        let clean = J5Engine::open(&clean_dir.path().join("clean.db"));
+        clean.connect();
+        clean.serve_scan(None);
+        assert_eq!(
+            after.entry_count,
+            clean
+                .pipeline
+                .get_volume_metadata(clean.row)
+                .unwrap()
+                .entry_count,
+            "{case}: a complete baseline must not keep pre-gap deletions"
+        );
+        assert_eq!(engine.names(), clean.names(), "{case}");
+        clean.pipeline.close();
+        engine.pipeline.close();
+
+        // The next start trusts the finished baseline and opens the journal instead of rescanning.
+        let next = J5Engine::open(db);
+        next.connect();
+        let state = next.state();
+        assert!(state.journal_opening && !state.scan_active, "{case}");
+        next.pipeline.close();
+    }
+
+    #[test]
+    fn j5_recovery_survives_restart_after_invalidation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("j5.db");
+        j5_begin_recovery(&db).pipeline.close();
+        j5_assert_recovers(&db, "after invalidation");
+    }
+
+    #[test]
+    fn j5_recovery_survives_restart_after_partial_cursor() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("j5.db");
+        let engine = j5_begin_recovery(&db);
+        engine.serve_scan(Some(1));
+        engine.pipeline.close();
+        j5_assert_recovers(&db, "after a partial cursor");
+    }
+
+    #[test]
+    fn j5_recovery_survives_restart_after_removal_chunk() {
+        use crate::index_pipeline::VolumeWriteFaultBoundary;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("j5.db");
+        let engine = j5_begin_recovery(&db);
+        engine
+            .pipeline
+            .set_volume_write_fault_injector(Some(Arc::new(|boundary, _| {
+                boundary == VolumeWriteFaultBoundary::ReconciliationRemoveChunk { chunk_index: 1 }
+            })));
+        engine.serve_scan(None);
+        let left = engine
+            .pipeline
+            .get_volume_metadata(engine.row)
+            .unwrap()
+            .entry_count;
+        assert_eq!(left, 4 + K_J5_GONE_FILES - 5_000);
+        engine.pipeline.close();
+        j5_assert_recovers(&db, "after one removal chunk");
+    }
+
+    #[test]
+    fn j5_recovery_survives_restart_after_completion_failure() {
+        use crate::index_pipeline::VolumeWriteFaultBoundary;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("j5.db");
+        let engine = j5_begin_recovery(&db);
+        engine
+            .pipeline
+            .set_volume_write_fault_injector(Some(Arc::new(|boundary, _| {
+                boundary == VolumeWriteFaultBoundary::SetLastReconciliationTime
+            })));
+        engine.serve_scan(None);
+        assert!(engine.state().reconcile_failed);
+        engine.pipeline.close();
+        j5_assert_recovers(&db, "after a failed completion write");
+    }
+
+    /// Evidence gathered under the old rules must not finish the recovery.
+    #[test]
+    fn j5_recovery_survives_a_rule_edit_and_restart() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("j5.db");
+        let engine = j5_begin_recovery(&db);
+        engine.serve_scan(Some(1));
+        engine.pipeline.set_volume_rules(
+            engine.row,
+            VolumeSetting {
+                key: "Z:".to_owned(),
+                enabled: true,
+                rules: vec![ff_protocol::settings::DirectoryRule {
+                    path: "Z:\\Other".to_owned(),
+                    include: false,
+                }],
+            },
+        );
+        engine.manager.on_scan_complete(K_J5_VOLUME);
+        assert!(engine.state().reconcile_failed);
+        engine.pipeline.close();
+        j5_assert_recovers(&db, "after a rule edit");
+    }
+
+    /// A pause interrupts coverage, so resuming must cover the volume again from the start.
+    #[test]
+    fn j5_recovery_survives_pause_and_resume() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("j5.db");
+        let engine = j5_begin_recovery(&db);
+        engine.serve_scan(Some(1));
+        engine.manager.set_paused(true);
+        engine.manager.set_paused(false);
+        let state = engine.state();
+        assert!(state.scan_active && state.reconciling);
+        assert!(engine.session_cursor().is_empty(), "recovery has no cursor");
+        engine.serve_scan(None);
+        assert_eq!(engine.names(), ["keep_a.txt", "keep_b.txt"]);
+        engine.pipeline.close();
+    }
+
+    #[test]
+    fn j5_first_scan_checkpoint_still_resumes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("j5.db");
+        let engine = J5Engine::open(&db);
+        engine.connect();
+        engine.serve_scan(Some(1));
+        engine.pipeline.close();
+
+        let engine = J5Engine::open(&db);
+        engine.connect();
+        let state = engine.state();
+        assert!(state.scan_active && !state.reconciling);
+        assert_eq!(engine.session_cursor(), [1], "first scans keep progress");
+        engine.serve_scan(None);
+        assert_eq!(engine.names(), ["keep_a.txt", "keep_b.txt"]);
+        engine.pipeline.close();
     }
 }

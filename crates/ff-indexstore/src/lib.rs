@@ -536,9 +536,11 @@ mod tests {
                  creation_time INTEGER NOT NULL DEFAULT 0, last_modified_time INTEGER NOT NULL DEFAULT 0, \
                  last_access_time INTEGER NOT NULL DEFAULT 0, attributes INTEGER NOT NULL DEFAULT 0, \
                  PRIMARY KEY (volume_id, frn_low, frn_high)) WITHOUT ROWID; \
-                 INSERT INTO volumes(id, volume_guid, serial_number) VALUES(1, zeroblob(16), 42); \
+                 INSERT INTO volumes(id, volume_guid, serial_number, scan_cursor) VALUES(1, zeroblob(16), 42, x'0102'); \
+                 INSERT INTO volumes(id, volume_guid, serial_number, scan_cursor) VALUES(2, zeroblob(16), 43, x'0102'); \
+                 INSERT INTO volumes(id, volume_guid, serial_number, scan_complete) VALUES(3, zeroblob(16), 44, 1); \
                  INSERT INTO entries(volume_id, frn_low, frn_high, parent_frn_low, parent_frn_high, name, size_bytes, attributes) \
-                 VALUES(1, 5, 0, 5, 0, 'C:', 0, 16), (1, 10, 0, 5, 0, 'QuarterlyReport.pdf', 123, 32); \
+                 VALUES(1, 5, 0, 5, 0, 'C:', 0, 16), (1, 10, 0, 5, 0, 'QuarterlyReport.pdf', 123, 32), (3, 5, 0, 5, 0, 'D:', 0, 16); \
                  PRAGMA user_version = 1;",
             )
             .unwrap();
@@ -553,6 +555,31 @@ mod tests {
             .find_entry(VolumeRowId(1), FileId::from_ntfs(10))
             .unwrap();
         assert!(!rec.allocated_size_known);
+        // An incomplete volume with rows may hold stale ones, so its old cursor is not trusted. An
+        // empty volume keeps its first-scan checkpoint, and a finished volume stays finished.
+        let recovery = |id| {
+            let meta = store.get_volume_metadata(VolumeRowId(id)).unwrap();
+            (meta.scan_complete, meta.recovery_pending, meta.scan_cursor)
+        };
+        assert_eq!(recovery(1), (false, true, vec![]));
+        assert_eq!(recovery(2), (false, false, vec![1, 2]));
+        assert_eq!(recovery(3), (true, false, vec![]));
+        assert!(!store.mark_scan_complete(VolumeRowId(1)));
+        assert!(store.set_scan_cursor(VolumeRowId(1), &[9]));
+        assert!(
+            store
+                .get_volume_metadata(VolumeRowId(1))
+                .unwrap()
+                .scan_cursor
+                .is_empty()
+        );
+        assert!(store.complete_reconciliation_metadata(VolumeRowId(1), 7, None));
+        assert!(
+            !store
+                .get_volume_metadata(VolumeRowId(1))
+                .unwrap()
+                .recovery_pending
+        );
         store.close(true);
 
         // Second open on same OS build hits the cached host_fold_signature path.

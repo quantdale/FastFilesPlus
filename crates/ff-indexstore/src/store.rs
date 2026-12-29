@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS volumes (
   scan_cursor BLOB,
   scan_complete INTEGER NOT NULL DEFAULT 0,
   last_reconciliation_time INTEGER NOT NULL DEFAULT 0,
+  recovery_pending INTEGER NOT NULL DEFAULT 0,
   UNIQUE(volume_guid, serial_number)
 );
 CREATE TABLE IF NOT EXISTS entries (
@@ -234,6 +235,8 @@ pub struct VolumeMetadata {
     pub scan_complete: bool,
     pub entry_count: u64,
     pub last_reconciliation_time: u64,
+    /// Coverage was invalidated and no authoritative sweep has finished since, so rows may be stale.
+    pub recovery_pending: bool,
 }
 
 impl Default for VolumeMetadata {
@@ -249,6 +252,7 @@ impl Default for VolumeMetadata {
             scan_complete: false,
             entry_count: 0,
             last_reconciliation_time: 0,
+            recovery_pending: false,
         }
     }
 }
@@ -632,7 +636,7 @@ impl Store {
             return result;
         }
 
-        // Ensure `os_build` and `compact_mutation_seq` columns exist on existing databases.
+        // Ensure columns added since version 3 exist on existing databases.
         if !fresh_empty_initialized {
             let schema_cols_ready = {
                 let conn = self.conn.as_ref().expect("connection open");
@@ -655,6 +659,11 @@ impl Store {
                             conn,
                             "ALTER TABLE store_maintenance_meta ADD COLUMN compact_mutation_seq INTEGER NOT NULL DEFAULT 0;",
                         ),
+                        Err(_) => false,
+                    }
+                    && match table_has_column(conn, "volumes", "recovery_pending") {
+                        Ok(true) => true,
+                        Ok(false) => add_recovery_pending_column(conn),
                         Err(_) => false,
                     }
             };
@@ -1388,12 +1397,14 @@ impl Store {
     /// Durably clears scan completion and journal cursor metadata before starting a
     /// reconciliation pass (e.g. after journal identity replacement or resume invalidation)
     /// so an interrupted reconciliation can never be mistaken for completed coverage on restart.
+    /// The recorded recovery stays pending until [`Self::complete_reconciliation_metadata`].
     pub fn invalidate_volume_for_reconciliation(&self, volume_row_id: VolumeRowId) -> bool {
         let Some(conn) = self.conn.as_ref() else {
             return false;
         };
         conn.execute(
-            "UPDATE volumes SET scan_complete=0, scan_cursor=NULL, journal_id=NULL, resume_usn=0 WHERE id=?1;",
+            "UPDATE volumes SET scan_complete=0, scan_cursor=NULL, journal_id=NULL, resume_usn=0, \
+             recovery_pending=1 WHERE id=?1;",
             params![volume_row_id.0],
         )
         .is_ok()
@@ -1415,7 +1426,7 @@ impl Store {
         }
         let ok = if let Some((journal_id, resume_usn)) = journal_baseline {
             conn.execute(
-                "UPDATE volumes SET scan_complete=1, scan_cursor=NULL, last_reconciliation_time=?1, journal_id=?2, resume_usn=?3 WHERE id=?4;",
+                "UPDATE volumes SET scan_complete=1, scan_cursor=NULL, last_reconciliation_time=?1, journal_id=?2, resume_usn=?3, recovery_pending=0 WHERE id=?4;",
                 params![
                     now_timestamp as i64,
                     journal_id as i64,
@@ -1426,7 +1437,7 @@ impl Store {
             .is_ok()
         } else {
             conn.execute(
-                "UPDATE volumes SET scan_complete=1, scan_cursor=NULL, last_reconciliation_time=?1 WHERE id=?2;",
+                "UPDATE volumes SET scan_complete=1, scan_cursor=NULL, last_reconciliation_time=?1, recovery_pending=0 WHERE id=?2;",
                 params![now_timestamp as i64, volume_row_id.0],
             )
             .is_ok()
@@ -1439,6 +1450,8 @@ impl Store {
         }
     }
 
+    /// Records first-scan progress. A volume in recovery keeps no cursor: rows scanned before a
+    /// restart are no longer proven present, so recovery always starts from the beginning.
     pub fn set_scan_cursor(&self, volume_row_id: VolumeRowId, cursor: &[u8]) -> bool {
         let Some(conn) = self.conn.as_ref() else {
             return false;
@@ -1449,21 +1462,23 @@ impl Store {
             Some(cursor)
         };
         conn.execute(
-            "UPDATE volumes SET scan_cursor=?1 WHERE id=?2;",
+            "UPDATE volumes SET scan_cursor=?1 WHERE id=?2 AND recovery_pending=0;",
             params![cursor_opt, volume_row_id.0],
         )
         .is_ok()
     }
 
+    /// Marks a first scan complete. Refused while recovery is pending, because a scan alone does not
+    /// remove rows that disappeared before it.
     pub fn mark_scan_complete(&self, volume_row_id: VolumeRowId) -> bool {
         let Some(conn) = self.conn.as_ref() else {
             return false;
         };
         conn.execute(
-            "UPDATE volumes SET scan_complete=1, scan_cursor=NULL WHERE id=?1;",
+            "UPDATE volumes SET scan_complete=1, scan_cursor=NULL WHERE id=?1 AND recovery_pending=0;",
             params![volume_row_id.0],
         )
-        .is_ok()
+        .is_ok_and(|updated| updated == 1)
     }
 
     pub fn set_last_reconciliation_time(
@@ -1849,7 +1864,7 @@ impl Store {
 // --- Shared internal helpers for `Store` and `StoreReadSession` ---
 
 const K_VOLUME_COLUMNS: &str = "id, volume_guid, serial_number, available, last_seen_time, \
-     journal_id, resume_usn, scan_cursor, scan_complete, last_reconciliation_time";
+     journal_id, resume_usn, scan_cursor, scan_complete, last_reconciliation_time, recovery_pending";
 
 fn read_volume_metadata_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<VolumeMetadata> {
     let row_id = VolumeRowId(row.get::<_, i64>(0)?);
@@ -1866,6 +1881,7 @@ fn read_volume_metadata_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<VolumeM
     let scan_cursor: Option<Vec<u8>> = row.get(7)?;
     let scan_complete = row.get::<_, i32>(8)? != 0;
     let last_reconciliation_time = row.get::<_, i64>(9)? as u64;
+    let recovery_pending = row.get::<_, i32>(10)? != 0;
 
     Ok(VolumeMetadata {
         row_id,
@@ -1881,7 +1897,28 @@ fn read_volume_metadata_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<VolumeM
         scan_complete,
         entry_count: 0,
         last_reconciliation_time,
+        recovery_pending,
     })
+}
+
+/// Older databases did not record that recovery was under way. An incomplete volume that already has
+/// rows may hold stale ones, so it is treated as pending. Every other volume keeps its progress.
+fn add_recovery_pending_column(conn: &Connection) -> bool {
+    let ok = exec_sql(conn, "BEGIN IMMEDIATE;")
+        && exec_sql(
+            conn,
+            "ALTER TABLE volumes ADD COLUMN recovery_pending INTEGER NOT NULL DEFAULT 0;",
+        )
+        && exec_sql(
+            conn,
+            "UPDATE volumes SET recovery_pending=1, scan_cursor=NULL WHERE scan_complete=0 \
+             AND EXISTS (SELECT 1 FROM entries WHERE entries.volume_id=volumes.id);",
+        )
+        && exec_sql(conn, "COMMIT;");
+    if !ok {
+        let _ = exec_sql(conn, "ROLLBACK;");
+    }
+    ok
 }
 
 pub(crate) fn compute_compact_freshness_digest_and_counts_on_conn(

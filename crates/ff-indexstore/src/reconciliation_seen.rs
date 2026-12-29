@@ -6,9 +6,10 @@
 //! keyset-paginated `entries` scans with bounded resident working memory.
 
 use std::fs::{File, OpenOptions};
-use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::identity::FileId;
 
@@ -18,10 +19,15 @@ pub const K_DEFAULT_RECONCILIATION_SEEN_BUDGET_BYTES: usize = 4 * 1024 * 1024;
 pub const K_MIN_RECONCILIATION_SEEN_BUDGET_BYTES: usize = 1024;
 /// Bytes per serialized `(i64, i64)` entry key.
 pub const K_ENTRY_KEY_BYTES: usize = 16;
-/// Maximum spilled sorted runs before compacting into a single merged run on disk.
-const K_MAX_SPILL_RUNS_BEFORE_COMPACT: usize = 16;
-/// Fixed per-stream read buffer size (in entries) during run compaction.
-const K_COMPACT_STREAM_BUF_ENTRIES: usize = 64;
+/// Runs of one level that are merged together into a run of the next level.
+const K_MERGE_FAN_IN: usize = 16;
+/// Most runs the final cursor keeps open at once.
+const K_MAX_CURSOR_READERS: usize = 32;
+/// Read buffer (in entries) of each merge input: 8 KiB, so 128 KiB for a full merge.
+const K_MERGE_STREAM_BUF_ENTRIES: usize = 512;
+const K_RUN_WRITE_BUF_BYTES: usize = 64 * 1024;
+/// Merged entries between checks for a superseded pass.
+const K_CANCEL_CHECK_ENTRIES: usize = 4096;
 
 static SPILL_FILE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -78,6 +84,19 @@ impl std::fmt::Display for ReconciliationSpillError {
 
 impl std::error::Error for ReconciliationSpillError {}
 
+/// Point at which a [`ReconciliationSpillHook`] runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReconciliationSpillStage {
+    /// Before a sorted run is written.
+    WriteRun,
+    /// After merge inputs are open and before any output is written.
+    MergeRuns,
+}
+
+/// Test hook that can pause spill work or make it fail. It never runs under an engine lock.
+pub type ReconciliationSpillHook =
+    Arc<dyn Fn(ReconciliationSpillStage) -> std::io::Result<()> + Send + Sync>;
+
 /// Resource and spill accounting captured for a reconciliation pass's seen-set.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ReconciliationSeenMetrics {
@@ -86,22 +105,20 @@ pub struct ReconciliationSeenMetrics {
     pub peak_resident_bytes: usize,
     pub spill_count: u64,
     pub compaction_count: u64,
+    /// High water of live scratch files, including merge inputs and output together.
     pub peak_spill_bytes: u64,
+    /// Cumulative bytes written to scratch by spills and merges.
+    pub written_bytes: u64,
+    /// Cumulative bytes read back by merges. The final cursor reads each surviving record once more.
+    pub merge_read_bytes: u64,
+    pub peak_open_readers: usize,
     pub spill_failed: bool,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct SpillRun {
-    offset_bytes: u64,
-    entry_count: usize,
 }
 
 /// RAII temporary spill file that closes its handle BEFORE unlinking (required on Windows).
 struct SpillFile {
     path: PathBuf,
     file: Option<File>,
-    runs: Vec<SpillRun>,
-    total_bytes: u64,
 }
 
 impl SpillFile {
@@ -121,8 +138,6 @@ impl SpillFile {
                     return Ok(Self {
                         path,
                         file: Some(file),
-                        runs: Vec::new(),
-                        total_bytes: 0,
                     });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -134,35 +149,6 @@ impl SpillFile {
             "failed to allocate unique reconciliation spill file",
         ))
     }
-
-    fn append_sorted_run(&mut self, keys: &[(i64, i64)]) -> std::io::Result<()> {
-        if keys.is_empty() {
-            return Ok(());
-        }
-        let file = self
-            .file
-            .as_mut()
-            .ok_or_else(|| std::io::Error::other("spill file already closed"))?;
-        let offset_bytes = file.seek(SeekFrom::End(0))?;
-        let mut writer = BufWriter::with_capacity(16 * 1024, file);
-        for &k in keys {
-            writer.write_all(&encode_key(k))?;
-        }
-        writer.flush()?;
-        let added_bytes = (keys.len() as u64).saturating_mul(K_ENTRY_KEY_BYTES as u64);
-        self.runs.push(SpillRun {
-            offset_bytes,
-            entry_count: keys.len(),
-        });
-        self.total_bytes = offset_bytes.saturating_add(added_bytes);
-        Ok(())
-    }
-
-    fn open_run_reader(&self, run: SpillRun, buf_entries: usize) -> std::io::Result<RunReader> {
-        let mut file = File::open(&self.path)?;
-        file.seek(SeekFrom::Start(run.offset_bytes))?;
-        RunReader::new(file, run.entry_count, buf_entries)
-    }
 }
 
 impl Drop for SpillFile {
@@ -173,53 +159,88 @@ impl Drop for SpillFile {
     }
 }
 
+/// One sorted, duplicate-free run in its own scratch file. The file is only open while it is read.
+struct SortedRun {
+    file: SpillFile,
+    entries: u64,
+    level: u32,
+}
+
+impl SortedRun {
+    /// Writes keys supplied by `next` in ascending order.
+    fn write(
+        dir: &Path,
+        level: u32,
+        mut next: impl FnMut() -> std::io::Result<Option<(i64, i64)>>,
+    ) -> std::io::Result<Self> {
+        let mut file = SpillFile::create(dir, "seen")?;
+        let out = file.file.take().expect("just created");
+        let mut writer = BufWriter::with_capacity(K_RUN_WRITE_BUF_BYTES, out);
+        let mut entries = 0u64;
+        while let Some(key) = next()? {
+            writer.write_all(&encode_key(key))?;
+            entries += 1;
+        }
+        writer.flush()?;
+        Ok(Self {
+            file,
+            entries,
+            level,
+        })
+    }
+
+    fn bytes(&self) -> u64 {
+        self.entries.saturating_mul(K_ENTRY_KEY_BYTES as u64)
+    }
+
+    fn open_reader(&self, buf_entries: usize) -> std::io::Result<RunReader> {
+        RunReader::new(File::open(&self.file.path)?, self.entries, buf_entries)
+    }
+}
+
 struct RunReader {
-    reader: BufReader<File>,
-    remaining: usize,
-    buf: Vec<(i64, i64)>,
+    file: File,
+    remaining: u64,
+    raw: Vec<u8>,
     pos: usize,
-    cap_entries: usize,
+    cap_bytes: usize,
 }
 
 impl RunReader {
-    fn new(file: File, entry_count: usize, cap_entries: usize) -> std::io::Result<Self> {
-        let cap = cap_entries.max(1);
-        let mut r = Self {
-            reader: BufReader::with_capacity(cap * K_ENTRY_KEY_BYTES, file),
+    fn new(file: File, entry_count: u64, cap_entries: usize) -> std::io::Result<Self> {
+        let mut reader = Self {
+            file,
             remaining: entry_count,
-            buf: Vec::with_capacity(cap.min(entry_count)),
+            raw: Vec::new(),
             pos: 0,
-            cap_entries: cap,
+            cap_bytes: cap_entries.max(1) * K_ENTRY_KEY_BYTES,
         };
-        r.refill()?;
-        Ok(r)
+        reader.refill()?;
+        Ok(reader)
     }
 
     fn refill(&mut self) -> std::io::Result<()> {
-        self.buf.clear();
+        let wanted = self
+            .remaining
+            .min((self.cap_bytes / K_ENTRY_KEY_BYTES) as u64) as usize;
         self.pos = 0;
-        let to_read = self.remaining.min(self.cap_entries);
-        if to_read == 0 {
-            return Ok(());
-        }
-        let mut raw = [0u8; K_ENTRY_KEY_BYTES];
-        for _ in 0..to_read {
-            self.reader.read_exact(&mut raw)?;
-            self.buf.push(decode_key(&raw));
-        }
-        self.remaining -= to_read;
+        self.raw.resize(wanted * K_ENTRY_KEY_BYTES, 0);
+        self.file.read_exact(&mut self.raw)?;
+        self.remaining -= wanted as u64;
         Ok(())
     }
 
     #[inline]
     fn peek(&self) -> Option<(i64, i64)> {
-        self.buf.get(self.pos).copied()
+        self.raw[self.pos..]
+            .first_chunk::<K_ENTRY_KEY_BYTES>()
+            .map(decode_key)
     }
 
     fn advance(&mut self) -> std::io::Result<()> {
-        if self.pos < self.buf.len() {
-            self.pos += 1;
-            if self.pos >= self.buf.len() && self.remaining > 0 {
+        if self.pos < self.raw.len() {
+            self.pos += K_ENTRY_KEY_BYTES;
+            if self.pos >= self.raw.len() && self.remaining > 0 {
                 self.refill()?;
             }
         }
@@ -228,12 +249,19 @@ impl RunReader {
 }
 
 /// Bounded resident + spillable seen-ID tracker for a single reconciliation pass.
+///
+/// Runs are merged [`K_MERGE_FAN_IN`] at a time, and only with runs of the same level. A record is
+/// therefore rewritten once per level, which is logarithmic in the number of runs, and at most
+/// `K_MERGE_FAN_IN - 1` runs wait on each level.
 pub struct ReconciliationSeenSet {
     resident_budget_bytes: usize,
     max_resident_entries: usize,
     resident: Vec<(i64, i64)>,
     spill_dir: PathBuf,
-    spill_file: Option<SpillFile>,
+    runs: Vec<SortedRun>,
+    live_spill_bytes: u64,
+    cancelled: Arc<AtomicBool>,
+    hook: Option<ReconciliationSpillHook>,
     metrics: ReconciliationSeenMetrics,
 }
 
@@ -247,9 +275,23 @@ impl ReconciliationSeenSet {
             max_resident_entries,
             resident: Vec::new(),
             spill_dir,
-            spill_file: None,
+            runs: Vec::new(),
+            live_spill_bytes: 0,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            hook: None,
             metrics: ReconciliationSeenMetrics::default(),
         }
+    }
+
+    /// Installs a test hook around spill work.
+    pub fn set_spill_hook(&mut self, hook: Option<ReconciliationSpillHook>) {
+        self.hook = hook;
+    }
+
+    /// Setting this flag makes a running merge stop early. The set then counts as failed.
+    #[must_use]
+    pub fn cancel_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancelled)
     }
 
     #[inline]
@@ -301,11 +343,11 @@ impl ReconciliationSeenSet {
         true
     }
 
-    /// Clears all resident and spilled data immediately, unlinking any temp file.
+    /// Clears all resident and spilled data immediately, unlinking any temp files.
     pub fn clear(&mut self) {
-        self.resident.clear();
-        self.resident.shrink_to_fit();
-        self.spill_file = None;
+        self.resident = Vec::new();
+        self.runs.clear();
+        self.live_spill_bytes = 0;
     }
 
     fn compact_or_spill_resident(&mut self) {
@@ -315,100 +357,95 @@ impl ReconciliationSeenSet {
         if self.resident.len() <= (self.max_resident_entries * 3) / 4 {
             return;
         }
-        if self.spill_resident_run().is_err() {
-            self.metrics.spill_failed = true;
-            self.resident.clear();
-            self.spill_file = None;
-            return;
-        }
-        self.resident.clear();
-
         if self
-            .spill_file
-            .as_ref()
-            .is_some_and(|sf| sf.runs.len() >= K_MAX_SPILL_RUNS_BEFORE_COMPACT)
-            && self.compact_spill_runs().is_err()
+            .spill_resident_run()
+            .and_then(|()| self.merge_full_levels())
+            .is_err()
         {
             self.metrics.spill_failed = true;
-            self.spill_file = None;
+            self.clear();
         }
     }
 
-    fn spill_resident_run(&mut self) -> std::io::Result<()> {
-        if self.spill_file.is_none() {
-            self.spill_file = Some(SpillFile::create(&self.spill_dir, "seen")?);
+    fn run_hook(&self, stage: ReconciliationSpillStage) -> std::io::Result<()> {
+        if let Some(hook) = &self.hook {
+            hook(stage)?;
         }
-        let sf = self.spill_file.as_mut().expect("created above");
-        sf.append_sorted_run(&self.resident)?;
-        self.metrics.spill_count = self.metrics.spill_count.saturating_add(1);
-        if sf.total_bytes > self.metrics.peak_spill_bytes {
-            self.metrics.peak_spill_bytes = sf.total_bytes;
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(std::io::Error::other("reconciliation pass was superseded"));
         }
         Ok(())
     }
 
-    fn compact_spill_runs(&mut self) -> std::io::Result<()> {
-        let old_sf = self
-            .spill_file
-            .take()
-            .ok_or_else(|| std::io::Error::other("missing spill file for compaction"))?;
-        let old_bytes = old_sf.total_bytes;
+    fn note_run_written(&mut self, run: &SortedRun) {
+        self.live_spill_bytes = self.live_spill_bytes.saturating_add(run.bytes());
+        self.metrics.written_bytes = self.metrics.written_bytes.saturating_add(run.bytes());
+        self.metrics.peak_spill_bytes = self.metrics.peak_spill_bytes.max(self.live_spill_bytes);
+    }
 
-        let mut new_sf = SpillFile::create(&self.spill_dir, "seen")?;
-        let merged_count = {
-            let mut readers: Vec<RunReader> = Vec::with_capacity(old_sf.runs.len());
-            for &run in &old_sf.runs {
-                readers.push(old_sf.open_run_reader(run, K_COMPACT_STREAM_BUF_ENTRIES)?);
-            }
-            let out_file = new_sf
-                .file
-                .as_mut()
-                .ok_or_else(|| std::io::Error::other("compaction output closed"))?;
-            let mut writer = BufWriter::with_capacity(16 * 1024, out_file);
-            let mut last_written: Option<(i64, i64)> = None;
-            let mut written_entries = 0usize;
-            loop {
-                let mut min_key: Option<(i64, i64)> = None;
-                for r in &readers {
-                    if let Some(k) = r.peek()
-                        && min_key.is_none_or(|cur| k < cur)
-                    {
-                        min_key = Some(k);
-                    }
-                }
-                let Some(next_key) = min_key else {
-                    break;
-                };
-                for r in &mut readers {
-                    if r.peek() == Some(next_key) {
-                        r.advance()?;
-                    }
-                }
-                if last_written != Some(next_key) {
-                    writer.write_all(&encode_key(next_key))?;
-                    last_written = Some(next_key);
-                    written_entries += 1;
-                }
-            }
-            writer.flush()?;
-            written_entries
-        };
+    fn spill_resident_run(&mut self) -> std::io::Result<()> {
+        self.run_hook(ReconciliationSpillStage::WriteRun)?;
+        let mut keys = self.resident.iter().copied();
+        let run = SortedRun::write(&self.spill_dir, 0, || Ok(keys.next()))?;
+        self.resident.clear();
+        self.note_run_written(&run);
+        self.runs.push(run);
+        self.metrics.spill_count = self.metrics.spill_count.saturating_add(1);
+        Ok(())
+    }
 
-        let new_bytes = (merged_count as u64).saturating_mul(K_ENTRY_KEY_BYTES as u64);
-        new_sf.runs.push(SpillRun {
-            offset_bytes: 0,
-            entry_count: merged_count,
-        });
-        new_sf.total_bytes = new_bytes;
-
-        let combined_peak = old_bytes.saturating_add(new_bytes);
-        if combined_peak > self.metrics.peak_spill_bytes {
-            self.metrics.peak_spill_bytes = combined_peak;
+    /// Merges upwards while any level holds a full group.
+    fn merge_full_levels(&mut self) -> std::io::Result<()> {
+        let mut level = 0;
+        while self.runs.iter().filter(|r| r.level == level).count() >= K_MERGE_FAN_IN {
+            let (group, rest) = std::mem::take(&mut self.runs)
+                .into_iter()
+                .partition(|r| r.level == level);
+            self.runs = rest;
+            self.merge_group(group, level + 1)?;
+            level += 1;
         }
+        Ok(())
+    }
+
+    fn merge_group(&mut self, group: Vec<SortedRun>, level: u32) -> std::io::Result<()> {
+        let mut readers = group
+            .iter()
+            .map(|run| run.open_reader(K_MERGE_STREAM_BUF_ENTRIES))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        self.metrics.peak_open_readers = self.metrics.peak_open_readers.max(readers.len());
+        self.run_hook(ReconciliationSpillStage::MergeRuns)?;
+
+        let cancelled = &self.cancelled;
+        let mut until_cancel_check = K_CANCEL_CHECK_ENTRIES;
+        let merged = SortedRun::write(&self.spill_dir, level, || {
+            until_cancel_check -= 1;
+            if until_cancel_check == 0 {
+                until_cancel_check = K_CANCEL_CHECK_ENTRIES;
+                if cancelled.load(Ordering::Acquire) {
+                    return Err(std::io::Error::other("reconciliation pass was superseded"));
+                }
+            }
+            let Some(key) = readers.iter().filter_map(RunReader::peek).min() else {
+                return Ok(None);
+            };
+            for reader in &mut readers {
+                if reader.peek() == Some(key) {
+                    reader.advance()?;
+                }
+            }
+            Ok(Some(key))
+        })?;
+        drop(readers);
+
+        let input_bytes: u64 = group.iter().map(SortedRun::bytes).sum();
+        self.note_run_written(&merged);
+        self.metrics.merge_read_bytes = self.metrics.merge_read_bytes.saturating_add(input_bytes);
         self.metrics.compaction_count = self.metrics.compaction_count.saturating_add(1);
-        // Drop `old_sf` now (after all `RunReader`s over it were dropped) to reclaim disk space.
-        drop(old_sf);
-        self.spill_file = Some(new_sf);
+        // Unlinks the inputs now that their readers are closed.
+        drop(group);
+        self.live_spill_bytes = self.live_spill_bytes.saturating_sub(input_bytes);
+        self.runs.push(merged);
         Ok(())
     }
 
@@ -421,51 +458,49 @@ impl ReconciliationSeenSet {
         if self.metrics.spill_failed {
             return Err(ReconciliationSpillError::SpillFailed);
         }
+        // Several partly filled levels can exceed the reader budget, so fold the smallest runs first.
+        while self.runs.len() > K_MAX_CURSOR_READERS {
+            self.runs.sort_by_key(|run| run.entries);
+            let rest = self.runs.split_off(K_MERGE_FAN_IN);
+            let group = std::mem::replace(&mut self.runs, rest);
+            let level = group.iter().map(|r| r.level).max().unwrap_or(0) + 1;
+            self.merge_group(group, level)
+                .map_err(|_| ReconciliationSpillError::Io)?;
+        }
         self.resident.sort_unstable();
         self.resident.dedup();
-        let metrics = self.metrics;
-
-        let Some(spill_file) = self.spill_file.take() else {
-            return Ok(ReconciliationSeenCursor {
-                resident: self.resident,
-                resident_pos: 0,
-                readers: Vec::new(),
-                _spill_file: None,
-                metrics,
-            });
-        };
 
         // Bound per-run reader buffers so total merge memory stays within budget.
-        let run_count = spill_file.runs.len().max(1);
-        let reader_budget_entries = (self.max_resident_entries / (run_count + 1)).clamp(32, 512);
-        let mut readers = Vec::with_capacity(spill_file.runs.len());
-        for &run in &spill_file.runs {
-            let reader = spill_file
-                .open_run_reader(run, reader_budget_entries)
-                .map_err(|_| ReconciliationSpillError::Io)?;
-            readers.push(reader);
-        }
+        let reader_budget_entries =
+            (self.max_resident_entries / (self.runs.len() + 1)).clamp(32, 512);
+        let readers = self
+            .runs
+            .iter()
+            .map(|run| run.open_reader(reader_budget_entries))
+            .collect::<std::io::Result<Vec<_>>>()
+            .map_err(|_| ReconciliationSpillError::Io)?;
+        self.metrics.peak_open_readers = self.metrics.peak_open_readers.max(readers.len());
 
         Ok(ReconciliationSeenCursor {
             resident: self.resident,
             resident_pos: 0,
             readers,
-            _spill_file: Some(spill_file),
-            metrics,
+            _runs: self.runs,
+            metrics: self.metrics,
         })
     }
 }
 
 /// Single-pass sorted cursor over a frozen [`ReconciliationSeenSet`].
 ///
-/// Dropping the cursor releases all file handles and unlinks any temporary spill file.
+/// Dropping the cursor releases all file handles and unlinks any temporary spill files.
 pub struct ReconciliationSeenCursor {
     resident: Vec<(i64, i64)>,
     resident_pos: usize,
     readers: Vec<RunReader>,
-    // Field order matters: `readers` drop BEFORE `_spill_file` so Windows closes all
-    // read handles before `_spill_file`'s `Drop` calls `remove_file`.
-    _spill_file: Option<SpillFile>,
+    // Field order matters: `readers` drop BEFORE `_runs` so Windows closes all read handles before
+    // each run's file is removed.
+    _runs: Vec<SortedRun>,
     metrics: ReconciliationSeenMetrics,
 }
 
@@ -777,7 +812,7 @@ mod tests {
         assert!(metrics.spill_count >= 16, "expected multi-run spills");
         assert!(metrics.compaction_count >= 1, "expected run compaction");
         assert!(metrics.peak_spill_bytes > 0);
-        assert_eq!(count_recon_temp_files(tmp.path()), 1);
+        assert!((1..=2 * K_MERGE_FAN_IN).contains(&count_recon_temp_files(tmp.path())));
 
         let mut cursor = set.into_sorted_cursor().expect("cursor");
         let mut probes: Vec<(i64, i64)> = expected.iter().copied().collect();
@@ -842,5 +877,81 @@ mod tests {
             assert_eq!(*fid, FileId::from_ntfs(1000 + idx as u64));
         }
         assert_eq!(count_recon_temp_files(tmp.path()), 0);
+    }
+
+    /// Distinct, interleaved keys that include high-bit values.
+    fn spread_id(i: u64) -> FileId {
+        FileId::new(i.wrapping_mul(0x9E37_79B9_7F4A_7C15), i % 3)
+    }
+
+    #[test]
+    fn b6_run_counts_match_an_exact_oracle_with_logarithmic_rewrites() {
+        const K_RUN: u64 = 64;
+        for runs in [16u64, 31, 46, 91, 300, 600] {
+            let tmp = TempDir::new().expect("tempdir");
+            let mut set = ReconciliationSeenSet::new(tmp.path().to_path_buf(), 1024);
+            let total = runs * K_RUN + 1;
+            let expected: BTreeSet<(i64, i64)> = (0..total)
+                .map(|i| file_id_to_sqlite_key(spread_id(i)))
+                .collect();
+            for i in 0..total {
+                assert!(set.insert(spread_id(i)));
+            }
+            let metrics = set.metrics();
+            assert_eq!(metrics.spill_count, runs);
+            // Each record is written once when spilled and at most once per merge level.
+            let levels = (runs as f64).log(K_MERGE_FAN_IN as f64).floor() as u64;
+            let input_bytes = runs * K_RUN * K_ENTRY_KEY_BYTES as u64;
+            assert!(
+                metrics.written_bytes <= input_bytes * (1 + levels),
+                "runs={runs} written={} input={input_bytes}",
+                metrics.written_bytes
+            );
+            assert!(metrics.merge_read_bytes <= input_bytes * levels);
+            assert!(metrics.peak_spill_bytes <= 2 * input_bytes);
+            assert!(metrics.peak_resident_bytes <= 1024);
+
+            let mut cursor = set.into_sorted_cursor().expect("cursor");
+            assert!(cursor.metrics().peak_open_readers <= K_MAX_CURSOR_READERS);
+            let mut probes: Vec<(i64, i64)> = expected.iter().copied().collect();
+            probes.extend((total..total + 500).map(|i| file_id_to_sqlite_key(spread_id(i))));
+            probes.sort_unstable();
+            for key in probes {
+                assert_eq!(
+                    cursor
+                        .contains_ordered(sqlite_key_to_file_id(key))
+                        .expect("lookup"),
+                    expected.contains(&key)
+                );
+            }
+            drop(cursor);
+            assert_eq!(count_recon_temp_files(tmp.path()), 0);
+        }
+    }
+
+    #[test]
+    fn b6_failed_or_cancelled_merge_never_yields_a_cursor() {
+        for cancel in [false, true] {
+            let tmp = TempDir::new().expect("tempdir");
+            let mut set = ReconciliationSeenSet::new(tmp.path().to_path_buf(), 1024);
+            let flag = set.cancel_flag();
+            set.set_spill_hook(Some(Arc::new(move |stage| {
+                if stage != ReconciliationSpillStage::MergeRuns {
+                    return Ok(());
+                }
+                if cancel {
+                    flag.store(true, Ordering::Release);
+                    Ok(())
+                } else {
+                    Err(std::io::Error::from(std::io::ErrorKind::StorageFull))
+                }
+            })));
+            let accepted = (0..5_000).take_while(|&i| set.insert(spread_id(i))).count();
+            // The sixteenth run triggers the first merge.
+            assert_eq!(accepted, 16 * 64);
+            assert!(set.spill_failed());
+            assert_eq!(count_recon_temp_files(tmp.path()), 0, "scratch is released");
+            assert!(set.into_sorted_cursor().is_err());
+        }
     }
 }
