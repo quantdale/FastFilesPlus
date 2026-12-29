@@ -86,38 +86,61 @@ CREATE TABLE IF NOT EXISTS entry_name_index_meta (
 );";
 
 // Testing seam state (mirrors Store.cpp). Production code never arms these.
-static TESTING_CANDIDATE_FAULT_REMAINING: AtomicI32 = AtomicI32::new(0);
-static TESTING_CANDIDATE_FAULT_HARD_EXIT: AtomicBool = AtomicBool::new(false);
-static TESTING_CANDIDATE_CAP_OVERRIDE: AtomicI32 = AtomicI32::new(0);
-static TESTING_CANDIDATE_MAINTENANCE_DISABLED: AtomicBool = AtomicBool::new(false);
-static TESTING_GLOBAL_ADMISSION: AtomicBool = AtomicBool::new(false);
-static TESTING_STAGED_DELIVERY: AtomicBool = AtomicBool::new(true);
+/// Declares process-wide test knobs. This crate's own unit tests run in parallel in one process, so
+/// there each test thread gets its own copy and cannot disturb a neighbour.
+macro_rules! testing_knobs {
+    ($($name:ident: $ty:ty = $init:expr;)*) => {
+        #[cfg(test)]
+        thread_local! { $(static $name: $ty = const { $init };)* }
+        $(#[cfg(not(test))] static $name: ProcessKnob<$ty> = ProcessKnob($init);)*
+    };
+}
+
+#[cfg(not(test))]
+struct ProcessKnob<T>(T);
+
+#[cfg(not(test))]
+impl<T> ProcessKnob<T> {
+    fn with<R>(&'static self, f: impl FnOnce(&T) -> R) -> R {
+        f(&self.0)
+    }
+}
+
+testing_knobs! {
+    TESTING_CANDIDATE_FAULT_REMAINING: AtomicI32 = AtomicI32::new(0);
+    TESTING_CANDIDATE_FAULT_HARD_EXIT: AtomicBool = AtomicBool::new(false);
+    TESTING_CANDIDATE_CAP_OVERRIDE: AtomicI32 = AtomicI32::new(0);
+    TESTING_CANDIDATE_MAINTENANCE_DISABLED: AtomicBool = AtomicBool::new(false);
+    TESTING_GLOBAL_ADMISSION: AtomicBool = AtomicBool::new(false);
+    TESTING_STAGED_DELIVERY: AtomicBool = AtomicBool::new(true);
+}
 
 pub fn set_testing_candidate_maintenance_fault(nth_operation: i32, hard_process_exit: bool) {
-    TESTING_CANDIDATE_FAULT_REMAINING.store(nth_operation.max(0), Ordering::Release);
-    TESTING_CANDIDATE_FAULT_HARD_EXIT.store(hard_process_exit, Ordering::Release);
+    TESTING_CANDIDATE_FAULT_REMAINING.with(|v| v.store(nth_operation.max(0), Ordering::Release));
+    TESTING_CANDIDATE_FAULT_HARD_EXIT.with(|v| v.store(hard_process_exit, Ordering::Release));
 }
 
 pub fn set_testing_candidate_cap_override(cap: usize) {
     let bounded = cap.min(i32::MAX as usize) as i32;
-    TESTING_CANDIDATE_CAP_OVERRIDE.store(if bounded > 0 { bounded } else { 0 }, Ordering::Release);
+    TESTING_CANDIDATE_CAP_OVERRIDE
+        .with(|v| v.store(if bounded > 0 { bounded } else { 0 }, Ordering::Release));
 }
 
 pub fn set_testing_candidate_maintenance_disabled(disabled: bool) {
-    TESTING_CANDIDATE_MAINTENANCE_DISABLED.store(disabled, Ordering::Release);
+    TESTING_CANDIDATE_MAINTENANCE_DISABLED.with(|v| v.store(disabled, Ordering::Release));
 }
 
 pub fn set_testing_candidate_global_admission(global_only: bool) {
-    TESTING_GLOBAL_ADMISSION.store(global_only, Ordering::Release);
+    TESTING_GLOBAL_ADMISSION.with(|v| v.store(global_only, Ordering::Release));
 }
 
 pub fn set_testing_candidate_staged_delivery(staged: bool) {
-    TESTING_STAGED_DELIVERY.store(staged, Ordering::Release);
+    TESTING_STAGED_DELIVERY.with(|v| v.store(staged, Ordering::Release));
 }
 
 #[inline]
 pub(crate) fn candidate_fallback_cap() -> usize {
-    let over = TESTING_CANDIDATE_CAP_OVERRIDE.load(Ordering::Acquire);
+    let over = TESTING_CANDIDATE_CAP_OVERRIDE.with(|v| v.load(Ordering::Acquire));
     if over > 0 {
         over as usize
     } else {
@@ -127,23 +150,25 @@ pub(crate) fn candidate_fallback_cap() -> usize {
 
 #[inline]
 pub(crate) fn testing_global_admission() -> bool {
-    TESTING_GLOBAL_ADMISSION.load(Ordering::Acquire)
+    TESTING_GLOBAL_ADMISSION.with(|v| v.load(Ordering::Acquire))
 }
 
 #[inline]
 pub(crate) fn testing_staged_delivery() -> bool {
-    TESTING_STAGED_DELIVERY.load(Ordering::Acquire)
+    TESTING_STAGED_DELIVERY.with(|v| v.load(Ordering::Acquire))
 }
 
 fn candidate_fault_should_fire() -> bool {
-    let mut remaining = TESTING_CANDIDATE_FAULT_REMAINING.load(Ordering::Acquire);
+    let mut remaining = TESTING_CANDIDATE_FAULT_REMAINING.with(|v| v.load(Ordering::Acquire));
     while remaining > 0 {
-        match TESTING_CANDIDATE_FAULT_REMAINING.compare_exchange_weak(
-            remaining,
-            remaining - 1,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
+        match TESTING_CANDIDATE_FAULT_REMAINING.with(|v| {
+            v.compare_exchange_weak(
+                remaining,
+                remaining - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+        }) {
             Ok(_) => return remaining == 1,
             Err(actual) => remaining = actual,
         }
@@ -155,7 +180,7 @@ fn candidate_fault_fire() -> bool {
     if !candidate_fault_should_fire() {
         return false;
     }
-    if TESTING_CANDIDATE_FAULT_HARD_EXIT.load(Ordering::Acquire) {
+    if TESTING_CANDIDATE_FAULT_HARD_EXIT.with(|v| v.load(Ordering::Acquire)) {
         std::process::exit(0xDEAD);
     }
     true
@@ -2491,7 +2516,7 @@ fn candidate_index_upsert<'conn>(
     name_utf16: &[u16],
     update_name: bool,
 ) -> CandidateUpsertOutcome {
-    if TESTING_CANDIDATE_MAINTENANCE_DISABLED.load(Ordering::Acquire) {
+    if TESTING_CANDIDATE_MAINTENANCE_DISABLED.with(|v| v.load(Ordering::Acquire)) {
         return CandidateUpsertOutcome::Unchanged;
     }
     if candidate_fault_fire() {
@@ -2659,7 +2684,7 @@ fn candidate_index_remove<'conn>(
     frn_low: u64,
     frn_high: u64,
 ) -> bool {
-    if TESTING_CANDIDATE_MAINTENANCE_DISABLED.load(Ordering::Acquire) {
+    if TESTING_CANDIDATE_MAINTENANCE_DISABLED.with(|v| v.load(Ordering::Acquire)) {
         return true;
     }
     if candidate_fault_fire() {

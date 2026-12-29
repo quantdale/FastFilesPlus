@@ -5966,7 +5966,14 @@ mod tests {
         for _ in 0..8 {
             run_cycle();
         }
-        let after_handles = current_process_handle_count();
+        // The count covers the whole process and other tests run in parallel, so give their
+        // handles time to close. Handles leaked by this client would never go away.
+        let mut after_handles = current_process_handle_count();
+        let settle_dl = Instant::now() + Duration::from_secs(5);
+        while after_handles > baseline_handles + 6 && Instant::now() < settle_dl {
+            std::thread::sleep(Duration::from_millis(25));
+            after_handles = current_process_handle_count();
+        }
         listener2.stop();
         assert!(
             after_handles <= baseline_handles + 6,
