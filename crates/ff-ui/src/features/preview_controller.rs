@@ -3,14 +3,13 @@
 //! `SIIGBF_INCACHEONLY`), `FILE_FLAG_OPEN_NO_RECALL`, and
 //! `CfGetPlaceholderStateFromAttributeTag` cloud-placeholder safety (`Preview.*`).
 
-use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::os::windows::io::FromRawHandle;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
-use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use ff_protocol::windows_path::{is_same_or_descendant_windows_path, windows_path_equal};
@@ -29,6 +28,8 @@ use ff_ui_win32::extended_path::{
 use ff_ui_win32::guards::{CoInitGuard, OwnedHandle, OwnedHbitmap};
 use ff_ui_win32::util::{from_wide, to_wide_null};
 use parking_lot::{Condvar, Mutex};
+
+use crate::shell::worker_lane::WorkerPool;
 use windows::Win32::Foundation::{
     ERROR_ACCESS_DENIED, GENERIC_READ, GetLastError, HWND, INVALID_HANDLE_VALUE, LPARAM, SIZE,
     WPARAM,
@@ -1132,7 +1133,7 @@ impl PreviewDeliverySlot {
         let req_id = delivery.request_id;
         let payload_bytes = delivery.result.pixels_bgra.len() + delivery.result.text.len();
 
-        let (should_post, hwnd, notify_msg, win_gen, post_hook) = {
+        let post_hook = {
             let mut inner = self.inner.lock();
             if inner.closed || delivery.window_generation != inner.window_generation {
                 self.dropped_stale.fetch_add(1, Ordering::Relaxed);
@@ -1156,51 +1157,34 @@ impl PreviewDeliverySlot {
             self.peak_pending_bytes
                 .fetch_max(payload_bytes, Ordering::Relaxed);
 
-            let should_post = !inner.wake_posted && inner.hwnd.0 != 0 && inner.notify_msg != 0;
-            if should_post {
-                inner.wake_posted = true;
+            if inner.wake_posted || inner.hwnd.0 == 0 || inner.notify_msg == 0 {
+                return true;
             }
-            (
-                should_post,
-                inner.hwnd,
-                inner.notify_msg,
-                inner.window_generation,
-                inner.post_wake_hook.clone(),
-            )
-        };
-
-        if should_post {
-            let raw_hwnd = HWND(hwnd.0 as *mut c_void);
+            // Posting under the lock means `close` fences it: once a window has closed its
+            // slot, no wake can reach a later window that was given the same HWND value.
+            let raw_hwnd = HWND(inner.hwnd.0 as *mut c_void);
             // SAFETY: Wake-only notification (`LPARAM(0)`); receiver owns payload inside slot.
             let posted = unsafe {
                 PostMessageW(
                     Some(raw_hwnd),
-                    notify_msg,
-                    WPARAM(win_gen as usize),
+                    inner.notify_msg,
+                    WPARAM(inner.window_generation as usize),
                     LPARAM(0),
                 )
                 .is_ok()
             };
             if !posted {
                 self.wake_post_failures.fetch_add(1, Ordering::Relaxed);
-                let mut inner = self.inner.lock();
-                if inner.window_generation == win_gen {
-                    inner.wake_posted = false;
-                    if inner
-                        .pending
-                        .as_ref()
-                        .is_some_and(|p| p.request_id == req_id)
-                    {
-                        inner.pending = None;
-                        self.dropped_on_close.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
+                inner.pending = None;
+                self.dropped_on_close.fetch_add(1, Ordering::Relaxed);
                 return false;
             }
+            inner.wake_posted = true;
             self.wake_posts.fetch_add(1, Ordering::Relaxed);
-            if let Some(hook) = post_hook {
-                hook(req_id);
-            }
+            inner.post_wake_hook.clone()
+        };
+        if let Some(hook) = post_hook {
+            hook(req_id);
         }
         true
     }
@@ -1310,76 +1294,27 @@ struct SharedState {
     alive_workers: usize,
 }
 
-struct BackgroundReaper {
-    queue: Mutex<VecDeque<JoinHandle<()>>>,
-    running: AtomicBool,
-}
+type CompletionFn = Arc<dyn Fn(u64, String, u64, BridgePreviewResult) + Send + Sync>;
 
-fn background_reaper() -> &'static BackgroundReaper {
-    static REAPER: OnceLock<BackgroundReaper> = OnceLock::new();
-    REAPER.get_or_init(|| BackgroundReaper {
-        queue: Mutex::new(VecDeque::new()),
-        running: AtomicBool::new(false),
-    })
-}
-
-fn enqueue_retired_workers(handles: Vec<JoinHandle<()>>) {
-    if handles.is_empty() {
-        return;
-    }
-    let reaper = background_reaper();
-    {
-        let mut q = reaper.queue.lock();
-        q.extend(handles);
-    }
-    if reaper
-        .running
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_ok()
-    {
-        let _ = thread::Builder::new()
-            .name("ff-preview-reaper".to_owned())
-            .spawn(|| {
-                let reaper = background_reaper();
-                loop {
-                    let next = {
-                        let mut q = reaper.queue.lock();
-                        if let Some(h) = q.pop_front() {
-                            Some(h)
-                        } else {
-                            reaper.running.store(false, Ordering::Release);
-                            None
-                        }
-                    };
-                    let Some(handle) = next else {
-                        // Re-check once after clearing `running` to avoid a lost wakeup.
-                        let has_more = !reaper.queue.lock().is_empty();
-                        if has_more
-                            && reaper
-                                .running
-                                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                                .is_ok()
-                        {
-                            continue;
-                        }
-                        return;
-                    };
-                    let _ = handle.join();
-                }
-            });
-    }
-}
+/// Workers one controller runs: a slow decode may be superseded while a second worker
+/// serves the current selection.
+const K_WORKERS_PER_CONTROLLER: usize = 2;
 
 /// Asynchronous 2-worker preview controller implementing [`PreviewHost`].
+///
+/// Workers start with the first request and are never joined. A worker stuck in a provider
+/// keeps its place in the process-wide [`WorkerPool`] until the provider returns; when no
+/// place is free a request is answered as unavailable, and the next one tries again (H8-H10).
 pub struct PreviewController {
     providers: Arc<Vec<Box<dyn PreviewProvider>>>,
     delivery_slot: Option<Arc<PreviewDeliverySlot>>,
+    completion: CompletionFn,
     coalesce_delay: Duration,
     provider_invocations: Arc<AtomicU64>,
     state: Arc<Mutex<SharedState>>,
     work_available: Arc<Condvar>,
     idle_cv: Arc<Condvar>,
-    workers: Mutex<Vec<JoinHandle<()>>>,
+    pool: WorkerPool,
 }
 
 fn default_providers() -> Vec<Box<dyn PreviewProvider>> {
@@ -1414,19 +1349,29 @@ impl PreviewController {
         slot: Arc<PreviewDeliverySlot>,
         coalesce_delay: Duration,
     ) -> Self {
+        Self::with_pool(providers, slot, coalesce_delay, WorkerPool::previews())
+    }
+
+    /// As [`Self::with_providers_and_slot`], admitting workers through `pool`.
+    #[must_use]
+    pub fn with_pool(
+        providers: Vec<Box<dyn PreviewProvider>>,
+        slot: Arc<PreviewDeliverySlot>,
+        coalesce_delay: Duration,
+        pool: WorkerPool,
+    ) -> Self {
         let slot_for_worker = Arc::clone(&slot);
-        let completion: Arc<dyn Fn(u64, String, u64, BridgePreviewResult) + Send + Sync> =
-            Arc::new(move |req_id, path, content_revision, result| {
-                let win_gen = slot_for_worker.window_generation();
-                let _ = slot_for_worker.publish(PreviewDelivery {
-                    window_generation: win_gen,
-                    request_id: req_id,
-                    target_path: path,
-                    content_revision,
-                    result,
-                });
+        let completion: CompletionFn = Arc::new(move |req_id, path, content_revision, result| {
+            let win_gen = slot_for_worker.window_generation();
+            let _ = slot_for_worker.publish(PreviewDelivery {
+                window_generation: win_gen,
+                request_id: req_id,
+                target_path: path,
+                content_revision,
+                result,
             });
-        Self::build(providers, Some(slot), completion, coalesce_delay)
+        });
+        Self::build(providers, Some(slot), completion, coalesce_delay, pool)
     }
 
     /// Creates a `PreviewController` with a custom completion callback.
@@ -1446,51 +1391,61 @@ impl PreviewController {
         completion: PreviewCompletion,
         coalesce_delay: Duration,
     ) -> Self {
-        let completion_arc: Arc<dyn Fn(u64, String, u64, BridgePreviewResult) + Send + Sync> =
+        let completion_arc: CompletionFn =
             Arc::new(move |req_id, _path, _rev, result| completion(req_id, result));
-        Self::build(providers, None, completion_arc, coalesce_delay)
+        Self::build(
+            providers,
+            None,
+            completion_arc,
+            coalesce_delay,
+            WorkerPool::previews(),
+        )
     }
 
     fn build(
         providers: Vec<Box<dyn PreviewProvider>>,
         delivery_slot: Option<Arc<PreviewDeliverySlot>>,
-        completion: Arc<dyn Fn(u64, String, u64, BridgePreviewResult) + Send + Sync>,
+        completion: CompletionFn,
         coalesce_delay: Duration,
+        pool: WorkerPool,
     ) -> Self {
-        let providers = Arc::new(providers);
-        let provider_invocations = Arc::new(AtomicU64::new(0));
-        let state = Arc::new(Mutex::new(SharedState {
-            stopping: false,
-            pending_work: None,
-            in_flight: Vec::new(),
-            active_cancellation: None,
-            active_path: String::new(),
-            request_id: 0,
-            alive_workers: 2,
-        }));
-        let work_available = Arc::new(Condvar::new());
-        let idle_cv = Arc::new(Condvar::new());
-
-        let mut handles = Vec::with_capacity(2);
-        for _ in 0..2 {
-            let p = Arc::clone(&providers);
-            let c = Arc::clone(&completion);
-            let s = Arc::clone(&state);
-            let wa = Arc::clone(&work_available);
-            let ic = Arc::clone(&idle_cv);
-            let inv = Arc::clone(&provider_invocations);
-            handles.push(thread::spawn(move || worker_loop(p, c, s, wa, ic, inv)));
-        }
-
         Self {
-            providers,
+            providers: Arc::new(providers),
             delivery_slot,
+            completion,
             coalesce_delay,
-            provider_invocations,
-            state,
-            work_available,
-            idle_cv,
-            workers: Mutex::new(handles),
+            provider_invocations: Arc::new(AtomicU64::new(0)),
+            state: Arc::new(Mutex::new(SharedState {
+                stopping: false,
+                pending_work: None,
+                in_flight: Vec::new(),
+                active_cancellation: None,
+                active_path: String::new(),
+                request_id: 0,
+                alive_workers: 0,
+            })),
+            work_available: Arc::new(Condvar::new()),
+            idle_cv: Arc::new(Condvar::new()),
+            pool,
+        }
+    }
+
+    /// Starts missing workers. Fewer than wanted may start when the process is at its limit.
+    fn ensure_workers(&self, st: &mut SharedState) {
+        while !st.stopping && st.alive_workers < K_WORKERS_PER_CONTROLLER {
+            let p = Arc::clone(&self.providers);
+            let c = Arc::clone(&self.completion);
+            let s = Arc::clone(&self.state);
+            let wa = Arc::clone(&self.work_available);
+            let ic = Arc::clone(&self.idle_cv);
+            let inv = Arc::clone(&self.provider_invocations);
+            if !self
+                .pool
+                .start("ff-preview", move || worker_loop(p, c, s, wa, ic, inv))
+            {
+                break;
+            }
+            st.alive_workers += 1;
         }
     }
 
@@ -1508,53 +1463,10 @@ impl PreviewController {
 
     /// Retires this controller without blocking the UI thread on stuck providers (H4).
     ///
-    /// Admission on the delivery slot is closed immediately and all queued/in-flight work is
-    /// cancelled. Idle workers are joined inline within a short grace window so OS thread
-    /// handles return to baseline promptly; any worker still blocked inside a slow provider
-    /// is handed to the bounded background reaper.
+    /// Same as dropping it: delivery closes first, queued and running work is cancelled, and
+    /// each worker exits on its own as soon as its provider returns.
     pub fn retire_nonblocking(self) {
-        if let Some(slot) = self.delivery_slot.as_ref() {
-            slot.close();
-        }
-        let had_in_flight = {
-            let mut st = self.state.lock();
-            st.stopping = true;
-            if let Some(c) = st.active_cancellation.as_ref() {
-                c.store(true, Ordering::Release);
-            }
-            for active in &st.in_flight {
-                active.cancellation.store(true, Ordering::Release);
-            }
-            st.active_path.clear();
-            st.pending_work = None;
-            !st.in_flight.is_empty()
-        };
-        self.work_available.notify_all();
-        self.idle_cv.notify_all();
-
-        let handles: Vec<JoinHandle<()>> = self.workers.lock().drain(..).collect();
-        if handles.is_empty() {
-            return;
-        }
-        if !had_in_flight {
-            let mut st = self.state.lock();
-            let deadline = Instant::now() + Duration::from_millis(25);
-            while st.alive_workers > 0 {
-                let now = Instant::now();
-                if now >= deadline {
-                    break;
-                }
-                let _ = self.idle_cv.wait_for(&mut st, deadline - now);
-            }
-            if st.alive_workers == 0 {
-                drop(st);
-                for h in handles {
-                    let _ = h.join();
-                }
-                return;
-            }
-        }
-        enqueue_retired_workers(handles);
+        drop(self);
     }
 
     /// Evaluates providers synchronously (useful in unit tests and prechecks).
@@ -1563,6 +1475,13 @@ impl PreviewController {
         let cancel = AtomicBool::new(false);
         let (res, file_size) = evaluate_with_metadata(&self.providers, descriptor, &cancel, None);
         to_bridge_result(res, file_size)
+    }
+}
+
+fn unavailable_preview() -> PreviewResult {
+    PreviewResult {
+        state: PreviewState::Unavailable,
+        ..Default::default()
     }
 }
 
@@ -1724,6 +1643,7 @@ fn run_providers(
     PreviewResult::default()
 }
 
+/// Keeps `alive_workers` right however a worker ends, so a lost worker is replaced.
 struct WorkerExitGuard {
     state: Arc<Mutex<SharedState>>,
     idle_cv: Arc<Condvar>,
@@ -1739,7 +1659,7 @@ impl Drop for WorkerExitGuard {
 
 fn worker_loop(
     providers: Arc<Vec<Box<dyn PreviewProvider>>>,
-    completion: Arc<dyn Fn(u64, String, u64, BridgePreviewResult) + Send + Sync>,
+    completion: CompletionFn,
     state: Arc<Mutex<SharedState>>,
     work_available: Arc<Condvar>,
     idle_cv: Arc<Condvar>,
@@ -1785,12 +1705,16 @@ fn worker_loop(
 
         let (result, file_size) = {
             let _com = CoInitGuard::mta();
-            evaluate_with_metadata(
-                &providers,
-                &item.descriptor,
-                &item.cancellation,
-                Some(&provider_invocations),
-            )
+            // A provider that unwinds must still settle its request.
+            catch_unwind(AssertUnwindSafe(|| {
+                evaluate_with_metadata(
+                    &providers,
+                    &item.descriptor,
+                    &item.cancellation,
+                    Some(&provider_invocations),
+                )
+            }))
+            .unwrap_or_else(|_| (unavailable_preview(), item.descriptor.size_bytes))
         };
 
         let still_current = {
@@ -1823,7 +1747,7 @@ impl PreviewHost for PreviewController {
         let ready_at = Instant::now() + self.coalesce_delay;
         let path_for_slot = descriptor.path.clone();
         let rev_for_slot = descriptor.content_revision;
-        let req_id = {
+        let (req_id, refused) = {
             let mut st = self.state.lock();
             if let Some(prev) = st.active_cancellation.as_ref() {
                 prev.store(true, Ordering::Release);
@@ -1845,9 +1769,25 @@ impl PreviewHost for PreviewController {
             if let Some(slot) = self.delivery_slot.as_ref() {
                 slot.set_active_request_with_revision(id, &path_for_slot, rev_for_slot);
             }
-            id
+            self.ensure_workers(&mut st);
+            let refused = if st.alive_workers == 0 {
+                st.pending_work.take()
+            } else {
+                None
+            };
+            (id, refused)
         };
         self.work_available.notify_one();
+        if let Some(refused) = refused {
+            // Nothing will ever run this request, so answer it now instead of leaving the
+            // window on "loading". The next request tries to start workers again.
+            (self.completion)(
+                refused.request_id,
+                refused.path,
+                refused.descriptor.content_revision,
+                to_bridge_result(unavailable_preview(), refused.descriptor.size_bytes),
+            );
+        }
         req_id
     }
 
@@ -1935,10 +1875,6 @@ impl Drop for PreviewController {
         }
         self.work_available.notify_all();
         self.idle_cv.notify_all();
-        let handles: Vec<JoinHandle<()>> = self.workers.lock().drain(..).collect();
-        for h in handles {
-            let _ = h.join();
-        }
     }
 }
 

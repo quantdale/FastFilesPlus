@@ -1,5 +1,6 @@
 //! Bounded background worker lanes with latest-request queues, explicit capacity and
-//! retirement that never waits for a blocked native call (R4-R6).
+//! retirement that never waits for a blocked native call (R4-R6), and the process-wide
+//! pools that bound preview and image workers (H8-H10).
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -81,6 +82,93 @@ impl Default for WorkerLifetimeConfig {
                     .map(drop)
             }),
         }
+    }
+}
+
+/// Preview workers alive in this process, whether or not their window still exists.
+pub const K_MAX_PREVIEW_WORKERS: usize = 16;
+/// Icon and thumbnail workers alive in this process, counted the same way.
+pub const K_MAX_IMAGE_WORKERS: usize = 16;
+
+/// Admits detached workers up to a fixed number of live threads.
+///
+/// A worker holds its place from before it starts until its thread body has returned, so a
+/// worker stuck in a native call counts for as long as it exists and one that finishes
+/// gives its place back at once, whatever the others are doing. Owners keep no thread
+/// handle and never join.
+#[derive(Clone)]
+pub struct WorkerPool {
+    live: Arc<AtomicUsize>,
+    limit: usize,
+    spawner: WorkerSpawner,
+}
+
+struct WorkerPermit(Arc<AtomicUsize>);
+
+impl Drop for WorkerPermit {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl WorkerPool {
+    #[must_use]
+    pub fn new(limit: usize, spawner: WorkerSpawner) -> Self {
+        Self {
+            live: Arc::new(AtomicUsize::new(0)),
+            limit,
+            spawner,
+        }
+    }
+
+    /// The pool shared by every preview controller in this process.
+    #[must_use]
+    pub fn previews() -> Self {
+        static POOL: LazyLock<WorkerPool> = LazyLock::new(|| {
+            WorkerPool::new(
+                K_MAX_PREVIEW_WORKERS,
+                WorkerLifetimeConfig::default().spawner,
+            )
+        });
+        POOL.clone()
+    }
+
+    /// The pool shared by every icon and thumbnail cache in this process.
+    #[must_use]
+    pub fn images() -> Self {
+        static POOL: LazyLock<WorkerPool> = LazyLock::new(|| {
+            WorkerPool::new(K_MAX_IMAGE_WORKERS, WorkerLifetimeConfig::default().spawner)
+        });
+        POOL.clone()
+    }
+
+    #[must_use]
+    pub fn live(&self) -> usize {
+        self.live.load(Ordering::Acquire)
+    }
+
+    /// Starts `body` on its own thread. Returns `false`, holding no capacity, when the pool
+    /// is full or the thread cannot be created.
+    #[must_use]
+    pub fn start(&self, name: &str, body: impl FnOnce() + Send + 'static) -> bool {
+        if self
+            .live
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |live| {
+                (live < self.limit).then_some(live + 1)
+            })
+            .is_err()
+        {
+            return false;
+        }
+        let permit = WorkerPermit(Arc::clone(&self.live));
+        (self.spawner)(
+            name,
+            Box::new(move || {
+                let _permit = permit;
+                body();
+            }),
+        )
+        .is_ok()
     }
 }
 
@@ -343,43 +431,43 @@ impl<J: Clone + Send + 'static> LaneShared<J> {
 }
 
 #[cfg(test)]
-pub(super) mod test_support {
+pub(crate) mod test_support {
     use super::*;
 
     /// Holds callers of [`Gate::pass`] until it is opened. Opens on drop, so a failed
     /// assertion never strands a worker.
     #[derive(Default)]
-    pub(in crate::shell) struct Gate {
+    pub(crate) struct Gate {
         open: Mutex<bool>,
         cv: Condvar,
         entered: AtomicUsize,
     }
 
     impl Gate {
-        pub(in crate::shell) fn pass(&self) {
+        pub(crate) fn pass(&self) {
             self.entered.fetch_add(1, Ordering::SeqCst);
             let mut open = self.open.lock();
             while !*open {
                 self.cv.wait(&mut open);
             }
         }
-        pub(in crate::shell) fn entered(&self) -> usize {
+        pub(crate) fn entered(&self) -> usize {
             self.entered.load(Ordering::SeqCst)
         }
-        pub(in crate::shell) fn open(&self) {
+        pub(crate) fn open(&self) {
             *self.open.lock() = true;
             self.cv.notify_all();
         }
     }
 
-    pub(in crate::shell) struct OpenOnDrop(pub Arc<Gate>);
+    pub(crate) struct OpenOnDrop(pub Arc<Gate>);
     impl Drop for OpenOnDrop {
         fn drop(&mut self) {
             self.0.open();
         }
     }
 
-    pub(in crate::shell) fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
+    pub(crate) fn wait_for(what: &str, mut ready: impl FnMut() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(20);
         while !ready() {
             assert!(Instant::now() < deadline, "timed out waiting for {what}");
@@ -388,7 +476,7 @@ pub(super) mod test_support {
     }
 
     /// A lifetime config whose worker starts fail while `failing` is non-zero.
-    pub(in crate::shell) fn lifetime_with_failures(
+    pub(crate) fn lifetime_with_failures(
         budget_limit: usize,
         failing: &Arc<AtomicUsize>,
     ) -> WorkerLifetimeConfig {

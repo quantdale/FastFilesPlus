@@ -13,7 +13,18 @@ use ff_ui::shell::icon_cache::{IconCache, IconCacheBudget, K_FOLDER_ICON_KEY};
 use ff_ui::shell::thumbnail_cache::{ContentRevision, ThumbnailCache, ThumbnailCacheBudget};
 use ff_ui::shell::window_shell::WindowShell;
 use ff_ui_win32::guards::{OleInitGuard, OwnedHbitmap};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, WPARAM};
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
+};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+};
+use windows::Win32::Graphics::Dxgi::{
+    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+    IDXGIDevice, IDXGIFactory2,
+};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDIBSection, DIB_RGB_COLORS, InvalidateRect,
 };
@@ -25,6 +36,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, SW_HIDE, SW_SHOWNOACTIVATE,
     SendMessageW, ShowWindow, TranslateMessage, WM_KEYDOWN, WM_PAINT,
 };
+use windows::core::Interface;
 
 fn current_handle_count() -> u32 {
     let mut count = 0u32;
@@ -33,6 +45,91 @@ fn current_handle_count() -> u32 {
         let _ = GetProcessHandleCount(GetCurrentProcess(), &mut count);
     }
     count
+}
+
+/// Current handle count once it is at most `limit`, or the count still held after a bounded
+/// wait. Background workers are not joined on close, so their last handles may take a
+/// moment to go; a leak stays.
+fn settled_handle_count(limit: u32) -> u32 {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let now = current_handle_count();
+        if now <= limit || Instant::now() >= deadline {
+            return now;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        pump_pending_messages();
+    }
+}
+
+/// Waits until the handle count has stopped moving and returns it.
+fn quiet_handle_count() -> u32 {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut last = current_handle_count();
+    let mut same = 0;
+    while same < 10 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+        pump_pending_messages();
+        let now = current_handle_count();
+        same = if now == last { same + 1 } else { 0 };
+        last = now;
+    }
+    last
+}
+
+/// Handles this machine's graphics stack keeps for `cycles` devices that each created one
+/// composition swap chain and released everything, with no FastFiles code involved.
+///
+/// Normally zero. Capture overlays hook swap chain creation, and some (NVIDIA's
+/// `nvspcap64.dll`) leave a named mutex and section behind for every device.
+fn graphics_stack_leak(cycles: u32) -> u32 {
+    let cycle = || {
+        let mut device: Option<ID3D11Device> = None;
+        // SAFETY: Creates a hardware device into a valid out-pointer.
+        let created = unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&raw mut device),
+                None,
+                None,
+            )
+        };
+        let (Ok(()), Some(device)) = (created, device) else {
+            return;
+        };
+        let desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: 64,
+            Height: 64,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: 2,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+            AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+            ..Default::default()
+        };
+        // SAFETY: Queries interfaces of the device above and creates a swap chain on it.
+        unsafe {
+            let dxgi: IDXGIDevice = device.cast().expect("dxgi device");
+            let factory: IDXGIFactory2 = dxgi
+                .GetAdapter()
+                .and_then(|a| a.GetParent())
+                .expect("dxgi factory");
+            drop(factory.CreateSwapChainForComposition(&dxgi, &raw const desc, None));
+        }
+    };
+    (0..5).for_each(|_| cycle());
+    let before = quiet_handle_count();
+    (0..cycles).for_each(|_| cycle());
+    settled_handle_count(before).saturating_sub(before)
 }
 
 fn pump_pending_messages() {
@@ -59,7 +156,7 @@ fn window_shell_steady_state_paint_and_lifecycle_handles() {
         let mut h5 = 0u32;
         for cycle in 0..20 {
             if cycle == 5 {
-                h5 = current_handle_count();
+                h5 = quiet_handle_count();
             }
             let ic = IconCache::new(HWND::default());
             ic.prefetch(K_FOLDER_ICON_KEY);
@@ -67,7 +164,7 @@ fn window_shell_steady_state_paint_and_lifecycle_handles() {
             std::thread::sleep(std::time::Duration::from_millis(5));
             drop(ic);
         }
-        let h20 = current_handle_count();
+        let h20 = settled_handle_count(h5);
         assert!(
             h20 as i64 - h5 as i64 <= 0,
             "IconCache leaked handles: h5={h5}, h20={h20}"
@@ -142,12 +239,14 @@ fn window_shell_steady_state_paint_and_lifecycle_handles() {
         assert!(!WindowShell::is_shell_window(hwnd));
     }
 
-    // 3) WindowShell create + close across 20 cycles must not leak handles.
+    // 3) WindowShell create + close across 20 cycles must not leak handles beyond what the
+    // graphics stack itself keeps for the 15 devices those windows created.
     {
+        let stack_leak = graphics_stack_leak(15);
         let mut h5 = 0u32;
         for cycle in 0..20 {
             if cycle == 5 {
-                h5 = current_handle_count();
+                h5 = quiet_handle_count();
             }
             let hwnd = WindowShell::create(Some("Home"), SW_HIDE.0).expect("WindowShell::create");
             assert!(WindowShell::is_shell_window(hwnd));
@@ -159,10 +258,11 @@ fn window_shell_steady_state_paint_and_lifecycle_handles() {
             pump_pending_messages();
             assert!(!WindowShell::is_shell_window(hwnd));
         }
-        let h20 = current_handle_count();
+        let h20 = settled_handle_count(h5 + stack_leak);
+        eprintln!("WindowShell create+close: h5={h5}, h20={h20}, graphics stack={stack_leak}");
         assert!(
-            h20 as i64 - h5 as i64 <= 0,
-            "WindowShell create+close leaked handles: h5={h5}, h20={h20}"
+            h20 <= h5 + stack_leak,
+            "WindowShell create+close leaked handles: h5={h5}, h20={h20}, of which the graphics stack accounts for {stack_leak}"
         );
     }
 
@@ -178,7 +278,7 @@ fn window_shell_steady_state_paint_and_lifecycle_handles() {
         let mut h5 = 0u32;
         for cycle in 0..20 {
             if cycle == 5 {
-                h5 = current_handle_count();
+                h5 = quiet_handle_count();
             }
             assert!(ql.show(
                 HWND::default(),
@@ -204,8 +304,7 @@ fn window_shell_steady_state_paint_and_lifecycle_handles() {
             assert_eq!(ql.retained_preview_bytes(), 0);
         }
         drop(ql);
-        std::thread::sleep(std::time::Duration::from_millis(20));
-        let h20 = current_handle_count();
+        let h20 = settled_handle_count(h5);
         assert!(
             h20 as i64 - h5 as i64 <= 0,
             "QuickLookWindow rapid reopen leaked handles: h5={h5}, h20={h20}"

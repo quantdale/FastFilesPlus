@@ -3,15 +3,17 @@
 //! and converted Direct2D bitmaps through teardown (H1-H2).
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::thread::JoinHandle;
 
 use ff_ui_core::seams::icon_lru::IconLru;
 use ff_ui_core::ui_theme::{UiDensityProfile, get_ui_density};
 use ff_ui_win32::guards::{CoInitGuard, OwnedHicon};
-use ff_ui_win32::util::{ShutdownDiagnostics, dpi_scale_for_window, to_wide_null};
+use ff_ui_win32::util::{dpi_scale_for_window, to_wide_null};
 use parking_lot::{Condvar, Mutex};
+
+use super::worker_lane::WorkerPool;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT,
@@ -146,6 +148,7 @@ struct IconMetricsCounters {
 
 struct SharedState {
     stopping: AtomicBool,
+    worker_alive: bool,
     generation: u64,
     access_seq: u64,
     wake_posted: bool,
@@ -219,11 +222,26 @@ impl SharedState {
 // accessed on the UI thread (`Get`/`Flush`), while `ID2D1Bitmap1` is COM-refcounted.
 unsafe impl Send for SharedState {}
 
+type CacheState = Arc<(Mutex<SharedState>, Condvar, IconMetricsCounters)>;
+
+/// Marks the worker as gone however it ends, so the next request starts another.
+struct WorkerExitGuard(CacheState);
+
+impl Drop for WorkerExitGuard {
+    fn drop(&mut self) {
+        self.0.0.lock().worker_alive = false;
+    }
+}
+
 /// Bounded, DPI-aware, thread-deferred system-icon cache.
+///
+/// The extraction worker starts with the first request and is never joined: a resolver that
+/// ignores cancellation cannot hold up window destruction (H10).
 pub struct IconCache {
     owner: isize,
-    state: Arc<(Mutex<SharedState>, Condvar, IconMetricsCounters)>,
-    worker: Option<JoinHandle<()>>,
+    state: CacheState,
+    pool: WorkerPool,
+    resolver: Option<IconResolver>,
     wic_factory: Option<IWICImagingFactory>,
 }
 
@@ -240,11 +258,23 @@ impl IconCache {
         budget: IconCacheBudget,
         resolver: Option<IconResolver>,
     ) -> Self {
+        Self::with_pool(owner, budget, resolver, WorkerPool::images())
+    }
+
+    /// As [`Self::with_budget_and_resolver`], admitting the worker through `pool`.
+    #[must_use]
+    pub fn with_pool(
+        owner: HWND,
+        budget: IconCacheBudget,
+        resolver: Option<IconResolver>,
+        pool: WorkerPool,
+    ) -> Self {
         let initial_scale = dpi_scale_for_window(owner);
         let initial_dip = get_ui_density(UiDensityProfile::Compact).icon_size;
         let state = Arc::new((
             Mutex::new(SharedState {
                 stopping: AtomicBool::new(false),
+                worker_alive: false,
                 generation: 1,
                 access_seq: 0,
                 wake_posted: false,
@@ -268,19 +298,28 @@ impl IconCache {
             IconMetricsCounters::default(),
         ));
 
-        let owner_raw = owner.0 as isize;
-        let worker_state = Arc::clone(&state);
-        let worker = std::thread::Builder::new()
-            .name("ff-icon-cache".to_owned())
-            .spawn(move || Self::worker_main(owner_raw, worker_state, resolver))
-            .ok();
-
         Self {
-            owner: owner_raw,
+            owner: owner.0 as isize,
             state,
-            worker,
+            pool,
+            resolver,
             wic_factory: None,
         }
+    }
+
+    /// Starts the worker if there is queued work and none is running. When the process is at
+    /// its worker limit the queue stays as it is and the next request tries again.
+    fn ensure_worker(&self, guard: &mut SharedState) {
+        if guard.worker_alive || guard.queue.is_empty() {
+            return;
+        }
+        let owner = self.owner;
+        let state = Arc::clone(&self.state);
+        let resolver = self.resolver.clone();
+        guard.worker_alive = self.pool.start("ff-icon-cache", move || {
+            let _exit = WorkerExitGuard(Arc::clone(&state));
+            Self::worker_main(owner, state, resolver);
+        });
     }
 
     pub fn set_notify_hook(&self, hook: Option<IconNotifyHook>) {
@@ -305,6 +344,7 @@ impl IconCache {
         if guard.stopping.load(Ordering::Acquire) {
             return;
         }
+        self.ensure_worker(&mut guard);
         let seq = guard.next_seq();
         if guard.bitmaps.contains_key(&key) {
             guard.lru.touch(&key);
@@ -355,6 +395,7 @@ impl IconCache {
         counters
             .peak_queued_count
             .fetch_max(guard.queue.len(), Ordering::Relaxed);
+        self.ensure_worker(&mut guard);
         cv.notify_one();
     }
 
@@ -580,11 +621,7 @@ impl IconCache {
         Some(d2d_bitmap)
     }
 
-    fn worker_main(
-        owner_raw: isize,
-        state: Arc<(Mutex<SharedState>, Condvar, IconMetricsCounters)>,
-        resolver: Option<IconResolver>,
-    ) {
+    fn worker_main(owner_raw: isize, state: CacheState, resolver: Option<IconResolver>) {
         let _co = CoInitGuard::sta();
         let (lock, cv, counters) = &*state;
 
@@ -613,10 +650,12 @@ impl IconCache {
             };
 
             counters.resolutions_started.fetch_add(1, Ordering::Relaxed);
-            let icon = match resolver.as_ref() {
+            // A resolver that unwinds counts as a failed resolution of this key.
+            let icon = catch_unwind(AssertUnwindSafe(|| match resolver.as_ref() {
                 Some(custom) => custom(&req.key, &cancel_flag),
                 None => Self::resolve_icon(&req.key),
-            };
+            }))
+            .unwrap_or_default();
             if icon.is_some() {
                 counters.native_acquired.fetch_add(1, Ordering::Relaxed);
                 counters
@@ -627,9 +666,8 @@ impl IconCache {
             }
 
             let mut evicted: Vec<OwnedHicon> = Vec::new();
-            let mut should_post = false;
-            let mut post_gen = 0u64;
-            let mut notify_hook: Option<IconNotifyHook> = None;
+            let mut posted = None;
+            let mut hook_call: Option<(IconNotifyHook, u64)> = None;
 
             {
                 let mut guard = lock.lock();
@@ -667,9 +705,24 @@ impl IconCache {
                         if owner_raw != 0 || guard.notify_hook.is_some() {
                             if !guard.wake_posted {
                                 guard.wake_posted = true;
-                                should_post = true;
-                                post_gen = guard.generation;
-                                notify_hook = guard.notify_hook.clone();
+                                if let Some(hook) = guard.notify_hook.clone() {
+                                    hook_call = Some((hook, guard.generation));
+                                } else {
+                                    // Posted under the lock, so it cannot follow the owner's
+                                    // teardown to a window that reuses the HWND value.
+                                    let hwnd = HWND(owner_raw as *mut core::ffi::c_void);
+                                    // SAFETY: Wake-only notification (`LPARAM(0)`) for
+                                    // coalesced repaint.
+                                    posted = Some(unsafe {
+                                        PostMessageW(
+                                            Some(hwnd),
+                                            WM_APP_ICON_READY,
+                                            WPARAM(guard.generation as usize),
+                                            LPARAM(0),
+                                        )
+                                        .is_ok()
+                                    });
+                                }
                             } else {
                                 counters.ready_coalesced.fetch_add(1, Ordering::Relaxed);
                             }
@@ -686,23 +739,10 @@ impl IconCache {
                 counters.native_released.fetch_add(count, Ordering::Relaxed);
             }
 
-            if should_post {
-                let posted = if let Some(hook) = notify_hook {
-                    hook(post_gen)
-                } else {
-                    let hwnd = HWND(owner_raw as *mut core::ffi::c_void);
-                    // SAFETY: Wake-only notification (`LPARAM(0)`) for coalesced repaint.
-                    unsafe {
-                        PostMessageW(
-                            Some(hwnd),
-                            WM_APP_ICON_READY,
-                            WPARAM(post_gen as usize),
-                            LPARAM(0),
-                        )
-                        .is_ok()
-                    }
-                };
-
+            if let Some((hook, generation)) = hook_call {
+                posted = Some(hook(generation));
+            }
+            if let Some(posted) = posted {
                 if posted {
                     counters.ready_posts.fetch_add(1, Ordering::Relaxed);
                 } else {
@@ -792,7 +832,9 @@ impl IconCache {
 
 impl Drop for IconCache {
     fn drop(&mut self) {
-        {
+        // Release converted bitmaps here, on the UI thread that owns the device context: the
+        // worker may hold the last reference to the shared state.
+        let (pending, converted) = {
             let (lock, cv, _) = &*self.state;
             let mut guard = lock.lock();
             guard.stopping.store(true, Ordering::Release);
@@ -802,27 +844,19 @@ impl Drop for IconCache {
             }
             guard.queue.clear();
             guard.queued_set.clear();
+            guard.notify_hook = None;
             cv.notify_all();
-        }
-        if let Some(worker) = self.worker.take() {
-            ShutdownDiagnostics::append_shutdown_phase("icon-worker-join", "begin");
-            let _ = worker.join();
-            ShutdownDiagnostics::append_shutdown_phase("icon-worker-join", "end");
-        }
-        let drained: Vec<OwnedHicon> = {
-            let mut guard = self.state.0.lock();
-            std::mem::take(&mut guard.pending_icons)
-                .into_values()
-                .map(|e| e.icon)
-                .collect()
+            (
+                std::mem::take(&mut guard.pending_icons),
+                std::mem::take(&mut guard.bitmaps),
+            )
         };
-        if !drained.is_empty() {
-            let count = drained.len() as u64;
-            drop(drained);
-            self.state
-                .2
-                .native_released
-                .fetch_add(count, Ordering::Relaxed);
-        }
+        let released = pending.len() as u64;
+        drop(pending);
+        drop(converted);
+        self.state
+            .2
+            .native_released
+            .fetch_add(released, Ordering::Relaxed);
     }
 }

@@ -3,9 +3,9 @@
 //! bounded across queued, active, pending native `HBITMAP`, and converted Direct2D resources (H1-H3).
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use ff_protocol::windows_path::is_same_or_descendant_windows_path;
@@ -14,8 +14,10 @@ use ff_ui_core::preview_model::{K_CLOUD_PLACEHOLDER_ATTRIBUTES, is_cloud_placeho
 use ff_ui_core::seams::icon_lru::IconLru;
 use ff_ui_win32::extended_path::extended_length_path_wide;
 use ff_ui_win32::guards::{CoInitGuard, OwnedHandle, OwnedHbitmap};
-use ff_ui_win32::util::{ShutdownDiagnostics, to_wide_null};
+use ff_ui_win32::util::to_wide_null;
 use parking_lot::{Condvar, Mutex};
+
+use super::worker_lane::WorkerPool;
 use windows::Win32::Foundation::{HWND, LPARAM, SIZE, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT,
@@ -147,6 +149,8 @@ pub struct ThumbnailCacheMetrics {
     pub evicted_queued: u64,
     pub evicted_pending_handles: u64,
     pub evicted_pending_bytes: u64,
+    /// Bitmaps larger than the whole byte budget, released instead of held.
+    pub rejected_oversize: u64,
     pub ready_posts: u64,
     pub ready_coalesced: u64,
     pub ready_post_failures: u64,
@@ -341,6 +345,7 @@ struct MetricsCounters {
     evicted_queued: AtomicU64,
     evicted_pending_handles: AtomicU64,
     evicted_pending_bytes: AtomicU64,
+    rejected_oversize: AtomicU64,
     ready_posts: AtomicU64,
     ready_coalesced: AtomicU64,
     ready_post_failures: AtomicU64,
@@ -364,6 +369,7 @@ impl Default for MetricsCounters {
             evicted_queued: AtomicU64::new(0),
             evicted_pending_handles: AtomicU64::new(0),
             evicted_pending_bytes: AtomicU64::new(0),
+            rejected_oversize: AtomicU64::new(0),
             ready_posts: AtomicU64::new(0),
             ready_coalesced: AtomicU64::new(0),
             ready_post_failures: AtomicU64::new(0),
@@ -377,6 +383,7 @@ impl Default for MetricsCounters {
 
 struct SharedState {
     stopping: AtomicBool,
+    worker_alive: bool,
     generation: u64,
     access_seq: u64,
     wake_posted: bool,
@@ -512,10 +519,26 @@ impl SharedState {
 // SAFETY: Synchronized via `Mutex`; `ID2D1Bitmap1` is COM-refcounted and only touched on UI thread.
 unsafe impl Send for SharedState {}
 
+type CacheState = Arc<(Mutex<SharedState>, Condvar, Condvar, MetricsCounters)>;
+
+/// Marks the worker as gone however it ends, so the next request starts another.
+struct WorkerExitGuard(CacheState);
+
+impl Drop for WorkerExitGuard {
+    fn drop(&mut self) {
+        self.0.0.lock().worker_alive = false;
+    }
+}
+
 /// Asynchronous, bounded LRU cache of Windows Shell thumbnails via `IShellItemImageFactory`.
+///
+/// The extraction worker starts with the first request and is never joined: a shell
+/// extension that ignores cancellation cannot hold up window destruction (H10).
 pub struct ThumbnailCache {
-    state: Arc<(Mutex<SharedState>, Condvar, Condvar, MetricsCounters)>,
-    worker: Option<JoinHandle<()>>,
+    owner: isize,
+    state: CacheState,
+    pool: WorkerPool,
+    resolver: Option<ThumbnailResolver>,
     wic_factory: Option<IWICImagingFactory>,
 }
 
@@ -532,9 +555,21 @@ impl ThumbnailCache {
         budget: ThumbnailCacheBudget,
         resolver: Option<ThumbnailResolver>,
     ) -> Self {
+        Self::with_pool(owner, budget, resolver, WorkerPool::images())
+    }
+
+    /// As [`Self::with_budget_and_resolver`], admitting the worker through `pool`.
+    #[must_use]
+    pub fn with_pool(
+        owner: HWND,
+        budget: ThumbnailCacheBudget,
+        resolver: Option<ThumbnailResolver>,
+        pool: WorkerPool,
+    ) -> Self {
         let state = Arc::new((
             Mutex::new(SharedState {
                 stopping: AtomicBool::new(false),
+                worker_alive: false,
                 generation: 1,
                 access_seq: 0,
                 wake_posted: false,
@@ -561,18 +596,28 @@ impl ThumbnailCache {
             MetricsCounters::default(),
         ));
 
-        let owner_raw = owner.0 as isize;
-        let worker_state = Arc::clone(&state);
-        let worker = std::thread::Builder::new()
-            .name("ff-thumbnail-cache".to_owned())
-            .spawn(move || Self::worker_main(owner_raw, worker_state, resolver))
-            .ok();
-
         Self {
+            owner: owner.0 as isize,
             state,
-            worker,
+            pool,
+            resolver,
             wic_factory: None,
         }
+    }
+
+    /// Starts the worker if there is queued work and none is running. When the process is at
+    /// its worker limit the queue stays as it is and the next request tries again.
+    fn ensure_worker(&self, guard: &mut SharedState) {
+        if guard.worker_alive || guard.queue.is_empty() {
+            return;
+        }
+        let owner = self.owner;
+        let state = Arc::clone(&self.state);
+        let resolver = self.resolver.clone();
+        guard.worker_alive = self.pool.start("ff-thumbnail-cache", move || {
+            let _exit = WorkerExitGuard(Arc::clone(&state));
+            Self::worker_main(owner, state, resolver);
+        });
     }
 
     /// Installs an optional ready-notification hook (for testing failed notification races).
@@ -623,6 +668,7 @@ impl ThumbnailCache {
                 &mut dropped_bitmaps,
             );
 
+            self.ensure_worker(&mut guard);
             let seq = guard.next_seq();
             if guard.bitmaps.contains_key(&key) {
                 guard.lru.touch(&key.lru_string());
@@ -675,6 +721,7 @@ impl ThumbnailCache {
             counters
                 .peak_queued_count
                 .fetch_max(guard.queue.len(), Ordering::Relaxed);
+            self.ensure_worker(&mut guard);
             work_cv.notify_one();
         })();
 
@@ -804,6 +851,7 @@ impl ThumbnailCache {
             evicted_queued: counters.evicted_queued.load(Ordering::Relaxed),
             evicted_pending_handles: counters.evicted_pending_handles.load(Ordering::Relaxed),
             evicted_pending_bytes: counters.evicted_pending_bytes.load(Ordering::Relaxed),
+            rejected_oversize: counters.rejected_oversize.load(Ordering::Relaxed),
             ready_posts: counters.ready_posts.load(Ordering::Relaxed),
             ready_coalesced: counters.ready_coalesced.load(Ordering::Relaxed),
             ready_post_failures: counters.ready_post_failures.load(Ordering::Relaxed),
@@ -1022,16 +1070,12 @@ impl ThumbnailCache {
         Some(d2d_bitmap)
     }
 
-    fn worker_main(
-        owner_raw: isize,
-        state: Arc<(Mutex<SharedState>, Condvar, Condvar, MetricsCounters)>,
-        resolver: Option<ThumbnailResolver>,
-    ) {
+    fn worker_main(owner_raw: isize, state: CacheState, resolver: Option<ThumbnailResolver>) {
         let _co = CoInitGuard::sta();
         let (lock, work_cv, idle_cv, counters) = &*state;
 
         loop {
-            let (req, cancel_flag) = {
+            let (req, cancel_flag, max_bytes) = {
                 let mut guard = lock.lock();
                 while !guard.stopping.load(Ordering::Acquire) && guard.queue.is_empty() {
                     work_cv.wait(&mut guard);
@@ -1052,11 +1096,12 @@ impl ThumbnailCache {
                 guard.in_flight_path = r.path.clone();
                 guard.in_flight_touched_seq = r.touched_seq;
                 guard.in_flight_cancel = Some(Arc::clone(&cancel));
-                (r, cancel)
+                (r, cancel, guard.budget.max_pending_bytes.max(1))
             };
 
             counters.resolutions_started.fetch_add(1, Ordering::Relaxed);
-            let bmp = match resolver.as_ref() {
+            // A resolver that unwinds counts as a failed extraction of this key.
+            let bmp = catch_unwind(AssertUnwindSafe(|| match resolver.as_ref() {
                 Some(custom) => {
                     if is_cloud_placeholder_attributes(req.key.revision.attributes) {
                         None
@@ -1068,8 +1113,10 @@ impl ThumbnailCache {
                     &req.path,
                     req.key.target_px,
                     req.key.revision.attributes,
+                    max_bytes,
                 ),
-            };
+            }))
+            .unwrap_or_default();
             if bmp.is_some() {
                 counters.native_acquired.fetch_add(1, Ordering::Relaxed);
                 counters
@@ -1083,9 +1130,8 @@ impl ThumbnailCache {
                 .map_or(0, |b| measure_hbitmap_bytes(b, req.key.target_px));
 
             let mut evicted: Vec<OwnedHbitmap> = Vec::new();
-            let mut should_post = false;
-            let mut post_gen = 0u64;
-            let mut notify_hook: Option<ThumbnailNotifyHook> = None;
+            let mut posted = None;
+            let mut hook_call: Option<(ThumbnailNotifyHook, u64)> = None;
 
             {
                 let mut guard = lock.lock();
@@ -1113,6 +1159,13 @@ impl ThumbnailCache {
                         || guard.bitmaps.contains_key(&req.key)
                     {
                         evicted.push(hbmp);
+                    } else if bmp_bytes > max_bytes {
+                        // It could only be held by evicting everything else and still
+                        // overrunning the budget. Remember the key so repaints do not extract
+                        // it again; changed content or another size has another key (H11).
+                        counters.rejected_oversize.fetch_add(1, Ordering::Relaxed);
+                        evicted.push(hbmp);
+                        guard.record_failed(req.key);
                     } else {
                         guard.evict_stale_pending_for(bmp_bytes, &mut evicted, counters);
                         guard.pending_bytes = guard.pending_bytes.saturating_add(bmp_bytes);
@@ -1134,9 +1187,24 @@ impl ThumbnailCache {
                         if owner_raw != 0 || guard.notify_hook.is_some() {
                             if !guard.wake_posted {
                                 guard.wake_posted = true;
-                                should_post = true;
-                                post_gen = guard.generation;
-                                notify_hook = guard.notify_hook.clone();
+                                if let Some(hook) = guard.notify_hook.clone() {
+                                    hook_call = Some((hook, guard.generation));
+                                } else {
+                                    // Posted under the lock, so it cannot follow the owner's
+                                    // teardown to a window that reuses the HWND value.
+                                    let hwnd = HWND(owner_raw as *mut core::ffi::c_void);
+                                    // SAFETY: Wake-only notification (`LPARAM(0)`) for
+                                    // coalesced repaint.
+                                    posted = Some(unsafe {
+                                        PostMessageW(
+                                            Some(hwnd),
+                                            WM_APP_THUMBNAIL_READY,
+                                            WPARAM(guard.generation as usize),
+                                            LPARAM(0),
+                                        )
+                                        .is_ok()
+                                    });
+                                }
                             } else {
                                 counters.ready_coalesced.fetch_add(1, Ordering::Relaxed);
                             }
@@ -1154,23 +1222,10 @@ impl ThumbnailCache {
                 counters.native_released.fetch_add(count, Ordering::Relaxed);
             }
 
-            if should_post {
-                let posted = if let Some(hook) = notify_hook {
-                    hook(post_gen)
-                } else {
-                    let hwnd = HWND(owner_raw as *mut core::ffi::c_void);
-                    // SAFETY: Wake-only notification (`LPARAM(0)`) for coalesced repaint.
-                    unsafe {
-                        PostMessageW(
-                            Some(hwnd),
-                            WM_APP_THUMBNAIL_READY,
-                            WPARAM(post_gen as usize),
-                            LPARAM(0),
-                        )
-                        .is_ok()
-                    }
-                };
-
+            if let Some((hook, generation)) = hook_call {
+                posted = Some(hook(generation));
+            }
+            if let Some(posted) = posted {
                 if posted {
                     counters.ready_posts.fetch_add(1, Ordering::Relaxed);
                 } else {
@@ -1204,7 +1259,12 @@ impl ThumbnailCache {
         }
     }
 
-    fn resolve_thumbnail(path: &str, target_px: u32, attributes: u32) -> Option<OwnedHbitmap> {
+    fn resolve_thumbnail(
+        path: &str,
+        target_px: u32,
+        attributes: u32,
+        max_bytes: usize,
+    ) -> Option<OwnedHbitmap> {
         if path.is_empty() || target_px == 0 {
             return None;
         }
@@ -1263,19 +1323,34 @@ impl ThumbnailCache {
         };
 
         // SAFETY: Fetching cached/extracted thumbnail without hydrating online-only files.
-        let hbitmap = unsafe {
+        let image = unsafe {
             factory
                 .GetImage(size, thumb_flags)
                 .or_else(|_| factory.GetImage(size, icon_flags))
-                .ok()?
+                .ok()
+                .and_then(OwnedHbitmap::from_raw)?
         };
-        OwnedHbitmap::from_raw(hbitmap)
+        if measure_hbitmap_bytes(&image, target_px) <= max_bytes {
+            return Some(image);
+        }
+        // The handler returned far more than was asked for. Without BIGGERSIZEOK the shell
+        // scales to the requested size.
+        drop(image);
+        // SAFETY: As above.
+        unsafe {
+            factory
+                .GetImage(size, thumb_flags & !SIIGBF_BIGGERSIZEOK)
+                .ok()
+                .and_then(OwnedHbitmap::from_raw)
+        }
     }
 }
 
 impl Drop for ThumbnailCache {
     fn drop(&mut self) {
-        {
+        // Release converted bitmaps here, on the UI thread that owns the device context: the
+        // worker may hold the last reference to the shared state.
+        let (pending, converted) = {
             let (lock, work_cv, idle_cv, _) = &*self.state;
             let mut guard = lock.lock();
             guard.stopping.store(true, Ordering::Release);
@@ -1285,29 +1360,21 @@ impl Drop for ThumbnailCache {
             }
             guard.queue.clear();
             guard.queued_set.clear();
+            guard.notify_hook = None;
+            guard.pending_bytes = 0;
             work_cv.notify_all();
             idle_cv.notify_all();
-        }
-        if let Some(worker) = self.worker.take() {
-            ShutdownDiagnostics::append_shutdown_phase("thumbnail-worker-join", "begin");
-            let _ = worker.join();
-            ShutdownDiagnostics::append_shutdown_phase("thumbnail-worker-join", "end");
-        }
-        let drained: Vec<OwnedHbitmap> = {
-            let mut guard = self.state.0.lock();
-            guard.pending_bytes = 0;
-            std::mem::take(&mut guard.pending_bitmaps)
-                .into_values()
-                .map(|e| e.bitmap)
-                .collect()
+            (
+                std::mem::take(&mut guard.pending_bitmaps),
+                std::mem::take(&mut guard.bitmaps),
+            )
         };
-        if !drained.is_empty() {
-            let count = drained.len() as u64;
-            drop(drained);
-            self.state
-                .3
-                .native_released
-                .fetch_add(count, Ordering::Relaxed);
-        }
+        let released = pending.len() as u64;
+        drop(pending);
+        drop(converted);
+        self.state
+            .3
+            .native_released
+            .fetch_add(released, Ordering::Relaxed);
     }
 }
