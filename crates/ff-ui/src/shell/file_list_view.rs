@@ -20,7 +20,8 @@ use ff_ui_core::ui_theme::{ColorF, RectF, UiMetrics, UiTheme};
 use ff_ui_win32::d2d_renderer::{D2DRenderer, TextStyle};
 use ff_ui_win32::guards::{OwnedHbrush, OwnedHfont, SubclassGuard};
 use ff_ui_win32::ui_style::{
-    draw_rounded_rect, fill_rounded_rect, to_colorref, to_d2d_color, to_d2d_rect,
+    draw_rounded_rect, draw_text_centered, fill_rounded_rect, to_colorref, to_d2d_color,
+    to_d2d_rect,
 };
 use ff_ui_win32::uia_bridge::{
     UiaActionBinding, UiaNodeDescriptor, UiaNodeKey, UiaSurfaceNamespace,
@@ -224,6 +225,8 @@ pub struct FileListView {
     path_to_index: HashMap<String, usize>,
     max_folder_size_bytes: u64,
     summary: FileListSummary,
+    /// Selected as soon as a listing contains it.
+    awaited_selection: Option<String>,
     replacement_count: u64,
     uia_structure_revision: u64,
 
@@ -331,6 +334,7 @@ impl FileListView {
             max_folder_size_bytes: 0,
             summary: FileListSummary::default(),
             replacement_count: 0,
+            awaited_selection: None,
             uia_structure_revision: 0,
             display_mode: FileDisplayMode::Details,
             compact_mode: false,
@@ -514,6 +518,32 @@ impl FileListView {
     /// semantics, preserving surviving selection, anchor, focus, scroll offset, and
     /// active inline rename by stable identity on same-folder refresh (R1).
     pub fn replace_items(
+        &mut self,
+        items: Vec<ExplorerFileItem>,
+        mode: ListReplaceMode,
+    ) -> ListRefreshOutcome {
+        let outcome = self.replace_items_only(items, mode);
+        if let Some(path) = self.awaited_selection.take() {
+            if self.path_to_index.contains_key(&path.to_lowercase()) {
+                self.select_by_path(&path, true);
+            } else if self.items.is_empty() || mode == ListReplaceMode::SameFolderRefresh {
+                self.awaited_selection = Some(path);
+            }
+        }
+        outcome
+    }
+
+    /// Selects `full_path` now if it is listed, otherwise once a listing brings it.
+    pub fn select_when_listed(&mut self, full_path: &str) {
+        self.awaited_selection = None;
+        if self.path_to_index.contains_key(&full_path.to_lowercase()) {
+            self.select_by_path(full_path, true);
+        } else {
+            self.awaited_selection = Some(full_path.to_owned());
+        }
+    }
+
+    fn replace_items_only(
         &mut self,
         items: Vec<ExplorerFileItem>,
         mode: ListReplaceMode,
@@ -3616,14 +3646,16 @@ impl FileListView {
                 let brush: ID2D1Brush = b.cast().expect("solid brush");
                 fill_rounded_rect(ctx, to_d2d_rect(action_r), &brush, 6.0);
             }
-            if let Some(fmt) = renderer.get_text_format(TextStyle::Body).cloned() {
-                draw_fmt_text(
+            if let Some(fmt) = renderer.get_text_format(TextStyle::Body).cloned()
+                && let Some(b) = renderer.solid_brush(to_d2d_color(theme.accent))
+            {
+                let brush: ID2D1Brush = b.cast().expect("solid brush");
+                draw_text_centered(
                     ctx,
-                    renderer,
                     &fmt,
                     &self.custom_empty_action_label,
-                    action_r,
-                    theme.accent,
+                    to_d2d_rect(action_r),
+                    &brush,
                 );
             }
         }
@@ -4617,5 +4649,27 @@ mod tests {
             pos10 < pos2,
             "lexicographical large sort must place item10 before item2"
         );
+    }
+
+    #[test]
+    fn an_awaited_item_is_selected_when_its_listing_arrives() {
+        let item = |name: &str| ExplorerFileItem {
+            name: name.to_owned(),
+            full_path: format!(r"C:\T\{name}"),
+            ..Default::default()
+        };
+        let mut view = FileListView::new();
+        view.set_items(vec![item("old.txt")], false);
+        view.select_when_listed(r"c:\t\NEW.txt");
+        assert!(view.selected_paths().is_empty());
+        view.set_items(Vec::new(), false);
+        view.set_items(vec![item("a.txt"), item("new.txt")], false);
+        assert_eq!(view.selected_paths(), [r"C:\T\new.txt"]);
+
+        // Another folder's listing ends the wait.
+        view.select_when_listed(r"C:\T\never.txt");
+        view.set_items(vec![item("b.txt")], false);
+        view.set_items(vec![item("never.txt")], false);
+        assert!(view.selected_paths().is_empty());
     }
 }

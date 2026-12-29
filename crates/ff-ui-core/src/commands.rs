@@ -712,7 +712,7 @@ pub fn register_navigation_commands(
         registry,
         resolve,
         "navigation.add-bookmark",
-        "Add to Bookmarks",
+        "Pin Current Folder",
         "Navigation",
         SelectionApplicability::ANY_SELECTION,
         ShortcutScope::Global,
@@ -790,7 +790,7 @@ pub fn register_navigation_commands(
         registry,
         resolve,
         "view.mode.columns",
-        "Columns View",
+        "List View",
         "View",
         SelectionApplicability::ANY_SELECTION,
         ShortcutScope::Global,
@@ -1093,21 +1093,8 @@ pub fn register_shell_commands(
     ok = register_one(
         registry,
         resolve,
-        "app.export-diagnostics",
-        "Export Diagnostics Bundle",
-        "Application",
-        SelectionApplicability::ANY_SELECTION,
-        ShortcutScope::Global,
-        None,
-        None,
-        "",
-        false,
-    ) && ok;
-    ok = register_one(
-        registry,
-        resolve,
-        "app.forget-unavailable-drive",
-        "Forget Unavailable Drive",
+        "app.open-logs",
+        "Open Logs Folder",
         "Application",
         SelectionApplicability::ANY_SELECTION,
         ShortcutScope::Global,
@@ -1812,7 +1799,7 @@ mod tests {
     fn baseline_commands_shortcut_map_and_palette_search() {
         let mut reg = CommandRegistry::new();
         assert!(register_baseline_commands(&mut reg, &|_| noop_handler()));
-        assert_eq!(reg.commands().len(), 55);
+        assert_eq!(reg.commands().len(), 54);
 
         let ctx_non_browse = CommandContext {
             browse_workspace: false,

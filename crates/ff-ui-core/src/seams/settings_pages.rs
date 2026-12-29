@@ -25,7 +25,6 @@ bitflags! {
         const PREVIEW_SIZE_LABEL    = 1 << 5;
         const PREVIEW_SIZE_EDIT     = 1 << 6;
         const SEARCH_SCOPE          = 1 << 7;
-        const RETAIN_HISTORY        = 1 << 8;
         const STARTUP_LABEL         = 1 << 9;
         const STARTUP_PATH          = 1 << 10;
         const RESTORE_SESSION       = 1 << 11;
@@ -85,8 +84,7 @@ pub const fn settings_page_visible_controls(page_index: usize) -> SettingsPageCo
         ),
         1 => SettingsPageControls::from_bits_truncate(
             SettingsPageControls::SEARCH_SCOPE_LABEL.bits()
-                | SettingsPageControls::SEARCH_SCOPE.bits()
-                | SettingsPageControls::RETAIN_HISTORY.bits(),
+                | SettingsPageControls::SEARCH_SCOPE.bits(),
         ),
         2 => SettingsPageControls::from_bits_truncate(
             SettingsPageControls::STARTUP_LABEL.bits()

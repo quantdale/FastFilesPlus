@@ -278,7 +278,7 @@ fn to_core_context(ctx: &BridgeCommandContext) -> CommandContext {
         selection_kind,
         clipboard_compatible: ctx.can_paste,
         browse_workspace: ctx.in_folder_view,
-        file_operations_outstanding: false,
+        file_operations_outstanding: ctx.file_operations_outstanding,
     }
 }
 

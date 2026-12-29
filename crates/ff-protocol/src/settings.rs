@@ -1032,6 +1032,24 @@ pub fn shortcut_settings_path() -> Option<String> {
     app_directory().map(|d| format!("{d}\\shortcuts.json"))
 }
 
+/// Pinned folders, recent folders, open tabs and window position.
+#[must_use]
+pub fn workspace_path() -> Option<String> {
+    app_directory().map(|d| format!("{d}\\workspace.json"))
+}
+
+/// Folder that holds the diagnostic logs of the user's processes.
+#[must_use]
+pub fn logs_directory() -> Option<String> {
+    app_directory().map(|d| format!("{d}\\logs"))
+}
+
+/// Replaces `path` with `document` so that a crash leaves the old or the new file, never a part.
+#[must_use]
+pub fn write_document_atomically(path: &str, document: &str) -> bool {
+    write_bytes_atomically(path, document.as_bytes())
+}
+
 #[must_use]
 pub fn default_settings() -> Settings {
     let mut settings = Settings::default();

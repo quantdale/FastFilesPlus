@@ -943,7 +943,8 @@ struct TrackedWorker {
 
 /// Owns tracked background archive threads and cooperative cancellation state.
 pub struct ArchiveWorker {
-    cancelled: Arc<AtomicBool>,
+    /// Shared by the running tasks; replaced when they are cancelled so later ones can run.
+    cancelled: Mutex<Arc<AtomicBool>>,
     workers: Mutex<Vec<TrackedWorker>>,
     destroying: Mutex<bool>,
 }
@@ -958,7 +959,7 @@ impl ArchiveWorker {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            cancelled: Arc::new(AtomicBool::new(false)),
+            cancelled: Mutex::new(Arc::new(AtomicBool::new(false))),
             workers: Mutex::new(Vec::new()),
             destroying: Mutex::new(false),
         }
@@ -1012,7 +1013,7 @@ impl ArchiveWorker {
         }
         *workers = still_running;
 
-        let cancelled = Arc::clone(&self.cancelled);
+        let cancelled = Arc::clone(&self.cancelled.lock());
         let done = Arc::new(AtomicBool::new(false));
         let done_flag = Arc::clone(&done);
         let handle = thread::spawn(move || {
@@ -1024,8 +1025,22 @@ impl ArchiveWorker {
         drop(destroying);
     }
 
+    /// `true` while an archive is being written or extracted.
+    #[must_use]
+    pub fn is_busy(&self) -> bool {
+        let workers = self.workers.lock();
+        workers.iter().any(|w| !w.done.load(Ordering::Acquire))
+    }
+
+    /// Asks the running tasks to stop; they report through their completion callbacks.
+    pub fn cancel_running(&self) {
+        let mut current = self.cancelled.lock();
+        current.store(true, Ordering::Release);
+        *current = Arc::new(AtomicBool::new(false));
+    }
+
     pub fn cancel_and_join(&self) {
-        self.cancelled.store(true, Ordering::Release);
+        self.cancelled.lock().store(true, Ordering::Release);
         *self.destroying.lock() = true;
         let drained: Vec<TrackedWorker> = {
             let mut workers = self.workers.lock();
@@ -1521,5 +1536,35 @@ mod tests {
             fs::read(gz_out.join("single.bin").join("keep.txt")).expect("gz sentinel"),
             b"GZ_KEEP"
         );
+    }
+
+    #[test]
+    fn cancelling_running_archives_does_not_affect_later_ones() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("a.txt");
+        fs::write(&source, b"data").expect("write");
+        let worker = ArchiveWorker::new();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel();
+        worker.launch_task(move |cancelled| {
+            started_tx.send(()).expect("started");
+            while !cancelled.load(Ordering::Acquire) {
+                thread::yield_now();
+            }
+            seen_tx.send(()).expect("seen");
+        });
+        started_rx.recv().expect("running");
+        assert!(worker.is_busy());
+        worker.cancel_running();
+        seen_rx.recv().expect("cancelled");
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        worker.compress_to_zip_async(
+            vec![source.to_string_lossy().into_owned()],
+            dir.path().to_string_lossy().into_owned(),
+            move |result| done_tx.send(result).expect("result"),
+        );
+        let result = done_rx.recv().expect("finished");
+        assert!(result.succeeded, "{}", result.summary);
     }
 }

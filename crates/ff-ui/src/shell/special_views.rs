@@ -500,7 +500,6 @@ pub struct HomeView {
     header_quick_access_rect: RectF,
     header_favorites_rect: RectF,
     header_recent_rect: RectF,
-    favorites_empty_rect: RectF,
     recent_column_header_rect: RectF,
     recent_empty_rect: RectF,
     quick_access_cols: usize,
@@ -538,7 +537,6 @@ impl HomeView {
             header_quick_access_rect: RectF::default(),
             header_favorites_rect: RectF::default(),
             header_recent_rect: RectF::default(),
-            favorites_empty_rect: RectF::default(),
             recent_column_header_rect: RectF::default(),
             recent_empty_rect: RectF::default(),
             quick_access_cols: 3,
@@ -747,15 +745,12 @@ impl HomeView {
             }
         }
 
-        // Section 2: Favorites
-        self.header_favorites_rect = RectF::new(left, y, right, y + 32.0);
-        y += 36.0;
-        self.favorites_empty_rect = RectF::default();
-        if self.favorites_expanded {
-            if self.favorites.is_empty() {
-                self.favorites_empty_rect = RectF::new(left, y, right, y + 40.0);
-                y += 48.0;
-            } else {
+        // Section 2: Favorites, shown only when there are any
+        self.header_favorites_rect = RectF::default();
+        if !self.favorites.is_empty() {
+            self.header_favorites_rect = RectF::new(left, y, right, y + 32.0);
+            y += 36.0;
+            if self.favorites_expanded {
                 for (idx, _) in self.favorites.iter().enumerate() {
                     let rect = RectF::new(left, y, right, y + 34.0);
                     self.layout_entries.push(HomeLayoutEntry {
@@ -1000,7 +995,7 @@ impl HomeView {
             (self.header_recent_rect, "Recent", self.recent_expanded),
         ] {
             let sr = offset_rect(rect, ox, oy);
-            if sr.bottom < self.bounds.top || sr.top > self.bounds.bottom {
+            if rect.width() <= 0.0 || sr.bottom < self.bounds.top || sr.top > self.bounds.bottom {
                 continue;
             }
             let chevron = if expanded {
@@ -1032,20 +1027,6 @@ impl HomeView {
         }
 
         // Empty placeholders
-        if self.favorites_expanded
-            && self.favorites.is_empty()
-            && self.favorites_empty_rect.width() > 0.0
-        {
-            let r = offset_rect(self.favorites_empty_rect, ox, oy);
-            draw_clipped_text(
-                ctx,
-                renderer,
-                &caption_fmt,
-                "Pin frequently used files from the file list or context menu.",
-                to_d2d_rect(r),
-                theme.text_secondary,
-            );
-        }
         if self.recent_expanded && self.recent.is_empty() && self.recent_empty_rect.width() > 0.0 {
             let r = offset_rect(self.recent_empty_rect, ox, oy);
             draw_clipped_text(
@@ -1497,6 +1478,9 @@ impl HomeView {
                 self.recent_expanded,
             ),
         ] {
+            if rect.width() <= 0.0 {
+                continue;
+            }
             let mut hnode =
                 UiaSurfaceNodeDesc::new(hkey, title, UIA_CONTROL_BUTTON, offset_rect(rect, ox, oy));
             hnode.parent_key = "view.home".to_owned();

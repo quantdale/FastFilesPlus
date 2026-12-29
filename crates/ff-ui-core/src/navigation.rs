@@ -477,6 +477,24 @@ impl NavigationWorkspace {
         ctx.history_index + 1 < ctx.history.len()
     }
 
+    /// Replaces every tab with one that opens at `location` and has nothing to go back to.
+    pub fn start_at(&mut self, location: NavigationLocation) {
+        self.record_recent(&location);
+        self.tabs = vec![Tab {
+            panes: vec![Self::make_context(&location)],
+            active_pane: 0,
+        }];
+        self.active_tab = 0;
+    }
+
+    /// Only folders count as recent, not views such as "This PC" or the Disk Map.
+    fn record_recent(&mut self, location: &NavigationLocation) {
+        if location.is_file_system() && is_absolute_navigation_path(location.path()) {
+            RecentFolderHistory::record(&mut self.state.recent_folders, location.path());
+            self.state_dirty = true;
+        }
+    }
+
     pub fn navigate_path(&mut self, path: impl Into<String>) {
         self.navigate(NavigationLocation::from_path(path));
     }
@@ -509,10 +527,7 @@ impl NavigationWorkspace {
             ctx.address_bar_mode = AddressBarMode::Breadcrumb;
             ctx.address_bar_error.clear();
         }
-        if location.is_file_system() && !location.path().is_empty() {
-            RecentFolderHistory::record(&mut self.state.recent_folders, location.path());
-            self.state_dirty = true;
-        }
+        self.record_recent(&location);
     }
 
     pub fn go_back(&mut self) -> bool {

@@ -6,6 +6,8 @@ use ff_protocol::diagnostics::{
     DiagnosticCategory, DiagnosticCode, DiagnosticEvent, DiagnosticFormat, append_diagnostic,
     record_panics,
 };
+use ff_protocol::settings::workspace_path;
+use ff_ui::shell::session_store;
 use ff_ui::shell::window_shell::WindowShell;
 use ff_ui_win32::guards::OleInitGuard;
 use windows::Win32::Foundation::HWND;
@@ -89,6 +91,9 @@ fn main() {
     // Hold OLE STA initialization across the entire lifetime of every WindowShell.
     let _ole_guard = OleInitGuard::new();
 
+    if let Some(path) = workspace_path() {
+        session_store::enable(path);
+    }
     let startup_path = parse_startup_path();
     let Some(main_hwnd) = WindowShell::create(startup_path.as_deref(), SW_SHOW.0) else {
         report_startup_failure(

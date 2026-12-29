@@ -427,7 +427,6 @@ struct SettingsLayout {
     preview_size_hint: RECT,
     search_scope_lbl: RECT,
     search_scope_combo: RECT,
-    retain_history_check: RECT,
     startup_lbl: RECT,
     startup_path_edit: RECT,
     startup_browse_btn: RECT,
@@ -507,7 +506,6 @@ fn compute_settings_layout(dpi_scale: f32) -> SettingsLayout {
         preview_size_hint: rc(PAD, 320, 460, 18),
         search_scope_lbl: rc(PAD, 54, 96, 20),
         search_scope_combo: rc(PAD + 104, 50, 220, 200),
-        retain_history_check: rc(PAD + 104, 92, 220, 22),
         startup_lbl: rc(PAD, 54, 104, 20),
         startup_path_edit: rc(PAD + 108, 50, 320, CTRL_H),
         startup_browse_btn: rc(PAD + 436, 50, 84, CTRL_H),
@@ -760,7 +758,6 @@ struct SettingsInner {
     // Search page
     search_scope_label: HWND,
     search_scope_combo: HWND,
-    retain_history_check: HWND,
 
     // Navigation page
     startup_label: HWND,
@@ -877,7 +874,6 @@ impl SettingsDialog {
                 preview_size_hint: HWND::default(),
                 search_scope_label: HWND::default(),
                 search_scope_combo: HWND::default(),
-                retain_history_check: HWND::default(),
                 startup_label: HWND::default(),
                 startup_path_edit: HWND::default(),
                 startup_browse_btn: HWND::default(),
@@ -1350,7 +1346,6 @@ impl SettingsInner {
             }
             for ctl in [
                 self.preview_check,
-                self.retain_history_check,
                 self.restore_session_check,
                 self.show_hidden_check,
                 self.folders_first_check,
@@ -1492,7 +1487,6 @@ impl SettingsInner {
 
             place(self.search_scope_label, lay.search_scope_lbl);
             place(self.search_scope_combo, lay.search_scope_combo);
-            place(self.retain_history_check, lay.retain_history_check);
 
             place(self.startup_label, lay.startup_lbl);
             place(self.startup_path_edit, lay.startup_path_edit);
@@ -1615,10 +1609,6 @@ impl SettingsInner {
                 SettingsPageControls::SEARCH_SCOPE_LABEL,
             ),
             (self.search_scope_combo, SettingsPageControls::SEARCH_SCOPE),
-            (
-                self.retain_history_check,
-                SettingsPageControls::RETAIN_HISTORY,
-            ),
             (self.startup_label, SettingsPageControls::STARTUP_LABEL),
             (self.startup_path_edit, SettingsPageControls::STARTUP_PATH),
             (
@@ -1718,9 +1708,8 @@ impl SettingsInner {
                 self.view_mode_combo,
                 CB_SETCURSEL,
                 Some(WPARAM(match self.settings_draft.default_view_mode {
-                    BrowseViewMode::Columns => 0,
-                    BrowseViewMode::Details => 1,
-                    BrowseViewMode::Grid => 2,
+                    BrowseViewMode::Columns | BrowseViewMode::Details => 0,
+                    BrowseViewMode::Grid => 1,
                 })),
                 Some(LPARAM(0)),
             );
@@ -1752,16 +1741,6 @@ impl SettingsInner {
                 self.search_scope_combo,
                 CB_SETCURSEL,
                 Some(WPARAM(scope_idx)),
-                Some(LPARAM(0)),
-            );
-            let _ = SendMessageW(
-                self.retain_history_check,
-                BM_SETCHECK,
-                Some(WPARAM(if self.settings_draft.retain_search_history {
-                    BST_CHECKED_VAL
-                } else {
-                    BST_UNCHECKED_VAL
-                })),
                 Some(LPARAM(0)),
             );
         }
@@ -2135,9 +2114,12 @@ impl SettingsInner {
             )
             .0
             {
-                1 => BrowseViewMode::Details,
-                2 => BrowseViewMode::Grid,
-                _ => BrowseViewMode::Columns,
+                1 => BrowseViewMode::Grid,
+                // Both stored values show details; keep the stored one.
+                _ if self.settings_draft.default_view_mode == BrowseViewMode::Columns => {
+                    BrowseViewMode::Columns
+                }
+                _ => BrowseViewMode::Details,
             };
             self.settings_draft.preview_enabled = SendMessageW(
                 self.preview_check,
@@ -2163,15 +2145,6 @@ impl SettingsInner {
                 _ => "Everywhere",
             }
             .to_owned();
-            self.settings_draft.retain_search_history = SendMessageW(
-                self.retain_history_check,
-                BM_GETCHECK,
-                Some(WPARAM(0)),
-                Some(LPARAM(0)),
-            )
-            .0 as usize
-                == BST_CHECKED_VAL;
-
             self.settings_draft.restore_previous_session = SendMessageW(
                 self.restore_session_check,
                 BM_GETCHECK,
@@ -2741,7 +2714,7 @@ unsafe extern "system" fn settings_wnd_proc(
                 }
                 inner.view_mode_label = create_dlg_child(hwnd, "STATIC", "Default view:", 0, st, 0);
                 inner.view_mode_combo = create_dlg_child(hwnd, "COMBOBOX", "", 0, cmb, 0);
-                for opt in ["Columns", "Details", "Grid"] {
+                for opt in ["Details", "Grid"] {
                     let ow = to_wide_null(opt);
                     let _ = SendMessageW(
                         inner.view_mode_combo,
@@ -2793,8 +2766,6 @@ unsafe extern "system" fn settings_wnd_proc(
                         Some(LPARAM(ow.as_ptr() as isize)),
                     );
                 }
-                inner.retain_history_check =
-                    create_dlg_child(hwnd, "BUTTON", "Retain search history", 0, chk, 0);
 
                 // Navigation controls
                 inner.startup_label = create_dlg_child(hwnd, "STATIC", "Startup folder:", 0, st, 0);

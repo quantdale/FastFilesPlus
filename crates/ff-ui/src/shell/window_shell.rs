@@ -19,7 +19,7 @@ use std::time::Instant;
 
 use ff_protocol::settings::{
     BrowseViewMode, DensityPreference, Settings, SettingsPatch, ThemePreference,
-    commit_settings_patch, load_legacy_shortcut_settings, load_settings,
+    commit_settings_patch, load_legacy_shortcut_settings, load_settings, logs_directory,
     settings_commit_generation, shortcut_settings_path,
 };
 use ff_protocol::snapshot_format::{DirectoryEnumerationStatus, SnapshotDirectory};
@@ -39,7 +39,7 @@ use ff_ui_core::explorer_types::{
 };
 use ff_ui_core::navigation::{
     NavigationLocation, NavigationWorkspace, location_of, parent_navigation_path,
-    parse_navigation_path, parse_navigation_path_with,
+    parse_navigation_path_with,
 };
 use ff_ui_core::seams::uia_identity::uia_hash_str;
 use ff_ui_core::storage::{BoundedStorageTreeCache, StorageCategoryRuleset};
@@ -68,7 +68,8 @@ use windows::Win32::Graphics::Direct2D::Common::{D2D_RECT_F, D2D1_COLOR_F};
 use windows::Win32::Graphics::Direct2D::{ID2D1Brush, ID2D1DeviceContext};
 use windows::Win32::Graphics::Gdi::{
     BLACK_BRUSH, BeginPaint, COLOR_WINDOW, ClientToScreen, EndPaint, FillRect, GetStockObject,
-    HBRUSH, HDC, InvalidateRect, PAINTSTRUCT, ScreenToClient,
+    HBRUSH, HDC, InvalidateRect, MONITOR_DEFAULTTONULL, MonitorFromRect, PAINTSTRUCT,
+    ScreenToClient,
 };
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN};
 use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
@@ -90,23 +91,27 @@ const K_WM_MOUSELEAVE: u32 = 0x02A3;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CREATESTRUCTW, CS_DBLCLKS, CW_USEDEFAULT, CreatePopupMenu, CreateWindowExW,
-    DefWindowProcW, DestroyMenu, DestroyWindow, GWLP_USERDATA, GWLP_WNDPROC, GetClassNameW,
-    GetClientRect, GetCursorPos, GetWindowLongPtrW, IDC_ARROW, IsWindow, IsZoomed, KillTimer,
-    LoadCursorW, LoadIconW, MF_SEPARATOR, MF_STRING, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SHOW_WINDOW_CMD, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW,
-    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_LEFTALIGN,
-    TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenu, WINDOW_EX_STYLE, WM_ACTIVATE, WM_APP, WM_CHAR,
-    WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN,
-    WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE, WM_SYSKEYDOWN, WM_THEMECHANGED, WM_TIMER,
-    WNDCLASSEXW, WS_CLIPCHILDREN, WS_OVERLAPPEDWINDOW,
+    DefWindowProcW, DestroyMenu, DestroyWindow, FindWindowExW, GWLP_USERDATA, GWLP_WNDPROC,
+    GetClassNameW, GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowPlacement, IDC_ARROW,
+    IsWindow, IsZoomed, KillTimer, LoadCursorW, LoadIconW, MB_ICONINFORMATION, MB_OK, MF_SEPARATOR,
+    MF_STRING, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, SHOW_WINDOW_CMD,
+    SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWMINIMIZED, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetForegroundWindow,
+    SetTimer, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow, TPM_LEFTALIGN,
+    TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenu, WINDOW_EX_STYLE, WINDOWPLACEMENT, WM_ACTIVATE,
+    WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED,
+    WM_ENDSESSION, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY,
+    WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_PAINT,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE, WM_SYSKEYDOWN,
+    WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW, WPF_RESTORETOMAXIMIZED, WS_CLIPCHILDREN,
+    WS_OVERLAPPEDWINDOW,
 };
-use windows_core::{Interface, PCWSTR};
+use windows_core::{HRESULT, HSTRING, Interface, PCWSTR, w};
 
-use crate::features::archive_operations::{ArchiveOperationResult, ArchiveWorker};
+use crate::features::archive_operations::{
+    ArchiveOperationResult, ArchiveWorker, is_supported_archive_path,
+};
 use crate::features::batch_rename_dialog::BatchRenameDialog;
 use crate::features::conflict_dialog::{
     ConflictDialog, FileOperationConflictQuestion, set_conflict_dialog_dark_theme,
@@ -120,7 +125,9 @@ use crate::features::file_operations::{
 use crate::features::parallel_storage_scanner::{
     ParallelStorageScanner, ScanOptions, ScanTerminalState, StorageScanDeliverySlot,
 };
-use crate::features::quick_actions::{QuickActions, set_quick_actions_dark_theme};
+use crate::features::quick_actions::{
+    QuickActions, paths_relative_to, set_quick_actions_dark_theme,
+};
 use crate::features::quick_look_window::{
     QuickLookSiblingView, QuickLookTargetResolution, QuickLookWindow, resolve_quick_look_target,
 };
@@ -158,8 +165,8 @@ use super::helpers::{
     UIA_CONTROL_BUTTON, UIA_CONTROL_LIST_ITEM, UiaSurfaceNodeDesc, default_system_drive_root,
     describe_type_label, expand_environment_variables, extract_extension_lower, file_name_of,
     format_display_name, is_directory_on_disk, join_path, normalize_folder_path,
-    path_exists_on_disk, resolve_effective_theme, snapshot_entry_to_explorer_item,
-    system_prefers_dark_mode,
+    parent_directory_of, path_exists_on_disk, resolve_effective_theme,
+    snapshot_entry_to_explorer_item, system_prefers_dark_mode,
 };
 use super::icon_cache::{IconCache, WM_APP_ICON_READY};
 use super::inspector_pane::{
@@ -171,6 +178,7 @@ use super::special_views::{
     ThisPcViewCallbacks, WM_APP_GALLERY_ITEMS_READY,
 };
 use super::thumbnail_cache::{ContentRevision, ThumbnailCache, WM_APP_THUMBNAIL_READY};
+use crate::shell::session_store::{self, SaveScope};
 
 const K_SHELL_CLASS_NAME: &str = "FastFilesMainWindow";
 const K_WM_APP_ENGINE_SNAPSHOT_CHANGED: u32 = WM_APP + 50;
@@ -188,6 +196,8 @@ const K_WM_APP_ARCHIVE_DONE: u32 = WM_APP + 78;
 const K_WM_APP_QUERY_DROP_TARGET: u32 = WM_APP + 81;
 const K_WM_APP_UPDATE_DROP_FEEDBACK: u32 = WM_APP + 82;
 const K_WM_APP_SETTINGS_CHANGED: u32 = WM_APP + 83;
+/// Another window saved pinned folders; `wParam` 1 means it also cleared the recent ones.
+const K_WM_APP_SESSION_CHANGED: u32 = WM_APP + 84;
 
 const K_TIMER_NOTICE_CLEAR: usize = 2;
 const K_TIMER_MARQUEE_SCROLL: usize = 3;
@@ -802,6 +812,7 @@ pub struct WindowShell {
 
     // Status & transient notices
     transient_status: String,
+    last_operation_errors: Vec<String>,
     active_preview_req_id: u64,
     active_preview_path: String,
     active_preview_revision: Option<ContentRevision>,
@@ -879,19 +890,28 @@ impl WindowShell {
         );
 
         let dark_theme = resolve_dark_theme(&settings);
-        let mut workspace = NavigationWorkspace::new(default_system_drive_root());
-        if initial_dir.is_empty() || initial_dir.eq_ignore_ascii_case("home") {
-            workspace.navigate(NavigationLocation::home());
-        } else if initial_dir.eq_ignore_ascii_case("this pc") {
-            workspace.navigate_path("This PC");
-        } else if initial_dir.eq_ignore_ascii_case("gallery") {
-            workspace.navigate_path("Gallery");
-        } else {
-            let parsed = parse_navigation_path(&initial_dir);
-            if !parsed.path.is_empty() {
-                workspace.navigate_path(&parsed.path);
-            }
+        let is_first_window = ACTIVE_WINDOW_COUNT.load(Ordering::Acquire) == 0;
+        let mut workspace = match session_store::session_file() {
+            Some(path) => session_store::load(path, &default_system_drive_root()),
+            None => NavigationWorkspace::new(default_system_drive_root()),
+        };
+        let restore = is_first_window
+            && initial_path.is_none_or(str::is_empty)
+            && settings.restore_previous_session;
+        if !(restore && workspace.restore_open_tabs_from_state()) {
+            workspace.start_at(initial_location(&initial_dir));
         }
+        let saved_rect = Some(workspace.state())
+            .filter(|state| is_first_window && state.has_window_rect)
+            .map(|state| {
+                let rect = RECT {
+                    left: state.window_left,
+                    top: state.window_top,
+                    right: state.window_left.saturating_add(state.window_width),
+                    bottom: state.window_top.saturating_add(state.window_height),
+                };
+                (rect, state.window_maximized)
+            });
 
         let file_ops = Arc::new(FileOperations::new());
         let preview_delivery = Arc::new(PreviewDeliverySlot::new_closed());
@@ -958,6 +978,7 @@ impl WindowShell {
                 (0, ExplorerSortField::Name, true, std::sync::Weak::new()),
             ],
             transient_status: String::new(),
+            last_operation_errors: Vec::new(),
             active_preview_req_id: 0,
             active_preview_path: String::new(),
             active_preview_revision: None,
@@ -1039,7 +1060,15 @@ impl WindowShell {
                 0,
                 SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
             );
-            let _ = ShowWindow(hwnd, SHOW_WINDOW_CMD(n_cmd_show));
+            let maximize = saved_rect.is_some_and(|(rect, maximized)| {
+                place_window(hwnd, rect) && maximized && n_cmd_show == SW_SHOW.0
+            });
+            let show = if maximize {
+                SW_MAXIMIZE
+            } else {
+                SHOW_WINDOW_CMD(n_cmd_show)
+            };
+            let _ = ShowWindow(hwnd, show);
         }
         Some(hwnd)
     }
@@ -1353,17 +1382,8 @@ impl WindowShell {
             None,
         );
 
-        let pinned: Vec<String> = self
-            .workspace
-            .state()
-            .bookmarks
-            .iter()
-            .map(|b| b.path.clone())
-            .collect();
         self.sidebar.set_drives(self.drives.clone());
-        self.sidebar.refresh(&pinned);
-        self.home_view
-            .populate_defaults(&pinned, &self.workspace.recent_folders_for_home(12), &[]);
+        self.refresh_places();
         self.this_pc_view.set_drives(self.drives.clone());
 
         self.apply_settings_to_views();
@@ -2276,19 +2296,8 @@ impl WindowShell {
                 {
                     let _ = self.workspace.remove_bookmark(idx);
                 }
-                let pinned: Vec<String> = self
-                    .workspace
-                    .state()
-                    .bookmarks
-                    .iter()
-                    .map(|b| b.path.clone())
-                    .collect();
-                self.sidebar.refresh(&pinned);
-                self.home_view.populate_defaults(
-                    &pinned,
-                    &self.workspace.recent_folders_for_home(12),
-                    &[],
-                );
+                self.refresh_places();
+                self.save_session(SaveScope::Shared);
                 self.request_repaint();
             }
             ShellAction::InspectorSetMode(mode) => {
@@ -2821,13 +2830,7 @@ impl WindowShell {
                 }
                 ExplorerViewKind::Home => {
                     self.invalidate_pane_async_work(pane_idx);
-                    let pinned: Vec<String> = self
-                        .workspace
-                        .state()
-                        .bookmarks
-                        .iter()
-                        .map(|b| b.path.clone())
-                        .collect();
+                    let pinned = self.pinned_paths();
                     self.home_view.populate_defaults(
                         &pinned,
                         &self.workspace.recent_folders_for_home(12),
@@ -3704,6 +3707,51 @@ impl WindowShell {
                     self.execute_action(ShellAction::SelectTab(prev));
                 }
             }
+            "navigation.add-bookmark" => {
+                let dir = self.active_directory_or_fallback();
+                if dir.is_empty() {
+                    self.set_transient_status("Open a folder to pin it");
+                } else if self
+                    .pinned_paths()
+                    .iter()
+                    .any(|p| windows_path_equal(p, &dir))
+                {
+                    self.set_transient_status("This folder is already pinned");
+                } else {
+                    self.execute_action(ShellAction::TogglePin(dir, true));
+                    self.set_transient_status("Pinned to the sidebar");
+                }
+            }
+            "navigation.toggle-sidebar" => {
+                let state = self.workspace.state_mut();
+                state.sidebar_collapsed = !state.sidebar_collapsed;
+                self.workspace.mark_state_dirty();
+                if self.focus_region == FocusRegion::Sidebar {
+                    self.focus_region = FocusRegion::CenterView;
+                }
+                self.recompute_layout();
+                self.mark_or_refresh_uia_structure(true);
+                self.request_repaint();
+            }
+            "view.mode.columns" => {
+                self.execute_action(ShellAction::SetDisplayMode(FileDisplayMode::List));
+            }
+            "view.mode.details" => {
+                self.execute_action(ShellAction::SetDisplayMode(FileDisplayMode::Details));
+            }
+            "view.mode.grid" => {
+                self.execute_action(ShellAction::SetDisplayMode(FileDisplayMode::LargeIcons));
+            }
+            "view.sort-menu" => {
+                let pt = self.chrome.sort_menu_point();
+                self.show_sort_popup_menu(pt);
+            }
+            "view.quick-filter" => {
+                let pane_idx = self.workspace.active_pane_index().min(1);
+                self.panes[pane_idx].explicit_search_scope = Some(false);
+                self.panes[pane_idx].search_state.scope_everywhere = false;
+                self.chrome.focus_search_box(true);
+            }
             "navigation.duplicate-tab" => {
                 let idx = self.workspace.active_tab_index();
                 if self.workspace.duplicate_tab(idx) {
@@ -3715,7 +3763,10 @@ impl WindowShell {
                     self.sync_ui_to_active_context(true);
                 }
             }
-            "view.split_pane" | "view.toggle_split" | "navigation.toggle-dual-pane" => {
+            "view.split_pane"
+            | "view.toggle_split"
+            | "navigation.toggle-dual-pane"
+            | "navigation.toggle-column-view" => {
                 self.execute_action(ShellAction::ToggleSplitPane);
             }
             "view.details_pane" | "view.toggle_details_pane" | "view.toggle-details-pane" => {
@@ -3802,6 +3853,31 @@ impl WindowShell {
                 self.request_repaint();
             }
             "file.new_folder" | "file.new-folder" => self.create_new_folder_prompt(),
+            "file.new-file" => self.create_new_text_document(),
+            "file.duplicate" => self.duplicate_selection(),
+            "file.compress-zip" => self.compress_selection(),
+            "file.extract-here" => self.extract_selection(),
+            "file.cancel-operations" => {
+                if self.file_ops.has_outstanding_work() || self.archive_worker.is_busy() {
+                    self.file_ops.cancel_current();
+                    self.archive_worker.cancel_running();
+                    self.set_transient_status("Cancelling\u{2026}");
+                } else {
+                    self.set_transient_status("No file operations are running");
+                }
+            }
+            "app.last-operation-errors" => self.show_last_operation_errors(),
+            "app.open-logs" => match logs_directory() {
+                Some(dir) => self.navigate_to_input(&dir),
+                None => self.set_transient_status("The logs folder is not available"),
+            },
+            "home.clear-recent" => {
+                self.workspace.clear_recent_folders();
+                self.refresh_places();
+                self.save_session(SaveScope::RecentsCleared);
+                self.set_transient_status("Recent folders cleared");
+                self.mark_or_refresh_uia_structure(true);
+            }
             "file.new_window" => {
                 let loc = location_of(self.workspace.active_context());
                 let opt = if loc.path().is_empty() {
@@ -3827,6 +3903,35 @@ impl WindowShell {
                     .cloned()
                 {
                     self.execute_action(ShellAction::OpenItem(first));
+                }
+            }
+            "item.open-with" => {
+                if let Some(first) = self.active_selected_paths().first() {
+                    let _ = QuickActions::show_open_with_picker(self.hwnd, first);
+                }
+            }
+            "item.reveal-in-explorer" => {
+                if let Some(first) = self.active_selected_paths().first()
+                    && !QuickActions::reveal_in_explorer(self.hwnd, first)
+                {
+                    self.set_transient_status("File Explorer could not be opened");
+                }
+            }
+            "item.open-containing-folder" => {
+                if let Some(first) = self.active_selected_paths().into_iter().next() {
+                    self.navigate_to_input(&parent_directory_of(&first));
+                    let pane_idx = self.workspace.active_pane_index().min(1);
+                    self.panes[pane_idx].file_list.select_when_listed(&first);
+                }
+            }
+            "item.copy-relative-path" => {
+                let paths = self.active_selected_paths();
+                let base = self.active_directory_or_fallback();
+                if !paths.is_empty() {
+                    let (relative, _) = paths_relative_to(&paths, &base);
+                    if QuickActions::copy_text_to_clipboard(self.hwnd, &relative.join("\r\n")) {
+                        self.set_transient_status(&format!("Copied {} path(s)", relative.len()));
+                    }
                 }
             }
             "item.copy-path" => self.copy_selected_paths_text(),
@@ -4120,6 +4225,119 @@ impl WindowShell {
         let paths = self.active_selected_paths();
         if !paths.is_empty() && QuickActions::copy_paths_to_clipboard(self.hwnd, &paths) {
             self.set_transient_status(&format!("Copied {} path(s)", paths.len()));
+        }
+    }
+
+    fn create_new_text_document(&mut self) {
+        let dir = self.active_directory_or_fallback();
+        if dir.is_empty() {
+            self.set_transient_status("Open a folder to create a file in it");
+            return;
+        }
+        let new_name = (1u32..)
+            .map(|n| match n {
+                1 => "New Text Document.txt".to_owned(),
+                _ => format!("New Text Document ({n}).txt"),
+            })
+            .find(|name| !path_exists_on_disk(&join_path(&dir, name)))
+            .unwrap_or_default();
+        self.file_ops.enqueue(BridgeFileOpRequest {
+            kind: BridgeFileOpKind::CreateFile,
+            sources: Vec::new(),
+            destination: dir,
+            new_name,
+            recycle: true,
+            record_history: true,
+            clears_cut_clipboard: false,
+            cut_clipboard_sequence: 0,
+            undo_token: 0,
+            batch_rename_pairs: Vec::new(),
+        });
+    }
+
+    /// Copies each selected item next to itself under a new name.
+    fn duplicate_selection(&mut self) {
+        let mut by_folder: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
+        for path in self.active_selected_paths() {
+            by_folder
+                .entry(parent_directory_of(&path))
+                .or_default()
+                .push(path);
+        }
+        for (destination, sources) in by_folder {
+            if destination.is_empty() {
+                continue;
+            }
+            self.file_ops.enqueue(BridgeFileOpRequest {
+                kind: BridgeFileOpKind::Copy,
+                sources,
+                destination,
+                new_name: String::new(),
+                recycle: true,
+                record_history: true,
+                clears_cut_clipboard: false,
+                cut_clipboard_sequence: 0,
+                undo_token: 0,
+                batch_rename_pairs: Vec::new(),
+            });
+        }
+    }
+
+    fn compress_selection(&mut self) {
+        let sources = self.active_selected_paths();
+        let Some(first) = sources.first() else {
+            return;
+        };
+        let mut destination = self.active_directory_or_fallback();
+        if destination.is_empty() || self.effective_active_view_kind() == ExplorerViewKind::Search {
+            destination = parent_directory_of(first);
+        }
+        self.set_transient_status("Compressing\u{2026}");
+        self.archive_worker.compress_to_zip_async(
+            sources,
+            destination,
+            archive_done_notifier(self.hwnd),
+        );
+    }
+
+    fn extract_selection(&mut self) {
+        let Some(archive) = self.active_selected_paths().into_iter().next() else {
+            return;
+        };
+        if !is_supported_archive_path(&archive) {
+            self.set_transient_status("This file is not a supported archive");
+            return;
+        }
+        let destination = parent_directory_of(&archive);
+        self.set_transient_status("Extracting\u{2026}");
+        self.archive_worker.extract_archive_async(
+            archive,
+            destination,
+            archive_done_notifier(self.hwnd),
+        );
+    }
+
+    fn show_last_operation_errors(&mut self) {
+        const K_SHOWN: usize = 10;
+        if self.last_operation_errors.is_empty() {
+            self.set_transient_status("The last file operation had no errors");
+            return;
+        }
+        let total = self.last_operation_errors.len();
+        let shown = total.min(K_SHOWN);
+        let mut text = self.last_operation_errors[..shown].join("\n\n");
+        if total > shown {
+            text.push_str(&format!("\n\n\u{2026}and {} more", total - shown));
+        }
+        // SAFETY: Both strings are NUL-terminated and outlive this modal call.
+        unsafe {
+            MessageBoxW(
+                Some(self.hwnd),
+                &HSTRING::from(text),
+                w!("Last operation errors"),
+                MB_OK | MB_ICONINFORMATION,
+            );
         }
     }
 
@@ -4521,6 +4739,8 @@ impl WindowShell {
             can_redo: self.file_ops.can_redo(),
             can_paste: QuickActions::has_files_on_clipboard(self.hwnd),
             split_pane_active: self.workspace.is_dual_pane(),
+            file_operations_outstanding: self.file_ops.has_outstanding_work()
+                || self.archive_worker.is_busy(),
             current_path: loc.path().to_owned(),
         }
     }
@@ -4708,9 +4928,12 @@ impl WindowShell {
         let mid_top = top_chrome_h;
         let mid_bot = (dip_h - status_h).max(mid_top + 60.0);
 
-        let sidebar_w = self
-            .sidebar_width_dip
-            .clamp(160.0, (dip_w * 0.35).max(160.0));
+        let sidebar_w = if self.workspace.state().sidebar_collapsed {
+            0.0
+        } else {
+            self.sidebar_width_dip
+                .clamp(160.0, (dip_w * 0.35).max(160.0))
+        };
         let inspector_w = if self.inspector_mode != InspectorPaneMode::None {
             self.inspector_width_dip
                 .clamp(240.0, (dip_w * 0.40).max(240.0))
@@ -4719,7 +4942,11 @@ impl WindowShell {
         };
 
         let sidebar_rect = RectF::new(0.0, mid_top, sidebar_w, mid_bot);
-        self.sidebar_splitter_rect = RectF::new(sidebar_w - 3.0, mid_top, sidebar_w + 3.0, mid_bot);
+        self.sidebar_splitter_rect = if sidebar_w > 0.5 {
+            RectF::new(sidebar_w - 3.0, mid_top, sidebar_w + 3.0, mid_bot)
+        } else {
+            RectF::default()
+        };
 
         let inspector_rect = if inspector_w > 0.5 {
             RectF::new(
@@ -5263,12 +5490,14 @@ impl WindowShell {
         let chrome_key = self
             .chrome
             .collect_uia_nodes(root_key, &tabs, &status, &mut nodes);
-        let sidebar_key = self.sidebar.collect_uia_nodes(root_key, &mut nodes);
+        let sidebar_key = (!self.workspace.state().sidebar_collapsed)
+            .then(|| self.sidebar.collect_uia_nodes(root_key, &mut nodes));
 
         let view_kind = self.effective_active_view_kind();
         let pane_idx = self.workspace.active_pane_index().min(1);
         let loc_path = self.pane_location_path(pane_idx);
-        let mut root_children = vec![chrome_key, sidebar_key];
+        let mut root_children = vec![chrome_key];
+        root_children.extend(sidebar_key);
         let mut focus_key = None;
 
         match view_kind {
@@ -5698,7 +5927,56 @@ impl WindowShell {
         self.request_repaint();
     }
 
+    fn pinned_paths(&self) -> Vec<String> {
+        let bookmarks = &self.workspace.state().bookmarks;
+        bookmarks.iter().map(|b| b.path.clone()).collect()
+    }
+
+    /// Shows the current pinned and recent folders in the sidebar and on Home.
+    fn refresh_places(&mut self) {
+        let pinned = self.pinned_paths();
+        self.sidebar.refresh(&pinned);
+        self.home_view
+            .populate_defaults(&pinned, &self.workspace.recent_folders_for_home(12), &[]);
+    }
+
+    fn save_session(&mut self, scope: SaveScope) {
+        let Some(path) = session_store::session_file() else {
+            return;
+        };
+        if scope == SaveScope::Closing {
+            if self.settings.restore_previous_session {
+                self.workspace.capture_open_tabs_for_persistence();
+            } else {
+                self.workspace.state_mut().open_tabs.clear();
+            }
+            if let Some((rect, maximized)) = window_placement(self.hwnd) {
+                self.workspace.set_window_geometry(
+                    rect.left,
+                    rect.top,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                    maximized,
+                );
+            }
+        }
+        if session_store::save(path, &mut self.workspace, scope) {
+            if scope != SaveScope::Closing {
+                announce_session_change(self.hwnd, scope == SaveScope::RecentsCleared);
+            }
+        } else if scope != SaveScope::Closing {
+            self.set_transient_status("Could not save your pinned and recent folders.");
+        }
+    }
+
     fn close_window(&mut self) {
+        // With other windows still open, theirs is the session to come back to.
+        let is_last = ACTIVE_WINDOW_COUNT.load(Ordering::Acquire) <= 1;
+        self.save_session(if is_last {
+            SaveScope::Closing
+        } else {
+            SaveScope::Shared
+        });
         if !self.hwnd.0.is_null() {
             // SAFETY: Closing top-level shell window.
             unsafe {
@@ -5866,14 +6144,7 @@ impl WindowShell {
             ],
             |shell, id| match id {
                 1 => shell.create_new_folder_prompt(),
-                2 => {
-                    let dir = shell.active_directory_or_fallback();
-                    if !dir.is_empty() {
-                        let candidate = join_path(&dir, "New Text Document.txt");
-                        let _ = crate::features::NewFileWriter::write_bytes(&candidate, &[]);
-                        shell.execute_action(ShellAction::Refresh);
-                    }
-                }
+                2 => shell.create_new_text_document(),
                 3 => shell.execute_command_id("file.open_terminal"),
                 _ => {}
             },
@@ -5933,22 +6204,37 @@ impl WindowShell {
     }
 
     fn show_more_popup_menu(&mut self, pt: ScreenPoint) {
-        self.show_simple_menu(
-            pt,
-            &[
-                (1, "Select all"),
-                (2, "Disk Map"),
-                (3, "Storage Analysis"),
-                (4, "Settings"),
-            ],
-            |shell, id| match id {
-                1 => shell.execute_command_id("edit.select_all"),
-                2 => shell.execute_command_id("tools.disk_map"),
-                3 => shell.execute_command_id("tools.storage_analysis"),
-                4 => shell.open_settings(),
-                _ => {}
-            },
-        );
+        let selected = self.active_selected_paths();
+        let mut items = vec![(1, "Select all")];
+        if !selected.is_empty() {
+            items.push((5, "Compress to ZIP"));
+        }
+        if let [only] = selected.as_slice()
+            && is_supported_archive_path(only)
+        {
+            items.push((6, "Extract here"));
+        }
+        if self.effective_active_view_kind() == ExplorerViewKind::Home {
+            items.push((7, "Clear recent folders"));
+        }
+        items.extend([
+            (0, "-"),
+            (2, "Disk Map"),
+            (3, "Storage Analysis"),
+            (8, "Command palette"),
+            (4, "Settings"),
+        ]);
+        self.show_simple_menu(pt, &items, |shell, id| match id {
+            5 => shell.compress_selection(),
+            6 => shell.extract_selection(),
+            7 => shell.execute_command_id("home.clear-recent"),
+            8 => shell.execute_command_id("app.command-palette"),
+            1 => shell.execute_command_id("edit.select_all"),
+            2 => shell.execute_command_id("tools.disk_map"),
+            3 => shell.execute_command_id("tools.storage_analysis"),
+            4 => shell.open_settings(),
+            _ => {}
+        });
     }
 
     fn show_tab_context_menu(&mut self, idx: usize, pt: ScreenPoint) {
@@ -7253,6 +7539,24 @@ impl WindowShell {
                     {
                         tc.release_matching_paths(&ev.bridge.affected_paths, 150);
                     }
+                    if matches!(
+                        ev.bridge.kind,
+                        BridgeFileOpEventKind::Completed | BridgeFileOpEventKind::Cancelled
+                    ) {
+                        self.last_operation_errors = ev
+                            .bridge
+                            .failures
+                            .iter()
+                            .map(|failure| {
+                                let reason = HRESULT(failure.hresult).message();
+                                format!("{}\n{}", failure.path, reason.trim())
+                            })
+                            .collect();
+                        if let [created] = ev.bridge.created_paths.as_slice() {
+                            let pane_idx = self.workspace.active_pane_index().min(1);
+                            self.panes[pane_idx].file_list.select_when_listed(created);
+                        }
+                    }
                     match ev.bridge.kind {
                         BridgeFileOpEventKind::Completed => {
                             if ev.bridge.completed > 0 || ev.bridge.failures.is_empty() {
@@ -7309,6 +7613,10 @@ impl WindowShell {
                     let res = unsafe { Box::from_raw(lparam.0 as *mut ArchiveOperationResult) };
                     self.set_transient_status(&res.summary);
                     if res.succeeded {
+                        let pane_idx = self.workspace.active_pane_index().min(1);
+                        self.panes[pane_idx]
+                            .file_list
+                            .select_when_listed(&res.output_path);
                         self.execute_action(ShellAction::Refresh);
                     }
                 }
@@ -7386,6 +7694,14 @@ impl WindowShell {
                 self.reload_settings_from_disk();
                 LRESULT(0)
             }
+            K_WM_APP_SESSION_CHANGED => {
+                if let Some(path) = session_store::session_file() {
+                    session_store::adopt_shared(path, &mut self.workspace, wparam.0 == 1);
+                    self.refresh_places();
+                    self.request_repaint();
+                }
+                LRESULT(0)
+            }
             K_WM_APP_UPDATE_DROP_FEEDBACK => {
                 if lparam.0 != 0 {
                     // SAFETY: Synchronous UI-thread pointer to `DropFeedbackPayload` on caller's stack.
@@ -7441,6 +7757,13 @@ impl WindowShell {
                         }
                     }
                     self.request_repaint();
+                }
+                LRESULT(0)
+            }
+            WM_ENDSESSION => {
+                // Windows ends the process without destroying its windows.
+                if wparam.0 != 0 {
+                    self.save_session(SaveScope::Closing);
                 }
                 LRESULT(0)
             }
@@ -7631,6 +7954,109 @@ fn resolve_dark_theme(settings: &Settings) -> bool {
     }
 }
 
+/// Delivers the result of an archive task to the window that started it.
+fn archive_done_notifier(hwnd: HWND) -> impl FnOnce(ArchiveOperationResult) + Send + 'static {
+    let raw = hwnd.0 as usize;
+    move |result| {
+        let boxed = Box::into_raw(Box::new(result));
+        // SAFETY: The window takes ownership of `boxed`, or it is reclaimed if posting fails.
+        unsafe {
+            if PostMessageW(
+                Some(HWND(raw as *mut c_void)),
+                K_WM_APP_ARCHIVE_DONE,
+                WPARAM(0),
+                LPARAM(boxed as isize),
+            )
+            .is_err()
+            {
+                drop(Box::from_raw(boxed));
+            }
+        }
+    }
+}
+
+fn initial_location(startup: &str) -> NavigationLocation {
+    if startup.is_empty() || startup.eq_ignore_ascii_case("home") {
+        return NavigationLocation::home();
+    }
+    for view in ["This PC", "Gallery"] {
+        if startup.eq_ignore_ascii_case(view) {
+            return NavigationLocation::from_path(view);
+        }
+    }
+    let parsed = parse_navigation_path_with(startup, expand_environment_variables);
+    NavigationLocation::from_path(if parsed.path.is_empty() {
+        default_system_drive_root()
+    } else {
+        parsed.path
+    })
+}
+
+/// The restored position of a window, and whether it is (or was before minimizing) maximized.
+fn window_placement(hwnd: HWND) -> Option<(RECT, bool)> {
+    let mut placement = WINDOWPLACEMENT {
+        length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `placement` is a writable structure whose `length` is set.
+    unsafe { GetWindowPlacement(hwnd, &mut placement) }.ok()?;
+    let maximized = placement.showCmd == SW_MAXIMIZE.0 as u32
+        || (placement.showCmd == SW_SHOWMINIMIZED.0 as u32
+            && placement.flags.contains(WPF_RESTORETOMAXIMIZED));
+    Some((placement.rcNormalPosition, maximized))
+}
+
+/// Moves a hidden window to a saved position unless no monitor shows that position any more.
+fn place_window(hwnd: HWND, rect: RECT) -> bool {
+    const K_MIN_WIDTH: i32 = 480;
+    const K_MIN_HEIGHT: i32 = 320;
+    if rect.right.saturating_sub(rect.left) < K_MIN_WIDTH
+        || rect.bottom.saturating_sub(rect.top) < K_MIN_HEIGHT
+    {
+        return false;
+    }
+    let placement = WINDOWPLACEMENT {
+        length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+        showCmd: SW_HIDE.0 as u32,
+        rcNormalPosition: rect,
+        ..Default::default()
+    };
+    // SAFETY: `rect` and `placement` are valid for the duration of the calls.
+    unsafe {
+        !MonitorFromRect(&rect, MONITOR_DEFAULTTONULL).is_invalid()
+            && SetWindowPlacement(hwnd, &placement).is_ok()
+    }
+}
+
+/// Tells every other FastFiles+ window, also those of other processes, to reload pinned folders.
+fn announce_session_change(sender: HWND, recents_cleared: bool) {
+    let class_name = to_wide_null(K_SHELL_CLASS_NAME);
+    let mut previous = None;
+    loop {
+        // SAFETY: `class_name` is NUL-terminated; a window that closes meanwhile ends the walk.
+        let found =
+            unsafe { FindWindowExW(None, previous, PCWSTR(class_name.as_ptr()), PCWSTR::null()) };
+        let Ok(hwnd) = found else {
+            break;
+        };
+        if hwnd.0.is_null() {
+            break;
+        }
+        if hwnd != sender {
+            // SAFETY: The message carries no pointer.
+            unsafe {
+                let _ = PostMessageW(
+                    Some(hwnd),
+                    K_WM_APP_SESSION_CHANGED,
+                    WPARAM(usize::from(recents_cleared)),
+                    LPARAM(0),
+                );
+            }
+        }
+        previous = Some(hwnd);
+    }
+}
+
 fn location_to_view_kind(loc: &NavigationLocation) -> ExplorerViewKind {
     if loc.is_home() {
         return ExplorerViewKind::Home;
@@ -7750,6 +8176,29 @@ fn show_shell_properties(owner: HWND, path: &str) {
 
 #[cfg(test)]
 mod tests {
+    /// A command offered in the palette or bound to a key must do something.
+    #[test]
+    fn every_registered_command_is_handled() {
+        let source = include_str!("window_shell.rs");
+        let start = source.find("fn execute_command_id").expect("handler");
+        let body = &source[start..];
+        let body = &body[..body.find("fn handle_global_shortcut").expect("end")];
+        let mut registry = super::CommandRegistry::new();
+        assert!(super::register_baseline_commands(&mut registry, &|_| {
+            super::noop_handler()
+        }));
+        let unhandled: Vec<&str> = registry
+            .commands()
+            .iter()
+            .map(|command| command.command_id.as_str())
+            .filter(|id| !body.contains(&format!("\"{id}\"")))
+            .collect();
+        assert!(
+            unhandled.is_empty(),
+            "commands without effect: {unhandled:?}"
+        );
+    }
+
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
@@ -8417,6 +8866,7 @@ mod tests {
                 (0, ExplorerSortField::Name, true, std::sync::Weak::new()),
             ],
             transient_status: String::new(),
+            last_operation_errors: Vec::new(),
             active_preview_req_id: 0,
             active_preview_path: String::new(),
             active_preview_revision: None,

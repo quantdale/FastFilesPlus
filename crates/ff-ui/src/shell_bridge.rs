@@ -405,6 +405,7 @@ pub struct BridgeCommandContext {
     pub can_redo: bool,
     pub can_paste: bool,
     pub split_pane_active: bool,
+    pub file_operations_outstanding: bool,
     pub current_path: String,
 }
 

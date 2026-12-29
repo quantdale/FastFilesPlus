@@ -1366,8 +1366,7 @@ impl ExplorerChrome {
             }
             HitKind::CmdSort => {
                 if let Some(ref cb) = self.callbacks.on_show_sort_menu {
-                    cb(self
-                        .dip_to_screen_point(self.cmd_sort_rect.left, self.cmd_sort_rect.bottom));
+                    cb(self.sort_menu_point());
                 }
             }
             HitKind::CmdView => {
@@ -2601,6 +2600,12 @@ impl ExplorerChrome {
             HitKind::CmdPaste => self.can_paste,
             _ => true,
         }
+    }
+
+    /// Where the sort menu opens, below its toolbar button.
+    #[must_use]
+    pub fn sort_menu_point(&self) -> ScreenPoint {
+        self.dip_to_screen_point(self.cmd_sort_rect.left, self.cmd_sort_rect.bottom)
     }
 
     fn dip_to_screen_point(&self, x_dip: f32, y_dip: f32) -> ScreenPoint {

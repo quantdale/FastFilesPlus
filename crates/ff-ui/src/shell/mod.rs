@@ -11,6 +11,7 @@ pub mod helpers;
 pub mod icon_cache;
 pub mod inspector_pane;
 pub mod search_worker;
+pub mod session_store;
 pub mod special_views;
 pub mod thumbnail_cache;
 pub mod window_shell;
