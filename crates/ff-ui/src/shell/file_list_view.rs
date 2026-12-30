@@ -1138,6 +1138,14 @@ impl FileListView {
         self.loading
     }
 
+    /// Whether the keyboard position needs an outline of its own: Ctrl+arrows move it without
+    /// selecting, and Enter and Ctrl+Space act on it. A single selected item shows it already.
+    fn shows_focus_outline(&self, index: usize) -> bool {
+        self.is_focused
+            && self.focused_index == Some(index)
+            && !(self.selected.len() == 1 && self.selected.contains(&index))
+    }
+
     pub fn set_focused(&mut self, focused: bool) {
         self.is_focused = focused;
     }
@@ -3073,6 +3081,11 @@ impl FileListView {
             {
                 draw_rounded_rect(ctx, to_d2d_rect(row_rect), brush, K_ROW_CORNER_RADIUS, 1.0);
             }
+            if self.shows_focus_outline(idx)
+                && let Some(brush) = renderer.solid_brush_base(to_d2d_color(theme.focus_stroke))
+            {
+                draw_rounded_rect(ctx, to_d2d_rect(row_rect), brush, K_ROW_CORNER_RADIUS, 1.0);
+            }
             if is_drop
                 && let Some(brush) =
                     renderer.solid_brush_base(to_d2d_color(theme.drop_target_stroke))
@@ -3289,6 +3302,11 @@ impl FileListView {
             if is_sel
                 && self.is_focused
                 && let Some(brush) = renderer.solid_brush_base(to_d2d_color(theme.selection_stroke))
+            {
+                draw_rounded_rect(ctx, to_d2d_rect(cell), brush, 6.0, 1.0);
+            }
+            if self.shows_focus_outline(idx)
+                && let Some(brush) = renderer.solid_brush_base(to_d2d_color(theme.focus_stroke))
             {
                 draw_rounded_rect(ctx, to_d2d_rect(cell), brush, 6.0, 1.0);
             }
@@ -5006,5 +5024,22 @@ mod tests {
             let wide = shown(&view, RectF::new(0.0, 0.0, 1400.0, 600.0));
             assert!(wide.iter().all(|&w| w > 0.0), "{wide:?}");
         }
+    }
+
+    #[test]
+    fn the_keyboard_position_is_visible_when_it_leaves_the_selection() {
+        let mut view = FileListView::new();
+        view.set_items(named(&["a.txt", "b.txt", "c.txt"]), false);
+        view.set_focused(true);
+        view.select_index(0, true);
+        assert!(!(0..3).any(|i| view.shows_focus_outline(i)));
+        assert!(view.on_key_down(VK_DOWN.0, true, false));
+        assert_eq!(view.selected_paths().len(), 1);
+        assert!(view.shows_focus_outline(1) && !view.shows_focus_outline(0));
+        view.select_all();
+        let focus = view.focused_index.expect("a focused row");
+        assert!(view.shows_focus_outline(focus));
+        view.set_focused(false);
+        assert!(!view.shows_focus_outline(focus));
     }
 }
