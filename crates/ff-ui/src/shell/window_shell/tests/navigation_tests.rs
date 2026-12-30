@@ -202,3 +202,21 @@ fn an_engine_failure_does_not_empty_a_readable_folder() {
     fail(&mut shell, DirectoryErrorReason::AccessDenied);
     assert!(shell.panes[0].file_list.items().is_empty());
 }
+
+#[test]
+fn a_drive_that_is_plugged_in_or_removed_updates_the_window() {
+    with_window(|shell| {
+        let hwnd = shell.hwnd;
+        for event in [DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE] {
+            shell.drives.clear();
+            shell.sidebar.set_drives(Vec::new());
+            let _ = shell.handle_message(hwnd, WM_DEVICECHANGE, WPARAM(event as usize), LPARAM(0));
+            // SAFETY: Asking whether the timer of this live window runs, which stops it.
+            unsafe { KillTimer(Some(hwnd), K_TIMER_DRIVES_CHANGED) }.expect("refresh scheduled");
+            let timer = WPARAM(K_TIMER_DRIVES_CHANGED);
+            shell.handle_message(hwnd, WM_TIMER, timer, LPARAM(0));
+            assert!(!shell.drives.is_empty());
+            assert_eq!(shell.sidebar.drives().len(), shell.drives.len());
+        }
+    });
+}

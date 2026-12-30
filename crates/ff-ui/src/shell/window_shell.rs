@@ -100,20 +100,21 @@ const K_WM_MOUSELEAVE: u32 = 0x02A3;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CREATESTRUCTW, CS_DBLCLKS, CW_USEDEFAULT, CreatePopupMenu, CreateWindowExW,
-    DefWindowProcW, DestroyMenu, DestroyWindow, FindWindowExW, GWLP_USERDATA, GWLP_WNDPROC,
-    GetClassNameW, GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowPlacement, IDC_ARROW,
-    IsWindow, IsZoomed, KillTimer, LoadCursorW, LoadIconW, MB_ICONINFORMATION, MB_OK, MF_SEPARATOR,
-    MF_STRING, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, SHOW_WINDOW_CMD,
-    SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWMINIMIZED, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetForegroundWindow,
-    SetTimer, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow, TPM_LEFTALIGN,
-    TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenu, WINDOW_EX_STYLE, WINDOWPLACEMENT, WM_ACTIVATE,
-    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY,
-    WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE,
-    WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE,
-    WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE,
-    WM_SYSKEYDOWN, WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW, WPF_RESTORETOMAXIMIZED, WS_CLIPCHILDREN,
+    DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE, DefWindowProcW, DestroyMenu, DestroyWindow,
+    FindWindowExW, GWLP_USERDATA, GWLP_WNDPROC, GetClassNameW, GetClientRect, GetCursorPos,
+    GetWindowLongPtrW, GetWindowPlacement, IDC_ARROW, IsWindow, IsZoomed, KillTimer, LoadCursorW,
+    LoadIconW, MB_ICONINFORMATION, MB_OK, MF_SEPARATOR, MF_STRING, MessageBoxW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SHOW_WINDOW_CMD, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE,
+    SW_RESTORE, SW_SHOW, SW_SHOWMINIMIZED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    SetWindowPlacement, SetWindowPos, ShowWindow, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN,
+    TrackPopupMenu, WINDOW_EX_STYLE, WINDOWPLACEMENT, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR,
+    WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DEVICECHANGE, WM_DPICHANGED,
+    WM_ENDSESSION, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY,
+    WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_PAINT,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE, WM_SYSKEYDOWN,
+    WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW, WPF_RESTORETOMAXIMIZED, WS_CLIPCHILDREN,
     WS_OVERLAPPEDWINDOW,
 };
 use windows_core::{HRESULT, HSTRING, Interface, PCWSTR, w};
@@ -188,6 +189,7 @@ use crate::shell::session_store::{self, SaveScope};
 const K_SHELL_CLASS_NAME: &str = "FastFilesMainWindow";
 
 const K_TIMER_NOTICE_CLEAR: usize = 2;
+const K_TIMER_DRIVES_CHANGED: usize = 6;
 const K_TIMER_MARQUEE_SCROLL: usize = 3;
 const K_TIMER_STORAGE_SCAN_POLL: usize = 4;
 /// Collects worker results whose wake message could not be posted (Q6).
@@ -2035,9 +2037,7 @@ impl WindowShell {
                 self.sync_ui_to_active_context(true);
             }
             ShellAction::Refresh => {
-                self.drives = query_all_drive_metadata();
-                self.sidebar.set_drives(self.drives.clone());
-                self.this_pc_view.set_drives(self.drives.clone());
+                self.refresh_drives();
                 self.sync_ui_to_active_context_with_mode(true, true);
             }
             ShellAction::NavigatePath(raw) => self.navigate_to_input(&raw),
@@ -6005,6 +6005,12 @@ impl WindowShell {
         bookmarks.iter().map(|b| b.path.clone()).collect()
     }
 
+    fn refresh_drives(&mut self) {
+        self.drives = query_all_drive_metadata();
+        self.sidebar.set_drives(self.drives.clone());
+        self.this_pc_view.set_drives(self.drives.clone());
+    }
+
     /// Shows the current pinned and recent folders in the sidebar and on Home.
     fn refresh_places(&mut self) {
         let pinned = self.pinned_paths();
@@ -6063,6 +6069,7 @@ impl WindowShell {
             // SAFETY: Revoking OLE drop target and timers on `WM_DESTROY`.
             unsafe {
                 let _ = KillTimer(Some(self.hwnd), K_TIMER_NOTICE_CLEAR);
+                let _ = KillTimer(Some(self.hwnd), K_TIMER_DRIVES_CHANGED);
                 let _ = KillTimer(Some(self.hwnd), K_TIMER_MARQUEE_SCROLL);
                 let _ = KillTimer(Some(self.hwnd), K_TIMER_STORAGE_SCAN_POLL);
                 let _ = KillTimer(Some(self.hwnd), K_TIMER_WORKER_DELIVERY_POLL);
@@ -6686,6 +6693,20 @@ impl WindowShell {
                 self.request_repaint();
                 LRESULT(0)
             }
+            WM_DEVICECHANGE => {
+                if matches!(
+                    wparam.0 as u32,
+                    DBT_DEVICEARRIVAL | DBT_DEVICEREMOVECOMPLETE
+                ) {
+                    // One disk may announce several volumes, so wait for the last of them.
+                    // SAFETY: Starting or restarting a timer of this live window.
+                    unsafe {
+                        let _ = SetTimer(Some(hwnd), K_TIMER_DRIVES_CHANGED, 500, None);
+                    }
+                }
+                // SAFETY: Default handling allows every device event.
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
             WM_THEMECHANGED | WM_SETTINGCHANGE | WM_SYSCOLORCHANGE => {
                 ff_ui_win32::ui_style::invalidate_system_high_contrast_cache();
                 self.apply_settings_to_views();
@@ -7302,6 +7323,15 @@ impl WindowShell {
                         let _ = KillTimer(Some(hwnd), K_TIMER_NOTICE_CLEAR);
                     }
                     self.transient_status.clear();
+                    self.request_repaint();
+                } else if wparam.0 == K_TIMER_DRIVES_CHANGED {
+                    // SAFETY: Stopping a timer of this live window.
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), K_TIMER_DRIVES_CHANGED);
+                    }
+                    self.refresh_drives();
+                    self.mark_or_refresh_uia_structure(false);
+                    self.notify_uia_event(UiaEventKind::StructureChanged);
                     self.request_repaint();
                 } else if wparam.0 == K_TIMER_MARQUEE_SCROLL {
                     let pane_idx = self.workspace.active_pane_index().min(1);
