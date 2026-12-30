@@ -22,7 +22,7 @@ use crate::app_messages::{
     WM_APP_GALLERY_ITEMS_READY, WM_APP_ICON_READY, WM_APP_THUMBNAIL_READY,
 };
 use std::cell::RefCell;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -40,8 +40,7 @@ use ff_protocol::ui_protocol::{
 use ff_protocol::windows_path::windows_path_equal;
 use ff_search::query::{FilterRegistry, parse_query};
 use ff_ui_core::commands::{
-    CommandRegistry, KeyChord, KeyModifiers, ShortcutMap, ShortcutScope, noop_handler,
-    register_baseline_commands,
+    CommandRegistry, KeyChord, KeyModifiers, ShortcutMap, noop_handler, register_baseline_commands,
 };
 use ff_ui_core::explorer_types::{
     EngineConnectionState, ExplorerFileItem, ExplorerSearchState, ExplorerShellRects,
@@ -86,17 +85,16 @@ use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBU
 use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::{
-    DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, IDropTarget, RegisterDragDrop,
-    RevokeDragDrop,
+    DROPEFFECT_COPY, DROPEFFECT_MOVE, IDropTarget, RegisterDragDrop, RevokeDragDrop,
 };
 use windows::Win32::UI::Accessibility::{
     ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded, ExpandCollapseState_LeafNode,
     IRawElementProviderSimple,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT,
-    TrackMouseEvent, VK_BACK, VK_CONTROL, VK_DELETE, VK_F2, VK_F4, VK_F5, VK_F6, VK_LEFT, VK_MENU,
-    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    GetFocus, GetKeyState, GetKeyboardLayout, GetKeyboardState, MAPVK_VK_TO_VSC, MapVirtualKeyExW,
+    ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, ToUnicodeEx, TrackMouseEvent,
+    VK_BACK, VK_CONTROL, VK_F6, VK_MENU, VK_RMENU, VK_SHIFT,
 };
 const K_WM_MOUSELEAVE: u32 = 0x02A3;
 use windows::Win32::UI::Shell::ShellExecuteW;
@@ -148,10 +146,11 @@ use crate::features::{
     create_settings_dialog_host,
 };
 use crate::shell_bridge::{
-    BridgeCommandContext, BridgeDriveMetadata, BridgeFileOpEventKind, BridgeFileOpKind,
-    BridgeFileOpRequest, BridgeHwnd, BridgePoint, BridgePreMutationHook, BridgePreviewDescriptor,
-    BridgeRectF, CommandPaletteHost, DiskMapCallbacks, DiskMapHost, EngineControlBridge,
-    FileOpsHost, PreviewHost, SettingsDialogHost, StorageAnalysisCallbacks, StorageAnalysisHost,
+    BridgeCommandContext, BridgeDriveMetadata, BridgeFileItem, BridgeFileOpEvent,
+    BridgeFileOpEventKind, BridgeFileOpKind, BridgeFileOpRequest, BridgeHwnd, BridgePoint,
+    BridgePreMutationHook, BridgePreviewDescriptor, BridgeRectF, CommandPaletteHost,
+    DiskMapCallbacks, DiskMapHost, EngineControlBridge, FileOpsHost, PreviewHost,
+    SettingsDialogHost, StorageAnalysisCallbacks, StorageAnalysisHost,
 };
 
 use super::engine_client::{EngineClient, FolderAggregateDelivery, ScopeCoverage};
@@ -352,6 +351,61 @@ fn terminal_launch_candidates(preferred_terminal: &str) -> Vec<&'static str> {
 thread_local! {
     static LIVE_SHELL_HWNDS: RefCell<HashSet<isize>> = RefCell::new(HashSet::new());
     static UNADOPTED_SHELL_PTRS: RefCell<HashSet<usize>> = RefCell::new(HashSet::new());
+    /// Calls into each shell that are still on the stack, and whether its window is gone.
+    static SHELL_FRAMES: RefCell<HashMap<usize, (u32, bool)>> = RefCell::new(HashMap::new());
+}
+
+/// A call into a `WindowShell` that is on the stack.
+///
+/// Closing a tab, a menu, a message box or a drag can destroy the window while such a call is
+/// still running. The shell is therefore freed when the outermost call returns, not when
+/// `WM_NCDESTROY` arrives.
+struct ShellFrame(*mut WindowShell);
+
+impl ShellFrame {
+    fn enter(shell: *mut WindowShell) -> Self {
+        SHELL_FRAMES.with(|frames| {
+            frames
+                .borrow_mut()
+                .entry(shell as usize)
+                .or_insert((0, false))
+                .0 += 1;
+        });
+        Self(shell)
+    }
+
+    /// Hands the shell over to the outermost frame, which frees it.
+    fn retire(&self) {
+        SHELL_FRAMES.with(|frames| {
+            if let Some(frame) = frames.borrow_mut().get_mut(&(self.0 as usize)) {
+                frame.1 = true;
+            }
+        });
+    }
+}
+
+impl Drop for ShellFrame {
+    fn drop(&mut self) {
+        let free = SHELL_FRAMES.with(|frames| {
+            let mut frames = frames.borrow_mut();
+            let key = self.0 as usize;
+            let Some(frame) = frames.get_mut(&key) else {
+                return false;
+            };
+            frame.0 -= 1;
+            if frame.0 > 0 {
+                return false;
+            }
+            let retired = frame.1;
+            frames.remove(&key);
+            retired
+        });
+        if free {
+            // SAFETY: `WM_NCDESTROY` detached the pointer from the window and retired it exactly
+            // once, and this was the last frame that could still use it.
+            drop(unsafe { Box::from_raw(self.0) });
+        }
+    }
 }
 
 /// Captured per-pane search request context so replies, fallback, cancellation,
@@ -1100,7 +1154,8 @@ impl WindowShell {
         if ptr.is_null() {
             return false;
         }
-        // SAFETY: Borrowed exclusively on the UI thread inside the message loop.
+        let _frame = ShellFrame::enter(ptr);
+        // SAFETY: Used only on the UI thread, and `_frame` keeps the shell allocated.
         let shell = unsafe { &mut *ptr };
         if let Some(palette) = shell.command_palette.as_mut()
             && palette.is_visible()
@@ -1376,6 +1431,7 @@ impl WindowShell {
         self.this_pc_view.set_drives(self.drives.clone());
 
         self.apply_settings_to_views();
+        self.apply_default_view_mode();
         self.recompute_layout();
         self.sync_ui_to_active_context(true);
     }
@@ -1952,14 +2008,14 @@ impl WindowShell {
     fn execute_action(&mut self, action: ShellAction) {
         match action {
             ShellAction::Back => {
-                self.clear_active_search();
                 if self.workspace.go_back() {
+                    self.clear_active_search();
                     self.sync_ui_to_active_context(true);
                 }
             }
             ShellAction::Forward => {
-                self.clear_active_search();
                 if self.workspace.go_forward() {
+                    self.clear_active_search();
                     self.sync_ui_to_active_context(true);
                 }
             }
@@ -1968,11 +2024,11 @@ impl WindowShell {
                 let loc = location_of(self.workspace.active_context());
                 let vk = location_to_view_kind(&loc);
                 if vk == ExplorerViewKind::Folder {
-                    if let Some(parent) = parent_navigation_path(loc.path()) {
-                        self.workspace.navigate_path(parent);
-                    } else {
-                        self.workspace.navigate_path("This PC");
-                    }
+                    // A drive or share root has an empty parent.
+                    let parent = parent_navigation_path(loc.path())
+                        .filter(|parent| !parent.is_empty())
+                        .unwrap_or_else(|| "This PC".to_owned());
+                    self.workspace.navigate_path(parent);
                 } else if vk != ExplorerViewKind::Home {
                     self.workspace.navigate(NavigationLocation::home());
                 }
@@ -1987,7 +2043,7 @@ impl WindowShell {
             ShellAction::NavigatePath(raw) => self.navigate_to_input(&raw),
             ShellAction::ShowBreadcrumbMenu(path, pt) => self.show_breadcrumb_popup(&path, pt),
             ShellAction::SelectTab(idx) => {
-                self.clear_active_search();
+                self.clear_all_searches();
                 if self.workspace.switch_tab(idx) {
                     self.invalidate_all_pane_async_work();
                     self.sync_ui_to_active_context(true);
@@ -1998,14 +2054,14 @@ impl WindowShell {
                     self.close_window();
                     return;
                 }
-                self.clear_active_search();
+                self.clear_all_searches();
                 if self.workspace.close_tab(idx) {
                     self.invalidate_all_pane_async_work();
                     self.sync_ui_to_active_context(true);
                 }
             }
             ShellAction::NewTab(opt_path) => {
-                self.clear_active_search();
+                self.clear_all_searches();
                 match opt_path {
                     Some(p) if !p.eq_ignore_ascii_case("home") => self.workspace.open_path_tab(p),
                     _ => self.workspace.open_home_tab(),
@@ -2033,6 +2089,7 @@ impl WindowShell {
                 self.request_repaint();
             }
             ShellAction::ToggleSplitPane => {
+                self.clear_all_searches();
                 if self.workspace.is_dual_pane() {
                     self.workspace.disable_dual_pane();
                 } else {
@@ -2213,13 +2270,7 @@ impl WindowShell {
                     destination
                 };
                 if !sources.is_empty() && !dest.is_empty() && effect != 0 {
-                    let _ = DROPEFFECT_LINK;
-                    let kind = if (effect & DROPEFFECT_MOVE.0) != 0 {
-                        BridgeFileOpKind::Move
-                    } else {
-                        let _ = DROPEFFECT_COPY;
-                        BridgeFileOpKind::Copy
-                    };
+                    let kind = drop_operation_kind(effect);
                     self.file_ops.enqueue(BridgeFileOpRequest {
                         kind,
                         sources,
@@ -2350,13 +2401,37 @@ impl WindowShell {
     }
 
     fn clear_active_search(&mut self) {
+        if self.clear_pane_search(self.workspace.active_pane_index().min(1)) {
+            self.chrome.set_search_text("", false);
+            self.recompute_layout();
+        }
+    }
+
+    /// Ends the searches of both panes, which all tabs share.
+    fn clear_all_searches(&mut self) {
+        self.clear_pane_search(0);
+        self.clear_pane_search(1);
+        self.show_active_pane_search();
+    }
+
+    /// Makes the search box and the search strip show the search of the active pane.
+    fn show_active_pane_search(&mut self) {
         let pane_idx = self.workspace.active_pane_index().min(1);
+        let query = &self.panes[pane_idx].search_state.query;
+        if self.chrome.search_text().trim() != query {
+            self.chrome.set_search_text(query, false);
+        }
+        self.recompute_layout();
+    }
+
+    /// Ends the search of a pane; `false` when it had none.
+    fn clear_pane_search(&mut self, pane_idx: usize) -> bool {
         let was_active = self.panes[pane_idx].search_state.active
             || !self.panes[pane_idx].search_state.query.is_empty()
             || self.panes[pane_idx].last_search_request_id != 0
             || self.panes[pane_idx].active_search.is_some();
         if !was_active {
-            return;
+            return false;
         }
         self.cancel_pane_search_work(pane_idx);
         self.panes[pane_idx].explicit_search_scope = None;
@@ -2370,24 +2445,26 @@ impl WindowShell {
             .file_list
             .set_search_mode(false, "", false);
         self.panes[pane_idx].file_list.set_loading(false);
-        self.chrome.set_search_text("", false);
-        self.recompute_layout();
+        true
     }
 
+    /// Leaves a search on screen unless there is somewhere to go: its rows belong to it.
     fn navigate_to_input(&mut self, raw: &str) {
-        self.clear_active_search();
         let trimmed = raw.trim();
         if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("home") {
+            self.clear_active_search();
             self.workspace.navigate(NavigationLocation::home());
             self.sync_ui_to_active_context(true);
             return;
         }
         if trimmed.eq_ignore_ascii_case("this pc") || trimmed.eq_ignore_ascii_case("computer") {
+            self.clear_active_search();
             self.workspace.navigate_path("This PC");
             self.sync_ui_to_active_context(true);
             return;
         }
         if trimmed.eq_ignore_ascii_case("gallery") {
+            self.clear_active_search();
             self.workspace.navigate_path("Gallery");
             self.sync_ui_to_active_context(true);
             return;
@@ -2410,6 +2487,7 @@ impl WindowShell {
             return;
         }
         if is_directory_on_disk(&parsed.path) {
+            self.clear_active_search();
             self.workspace.navigate_path(&parsed.path);
             self.sync_ui_to_active_context(true);
         } else if path_exists_on_disk(&parsed.path) {
@@ -2810,6 +2888,14 @@ impl WindowShell {
             };
             let loc = location_of(&ctx);
             let vk = location_to_view_kind(&loc);
+            if preserve_interaction && self.panes[pane_idx].search_state.active {
+                let query = self.panes[pane_idx].search_state.query.clone();
+                self.execute_pane_search(pane_idx, &query);
+                continue;
+            }
+            if vk != ExplorerViewKind::Folder && !self.panes[pane_idx].search_state.active {
+                self.empty_hidden_file_list(pane_idx, vk);
+            }
             match vk {
                 ExplorerViewKind::Folder => {
                     if load_directory {
@@ -2852,6 +2938,23 @@ impl WindowShell {
         self.mark_or_refresh_uia_structure(true);
         self.notify_uia_event(UiaEventKind::StructureChanged);
         self.request_repaint();
+    }
+
+    /// Drops the rows of a pane that shows something else, so nothing can act on them.
+    fn empty_hidden_file_list(&mut self, pane_idx: usize, view: ExplorerViewKind) {
+        let (title, _) = folder_summary_of(view, "", false);
+        let pane = &mut self.panes[pane_idx];
+        pane.current_loaded_path.clear();
+        pane.current_dir_identity = None;
+        pane.current_dir_from_snapshot = false;
+        pane.last_dir_signature = None;
+        pane.cached_listing = None;
+        pane.directory_status = DirectoryEnumerationStatus::Success;
+        pane.is_partial_fallback = false;
+        pane.file_list.set_loading(false);
+        pane.file_list.set_empty_state(&title, "");
+        pane.file_list
+            .replace_items(Vec::new(), ListReplaceMode::Navigation);
     }
 
     fn effective_active_view_kind(&self) -> ExplorerViewKind {
@@ -3744,11 +3847,13 @@ impl WindowShell {
             "navigation.duplicate-tab" => {
                 let idx = self.workspace.active_tab_index();
                 if self.workspace.duplicate_tab(idx) {
+                    self.clear_all_searches();
                     self.sync_ui_to_active_context(true);
                 }
             }
             "tabs.reopen" | "navigation.reopen-tab" => {
                 if self.workspace.reopen_closed_tab() {
+                    self.clear_all_searches();
                     self.sync_ui_to_active_context(true);
                 }
             }
@@ -3836,7 +3941,9 @@ impl WindowShell {
                 }
             }
             "edit.select_all" | "selection.select-all" => {
-                let pane_idx = self.workspace.active_pane_index().min(1);
+                let Some(pane_idx) = self.visible_list_pane() else {
+                    return;
+                };
                 self.panes[pane_idx].file_list.select_all();
                 self.update_inspector_selection();
                 self.request_repaint();
@@ -3883,7 +3990,15 @@ impl WindowShell {
                 }
             }
             "item.open" => {
-                let pane_idx = self.workspace.active_pane_index().min(1);
+                let Some(pane_idx) = self.visible_list_pane() else {
+                    if let Some(item) = self.selected_item_outside_list() {
+                        self.execute_action(ShellAction::OpenPath(
+                            item.full_path,
+                            item.is_directory,
+                        ));
+                    }
+                    return;
+                };
                 if let Some(first) = self.panes[pane_idx]
                     .file_list
                     .selected_items()
@@ -4009,19 +4124,11 @@ impl WindowShell {
             mods |= KeyModifiers::ALT;
         }
         let chord = KeyChord::new(vk, mods);
-        if let Some(binding) = self
+        let types_text = ctrl && alt && alt_gr_types_text(vk);
+        if let Some(id) = self
             .shortcuts
-            .find_by_chord(chord, ShortcutScope::Global)
-            .cloned()
-        {
-            self.execute_command_id(&binding.command_id);
-            return true;
-        }
-        if !is_edit_focused
-            && let Some(binding) = self
-                .shortcuts
-                .find_by_chord(chord, ShortcutScope::ActiveView)
-                .cloned()
+            .command_for_key(chord, is_edit_focused, types_text)
+            .map(ToOwned::to_owned)
         {
             if vk == VK_BACK.0
                 && self.panes[self.workspace.active_pane_index().min(1)]
@@ -4030,94 +4137,10 @@ impl WindowShell {
             {
                 return false;
             }
-            self.execute_command_id(&binding.command_id);
+            self.execute_command_id(&id);
             return true;
         }
-
-        if ctrl && shift && vk == b'2' as u16 {
-            self.execute_action(ShellAction::ToggleSplitPane);
-            return true;
-        }
-        if (ctrl && vk == b'K' as u16) || (ctrl && shift && vk == b'P' as u16) {
-            let ctx = self.build_command_context();
-            if let Some(pal) = self.command_palette.as_mut() {
-                if pal.is_visible() {
-                    pal.hide();
-                } else {
-                    pal.show(ctx);
-                }
-            }
-            return true;
-        }
-        if ctrl && vk == 0xBC {
-            self.open_settings();
-            return true;
-        }
-        if ctrl && (vk == b'F' as u16 || vk == b'E' as u16) {
-            self.chrome.focus_search_box(true);
-            return true;
-        }
-        if (ctrl && vk == b'L' as u16) || (alt && vk == b'D' as u16) || vk == VK_F4.0 {
-            let loc = location_of(self.workspace.active_context());
-            let p = display_path_for_location(&loc);
-            self.chrome.focus_address_bar(&p);
-            return true;
-        }
-        if ctrl && vk == b'T' as u16 {
-            self.execute_action(ShellAction::NewTab(None));
-            return true;
-        }
-        if ctrl && vk == b'W' as u16 {
-            let idx = self.workspace.active_tab_index();
-            self.execute_action(ShellAction::CloseTab(idx));
-            return true;
-        }
-        if ctrl && shift && vk == b'T' as u16 {
-            self.execute_command_id("tabs.reopen");
-            return true;
-        }
-        if ctrl && vk == VK_TAB.0 {
-            let count = self.workspace.tab_count();
-            if count > 1 {
-                let cur = self.workspace.active_tab_index();
-                let next = if shift {
-                    (cur + count - 1) % count
-                } else {
-                    (cur + 1) % count
-                };
-                self.execute_action(ShellAction::SelectTab(next));
-            }
-            return true;
-        }
-        if ctrl && vk == b'N' as u16 {
-            if shift {
-                self.create_new_folder_prompt();
-            } else {
-                self.execute_command_id("file.new_window");
-            }
-            return true;
-        }
-        if vk == VK_F5.0 {
-            self.execute_action(ShellAction::Refresh);
-            return true;
-        }
-        if alt && vk == VK_LEFT.0 {
-            self.execute_action(ShellAction::Back);
-            return true;
-        }
-        if alt && vk == VK_RIGHT.0 {
-            self.execute_action(ShellAction::Forward);
-            return true;
-        }
-        if alt && vk == VK_UP.0 {
-            self.execute_action(ShellAction::Up);
-            return true;
-        }
-        if alt && vk == VK_RETURN.0 && !is_edit_focused {
-            self.execute_command_id("file.properties");
-            return true;
-        }
-        if vk == VK_F6.0 {
+        if vk == VK_F6.0 && !ctrl && !alt {
             let prev_pane = self.workspace.active_pane_index().min(1);
             self.focus_region = match self.focus_region {
                 FocusRegion::Sidebar => FocusRegion::CenterView,
@@ -4147,6 +4170,7 @@ impl WindowShell {
                 }
             }
             if self.workspace.active_pane_index().min(1) != prev_pane {
+                self.show_active_pane_search();
                 self.mark_or_refresh_uia_structure(false);
                 self.notify_uia_event(UiaEventKind::StructureChanged);
             } else {
@@ -4157,57 +4181,6 @@ impl WindowShell {
             return true;
         }
 
-        if is_edit_focused {
-            return false;
-        }
-
-        if vk == VK_SPACE.0 {
-            self.open_quick_look_for_path(None);
-            return true;
-        }
-        if vk == VK_F2.0 {
-            self.begin_rename_or_batch();
-            return true;
-        }
-        if vk == VK_DELETE.0 {
-            let paths = self.active_selected_paths();
-            if !paths.is_empty() {
-                self.delete_paths(paths, !shift);
-                return true;
-            }
-        }
-        if ctrl && vk == b'C' as u16 {
-            self.copy_selection_to_clipboard(false);
-            return true;
-        }
-        if ctrl && vk == b'X' as u16 {
-            self.copy_selection_to_clipboard(true);
-            return true;
-        }
-        if ctrl && vk == b'V' as u16 {
-            self.paste_from_clipboard();
-            return true;
-        }
-        if ctrl && vk == b'A' as u16 {
-            self.execute_command_id("edit.select_all");
-            return true;
-        }
-        if ctrl && vk == b'Z' as u16 {
-            self.execute_command_id("edit.undo");
-            return true;
-        }
-        if ctrl && vk == b'Y' as u16 {
-            self.execute_command_id("edit.redo");
-            return true;
-        }
-        if vk == VK_BACK.0
-            && !self.panes[self.workspace.active_pane_index().min(1)]
-                .file_list
-                .has_active_type_ahead()
-        {
-            self.execute_action(ShellAction::Back);
-            return true;
-        }
         false
     }
 
@@ -4390,7 +4363,10 @@ impl WindowShell {
     }
 
     fn begin_rename_or_batch(&mut self) {
-        let pane_idx = self.workspace.active_pane_index().min(1);
+        // The other views have no place to type a new name.
+        let Some(pane_idx) = self.visible_list_pane() else {
+            return;
+        };
         let paths = self.panes[pane_idx].file_list.selected_paths();
         if paths.len() > 1 {
             let pairs = BatchRenameDialog::show(self.hwnd, &paths, self.dark_theme);
@@ -4436,22 +4412,27 @@ impl WindowShell {
     }
 
     fn open_quick_look_for_path(&mut self, override_path: Option<&str>) {
-        let pane_idx = self.workspace.active_pane_index().min(1);
         let target = match override_path {
             Some(p) => p.to_owned(),
-            None => self.panes[pane_idx]
-                .file_list
-                .single_selected_item()
-                .map(|i| i.full_path.clone())
-                .or_else(|| self.active_selected_paths().into_iter().next())
+            None => self
+                .active_selected_paths()
+                .into_iter()
+                .next()
                 .unwrap_or_default(),
         };
         if target.is_empty() {
             return;
         }
         let limit = self.settings.max_auto_preview_bytes.max(1024 * 1024);
+        let visible_list = self.visible_list_pane();
+        let pane_idx = visible_list.unwrap_or(0);
         let file_list = &self.panes[pane_idx].file_list;
-        match resolve_quick_look_target(file_list.items(), &target) {
+        let siblings: &[ExplorerFileItem] = if visible_list.is_some() {
+            file_list.items()
+        } else {
+            &[]
+        };
+        match resolve_quick_look_target(siblings, &target) {
             QuickLookTargetResolution::Empty => {}
             QuickLookTargetResolution::ExplicitStandalone(entry) => {
                 // Explicit target is absent from non-directory siblings: never substitute index 0 (H5).
@@ -4500,29 +4481,21 @@ impl WindowShell {
 
     fn update_inspector_selection(&mut self) {
         let loc = location_of(self.workspace.active_context());
-        let vk = location_to_view_kind(&loc);
+        let vk = self.effective_active_view_kind();
         let pane_idx = self.workspace.active_pane_index().min(1);
         let mut single_selected: Option<ExplorerFileItem> = None;
         let mut multi_selected: Option<InspectorMultiSelectionSummary> = None;
         let mut preview_candidate: Option<ExplorerFileItem> = None;
 
         match vk {
-            ExplorerViewKind::Home => {
-                if let Some(item) = self.home_view.selected_item() {
-                    preview_candidate = Some(item.clone());
-                    single_selected = Some(item);
-                }
+            ExplorerViewKind::Home | ExplorerViewKind::Gallery => {
+                single_selected = self.selected_item_outside_list();
+                preview_candidate.clone_from(&single_selected);
             }
-            ExplorerViewKind::ThisPc => {
-                if let Some(item) = self.this_pc_view.selected_item() {
-                    single_selected = Some(item);
-                }
-            }
-            ExplorerViewKind::Gallery => {
-                if let Some(item) = self.gallery_view.selected_item() {
-                    preview_candidate = Some(item.clone());
-                    single_selected = Some(item);
-                }
+            ExplorerViewKind::ThisPc
+            | ExplorerViewKind::DiskMap
+            | ExplorerViewKind::StorageAnalysis => {
+                single_selected = self.selected_item_outside_list();
             }
             ExplorerViewKind::Folder | ExplorerViewKind::Search => {
                 let summary = self.panes[pane_idx].file_list.summary();
@@ -4541,10 +4514,13 @@ impl WindowShell {
                     });
                 }
             }
-            ExplorerViewKind::DiskMap | ExplorerViewKind::StorageAnalysis => {}
         }
 
-        let summary = self.panes[pane_idx].file_list.summary();
+        // The other views sum up nothing; the list behind them is not what the user sees.
+        let summary = self
+            .visible_list_pane()
+            .map(|idx| self.panes[idx].file_list.summary())
+            .unwrap_or_default();
         let total_items = summary.total_items;
         let total_bytes = summary
             .total_file_bytes
@@ -4667,38 +4643,52 @@ impl WindowShell {
         }
     }
 
+    /// The active pane, if its file list is what the user sees there.
+    fn visible_list_pane(&self) -> Option<usize> {
+        matches!(
+            self.effective_active_view_kind(),
+            ExplorerViewKind::Folder | ExplorerViewKind::Search
+        )
+        .then(|| self.workspace.active_pane_index().min(1))
+    }
+
+    /// The selected item of the view on screen, when that view is not a file list.
+    fn selected_item_outside_list(&self) -> Option<ExplorerFileItem> {
+        let item = match self.effective_active_view_kind() {
+            ExplorerViewKind::Home => self.home_view.selected_item(),
+            ExplorerViewKind::ThisPc => self.this_pc_view.selected_item(),
+            ExplorerViewKind::Gallery => self.gallery_view.selected_item(),
+            // The map marks the scanned folder itself until something is picked in it.
+            ExplorerViewKind::DiskMap => self
+                .disk_map
+                .selected_item()
+                .filter(|item| !windows_path_equal(&item.full_path, self.disk_map.scope_path()))
+                .map(explorer_item_from_storage),
+            ExplorerViewKind::StorageAnalysis => self
+                .storage_analysis
+                .selected_item()
+                .map(explorer_item_from_storage),
+            ExplorerViewKind::Folder | ExplorerViewKind::Search => None,
+        };
+        item.filter(|item| !item.full_path.is_empty())
+    }
+
     fn has_active_selection(&self) -> bool {
-        let loc = location_of(self.workspace.active_context());
-        match location_to_view_kind(&loc) {
-            ExplorerViewKind::Home => !self.home_view.selected_path().is_empty(),
-            ExplorerViewKind::ThisPc => !self.this_pc_view.selected_path().is_empty(),
-            ExplorerViewKind::Gallery => !self.gallery_view.selected_path().is_empty(),
-            _ => {
-                let pane_idx = self.workspace.active_pane_index().min(1);
-                self.panes[pane_idx].file_list.selected_count() > 0
-            }
+        match self.visible_list_pane() {
+            Some(pane_idx) => self.panes[pane_idx].file_list.selected_count() > 0,
+            None => self.selected_item_outside_list().is_some(),
         }
     }
 
+    /// Paths selected in the view on screen, never those of a list hidden behind it.
     fn active_selected_paths(&self) -> Vec<String> {
-        let loc = location_of(self.workspace.active_context());
-        match location_to_view_kind(&loc) {
-            ExplorerViewKind::Home => {
-                let p = self.home_view.selected_path();
-                if p.is_empty() { Vec::new() } else { vec![p] }
-            }
-            ExplorerViewKind::ThisPc => {
-                let p = self.this_pc_view.selected_path();
-                if p.is_empty() { Vec::new() } else { vec![p] }
-            }
-            ExplorerViewKind::Gallery => {
-                let p = self.gallery_view.selected_path();
-                if p.is_empty() { Vec::new() } else { vec![p] }
-            }
-            _ => {
-                let pane_idx = self.workspace.active_pane_index().min(1);
-                self.panes[pane_idx].file_list.selected_paths()
-            }
+        match self.visible_list_pane() {
+            Some(pane_idx) => self.panes[pane_idx].file_list.selected_paths(),
+            None => self
+                .selected_item_outside_list()
+                .map(|item| item.full_path)
+                .into_iter()
+                .collect(),
         }
     }
 
@@ -4708,6 +4698,19 @@ impl WindowShell {
             return loc.path().to_owned();
         }
         String::new()
+    }
+
+    /// The pane under a client point whose file list is on screen and can take a drop.
+    fn drop_pane_at(&self, x: f32, y: f32) -> Option<(usize, RectF)> {
+        // Any other view covers both panes.
+        self.visible_list_pane()?;
+        if self.workspace.is_dual_pane() && point_in_rect(self.right_pane_rect, x, y) {
+            Some((1, self.right_pane_rect))
+        } else if point_in_rect(self.left_pane_rect, x, y) {
+            Some((0, self.left_pane_rect))
+        } else {
+            None
+        }
     }
 
     fn active_pane_rect(&self, pane_idx: usize) -> RectF {
@@ -4720,16 +4723,24 @@ impl WindowShell {
 
     fn build_command_context(&self) -> BridgeCommandContext {
         let pane_idx = self.workspace.active_pane_index().min(1);
-        let summary = self.panes[pane_idx].file_list.summary();
-        let is_directory = self.panes[pane_idx]
-            .file_list
-            .single_selected_item()
-            .is_some_and(|item| item.is_directory);
+        let (selection_count, is_directory) = match self.visible_list_pane() {
+            Some(idx) => {
+                let list = &self.panes[idx].file_list;
+                let single = list.single_selected_item();
+                (
+                    list.selected_count(),
+                    single.is_some_and(|item| item.is_directory),
+                )
+            }
+            None => self
+                .selected_item_outside_list()
+                .map_or((0, false), |item| (1, item.is_directory)),
+        };
         let loc = location_of(self.workspace.active_context());
         let vk = location_to_view_kind(&loc);
         BridgeCommandContext {
-            has_selection: summary.selected_count > 0,
-            selection_count: summary.selected_count,
+            has_selection: selection_count > 0,
+            selection_count,
             is_directory,
             in_folder_view: vk == ExplorerViewKind::Folder,
             in_search_view: self.panes[pane_idx].search_state.active,
@@ -4788,10 +4799,6 @@ impl WindowShell {
             self.inspector.clear_preview_bitmap();
         }
 
-        let display_mode = match self.settings.default_view_mode {
-            BrowseViewMode::Columns | BrowseViewMode::Details => FileDisplayMode::Details,
-            BrowseViewMode::Grid => FileDisplayMode::LargeIcons,
-        };
         let compact = profile == UiDensityProfile::Compact;
         let folders_first = self.settings.folders_first;
         let natural_sort = self.settings.natural_sort;
@@ -4799,7 +4806,6 @@ impl WindowShell {
         for p in &mut self.panes {
             p.file_list.set_compact_mode(compact);
             p.file_list.set_show_folder_size_bars(true);
-            p.file_list.set_display_mode(display_mode);
             if p.file_list.set_sort_options(folders_first, natural_sort) {
                 let sf = p.file_list.sort_field();
                 let sa = p.file_list.sort_ascending();
@@ -4813,6 +4819,17 @@ impl WindowShell {
             self.mark_or_refresh_uia_structure(false);
         }
         self.sync_committed_storage_categories();
+    }
+
+    /// Shows both panes in the default view, replacing the one chosen in this window.
+    fn apply_default_view_mode(&mut self) {
+        let display_mode = match self.settings.default_view_mode {
+            BrowseViewMode::Columns | BrowseViewMode::Details => FileDisplayMode::Details,
+            BrowseViewMode::Grid => FileDisplayMode::LargeIcons,
+        };
+        for p in &mut self.panes {
+            p.file_list.set_display_mode(display_mode);
+        }
     }
 
     fn sync_committed_storage_categories(&mut self) {
@@ -4871,8 +4888,12 @@ impl WindowShell {
         let hidden_changed = self.settings.show_hidden_files != next.show_hidden_files;
         let order_changed = self.settings.folders_first != next.folders_first
             || self.settings.natural_sort != next.natural_sort;
+        let view_mode_changed = self.settings.default_view_mode != next.default_view_mode;
         self.settings = next;
         self.apply_settings_to_views();
+        if view_mode_changed {
+            self.apply_default_view_mode();
+        }
         let pane_count = if self.workspace.is_dual_pane() { 2 } else { 1 };
         for idx in 0..pane_count {
             if self.panes[idx].search_state.active {
@@ -5628,6 +5649,7 @@ impl WindowShell {
         if muts.is_empty() {
             return;
         }
+        let prev_pane = self.workspace.active_pane_index().min(1);
         let tabs = self.build_tab_infos();
         let mut any_changed = false;
         let mut structure_changed = false;
@@ -5897,6 +5919,9 @@ impl WindowShell {
                 },
             }
         }
+        if self.workspace.active_pane_index().min(1) != prev_pane {
+            self.show_active_pane_search();
+        }
         self.drain_actions();
         if any_changed {
             if structure_changed {
@@ -6118,6 +6143,12 @@ impl WindowShell {
                 PostQuitMessage(0);
             }
         }
+
+        // Code that was running when the window went away finds nothing left to act on.
+        if let Ok(mut actions) = self.actions.lock() {
+            actions.clear();
+        }
+        self.hwnd = HWND::default();
     }
 
     fn dip_from_lparam(&self, lparam: LPARAM) -> (f32, f32) {
@@ -6265,6 +6296,15 @@ impl WindowShell {
     }
 
     fn show_breadcrumb_popup(&mut self, path: &str, pt: ScreenPoint) {
+        if path == "This PC" {
+            let drives = self
+                .drives
+                .iter()
+                .map(|drive| (drive.display_name(), drive.root_path.clone()))
+                .collect();
+            self.show_navigation_menu(drives, pt);
+            return;
+        }
         let wide_pat = extended_length_path_wide(&join_path(path, "*"));
         let mut ffd = windows::Win32::Storage::FileSystem::WIN32_FIND_DATAW::default();
         let mut subdirs: Vec<(String, String)> = Vec::new();
@@ -6303,11 +6343,15 @@ impl WindowShell {
                 let _ = windows::Win32::Storage::FileSystem::FindClose(h);
             }
         }
-        if subdirs.is_empty() {
+        self.show_navigation_menu(subdirs, pt);
+    }
+
+    /// Shows a menu of `(label, path)` entries and opens the one picked.
+    fn show_navigation_menu(&mut self, folders: Vec<(String, String)>, pt: ScreenPoint) {
+        if folders.is_empty() {
             return;
         }
-        let labels: Vec<String> = subdirs.iter().map(|(n, _)| n.clone()).collect();
-        let targets: Vec<String> = subdirs.into_iter().map(|(_, p)| p).collect();
+        let (labels, targets): (Vec<String>, Vec<String>) = folders.into_iter().unzip();
         let entries: Vec<(u32, &str)> = labels
             .iter()
             .enumerate()
@@ -6445,21 +6489,23 @@ impl WindowShell {
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
 
-        // SAFETY: `ptr` lives until `WM_NCDESTROY` on the UI thread.
-        let shell = unsafe { &mut *ptr };
+        let frame = ShellFrame::enter(ptr);
 
         if msg == WM_NCDESTROY {
             LIVE_SHELL_HWNDS.with(|set| {
                 set.borrow_mut().remove(&(hwnd.0 as isize));
             });
-            // SAFETY: Clearing `GWLP_USERDATA` and reclaiming `Box<WindowShell>` once destroyed.
+            frame.retire();
+            // SAFETY: Detaching the shell so no later message can reach it through the window.
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                drop(Box::from_raw(ptr));
                 return DefWindowProcW(hwnd, msg, wparam, lparam);
             }
         }
 
+        // SAFETY: Used only on the UI thread, and `frame` keeps the shell allocated even if
+        // the message destroys the window.
+        let shell = unsafe { &mut *ptr };
         shell.handle_message(hwnd, msg, wparam, lparam)
     }
 
@@ -6870,6 +6916,7 @@ impl WindowShell {
                 }
                 self.drain_actions();
                 if self.workspace.active_pane_index().min(1) != prev_pane {
+                    self.show_active_pane_search();
                     self.mark_or_refresh_uia_structure(false);
                     self.notify_uia_event(UiaEventKind::StructureChanged);
                     self.notify_uia_event(UiaEventKind::FocusChanged);
@@ -7004,6 +7051,7 @@ impl WindowShell {
                                     .on_rbutton_down(x, y, self.left_pane_rect);
                         }
                         if self.workspace.active_pane_index().min(1) != prev_pane {
+                            self.show_active_pane_search();
                             self.mark_or_refresh_uia_structure(false);
                             self.notify_uia_event(UiaEventKind::StructureChanged);
                             self.notify_uia_event(UiaEventKind::FocusChanged);
@@ -7144,8 +7192,11 @@ impl WindowShell {
             }
             WM_KEYDOWN => {
                 let vk = wparam.0 as u16;
+                // AltGr holds Ctrl and Alt down, yet it types.
                 // SAFETY: Querying modifier key state on UI thread.
-                let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 };
+                let ctrl = unsafe {
+                    GetKeyState(VK_CONTROL.0 as i32) < 0 && GetKeyState(VK_MENU.0 as i32) >= 0
+                };
                 // SAFETY: Querying shift key state on UI thread.
                 let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
                 let mut repaint = false;
@@ -7189,6 +7240,10 @@ impl WindowShell {
             }
             WM_TIMER => {
                 if wparam.0 == K_TIMER_NOTICE_CLEAR {
+                    // SAFETY: Stopping a timer of this live window; the next notice restarts it.
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), K_TIMER_NOTICE_CLEAR);
+                    }
                     self.transient_status.clear();
                     self.request_repaint();
                 } else if wparam.0 == K_TIMER_MARQUEE_SCROLL {
@@ -7236,6 +7291,7 @@ impl WindowShell {
             }
             WM_APP_GALLERY_ITEMS_READY => {
                 if self.gallery_view.consume_pending_results() {
+                    self.update_inspector_selection();
                     self.request_repaint();
                 }
                 LRESULT(0)
@@ -7561,6 +7617,9 @@ impl WindowShell {
                             self.panes[pane_idx].file_list.select_when_listed(created);
                         }
                     }
+                    if let Some(sequence) = finished_cut_sequence(&ev.bridge) {
+                        let _ = QuickActions::empty_clipboard_if_unchanged(self.hwnd, sequence);
+                    }
                     match ev.bridge.kind {
                         BridgeFileOpEventKind::Completed => {
                             if ev.bridge.completed > 0 || ev.bridge.failures.is_empty() {
@@ -7664,32 +7723,16 @@ impl WindowShell {
                         payload.destination =
                             self.sidebar
                                 .hit_test_drop_path(x, y, self.current_rects.sidebar);
-                    } else if self.workspace.is_dual_pane()
-                        && point_in_rect(self.right_pane_rect, x, y)
-                    {
-                        payload.destination = self.panes[1]
+                    } else if let Some((pane_idx, rect)) = self.drop_pane_at(x, y) {
+                        let pane = &self.panes[pane_idx];
+                        payload.destination = pane
                             .file_list
-                            .hit_test_drop_folder(x, y, self.right_pane_rect)
-                            .and_then(|idx| {
-                                self.panes[1]
-                                    .file_list
-                                    .items()
-                                    .get(idx)
-                                    .map(|it| it.full_path.clone())
-                            })
-                            .unwrap_or_else(|| self.panes[1].current_loaded_path.clone());
-                    } else if point_in_rect(self.left_pane_rect, x, y) {
-                        payload.destination = self.panes[0]
-                            .file_list
-                            .hit_test_drop_folder(x, y, self.left_pane_rect)
-                            .and_then(|idx| {
-                                self.panes[0]
-                                    .file_list
-                                    .items()
-                                    .get(idx)
-                                    .map(|it| it.full_path.clone())
-                            })
-                            .unwrap_or_else(|| self.panes[0].current_loaded_path.clone());
+                            .hit_test_drop_folder(x, y, rect)
+                            .and_then(|idx| pane.file_list.items().get(idx))
+                            .map_or_else(
+                                || pane.current_loaded_path.clone(),
+                                |item| item.full_path.clone(),
+                            );
                     }
                 }
                 LRESULT(0)
@@ -7734,30 +7777,15 @@ impl WindowShell {
                             );
                             self.panes[0].file_list.set_drop_target_index(None);
                             self.panes[1].file_list.set_drop_target_index(None);
-                        } else if self.workspace.is_dual_pane()
-                            && point_in_rect(self.right_pane_rect, x, y)
-                        {
-                            self.sidebar.clear_drop_target();
-                            self.panes[0].file_list.set_drop_target_index(None);
-                            let idx = self.panes[1].file_list.hit_test_drop_folder(
-                                x,
-                                y,
-                                self.right_pane_rect,
-                            );
-                            self.panes[1].file_list.set_drop_target_index(idx);
-                        } else if point_in_rect(self.left_pane_rect, x, y) {
-                            self.sidebar.clear_drop_target();
-                            self.panes[1].file_list.set_drop_target_index(None);
-                            let idx = self.panes[0].file_list.hit_test_drop_folder(
-                                x,
-                                y,
-                                self.left_pane_rect,
-                            );
-                            self.panes[0].file_list.set_drop_target_index(idx);
                         } else {
                             self.sidebar.clear_drop_target();
-                            self.panes[0].file_list.set_drop_target_index(None);
-                            self.panes[1].file_list.set_drop_target_index(None);
+                            let target = self.drop_pane_at(x, y);
+                            for (idx, pane) in self.panes.iter_mut().enumerate() {
+                                let row = target.filter(|(pane_idx, _)| *pane_idx == idx).and_then(
+                                    |(_, rect)| pane.file_list.hit_test_drop_folder(x, y, rect),
+                                );
+                                pane.file_list.set_drop_target_index(row);
+                            }
                         }
                     }
                     self.request_repaint();
@@ -7785,6 +7813,46 @@ impl WindowShell {
             }
         }
     }
+}
+
+/// Whether AltGr is held and types a character with `vk` in the current keyboard layout.
+fn alt_gr_types_text(vk: u16) -> bool {
+    let mut state = [0u8; 256];
+    let mut typed = [0u16; 8];
+    // SAFETY: Both buffers are valid for the calls. Flag 4 leaves a pending dead key alone.
+    let written = unsafe {
+        if GetKeyState(VK_RMENU.0 as i32) >= 0 || GetKeyboardState(&mut state).is_err() {
+            return false;
+        }
+        let layout = GetKeyboardLayout(0);
+        let scan = MapVirtualKeyExW(vk.into(), MAPVK_VK_TO_VSC, Some(layout));
+        ToUnicodeEx(vk.into(), scan, &state, &mut typed, 4, Some(layout))
+    };
+    // A negative result is a dead key, which types with the next key press.
+    written < 0 || (written > 0 && typed[0] >= 0x20)
+}
+
+/// What to do with dropped files, given the effect that the drop target chose.
+fn drop_operation_kind(effect: u32) -> BridgeFileOpKind {
+    if (effect & DROPEFFECT_MOVE.0) != 0 {
+        BridgeFileOpKind::Move
+    } else if (effect & DROPEFFECT_COPY.0) != 0 {
+        BridgeFileOpKind::Copy
+    } else {
+        BridgeFileOpKind::Link
+    }
+}
+
+/// Sequence number of the cut that a finished paste has used up entirely. Files that were not
+/// moved stay on the clipboard, so the user can paste them again.
+fn finished_cut_sequence(event: &BridgeFileOpEvent) -> Option<u32> {
+    (event.kind == BridgeFileOpEventKind::Completed
+        && event.clears_cut_clipboard
+        && event.cut_clipboard_sequence != 0
+        && event.completed > 0
+        && event.skipped == 0
+        && event.failures.is_empty())
+    .then_some(event.cut_clipboard_sequence)
 }
 
 fn directory_error_reason_to_status(reason: DirectoryErrorReason) -> DirectoryEnumerationStatus {
@@ -8066,7 +8134,7 @@ fn location_to_view_kind(loc: &NavigationLocation) -> ExplorerViewKind {
         return ExplorerViewKind::Home;
     }
     let p = loc.path();
-    if p.eq_ignore_ascii_case("This PC") {
+    if p.is_empty() || p.eq_ignore_ascii_case("This PC") {
         ExplorerViewKind::ThisPc
     } else if p.eq_ignore_ascii_case("Gallery") {
         ExplorerViewKind::Gallery
@@ -8076,6 +8144,30 @@ fn location_to_view_kind(loc: &NavigationLocation) -> ExplorerViewKind {
         ExplorerViewKind::StorageAnalysis
     } else {
         ExplorerViewKind::Folder
+    }
+}
+
+fn explorer_item_from_storage(item: BridgeFileItem) -> ExplorerFileItem {
+    ExplorerFileItem {
+        name: item.name,
+        full_path: item.full_path,
+        parent_path: item.parent_path,
+        extension: item.extension,
+        type_label: item.type_label,
+        size_bytes: item.size_bytes,
+        allocated_size_bytes: item.allocated_size_bytes,
+        allocated_size_known: item.allocated_size_known,
+        modified_time: item.modified_time,
+        created_time: item.created_time,
+        attributes: item.attributes,
+        is_directory: item.is_directory,
+        is_cloud_placeholder: item.is_cloud_placeholder,
+        is_hidden: item.is_hidden,
+        persistent_indexed: item.persistent_indexed,
+        volume_row_id: item.volume_row_id,
+        frn: item.frn,
+        parent_frn: item.parent_frn,
+        ..Default::default()
     }
 }
 
@@ -8089,6 +8181,9 @@ fn display_path_for_location(loc: &NavigationLocation) -> String {
     }
     if let Some(rest) = p.strip_prefix(K_SPECIAL_STORAGE_ANALYSIS_PREFIX) {
         return rest.to_owned();
+    }
+    if p.is_empty() {
+        return "This PC".to_owned();
     }
     p.to_owned()
 }
@@ -8206,10 +8301,17 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+    use crate::shell_bridge::BridgeFileOpFailure;
     use ff_protocol::snapshot_format::SnapshotDirectoryEntry;
     use tempfile::TempDir;
-    use windows::Win32::UI::WindowsAndMessaging::MSG;
+    use windows::Win32::System::Ole::DROPEFFECT_LINK;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SetKeyboardState, VIRTUAL_KEY, VK_F4, VK_LCONTROL, VK_SPACE,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{MSG, SW_HIDE};
 
+    mod navigation_tests;
+    mod selection_tests;
     mod storage_refresh_tests;
 
     #[test]
@@ -8891,6 +8993,142 @@ mod tests {
             uia_tree_dirty: false,
             uia_last_published: None,
         }
+    }
+
+    #[test]
+    fn ctrl_shift_drop_creates_a_link() {
+        let source = [r"C:\Alpha\file.txt".to_owned()];
+        let all = DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0 | DROPEFFECT_LINK.0;
+        let (ctrl, shift) = (K_MK_CONTROL as u32, K_MK_SHIFT as u32);
+        for (keys, expected) in [
+            (ctrl | shift, BridgeFileOpKind::Link),
+            (ctrl, BridgeFileOpKind::Copy),
+            (shift, BridgeFileOpKind::Move),
+        ] {
+            let effect =
+                crate::features::OleDragDrop::determine_drop_effect(keys, all, &source, r"C:\Beta");
+            assert_eq!(drop_operation_kind(effect), expected);
+        }
+    }
+
+    #[test]
+    fn only_a_cut_that_was_moved_entirely_leaves_the_clipboard() {
+        let pasted = BridgeFileOpEvent {
+            kind: BridgeFileOpEventKind::Completed,
+            operation: BridgeFileOpKind::Move,
+            current_item: String::new(),
+            completed: 2,
+            total: 2,
+            percent: 100,
+            skipped: 0,
+            failures: Vec::new(),
+            affected_paths: Vec::new(),
+            created_paths: Vec::new(),
+            clears_cut_clipboard: true,
+            cut_clipboard_sequence: 7,
+            undo_token: 0,
+            destination_directory: String::new(),
+            preserve_prior_failures: false,
+        };
+        assert_eq!(finished_cut_sequence(&pasted), Some(7));
+        let mut copied = pasted.clone();
+        copied.clears_cut_clipboard = false;
+        let mut cancelled = pasted.clone();
+        cancelled.kind = BridgeFileOpEventKind::Cancelled;
+        let mut skipped = pasted.clone();
+        skipped.skipped = 1;
+        let mut failed = pasted;
+        failed.failures.push(BridgeFileOpFailure::default());
+        for event in [copied, cancelled, skipped, failed] {
+            assert_eq!(finished_cut_sequence(&event), None);
+        }
+    }
+
+    /// Runs the shortcut code as if `keys` were held while `vk` is pressed.
+    fn press(shell: &mut WindowShell, keys: &[VIRTUAL_KEY], vk: u16, in_edit: bool) -> bool {
+        let mut state = [0u8; 256];
+        for key in keys {
+            state[usize::from(key.0)] = 0x80;
+        }
+        // SAFETY: `state` is a full keyboard state; it applies to this test thread only.
+        unsafe { SetKeyboardState(&state) }.expect("keyboard state");
+        let handled = shell.handle_global_shortcut(vk, in_edit);
+        // SAFETY: As above, releasing every key again.
+        unsafe { SetKeyboardState(&[0u8; 256]) }.expect("keyboard state");
+        handled
+    }
+
+    fn shell_with_default_shortcuts() -> WindowShell {
+        let mut shell = new_headless_shell_for_uia_test();
+        let mut registry = CommandRegistry::new();
+        assert!(register_baseline_commands(&mut registry, &|_| {
+            noop_handler()
+        }));
+        shell.shortcuts.reset_defaults(&registry);
+        shell
+    }
+
+    #[test]
+    fn a_shortcut_the_user_removed_does_nothing() {
+        let mut shell = shell_with_default_shortcuts();
+        assert!(press(&mut shell, &[VK_CONTROL], b'T'.into(), false));
+        assert_eq!(shell.workspace.tab_count(), 2);
+        assert!(shell.shortcuts.remove("navigation.new-tab"));
+        assert!(!press(&mut shell, &[VK_CONTROL], b'T'.into(), false));
+        assert_eq!(shell.workspace.tab_count(), 2);
+
+        // The key of a removed command must not reach some other command either.
+        assert!(shell.shortcuts.remove("view.mode.details"));
+        let ctrl_shift = [VK_CONTROL, VK_SHIFT];
+        assert!(!press(&mut shell, &ctrl_shift, b'2'.into(), false));
+        assert!(!shell.workspace.is_dual_pane());
+    }
+
+    #[test]
+    fn keys_that_type_or_belong_to_windows_are_left_alone() {
+        let mut shell = shell_with_default_shortcuts();
+        let alt_gr = [VK_CONTROL, VK_LCONTROL, VK_MENU, VK_RMENU];
+        for vk in [b'E', b'Q', b'V', b'2', b'L', b'N'] {
+            assert!(!press(&mut shell, &alt_gr, vk.into(), false), "AltGr+{vk}");
+            assert!(!press(&mut shell, &alt_gr, vk.into(), true), "AltGr+{vk}");
+        }
+        assert!(!press(&mut shell, &[VK_MENU], VK_SPACE.0, false));
+        assert!(!press(&mut shell, &[VK_MENU], VK_F4.0, false));
+        assert_eq!(shell.workspace.tab_count(), 1);
+    }
+
+    /// Closing the window from a menu, a queued action or a modal loop returns into code of
+    /// that window, which must still find its data (S2).
+    #[test]
+    fn a_window_destroyed_inside_its_own_code_outlives_that_code() {
+        let tmp = TempDir::new().expect("tempdir");
+        let hwnd = WindowShell::create(tmp.path().to_str(), SW_HIDE.0).expect("window");
+        // SAFETY: `hwnd` is a live shell window created on this thread.
+        let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowShell;
+        let outer = ShellFrame::enter(ptr);
+        // SAFETY: `outer` keeps the shell allocated until it is dropped below.
+        let shell = unsafe { &mut *ptr };
+        let alive = Arc::downgrade(&shell.uia_owner_state);
+        let queue = Arc::clone(&shell.actions);
+        queue.lock().unwrap().extend([
+            ShellAction::CloseWindow,
+            ShellAction::NavigatePath("This PC".to_owned()),
+        ]);
+        shell.drain_actions();
+
+        // SAFETY: Querying a window handle that is no longer valid.
+        assert!(!unsafe { IsWindow(Some(hwnd)) }.as_bool());
+        assert!(alive.upgrade().is_some(), "freed while still in use");
+        assert!(shell.hwnd.0.is_null());
+        assert_ne!(
+            location_of(shell.workspace.active_context()).path(),
+            "This PC",
+            "an action ran after its window was gone"
+        );
+        shell.request_repaint();
+        drop(outer);
+        assert!(alive.upgrade().is_none(), "the shell must be freed at last");
+        assert!(SHELL_FRAMES.with(|frames| frames.borrow().is_empty()));
     }
 
     #[test]

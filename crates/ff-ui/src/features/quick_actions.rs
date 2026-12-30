@@ -121,6 +121,10 @@ impl QuickActions {
         read_files_from_clipboard(owner)
     }
 
+    pub fn empty_clipboard_if_unchanged(owner: HWND, expected_sequence: u32) -> bool {
+        empty_clipboard_if_unchanged(owner, expected_sequence)
+    }
+
     pub fn read_drop_handle(
         drop_handle: HGLOBAL,
         preferred_effect_handle: HGLOBAL,
@@ -385,6 +389,16 @@ pub fn read_drop_handle(
         cut = (val & DROPEFFECT_MOVE) != 0;
     }
     Some((paths, cut))
+}
+
+/// Empties the clipboard unless something was copied since `expected_sequence`.
+pub fn empty_clipboard_if_unchanged(owner: HWND, expected_sequence: u32) -> bool {
+    if !try_open_clipboard(owner) {
+        return false;
+    }
+    let _closer = ClipboardCloser;
+    // SAFETY: The clipboard is open on this thread, so its contents cannot change in between.
+    unsafe { GetClipboardSequenceNumber() == expected_sequence && EmptyClipboard().is_ok() }
 }
 
 /// Reads clipboard files and cut/move flag (`(paths, is_cut)`).

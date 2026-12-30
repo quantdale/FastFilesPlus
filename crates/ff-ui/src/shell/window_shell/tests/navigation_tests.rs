@@ -1,0 +1,163 @@
+//! Searches, tabs, panes and settings as the user moves around (S5-S7, S10-S12).
+
+use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+use super::*;
+
+/// Runs `check` on the shell of a hidden window, which has the real text boxes and timers.
+fn with_window(check: impl FnOnce(&mut WindowShell)) {
+    let tmp = TempDir::new().expect("tempdir");
+    let hwnd = WindowShell::create(tmp.path().to_str(), SW_HIDE.0).expect("window");
+    // SAFETY: `hwnd` is a live shell window created on this thread.
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowShell;
+    // SAFETY: The window owns the shell until it is destroyed below.
+    check(unsafe { &mut *ptr });
+    // SAFETY: Destroying the window created above on its own thread.
+    unsafe { DestroyWindow(hwnd) }.expect("destroy");
+}
+
+fn search(shell: &mut WindowShell, query: &str) {
+    shell.chrome.set_search_text(query, false);
+    shell.on_search_query_changed(query);
+    let pane_idx = shell.workspace.active_pane_index();
+    assert!(shell.panes[pane_idx].search_state.active);
+}
+
+fn current_view(shell: &WindowShell) -> ExplorerViewKind {
+    location_to_view_kind(&location_of(shell.workspace.active_context()))
+}
+
+#[test]
+fn up_from_a_drive_leads_to_this_pc() {
+    let mut shell = new_headless_shell_for_uia_test();
+    shell.workspace.navigate_path(r"C:\");
+    shell.execute_action(ShellAction::Up);
+    assert_eq!(current_view(&shell), ExplorerViewKind::ThisPc);
+    shell.execute_action(ShellAction::Up);
+    assert_eq!(current_view(&shell), ExplorerViewKind::Home);
+    // A session saved after the old "Up" holds the empty path.
+    shell.workspace.navigate_path("");
+    assert_eq!(current_view(&shell), ExplorerViewKind::ThisPc);
+}
+
+#[test]
+fn refresh_repeats_the_search_on_screen() {
+    let tmp = TempDir::new().expect("tempdir");
+    let mut shell = new_headless_shell_for_uia_test();
+    for location in [tmp.path().to_str().unwrap(), "This PC"] {
+        shell.workspace.navigate_path(location);
+        shell.sync_ui_to_active_context(true);
+        search(&mut shell, "report");
+        shell.execute_action(ShellAction::Refresh);
+        assert_eq!(shell.effective_active_view_kind(), ExplorerViewKind::Search);
+        assert_eq!(shell.panes[0].search_state.query, "report", "{location}");
+    }
+}
+
+#[test]
+fn going_nowhere_keeps_the_search_on_screen() {
+    let tmp = TempDir::new().expect("tempdir");
+    let mut shell = new_headless_shell_for_uia_test();
+    shell.workspace.start_at(NavigationLocation::from_path(
+        tmp.path().to_string_lossy().into_owned(),
+    ));
+    shell.sync_ui_to_active_context(true);
+    search(&mut shell, "report");
+    let missing = tmp.path().join("missing").to_string_lossy().into_owned();
+    for action in [
+        ShellAction::NavigatePath("not a path".to_owned()),
+        ShellAction::NavigatePath(missing),
+        ShellAction::Back,
+        ShellAction::Forward,
+    ] {
+        shell.execute_action(action);
+        assert_eq!(shell.panes[0].search_state.query, "report");
+        assert_eq!(shell.effective_active_view_kind(), ExplorerViewKind::Search);
+    }
+    shell.execute_action(ShellAction::NavigatePath("This PC".to_owned()));
+    assert_eq!(shell.effective_active_view_kind(), ExplorerViewKind::ThisPc);
+}
+
+#[test]
+fn the_search_box_shows_the_search_of_the_active_pane() {
+    with_window(|shell| {
+        shell.workspace.enable_dual_pane();
+        search(shell, "report");
+        shell.focus_region = FocusRegion::CenterView;
+        assert!(shell.handle_global_shortcut(VK_F6.0, false));
+        assert_eq!(shell.workspace.active_pane_index(), 1);
+        assert_eq!(shell.chrome.search_text(), "");
+
+        shell.recompute_layout();
+        let (hwnd, rect) = (shell.hwnd, shell.left_pane_rect);
+        let scale = shell.renderer.dpi_scale().max(1.0);
+        let at = |v: f32| (v * scale) as isize & 0xFFFF;
+        let point = LPARAM(at(rect.left + 20.0) | (at(rect.bottom - 20.0) << 16));
+        for message in [WM_LBUTTONDOWN, WM_LBUTTONUP] {
+            shell.handle_message(hwnd, message, WPARAM(0), point);
+        }
+        assert_eq!(shell.workspace.active_pane_index(), 0);
+        assert_eq!(shell.chrome.search_text(), "report");
+    });
+}
+
+#[test]
+fn a_search_does_not_follow_into_another_tab_or_layout() {
+    with_window(|shell| {
+        shell.workspace.start_at(NavigationLocation::home());
+        shell.workspace.enable_dual_pane();
+        shell.workspace.activate_pane(1);
+        search(shell, "report");
+        shell.workspace.activate_pane(0);
+        shell.execute_action(ShellAction::NewTab(None));
+        assert!(!shell.panes[1].search_state.active);
+
+        search(shell, "report");
+        shell.execute_action(ShellAction::ToggleSplitPane);
+        assert!(!shell.panes[0].search_state.active);
+        assert_eq!(shell.chrome.search_text(), "");
+    });
+}
+
+#[test]
+fn a_theme_change_keeps_the_view_the_user_chose() {
+    let mut shell = new_headless_shell_for_uia_test();
+    shell.panes[0]
+        .file_list
+        .set_display_mode(FileDisplayMode::LargeIcons);
+    shell.handle_message(HWND::default(), WM_THEMECHANGED, WPARAM(0), LPARAM(0));
+    assert_eq!(
+        shell.panes[0].file_list.display_mode(),
+        FileDisplayMode::LargeIcons
+    );
+
+    let mut next = shell.settings.clone();
+    next.show_hidden_files = !next.show_hidden_files;
+    shell.apply_reloaded_settings(next.clone());
+    assert_eq!(
+        shell.panes[0].file_list.display_mode(),
+        FileDisplayMode::LargeIcons
+    );
+
+    // Choosing another default still applies at once.
+    next.default_view_mode = BrowseViewMode::Grid;
+    shell.apply_reloaded_settings(next.clone());
+    next.default_view_mode = BrowseViewMode::Details;
+    shell.apply_reloaded_settings(next);
+    assert_eq!(
+        shell.panes[0].file_list.display_mode(),
+        FileDisplayMode::Details
+    );
+}
+
+#[test]
+fn a_cleared_notice_stops_its_timer() {
+    with_window(|shell| {
+        shell.set_transient_status("Copied 1 item(s)");
+        let hwnd = shell.hwnd;
+        shell.handle_message(hwnd, WM_TIMER, WPARAM(K_TIMER_NOTICE_CLEAR), LPARAM(0));
+        assert!(shell.transient_status.is_empty());
+        // SAFETY: Querying a timer of a live window of this thread.
+        assert!(unsafe { KillTimer(Some(hwnd), K_TIMER_NOTICE_CLEAR) }.is_err());
+    });
+}

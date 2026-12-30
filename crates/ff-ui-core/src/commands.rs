@@ -1217,6 +1217,59 @@ pub struct ShortcutMap {
     command_scopes: BTreeMap<String, ShortcutScope>,
 }
 
+/// Extra keys for commands whose shortcut is set elsewhere, or that have none to set.
+const ALIASES: [(KeyChord, &str); 7] = [
+    (
+        KeyChord::new(b'K' as u16, KeyModifiers::CONTROL),
+        "app.command-palette",
+    ),
+    (
+        KeyChord::new(b'E' as u16, KeyModifiers::CONTROL),
+        "search.focus",
+    ),
+    (
+        KeyChord::new(b'D' as u16, KeyModifiers::ALT),
+        "navigation.focus-path",
+    ),
+    (
+        KeyChord::new(vk::F4, KeyModifiers::NONE),
+        "navigation.focus-path",
+    ),
+    (KeyChord::new(vk::UP, KeyModifiers::ALT), "navigation.up"),
+    (
+        KeyChord::new(b'N' as u16, KeyModifiers::CONTROL),
+        "file.new_window",
+    ),
+    (
+        KeyChord::new(b'Y' as u16, KeyModifiers::CONTROL),
+        K_REDO_COMMAND,
+    ),
+];
+const K_REDO_COMMAND: &str = "edit.redo";
+
+/// Shortcuts of the active view that mean nothing to a text box, so they work from one too.
+const USABLE_IN_TEXT_BOX: [(KeyChord, &str); 4] = [
+    (
+        KeyChord::new(vk::F5, KeyModifiers::NONE),
+        "navigation.refresh",
+    ),
+    (
+        KeyChord::new(vk::LEFT, KeyModifiers::ALT),
+        "navigation.back",
+    ),
+    (
+        KeyChord::new(vk::RIGHT, KeyModifiers::ALT),
+        "navigation.forward",
+    ),
+    (
+        KeyChord::new(
+            b'N' as u16,
+            KeyModifiers::CONTROL.union(KeyModifiers::SHIFT),
+        ),
+        "file.new-folder",
+    ),
+];
+
 impl ShortcutMap {
     #[must_use]
     pub fn new() -> Self {
@@ -1269,6 +1322,36 @@ impl ShortcutMap {
             }
         }
         None
+    }
+
+    /// The command that a pressed chord runs, or `None` if the key press is not a shortcut.
+    ///
+    /// `types_text` tells that the keyboard layout turns the key press into a character, which
+    /// Windows reports as Ctrl+Alt for AltGr.
+    #[must_use]
+    pub fn command_for_key(
+        &self,
+        chord: KeyChord,
+        native_edit_focused: bool,
+        types_text: bool,
+    ) -> Option<&str> {
+        if types_text || Self::is_windows_reserved(chord) {
+            return None;
+        }
+        if let Some(binding) = self.find_by_chord(chord, ShortcutScope::Global) {
+            return Some(&binding.command_id);
+        }
+        if let Some(binding) = self.find_by_chord(chord, ShortcutScope::ActiveView) {
+            let id = binding.command_id.as_str();
+            return (is_shortcut_dispatch_allowed(ShortcutScope::ActiveView, native_edit_focused)
+                || USABLE_IN_TEXT_BOX.contains(&(chord, id)))
+            .then_some(id);
+        }
+        let (_, id) = ALIASES.into_iter().find(|(alias, _)| *alias == chord)?;
+        let removed = matches!(self.customizations.get(id), Some(None));
+        // A text box has its own redo.
+        let taken = native_edit_focused && id == K_REDO_COMMAND;
+        (!removed && !taken).then_some(id)
     }
 
     #[must_use]
@@ -1794,6 +1877,78 @@ pub fn command_display_glyph(command_id: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_key_press_runs_the_command_the_user_left_on_it() {
+        let mut registry = CommandRegistry::new();
+        assert!(register_baseline_commands(&mut registry, &|_| {
+            noop_handler()
+        }));
+        let mut map = ShortcutMap::new();
+        map.reset_defaults(&registry);
+        let ctrl = |key: u8| KeyChord::new(key.into(), KeyModifiers::CONTROL);
+        let ctrl_shift =
+            |key: u8| KeyChord::new(key.into(), KeyModifiers::CONTROL | KeyModifiers::SHIFT);
+        let plain = |key: u16| KeyChord::new(key, KeyModifiers::NONE);
+
+        for (chord, in_edit, expected) in [
+            (ctrl(b'T'), false, Some("navigation.new-tab")),
+            (ctrl_shift(b'T'), false, Some("navigation.reopen-tab")),
+            (ctrl(b'K'), true, Some("app.command-palette")),
+            (ctrl(b'E'), false, Some("search.focus")),
+            (plain(vk::F4), true, Some("navigation.focus-path")),
+            (ctrl(b'N'), false, Some("file.new_window")),
+            (ctrl(b'Y'), false, Some("edit.redo")),
+            (ctrl(b'Y'), true, None),
+            (ctrl(b'C'), false, Some("file.copy")),
+            (ctrl(b'C'), true, None),
+            (plain(vk::DELETE), true, None),
+            (plain(vk::F5), true, Some("navigation.refresh")),
+            (
+                KeyChord::new(vk::F4, KeyModifiers::ALT),
+                false,
+                None, // closes the window
+            ),
+            (
+                KeyChord::new(vk::SPACE, KeyModifiers::ALT),
+                false,
+                None, // opens the window menu
+            ),
+        ] {
+            assert_eq!(
+                map.command_for_key(chord, in_edit, false),
+                expected,
+                "{chord:?} in_edit={in_edit}"
+            );
+        }
+
+        assert!(map.remove("navigation.reopen-tab"));
+        assert_eq!(map.command_for_key(ctrl_shift(b'T'), false, false), None);
+        assert!(map.remove("search.focus"));
+        assert_eq!(map.command_for_key(ctrl(b'E'), false, false), None);
+        assert_eq!(map.command_for_key(ctrl(b'F'), false, false), None);
+        // A key given to another command wins over its built-in meaning.
+        assert_eq!(
+            map.rebind("file.duplicate", ctrl(b'K'), false),
+            RebindResult::Applied
+        );
+        assert_eq!(
+            map.command_for_key(ctrl(b'K'), false, false),
+            Some("file.duplicate")
+        );
+        assert_eq!(map.command_for_key(ctrl(b'K'), true, false), None);
+
+        let ctrl_alt_e = KeyChord::new(b'E'.into(), KeyModifiers::CONTROL | KeyModifiers::ALT);
+        assert_eq!(
+            map.rebind("item.open", ctrl_alt_e, false),
+            RebindResult::Applied
+        );
+        assert_eq!(
+            map.command_for_key(ctrl_alt_e, false, false),
+            Some("item.open")
+        );
+        assert_eq!(map.command_for_key(ctrl_alt_e, false, true), None);
+    }
 
     #[test]
     fn baseline_commands_shortcut_map_and_palette_search() {
