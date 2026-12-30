@@ -1,6 +1,7 @@
 //! Interactive Batch Rename Win32 dialog with live preview backed by
 //! `ff_ui_core::file_ops::compute_batch_rename_plan` (`BatchRenameDialog.*`).
 
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::Path;
 
@@ -10,7 +11,7 @@ use ff_ui_core::file_ops::{
 use ff_ui_core::ui_theme::get_ui_theme;
 use ff_ui_win32::dark_dialog::{DarkStrip, erase_dialog_background};
 use ff_ui_win32::extended_path::extended_length_path;
-use ff_ui_win32::guards::{OwnedHbrush, OwnedHfont};
+use ff_ui_win32::guards::{ModalOwnerGuard, OwnedHbrush, OwnedHfont};
 use ff_ui_win32::native_chrome::{
     NativeExplorerTheme, apply_immersive_dark_title_bar, apply_native_explorer_theme,
 };
@@ -30,20 +31,22 @@ use windows::Win32::UI::Controls::{
     LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMTEXTW, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR,
     LVS_EX_FULLROWSELECT, LVS_REPORT, LVS_SHOWSELALWAYS, LVS_SINGLESEL, WC_LISTVIEWW,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, GetFocus, IsWindowEnabled, SetFocus,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, BeginDeferWindowPos,
     CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBN_SELCHANGE, CBS_DROPDOWNLIST, CREATESTRUCTW,
     CreateWindowExW, DefWindowProcW, DeferWindowPos, DestroyWindow, DispatchMessageW, EN_CHANGE,
     ES_AUTOHSCROLL, EndDeferWindowPos, GWLP_USERDATA, GetMessageW, GetWindowLongPtrW,
-    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, HMENU, IDC_ARROW, IDCANCEL,
-    IsDialogMessageW, IsWindow, LoadCursorW, MSG, RegisterClassW, SW_SHOW, SWP_NOACTIVATE,
-    SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos,
-    SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CREATE,
-    WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_NCCREATE, WM_SETFONT, WM_SETTINGCHANGE, WM_THEMECHANGED,
-    WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN, WS_EX_CLIENTEDGE,
-    WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, HMENU, IDC_ARROW, IDCANCEL, IDOK,
+    IsDialogMessageW, IsWindow, KillTimer, LoadCursorW, MSG, RegisterClassW, SW_SHOW,
+    SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, WINDOW_STYLE, WM_CLOSE, WM_COMMAND,
+    WM_CREATE, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_CTLCOLORSTATIC, WM_DESTROY,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_NCCREATE, WM_SETFONT, WM_SETREDRAW, WM_SETTINGCHANGE,
+    WM_THEMECHANGED, WM_TIMER, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
+    WS_EX_CLIENTEDGE, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 use windows_core::PCWSTR;
 
@@ -64,6 +67,9 @@ const K_ID_CANCEL: usize = 114;
 const K_ID_STATUS: usize = 115;
 const K_ID_STEP_NUM: usize = 116;
 const BST_CHECKED_VAL: usize = 1;
+/// The preview follows typing after this pause: it looks up every proposed name on the disk.
+const K_PREVIEW_DELAY_MS: u32 = 150;
+const K_PREVIEW_TIMER: usize = 1;
 
 /// Facade struct exported as `BatchRenameDialog`.
 #[derive(Debug, Clone, Copy, Default)]
@@ -78,6 +84,9 @@ impl BatchRenameDialog {
 
 struct DialogState {
     sources: Vec<String>,
+    is_dir: HashMap<String, bool>,
+    /// The options changed after the plan was made.
+    preview_due: bool,
     plan: Vec<BatchRenameEntry>,
     result: Vec<(String, String)>,
     dark_theme: bool,
@@ -116,8 +125,14 @@ struct DialogState {
 
 impl DialogState {
     fn new(sources: Vec<String>, dark_theme: bool) -> Self {
+        let is_dir = sources
+            .iter()
+            .map(|p| (p.clone(), Path::new(p).is_dir()))
+            .collect();
         Self {
             sources,
+            is_dir,
+            preview_due: false,
             plan: Vec::new(),
             result: Vec::new(),
             dark_theme,
@@ -454,7 +469,7 @@ impl DialogState {
         self.plan = compute_batch_rename_plan(
             &self.sources,
             &opts,
-            |p| Path::new(p).is_dir(),
+            |p| self.is_dir.get(p).copied().unwrap_or(false),
             |p| {
                 let ext_w = to_wide_null(&extended_length_path(p));
                 // SAFETY: `ext_w` is NUL-terminated UTF-16.
@@ -467,6 +482,12 @@ impl DialogState {
 
         // SAFETY: Populating `SysListView32` preview rows via `LVM_*` messages.
         unsafe {
+            let _ = SendMessageW(
+                self.list_view,
+                WM_SETREDRAW,
+                Some(WPARAM(0)),
+                Some(LPARAM(0)),
+            );
             let _ = SendMessageW(
                 self.list_view,
                 LVM_DELETEALLITEMS,
@@ -528,6 +549,13 @@ impl DialogState {
                     Some(LPARAM((&raw mut sub2) as isize)),
                 );
             }
+            let _ = SendMessageW(
+                self.list_view,
+                WM_SETREDRAW,
+                Some(WPARAM(1)),
+                Some(LPARAM(0)),
+            );
+            let _ = InvalidateRect(Some(self.list_view), None, true);
         }
 
         let summary = if error_count > 0 {
@@ -767,9 +795,25 @@ unsafe extern "system" fn batch_rename_wnd_proc(
                 LRESULT(0)
             }
             WM_COMMAND => {
-                let id = wparam.0 & 0xFFFF;
+                let mut id = wparam.0 & 0xFFFF;
                 let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
+                if id == IDOK.0 as usize {
+                    // Enter acts on Cancel if that has the focus, and otherwise on Rename.
+                    id = if GetFocus() == state.cancel_btn {
+                        K_ID_CANCEL
+                    } else {
+                        K_ID_APPLY
+                    };
+                }
                 if id == K_ID_APPLY {
+                    if state.preview_due {
+                        let _ = KillTimer(Some(hwnd), K_PREVIEW_TIMER);
+                        state.preview_due = false;
+                        state.refresh_preview();
+                    }
+                    if !IsWindowEnabled(state.apply_btn).as_bool() {
+                        return LRESULT(0);
+                    }
                     state.result.clear();
                     for entry in &state.plan {
                         if !entry.has_error && entry.changed {
@@ -788,6 +832,12 @@ unsafe extern "system" fn batch_rename_wnd_proc(
                     return LRESULT(0);
                 }
                 if code == EN_CHANGE
+                    && SetTimer(Some(hwnd), K_PREVIEW_TIMER, K_PREVIEW_DELAY_MS, None) != 0
+                {
+                    state.preview_due = true;
+                    return LRESULT(0);
+                }
+                if code == EN_CHANGE
                     || code == CBN_SELCHANGE
                     || id == K_ID_REGEX
                     || id == K_ID_CASE_SENS
@@ -797,6 +847,14 @@ unsafe extern "system" fn batch_rename_wnd_proc(
                     return LRESULT(0);
                 }
                 DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+            WM_TIMER if wparam.0 == K_PREVIEW_TIMER => {
+                let _ = KillTimer(Some(hwnd), K_PREVIEW_TIMER);
+                if state.preview_due {
+                    state.preview_due = false;
+                    state.refresh_preview();
+                }
+                LRESULT(0)
             }
             WM_DPICHANGED => {
                 if lparam.0 != 0 {
@@ -897,7 +955,39 @@ pub fn show_batch_rename_dialog(
     if source_paths.is_empty() {
         return Vec::new();
     }
+    let mut state = DialogState::new(source_paths.to_vec(), dark_theme);
+    let dialog = create_batch_rename_window(owner, &mut state);
+    if dialog.0.is_null() {
+        return Vec::new();
+    }
 
+    // SAFETY: Running nested modal message loop while `owner` is disabled.
+    unsafe {
+        let _owner_guard = ModalOwnerGuard::new(owner);
+        let _ = ShowWindow(dialog, SW_SHOW);
+        let _ = SetForegroundWindow(dialog);
+        let _ = SetFocus(Some(state.find_edit));
+        let mut msg = MSG::default();
+        while !state.done
+            && IsWindow(Some(dialog)).as_bool()
+            && GetMessageW(&mut msg, None, 0, 0).as_bool()
+        {
+            if !IsDialogMessageW(dialog, &msg).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+
+    if state.confirmed {
+        state.result
+    } else {
+        Vec::new()
+    }
+}
+
+/// Creates the hidden dialog. It uses `state` until it is destroyed.
+fn create_batch_rename_window(owner: HWND, state: &mut DialogState) -> HWND {
     let class_name = to_wide_null("FastFilesBatchRenameDialog");
     // SAFETY: Registering the Batch Rename dialog window class once.
     let instance: HINSTANCE = unsafe { GetModuleHandleW(None).unwrap_or_default().into() };
@@ -930,10 +1020,9 @@ pub fn show_batch_rename_dialog(
     let x = owner_rect.left + ((owner_rect.right - owner_rect.left) - width) / 2;
     let y = owner_rect.top + ((owner_rect.bottom - owner_rect.top) - height) / 2;
 
-    let mut state = DialogState::new(source_paths.to_vec(), dark_theme);
     let title = to_wide_null("Batch Rename");
-    // SAFETY: `state` lives on this stack frame until the modal loop terminates.
-    let dialog = unsafe {
+    // SAFETY: The caller keeps `state` alive until the modal loop terminates.
+    unsafe {
         CreateWindowExW(
             WS_EX_DLGMODALFRAME,
             PCWSTR(class_name.as_ptr()),
@@ -946,38 +1035,60 @@ pub fn show_batch_rename_dialog(
             Some(owner),
             None,
             Some(instance),
-            Some((&raw mut state).cast::<c_void>()),
+            Some((state as *mut DialogState).cast::<c_void>()),
         )
         .unwrap_or_default()
-    };
-    if dialog.0.is_null() {
-        return Vec::new();
     }
+}
 
-    // SAFETY: Running nested modal message loop while `owner` is disabled.
-    unsafe {
-        let _ = EnableWindow(owner, false);
-        let _ = ShowWindow(dialog, SW_SHOW);
-        let _ = SetForegroundWindow(dialog);
-        let _ = SetFocus(Some(state.find_edit));
-        let mut msg = MSG::default();
-        while !state.done
-            && IsWindow(Some(dialog)).as_bool()
-            && GetMessageW(&mut msg, None, 0, 0).as_bool()
-        {
-            if !IsDialogMessageW(dialog, &msg).as_bool() {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enter_renames_by_the_text_typed_last_unless_cancel_has_the_focus() {
+        let dir = std::env::temp_dir().join(format!("ff_batch_enter_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let file = dir.join("a.txt");
+        std::fs::write(&file, b"x").expect("file");
+        let file = file.to_string_lossy().into_owned();
+        for cancel_focused in [false, true] {
+            let mut state = Box::new(DialogState::new(vec![file.clone()], true));
+            let state_ptr = &raw mut *state;
+            // SAFETY: `state` outlives the window, and the messages run on this thread.
+            unsafe {
+                let dialog = create_batch_rename_window(HWND::default(), &mut *state_ptr);
+                assert!(!dialog.0.is_null());
+                let enter = || {
+                    let _ = SendMessageW(
+                        dialog,
+                        WM_COMMAND,
+                        Some(WPARAM(IDOK.0 as usize)),
+                        Some(LPARAM(0)),
+                    );
+                };
+                enter();
+                assert!(IsWindow(Some(dialog)).as_bool(), "nothing to rename yet");
+                let prefix = to_wide_null("new_");
+                let _ = SetWindowTextW((*state_ptr).prefix_edit, PCWSTR(prefix.as_ptr()));
+                if cancel_focused {
+                    let _ = SetFocus(Some((*state_ptr).cancel_btn));
+                    if GetFocus() != (*state_ptr).cancel_btn {
+                        let _ = DestroyWindow(dialog);
+                        continue; // This session gives no window the focus.
+                    }
+                }
+                enter();
+                assert!(!IsWindow(Some(dialog)).as_bool());
             }
+            assert_eq!(state.confirmed, !cancel_focused);
+            let expected = if cancel_focused {
+                Vec::new()
+            } else {
+                vec![(file.clone(), "new_a.txt".to_owned())]
+            };
+            assert_eq!(state.result, expected);
         }
-        let _ = EnableWindow(owner, true);
-        let _ = SetForegroundWindow(owner);
-        let _ = SetFocus(Some(owner));
-    }
-
-    if state.confirmed {
-        state.result
-    } else {
-        Vec::new()
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

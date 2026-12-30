@@ -19,15 +19,16 @@ use windows::Win32::System::LibraryLoader::{
     GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
 use windows::Win32::UI::Controls::MARGINS;
+use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     TME_LEAVE, TME_NONCLIENT, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 use windows::Win32::UI::Shell::{ABM_GETSTATE, ABS_AUTOHIDE, APPBARDATA, SHAppBarMessage};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, GetSystemMetrics, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTMAXBUTTON,
-    HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, IsWindow, IsZoomed, NCCALCSIZE_PARAMS, PostMessageW,
-    SC_MAXIMIZE, SC_RESTORE, SM_CXPADDEDBORDER, SM_CYFRAME, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP,
-    WM_NCMOUSEMOVE, WM_SYSCOMMAND,
+    DefWindowProcW, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTLEFT, HTMAXBUTTON, HTRIGHT, HTTOP,
+    HTTOPLEFT, HTTOPRIGHT, IsWindow, IsZoomed, NCCALCSIZE_PARAMS, PostMessageW, SC_MAXIMIZE,
+    SC_RESTORE, SM_CXPADDEDBORDER, SM_CYFRAME, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSEMOVE,
+    WM_SYSCOMMAND,
 };
 use windows_core::{BOOL, HRESULT, PCSTR, PCWSTR};
 
@@ -466,7 +467,10 @@ pub fn handle_wm_nccalcsize(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> Optio
         }
         (*params_ptr).rgrc[0].top = orig_top;
         if IsZoomed(hwnd).as_bool() {
-            let frame_y = GetSystemMetrics(SM_CYFRAME) + GetSystemMetrics(SM_CXPADDEDBORDER);
+            // The frame is as thick as the monitor of the window makes it.
+            let dpi = GetDpiForWindow(hwnd);
+            let frame_y = GetSystemMetricsForDpi(SM_CYFRAME, dpi)
+                + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
             (*params_ptr).rgrc[0].top += frame_y;
             let mut abd = APPBARDATA {
                 cbSize: std::mem::size_of::<APPBARDATA>() as u32,

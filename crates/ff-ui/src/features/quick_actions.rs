@@ -9,7 +9,7 @@ use ff_protocol::windows_path::{strip_windows_path_prefix, windows_path_equal};
 use ff_ui_core::ui_theme::{UiMetrics, get_ui_theme};
 use ff_ui_win32::dark_dialog::erase_dialog_background;
 use ff_ui_win32::extended_path::strip_extended_length_prefix;
-use ff_ui_win32::guards::{GlobalLockGuard, OwnedHbrush, OwnedHfont};
+use ff_ui_win32::guards::{GlobalLockGuard, ModalOwnerGuard, OwnedHbrush, OwnedHfont};
 use ff_ui_win32::native_chrome::apply_immersive_dark_title_bar;
 use ff_ui_win32::ui_style::{system_high_contrast, to_colorref};
 use ff_ui_win32::util::{dpi_scale_for_window, from_wide, to_wide_null};
@@ -34,7 +34,7 @@ use windows::Win32::System::Ole::{OleGetClipboard, ReleaseStgMedium};
 use windows::Win32::System::Threading::{
     CREATE_NEW_CONSOLE, CreateProcessW, PROCESS_INFORMATION, STARTUPINFOW,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus, VK_ESCAPE};
+use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, VK_ESCAPE};
 use windows::Win32::UI::Shell::{
     DROPFILES, DragQueryFileW, HDROP, SHOpenFolderAndSelectItems, SHParseDisplayName, ShellExecuteW,
 };
@@ -43,10 +43,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, ES_AUTOHSCROLL, GWLP_USERDATA, GetMessageW, GetWindowLongPtrW, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, HMENU, IDC_ARROW, IDCANCEL, IDOK, IsDialogMessageW,
     LoadCursorW, MB_ICONERROR, MB_OK, MSG, MessageBoxW, RegisterClassExW, SW_SHOW, SW_SHOWNORMAL,
-    SendMessageW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TranslateMessage,
-    WINDOW_STYLE, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_NCCREATE, WM_SETFONT, WNDCLASSEXW, WS_CAPTION, WS_CHILD,
-    WS_CLIPCHILDREN, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    SendMessageW, SetWindowLongPtrW, ShowWindow, TranslateMessage, WINDOW_STYLE, WM_CLOSE,
+    WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_ERASEBKGND,
+    WM_KEYDOWN, WM_NCCREATE, WM_SETFONT, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_CLIPCHILDREN,
+    WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 use windows_core::PCWSTR;
 
@@ -1082,7 +1082,7 @@ pub fn prompt_for_leaf_name(owner: HWND, title: &str, initial_value: &str) -> Op
 
     // SAFETY: Running modal loop while `owner` is disabled.
     unsafe {
-        let _ = EnableWindow(owner, false);
+        let _owner_guard = ModalOwnerGuard::new(owner);
         let _ = ShowWindow(prompt, SW_SHOW);
         let mut msg = MSG::default();
         while !state.done && GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -1100,9 +1100,6 @@ pub fn prompt_for_leaf_name(owner: HWND, title: &str, initial_value: &str) -> Op
                 DispatchMessageW(&msg);
             }
         }
-        let _ = EnableWindow(owner, true);
-        let _ = SetForegroundWindow(owner);
-        let _ = SetFocus(Some(owner));
     }
 
     state.result

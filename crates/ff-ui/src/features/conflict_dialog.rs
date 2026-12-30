@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use ff_ui_core::file_ops::{ConflictChoice, ConflictDecision};
 use ff_ui_core::ui_theme::{ColorF, UiMetrics, UiTypeRole, get_ui_theme, ui_type_size};
 use ff_ui_win32::extended_path::{extended_length_path, strip_extended_length_prefix};
-use ff_ui_win32::guards::{OwnedHbrush, OwnedHfont};
+use ff_ui_win32::guards::{ModalOwnerGuard, OwnedHbrush, OwnedHfont};
 use ff_ui_win32::native_chrome::{
     NativeExplorerTheme, apply_immersive_dark_title_bar, apply_native_explorer_theme,
 };
@@ -33,16 +33,16 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_FOCUS, ODS_SELECTED, ODT_BUTTON};
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetFocus, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
     BM_GETCHECK, BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_OWNERDRAW, BS_PUSHBUTTON, CREATESTRUCTW,
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect,
-    GetDlgCtrlID, GetMessageW, GetWindowLongPtrW, GetWindowRect, IDC_ARROW, IDCANCEL,
+    GetDlgCtrlID, GetMessageW, GetWindowLongPtrW, GetWindowRect, IDC_ARROW, IDCANCEL, IDOK,
     IsDialogMessageW, IsWindow, LoadCursorW, MSG, RegisterClassW, SW_SHOW, SendMessageW,
-    SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TranslateMessage, WM_CLOSE, WM_COMMAND,
-    WM_CTLCOLORBTN, WM_CTLCOLORDLG, WM_CTLCOLORSTATIC, WM_DRAWITEM, WM_ERASEBKGND, WM_GETFONT,
-    WM_NCCREATE, WM_SETFONT, WM_SETTINGCHANGE, WM_THEMECHANGED, WNDCLASSW, WS_CAPTION, WS_CHILD,
-    WS_CLIPCHILDREN, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+    SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TranslateMessage, WINDOW_STYLE, WM_CLOSE,
+    WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLORDLG, WM_CTLCOLORSTATIC, WM_DRAWITEM, WM_ERASEBKGND,
+    WM_GETFONT, WM_NCCREATE, WM_SETFONT, WM_SETTINGCHANGE, WM_THEMECHANGED, WNDCLASSW, WS_CAPTION,
+    WS_CHILD, WS_CLIPCHILDREN, WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 
 #[link(name = "kernel32")]
@@ -61,6 +61,8 @@ const K_KEEP_BOTH: usize = 1003;
 const K_APPLY_ALL: usize = 1004;
 const K_HEADLINE_ID: i32 = 1100;
 const BST_CHECKED_VAL: usize = 1;
+const K_SS_NOPREFIX: u32 = 0x0080;
+const K_SS_ENDELLIPSIS: u32 = 0x4000;
 
 static DARK_THEME_ACTIVE: AtomicBool = AtomicBool::new(true);
 
@@ -373,7 +375,13 @@ unsafe extern "system" fn conflict_dialog_proc(
         };
 
         if message == WM_COMMAND {
-            let cmd = wparam.0 & 0xFFFF;
+            let mut cmd = wparam.0 & 0xFFFF;
+            if cmd == IDOK.0 as usize {
+                // Enter acts on the focused button, and otherwise on the safe default.
+                let focused = GetDlgCtrlID(GetFocus()) as usize;
+                let is_button = [K_REPLACE, K_KEEP_BOTH, IDCANCEL.0 as usize].contains(&focused);
+                cmd = if is_button { focused } else { K_SKIP };
+            }
             let choice = match cmd {
                 K_REPLACE => ConflictChoice::Replace,
                 K_SKIP => ConflictChoice::Skip,
@@ -521,7 +529,8 @@ fn create_static_control(
             Default::default(),
             PCWSTR(cls.as_ptr()),
             PCWSTR(txt.as_ptr()),
-            WS_CHILD | WS_VISIBLE,
+            // File names may contain `&`. A name that is too long ends in dots.
+            WS_CHILD | WS_VISIBLE | WINDOW_STYLE(K_SS_NOPREFIX | K_SS_ENDELLIPSIS),
             x,
             y,
             w,
@@ -863,7 +872,7 @@ pub fn show_conflict_dialog(owner: HWND, source: &str, destination: &str) -> Con
 
     // SAFETY: Running nested modal message loop while `owner` is disabled.
     unsafe {
-        let _ = EnableWindow(owner, false);
+        let _owner_guard = ModalOwnerGuard::new(owner);
         let _ = ShowWindow(dialog, SW_SHOW);
         let _ = SetForegroundWindow(dialog);
         let _ = SetFocus(Some(skip));
@@ -874,9 +883,6 @@ pub fn show_conflict_dialog(owner: HWND, source: &str, destination: &str) -> Con
                 DispatchMessageW(&msg);
             }
         }
-        let _ = EnableWindow(owner, true);
-        let _ = SetForegroundWindow(owner);
-        let _ = SetFocus(Some(owner));
     }
 
     // Keep unused import suppression clean.

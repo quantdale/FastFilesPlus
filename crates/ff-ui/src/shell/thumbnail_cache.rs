@@ -18,7 +18,7 @@ use ff_ui_win32::guards::{CoInitGuard, OwnedHandle, OwnedHbitmap};
 use ff_ui_win32::util::to_wide_null;
 use parking_lot::{Condvar, Mutex};
 
-use crate::worker_lane::WorkerPool;
+use crate::worker_lane::{K_IMAGE_WORKER_IDLE, WorkerPool};
 use windows::Win32::Foundation::{HWND, LPARAM, SIZE, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT,
@@ -540,11 +540,17 @@ unsafe impl Send for SharedState {}
 type CacheState = Arc<(Mutex<SharedState>, Condvar, Condvar, MetricsCounters)>;
 
 /// Marks the worker as gone however it ends, so the next request starts another.
-struct WorkerExitGuard(CacheState);
+struct WorkerExitGuard {
+    state: CacheState,
+    /// The worker said itself that it leaves, so another one may be running already.
+    signed_off: bool,
+}
 
 impl Drop for WorkerExitGuard {
     fn drop(&mut self) {
-        self.0.0.lock().worker_alive = false;
+        if !self.signed_off {
+            self.state.0.lock().worker_alive = false;
+        }
     }
 }
 
@@ -635,8 +641,11 @@ impl ThumbnailCache {
         let state = Arc::clone(&self.state);
         let resolver = self.resolver.clone();
         guard.worker_alive = self.pool.start("ff-thumbnail-cache", move || {
-            let _exit = WorkerExitGuard(Arc::clone(&state));
-            Self::worker_main(owner, state, resolver);
+            let mut exit = WorkerExitGuard {
+                state: Arc::clone(&state),
+                signed_off: false,
+            };
+            exit.signed_off = Self::worker_main(owner, state, resolver);
         });
     }
 
@@ -1093,7 +1102,12 @@ impl ThumbnailCache {
         Some(d2d_bitmap)
     }
 
-    fn worker_main(owner_raw: isize, state: CacheState, resolver: Option<ThumbnailResolver>) {
+    /// Returns whether the worker left because nothing was asked of it for a while.
+    fn worker_main(
+        owner_raw: isize,
+        state: CacheState,
+        resolver: Option<ThumbnailResolver>,
+    ) -> bool {
         let _co = CoInitGuard::sta();
         let (lock, work_cv, idle_cv, counters) = &*state;
 
@@ -1101,10 +1115,16 @@ impl ThumbnailCache {
             let (req, cancel_flag, max_bytes) = {
                 let mut guard = lock.lock();
                 while !guard.stopping.load(Ordering::Acquire) && guard.queue.is_empty() {
-                    work_cv.wait(&mut guard);
+                    let idle = work_cv
+                        .wait_for(&mut guard, K_IMAGE_WORKER_IDLE)
+                        .timed_out();
+                    if idle && guard.queue.is_empty() {
+                        guard.worker_alive = false;
+                        return true;
+                    }
                 }
                 if guard.stopping.load(Ordering::Acquire) {
-                    return;
+                    return false;
                 }
                 // LIFO-biased: newest visible items resolve first when scrolling quickly.
                 let Some(r) = guard.queue.pop_back() else {

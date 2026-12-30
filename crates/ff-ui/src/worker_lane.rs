@@ -89,6 +89,9 @@ impl Default for WorkerLifetimeConfig {
 pub const K_MAX_PREVIEW_WORKERS: usize = 16;
 /// Icon and thumbnail workers alive in this process, counted the same way.
 pub const K_MAX_IMAGE_WORKERS: usize = 16;
+/// An image worker without work ends after this time, so that other windows can have its place.
+pub const K_IMAGE_WORKER_IDLE: Duration =
+    Duration::from_millis(if cfg!(test) { 200 } else { 5000 });
 
 /// Admits detached workers up to a fixed number of live threads.
 ///

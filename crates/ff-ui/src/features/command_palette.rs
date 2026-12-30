@@ -31,21 +31,23 @@ use windows::Win32::Graphics::Gdi::{
     SetTextColor, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Accessibility::NotifyWinEvent;
 use windows::Win32::UI::Controls::{DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_SELECTED, ODT_LISTBOX};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, SetFocus, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_DROPSHADOW, CreateWindowExW, DefWindowProcW, DestroyWindow, EN_CHANGE,
-    ES_AUTOHSCROLL, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, GetWindowTextLengthW,
-    GetWindowTextW, HMENU, IDC_ARROW, IsWindow, IsWindowVisible, LB_ADDSTRING, LB_GETCOUNT,
-    LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, LB_SETITEMHEIGHT, LBN_DBLCLK, LBS_NOTIFY,
-    LBS_OWNERDRAWFIXED, LoadCursorW, RegisterClassExW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE,
-    SWP_NOZORDER, SendMessageW, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_ACTIVATE, WM_CHAR, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT,
-    WM_CTLCOLORLISTBOX, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND, WM_KEYDOWN,
-    WM_MEASUREITEM, WM_NCCREATE, WM_PAINT, WM_SETFONT, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN,
-    WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE, WS_VSCROLL,
+    ES_AUTOHSCROLL, EVENT_OBJECT_FOCUS, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW,
+    GetWindowTextLengthW, GetWindowTextW, HMENU, IDC_ARROW, IsWindow, IsWindowVisible,
+    LB_ADDSTRING, LB_GETCOUNT, LB_GETCURSEL, LB_RESETCONTENT, LB_SETCURSEL, LB_SETITEMHEIGHT,
+    LBN_DBLCLK, LBS_HASSTRINGS, LBS_NOTIFY, LBS_OWNERDRAWFIXED, LoadCursorW, OBJID_CLIENT,
+    RegisterClassExW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SendMessageW,
+    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_ACTIVATE, WM_CHAR, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_CTLCOLORLISTBOX, WM_DESTROY,
+    WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND, WM_KEYDOWN, WM_MEASUREITEM, WM_NCCREATE, WM_PAINT,
+    WM_SETFONT, WNDCLASSEXW, WS_CHILD, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+    WS_VSCROLL,
 };
 use windows_core::PCWSTR;
 
@@ -148,6 +150,9 @@ fn list_subclass_proc(
     lparam: LPARAM,
     state: &mut ListRedirectState,
 ) -> Option<LRESULT> {
+    if msg == K_WM_GETDLGCODE {
+        return Some(LRESULT(K_DLGC_WANTALLKEYS));
+    }
     if msg == WM_CHAR && !state.edit_hwnd.0.is_null() {
         // SAFETY: Redirecting character typing back to the single-line `EDIT`.
         unsafe {
@@ -925,7 +930,7 @@ unsafe extern "system" fn palette_frame_wnd_proc(
                     WS_CHILD
                         | WS_VISIBLE
                         | WS_VSCROLL
-                        | WINDOW_STYLE((LBS_OWNERDRAWFIXED | LBS_NOTIFY) as u32),
+                        | WINDOW_STYLE((LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_NOTIFY) as u32),
                     0,
                     0,
                     10,
@@ -1082,6 +1087,13 @@ unsafe extern "system" fn palette_frame_wnd_proc(
                             LB_SETCURSEL,
                             Some(WPARAM(next as usize)),
                             Some(LPARAM(0)),
+                        );
+                        // The edit box keeps the focus, so screen readers are told of the row.
+                        NotifyWinEvent(
+                            EVENT_OBJECT_FOCUS,
+                            inner.list,
+                            OBJID_CLIENT.0,
+                            next as i32 + 1,
                         );
                     }
                     return LRESULT(0);

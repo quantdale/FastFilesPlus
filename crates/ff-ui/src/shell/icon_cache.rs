@@ -14,7 +14,7 @@ use ff_ui_win32::guards::{CoInitGuard, OwnedHicon};
 use ff_ui_win32::util::{dpi_scale_for_window, to_wide_null};
 use parking_lot::{Condvar, Mutex};
 
-use crate::worker_lane::WorkerPool;
+use crate::worker_lane::{K_IMAGE_WORKER_IDLE, WorkerPool};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::{
     D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT,
@@ -226,11 +226,17 @@ unsafe impl Send for SharedState {}
 type CacheState = Arc<(Mutex<SharedState>, Condvar, IconMetricsCounters)>;
 
 /// Marks the worker as gone however it ends, so the next request starts another.
-struct WorkerExitGuard(CacheState);
+struct WorkerExitGuard {
+    state: CacheState,
+    /// The worker said itself that it leaves, so another one may be running already.
+    signed_off: bool,
+}
 
 impl Drop for WorkerExitGuard {
     fn drop(&mut self) {
-        self.0.0.lock().worker_alive = false;
+        if !self.signed_off {
+            self.state.0.lock().worker_alive = false;
+        }
     }
 }
 
@@ -318,8 +324,11 @@ impl IconCache {
         let state = Arc::clone(&self.state);
         let resolver = self.resolver.clone();
         guard.worker_alive = self.pool.start("ff-icon-cache", move || {
-            let _exit = WorkerExitGuard(Arc::clone(&state));
-            Self::worker_main(owner, state, resolver);
+            let mut exit = WorkerExitGuard {
+                state: Arc::clone(&state),
+                signed_off: false,
+            };
+            exit.signed_off = Self::worker_main(owner, state, resolver);
         });
     }
 
@@ -622,7 +631,8 @@ impl IconCache {
         Some(d2d_bitmap)
     }
 
-    fn worker_main(owner_raw: isize, state: CacheState, resolver: Option<IconResolver>) {
+    /// Returns whether the worker left because nothing was asked of it for a while.
+    fn worker_main(owner_raw: isize, state: CacheState, resolver: Option<IconResolver>) -> bool {
         let _co = CoInitGuard::sta();
         let (lock, cv, counters) = &*state;
 
@@ -630,10 +640,14 @@ impl IconCache {
             let (req, cancel_flag) = {
                 let mut guard = lock.lock();
                 while !guard.stopping.load(Ordering::Acquire) && guard.queue.is_empty() {
-                    cv.wait(&mut guard);
+                    let idle = cv.wait_for(&mut guard, K_IMAGE_WORKER_IDLE).timed_out();
+                    if idle && guard.queue.is_empty() {
+                        guard.worker_alive = false;
+                        return true;
+                    }
                 }
                 if guard.stopping.load(Ordering::Acquire) {
-                    return;
+                    return false;
                 }
                 // LIFO-biased: newest visible extensions resolve first under scroll churn.
                 let Some(r) = guard.queue.pop_back() else {
@@ -893,6 +907,35 @@ impl Drop for IconCache {
 #[cfg(test)]
 mod drive_icon_tests {
     use super::*;
+
+    /// A window that needs no more Icons must not keep the last place from another one.
+    #[test]
+    fn an_idle_worker_gives_its_place_to_another_window_and_starts_again() {
+        let pool = WorkerPool::new(
+            1,
+            crate::worker_lane::WorkerLifetimeConfig::default().spawner,
+        );
+        let cache = || {
+            IconCache::with_pool(
+                HWND::default(),
+                IconCacheBudget::default(),
+                Some(Arc::new(|_, _| None)),
+                pool.clone(),
+            )
+        };
+        let resolved = |cache: &IconCache, name: &str, count: u64| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while cache.state.2.resolutions_started.load(Ordering::Relaxed) < count {
+                assert!(std::time::Instant::now() < deadline, "{name} was not resolved");
+                cache.prefetch(name);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        };
+        let (first, second) = (cache(), cache());
+        resolved(&first, "one", 1);
+        resolved(&second, "two", 1);
+        resolved(&first, "three", 2);
+    }
 
     #[test]
     fn only_drive_roots_use_a_drive_icon() {

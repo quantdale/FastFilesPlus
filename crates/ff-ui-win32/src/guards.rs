@@ -16,9 +16,11 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetActiveWindow, SetFocus};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DestroyIcon, DestroyMenu, DestroyWindow, HICON, HMENU, IsWindow, WM_NCDESTROY,
+    DestroyIcon, DestroyMenu, DestroyWindow, HICON, HMENU, IsWindow, SetForegroundWindow,
+    WM_NCDESTROY,
 };
 use windows_core::HRESULT;
 
@@ -56,6 +58,45 @@ impl Drop for OwnedHandle {
             // SAFETY: `self.0` is a valid owned kernel handle not yet closed.
             unsafe {
                 let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+/// Keeps the owner of a modal dialog disabled while the dialog is open.
+///
+/// A dialog can open while another one of the same owner is open. The owner then stays disabled
+/// until the first one closes, and the first one becomes active again.
+#[derive(Debug)]
+pub struct ModalOwnerGuard {
+    owner: HWND,
+    /// The dialog that had disabled the owner before.
+    outer_dialog: Option<HWND>,
+}
+
+impl ModalOwnerGuard {
+    #[must_use]
+    pub fn new(owner: HWND) -> Self {
+        // SAFETY: Both calls accept any handle and only affect windows of this thread.
+        let (active, was_disabled) =
+            unsafe { (GetActiveWindow(), EnableWindow(owner, false).as_bool()) };
+        Self {
+            owner,
+            outer_dialog: was_disabled.then_some(active),
+        }
+    }
+}
+
+impl Drop for ModalOwnerGuard {
+    fn drop(&mut self) {
+        // SAFETY: These calls fail harmlessly for a window that no longer exists.
+        unsafe {
+            if let Some(dialog) = self.outer_dialog {
+                let _ = SetForegroundWindow(dialog);
+            } else {
+                let _ = EnableWindow(self.owner, true);
+                let _ = SetForegroundWindow(self.owner);
+                let _ = SetFocus(Some(self.owner));
             }
         }
     }
@@ -784,6 +825,41 @@ mod tests {
         assert!(co.is_valid());
         drop(co);
         drop(ole);
+    }
+
+    #[test]
+    fn a_nested_dialog_leaves_the_owner_disabled_for_the_outer_one() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, WINDOW_EX_STYLE, WS_OVERLAPPED,
+        };
+        // SAFETY: Creating a hidden window of a system class on this thread.
+        let owner = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                windows_core::w!("STATIC"),
+                windows_core::w!(""),
+                WS_OVERLAPPED,
+                0,
+                0,
+                10,
+                10,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .expect("window");
+        let _window = OwnedHwnd::from_raw(owner);
+        // SAFETY: Querying a live window.
+        let enabled = || unsafe { IsWindowEnabled(owner).as_bool() };
+        let outer = ModalOwnerGuard::new(owner);
+        let inner = ModalOwnerGuard::new(owner);
+        drop(inner);
+        assert!(!enabled(), "the outer dialog is still open");
+        drop(outer);
+        assert!(enabled());
     }
 
     #[test]
