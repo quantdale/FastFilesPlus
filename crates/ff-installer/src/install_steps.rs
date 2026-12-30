@@ -1266,6 +1266,11 @@ fn restore_service_state(install_dir: &Path, scratch_dir: &Path, client_group_si
             return false;
         };
         let signers = approved_signers_for_payload(name);
+        // The upgrade may have stopped before it replaced this one. That matters for Setup itself:
+        // Windows does not let the image of a running program be replaced.
+        if open_trusted_package_file(install_dir, name, expected, &signers, None).is_some() {
+            continue;
+        }
         let Some(trusted) = open_trusted_package_file(&payload_dir, name, expected, &signers, None)
         else {
             eprintln!("FastFilesSetup: rollback failed to restore {name}");
@@ -1544,6 +1549,7 @@ pub fn run_install(client_user: Option<&str>) -> i32 {
         eprintln!("FastFilesSetup: failed to create/populate the authorized client group");
         return 1;
     }
+    println!("FastFilesSetup: {user_name} may use the index service");
     let Some(client_group_sid) = lookup_account_sid(AUTHORIZED_CLIENT_GROUP_NAME) else {
         eprintln!("FastFilesSetup: authorized client group did not resolve after creation");
         return 1;
