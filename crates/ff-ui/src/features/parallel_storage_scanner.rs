@@ -2321,9 +2321,25 @@ impl Drop for ActiveSessionCleanupGuard {
         if !st.shutdown
             && st.active_session.is_none()
             && st.in_flight_coordinators < K_MAX_RETIRED_SCANS
-            && let Some(next_req) = st.pending_replacement.take()
+            && let Some(mut next_req) = st.pending_replacement.take()
         {
-            let _ = self.runtime.spawn_session_locked(&mut st, next_req);
+            // Its caller was told that the scan starts, so a failure has to be reported as its
+            // end. Outside the lock, since the callback is foreign code.
+            let callback = next_req.callback.take().map(Arc::new);
+            if let Some(cb) = callback.as_ref().map(Arc::clone) {
+                next_req.callback = Some(Box::new(move |event| cb(event)));
+            }
+            let started = self.runtime.spawn_session_locked(&mut st, next_req);
+            drop(st);
+            if !started && let Some(cb) = callback {
+                cb(ScanEvent::Finished {
+                    state: ScanTerminalState::Failed,
+                    files: 0,
+                    folders: 0,
+                    bytes: 0,
+                    tree: None,
+                });
+            }
         }
         self.runtime.cv.notify_all();
     }
@@ -4197,6 +4213,62 @@ mod tests {
             *final_winner.lock(),
             Some((ScanTerminalState::Completed, Some(16)))
         );
+        drop(scanner);
+        pool.shutdown_and_join();
+    }
+
+    #[test]
+    fn a_queued_scan_that_cannot_start_reports_its_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_string_lossy().into_owned();
+        // Keeps every coordinator from starting its work until the test drops the sender.
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let spawned = std::sync::atomic::AtomicUsize::new(0);
+        let spawn = default_thread_spawner();
+        let pool = ScannerWorkerPool::with_spawner(1, default_thread_spawner());
+        let scanner = ParallelStorageScanner::with_pool_and_coord_spawner(
+            Arc::clone(&pool),
+            Arc::new(move |name, body| {
+                if spawned.fetch_add(1, Ordering::AcqRel) < K_MAX_RETIRED_SCANS {
+                    let gate = Arc::clone(&release_rx);
+                    spawn(
+                        name,
+                        Box::new(move || {
+                            let _ = gate.lock().recv();
+                            body();
+                        }),
+                    )
+                } else {
+                    Err(io::Error::other("no more threads"))
+                }
+            }),
+        );
+        for _ in 0..K_MAX_RETIRED_SCANS {
+            assert!(scanner.start_scan(&root, None, ScanOptions::default()));
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = Mutex::new(tx);
+        // Accepted, but only queued: too many scans are winding down.
+        assert!(scanner.start_scan_events(
+            &root,
+            Some(Box::new(move |event| {
+                let _ = tx.lock().send(event);
+            })),
+            ScanOptions::default(),
+        ));
+        assert!(scanner.has_pending_replacement());
+        drop(release_tx);
+        let event = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the queued scan must end");
+        assert!(matches!(
+            event,
+            ScanEvent::Finished {
+                state: ScanTerminalState::Failed,
+                ..
+            }
+        ));
         drop(scanner);
         pool.shutdown_and_join();
     }
