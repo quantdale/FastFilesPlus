@@ -479,18 +479,29 @@ fn copy_cancellable<R: Read, W: Write>(
     Ok(())
 }
 
+/// What went into a new ZIP, and what did not.
+#[derive(Default)]
+struct ZipCounts {
+    files: usize,
+    /// Links, junctions and other reparse points. Following them could loop or leave the
+    /// selection, so they are not stored; the summary says so.
+    left_out: usize,
+}
+
 fn add_path_to_zip<W: Write + io::Seek>(
     writer: &mut ZipWriter<W>,
     src_path: &Path,
     archive_rel: &str,
     cancelled: &AtomicBool,
-) -> Result<usize, String> {
+    counts: &mut ZipCounts,
+) -> Result<(), String> {
     if cancelled.load(Ordering::Relaxed) {
         return Err("Operation cancelled.".to_owned());
     }
     let meta = fs::symlink_metadata(src_path).map_err(|e| e.to_string())?;
     if is_reparse_or_symlink(&meta) {
-        return Ok(0);
+        counts.left_out += 1;
+        return Ok(());
     }
     if meta.is_dir() {
         let dir_name = if archive_rel.ends_with('/') {
@@ -502,7 +513,6 @@ fn add_path_to_zip<W: Write + io::Seek>(
         writer
             .add_directory(dir_name, opts)
             .map_err(|e| e.to_string())?;
-        let mut count = 0usize;
         for entry in fs::read_dir(src_path).map_err(|e| e.to_string())? {
             if cancelled.load(Ordering::Relaxed) {
                 return Err("Operation cancelled.".to_owned());
@@ -510,9 +520,9 @@ fn add_path_to_zip<W: Write + io::Seek>(
             let entry = entry.map_err(|e| e.to_string())?;
             let child_name = entry.file_name().to_string_lossy().into_owned();
             let child_rel = format!("{archive_rel}/{child_name}");
-            count += add_path_to_zip(writer, &entry.path(), &child_rel, cancelled)?;
+            add_path_to_zip(writer, &entry.path(), &child_rel, cancelled, counts)?;
         }
-        return Ok(count);
+        return Ok(());
     }
 
     let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
@@ -521,7 +531,8 @@ fn add_path_to_zip<W: Write + io::Seek>(
         .map_err(|e| e.to_string())?;
     let mut f = File::open(src_path).map_err(|e| e.to_string())?;
     copy_cancellable(&mut f, writer, cancelled)?;
-    Ok(1)
+    counts.files += 1;
+    Ok(())
 }
 
 /// Synchronously compresses `source_paths` into a new ZIP inside `destination_directory`.
@@ -600,23 +611,20 @@ fn compress_to_zip_with_limit(
 
     let file = guard.take_file().expect("reserved file handle");
     let mut writer = ZipWriter::new(file);
-    let mut file_count = 0usize;
+    let mut counts = ZipCounts::default();
     for src in source_paths {
         let p = Path::new(src);
         let Some(leaf) = p.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        match add_path_to_zip(&mut writer, p, leaf, cancelled) {
-            Ok(n) => file_count += n,
-            Err(err) => {
-                drop(writer);
-                let summary = combine_error_and_cleanup(err, guard.cleanup());
-                return ArchiveOperationResult {
-                    succeeded: false,
-                    summary,
-                    output_path: String::new(),
-                };
-            }
+        if let Err(err) = add_path_to_zip(&mut writer, p, leaf, cancelled, &mut counts) {
+            drop(writer);
+            let summary = combine_error_and_cleanup(err, guard.cleanup());
+            return ArchiveOperationResult {
+                succeeded: false,
+                summary,
+                output_path: String::new(),
+            };
         }
     }
 
@@ -638,11 +646,21 @@ fn compress_to_zip_with_limit(
         }
     }
 
+    let plural = |n: usize| if n == 1 { "" } else { "s" };
+    let left_out = match counts.left_out {
+        0 => String::new(),
+        n => format!(
+            "; {n} link{} or cloud item{} left out",
+            plural(n),
+            plural(n)
+        ),
+    };
     ArchiveOperationResult {
         succeeded: true,
         summary: format!(
-            "Created {out_name} ({file_count} file{})",
-            if file_count == 1 { "" } else { "s" }
+            "Created {out_name} ({} file{}{left_out})",
+            counts.files,
+            plural(counts.files)
         ),
         output_path: out_str,
     }
