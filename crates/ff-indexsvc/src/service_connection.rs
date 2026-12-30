@@ -39,7 +39,9 @@ use crate::service_worker_lifecycle::{
 use crate::staleness_monitor::check_staleness_now;
 use crate::usn_journal_reader::run_usn_journal_stream;
 use crate::volume_enumeration::{enumerate_fixed_ntfs_volumes, resolve_volume_id_to_drive_letter};
-use crate::volume_scanner::{ScanRunResult, run_volume_scan};
+use crate::volume_scanner::{
+    ScanRunResult, ScanTerminalOutcome, run_volume_scan, send_scan_terminal,
+};
 use crate::write_deadline::{write_empty_frame_with_deadline, write_frame_with_deadline};
 
 const K_INBOUND_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
@@ -112,6 +114,29 @@ fn send_scan_attempt_started(
         &payload,
         Some(transport_failed),
     )
+}
+
+/// Tells the client that its scan of `volume_id` cannot run now because another connection is
+/// scanning that volume; the client tries again later. Returns `false` if the connection must end.
+pub fn refuse_volume_scan(
+    pipe: &OwnedHandle,
+    write_mutex: &Mutex<()>,
+    volume_id: VolumeId,
+    negotiated_version: ProtocolVersion,
+    transport_failed: &AtomicBool,
+) -> bool {
+    // A client that knows the barrier ignores results that arrive before it.
+    apply_scan_attempt_barrier(supports_scan_attempt_started(negotiated_version), || {
+        send_scan_attempt_started(pipe, write_mutex, volume_id, transport_failed)
+    }) == ScanAttemptBarrierDecision::Proceed
+        && send_scan_terminal(
+            pipe.as_handle(),
+            write_mutex,
+            volume_id,
+            negotiated_version,
+            false,
+            Some(transport_failed),
+        ) == ScanTerminalOutcome::FailureTerminalDelivered
 }
 
 fn perform_handshake(
@@ -310,9 +335,20 @@ pub fn run_ctrl_connection(
                     else {
                         break;
                     };
-                    if !registry.try_mark_volume_scan_started(connection_id, request.volume_id) {
+                    let Some(lease_token) =
+                        registry.try_acquire_volume_scan_lease(connection_id, request.volume_id)
+                    else {
+                        if refuse_volume_scan(
+                            &pipe,
+                            &write_mutex,
+                            request.volume_id,
+                            negotiated_version,
+                            &transport_failed,
+                        ) {
+                            continue;
+                        }
                         break;
-                    }
+                    };
                     stop_and_join(&mut active_scans, request.volume_id.0);
 
                     if apply_scan_attempt_barrier(
@@ -335,6 +371,7 @@ pub fn run_ctrl_connection(
                     let worker_pipe = Arc::clone(&pipe);
                     let worker_mutex = Arc::clone(&write_mutex);
                     let worker_transport = Arc::clone(&transport_failed);
+                    let worker_registry = Arc::clone(registry);
                     let volume_id = request.volume_id;
                     let resume_cursor = request.resume_cursor;
                     let low_priority = (request.flags
@@ -387,6 +424,11 @@ pub fn run_ctrl_connection(
                                     );
                                 },
                             );
+                            let _ = worker_registry.release_volume_scan_lease(
+                                connection_id,
+                                volume_id,
+                                lease_token,
+                            );
                         }) {
                         Ok(handle) => {
                             active_scans.push(ActiveWorker {
@@ -405,10 +447,12 @@ pub fn run_ctrl_connection(
                     let Some(request) = StopVolumeScanRequest::decode(&frame.payload) else {
                         break;
                     };
-                    if !registry.try_stop_volume_scan(connection_id, request.volume_id) {
+                    if registry.is_volume_scan_owned_by_other(connection_id, request.volume_id) {
                         break;
                     }
+                    // The scan may have ended, and given the volume up, while the request was sent.
                     stop_and_join(&mut active_scans, request.volume_id.0);
+                    let _ = registry.try_stop_volume_scan(connection_id, request.volume_id);
                 }
 
                 MessageType::OpenUsnJournal => {

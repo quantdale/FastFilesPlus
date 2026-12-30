@@ -5,7 +5,8 @@
 //! and `ScanWorkerBoundary` panic/error handling (`catch_unwind` never emitting
 //! `ScanComplete`).
 
-use std::os::windows::io::AsHandle;
+use std::io::Read;
+use std::os::windows::io::{AsHandle, IntoRawHandle};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -14,7 +15,7 @@ use ff_indexsvc::connection_registry::ConnectionRegistry;
 use ff_indexsvc::journal_worker_boundary::{JournalWorkerSignal, run_journal_worker_boundary};
 use ff_indexsvc::scan_attempt_barrier::{ScanAttemptBarrierDecision, apply_scan_attempt_barrier};
 use ff_indexsvc::scan_worker_boundary::{ScanWorkerExceptionKind, run_scan_worker_boundary};
-use ff_indexsvc::service_connection::decode_start_volume_scan_for_version;
+use ff_indexsvc::service_connection::{decode_start_volume_scan_for_version, refuse_volume_scan};
 use ff_indexsvc::service_worker_lifecycle::{ActiveWorker, reap_finished_workers};
 use ff_indexsvc::usn_journal_reader::JournalStreamOutcome;
 use ff_indexsvc::volume_scanner::ScanRunResult;
@@ -408,4 +409,39 @@ fn j1_journal_worker_boundary_releases_ownership_reaps_dead_workers_and_signals_
     }
     assert_eq!(reaped, vec![v1_id.0]);
     assert!(workers.is_empty());
+}
+
+#[test]
+fn e4_scan_of_a_volume_in_use_is_answered_and_keeps_the_connection() {
+    let volume = VolumeId(4);
+    let refuse = |version| {
+        let (mut reader, writer) = std::io::pipe().expect("pipe");
+        // SAFETY: `into_raw_handle` gives up the only owner of a valid pipe handle.
+        let pipe =
+            unsafe { ff_ipc::handle::OwnedHandle::from_raw(writer.into_raw_handle()) }.unwrap();
+        let failed = AtomicBool::new(false);
+        let answered = refuse_volume_scan(&pipe, &Mutex::new(()), volume, version, &failed);
+        assert!(!failed.load(Ordering::Acquire));
+        drop(pipe);
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).expect("read frames");
+        let mut types = Vec::new();
+        while !bytes.is_empty() {
+            let header = ff_protocol::frame::FrameHeader::from_le_bytes(
+                bytes[..FRAME_HEADER_SIZE].try_into().unwrap(),
+            );
+            types.push(header.message_type);
+            bytes.drain(..header.total_length as usize);
+        }
+        (answered, types)
+    };
+    let started = MessageType::ScanAttemptStarted.to_u16();
+    let failed = MessageType::ScanFailed.to_u16();
+    assert_eq!(
+        refuse(ProtocolVersion::new(2, 3)),
+        (true, vec![started, failed])
+    );
+    assert_eq!(refuse(ProtocolVersion::new(2, 2)), (true, vec![failed]));
+    // An older engine cannot be told, so its connection still has to end.
+    assert_eq!(refuse(ProtocolVersion::new(1, 0)), (false, Vec::new()));
 }

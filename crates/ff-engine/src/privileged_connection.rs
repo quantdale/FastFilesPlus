@@ -82,6 +82,11 @@ const K_REVALIDATION_INTERVAL: Duration = Duration::from_secs(20);
 const K_HEARTBEAT_ACK_TIMEOUT: Duration = Duration::from_secs(10);
 const K_INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 const K_MAX_BACKOFF: Duration = Duration::from_secs(60);
+/// A connection the service ends sooner than this counts as refused, for example because the engine
+/// of another signed-in user already follows the same drives.
+const K_REFUSED_CONNECTION_LIFETIME: Duration = Duration::from_secs(60);
+/// Every attempt interrupts the engine's own crawl, so refusals end in rare attempts.
+const K_MAX_REFUSED_BACKOFF: Duration = Duration::from_secs(15 * 60);
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -162,6 +167,8 @@ struct SharedState {
     state: AtomicU8,
     running: AtomicBool,
     idle_dropped: AtomicBool,
+    /// The engine itself ended the connection in order to open a new one.
+    reconnect_now: AtomicBool,
     negotiated_major: AtomicU16,
     negotiated_minor: AtomicU16,
     write_mutex: Mutex<()>,
@@ -203,6 +210,7 @@ impl PrivilegedConnection {
                 state: AtomicU8::new(ConnectionState::Disconnected as u8),
                 running: AtomicBool::new(false),
                 idle_dropped: AtomicBool::new(false),
+                reconnect_now: AtomicBool::new(false),
                 negotiated_major: AtomicU16::new(0),
                 negotiated_minor: AtomicU16::new(0),
                 write_mutex: Mutex::new(()),
@@ -383,6 +391,7 @@ impl PrivilegedConnection {
     }
 
     pub fn reset_for_scan_authority(&self) {
+        self.shared.reconnect_now.store(true, Ordering::Release);
         self.shared.idle_dropped.store(false, Ordering::Release);
         let _ = self.shared.shutdown_event.set();
         set_state(
@@ -1158,6 +1167,9 @@ fn active_loop(shared: &Arc<SharedState>, pipe: &Arc<OwnedHandle>) {
                     break;
                 }
             }
+            // Ends the wait between heartbeats, so that a lost connection is noticed at once.
+            let _wake = reader_shared.wake_mutex.lock();
+            reader_shared.wake_cv.notify_all();
         })
         .ok();
 
@@ -1272,8 +1284,21 @@ fn active_loop(shared: &Arc<SharedState>, pipe: &Arc<OwnedHandle>) {
     }
 }
 
+/// Waits until `delay` has passed or the loop is woken. Returns whether it was woken.
+fn wait_before_connecting(shared: &SharedState, delay: Duration) -> bool {
+    let mut wake = shared.wake_mutex.lock();
+    let deadline = Instant::now() + delay;
+    while !*wake && shared.running.load(Ordering::Acquire) {
+        if shared.wake_cv.wait_until(&mut wake, deadline).timed_out() {
+            break;
+        }
+    }
+    std::mem::take(&mut *wake)
+}
+
 fn run_loop(shared: &Arc<SharedState>) {
     let mut backoff = K_INITIAL_BACKOFF;
+    let mut refused_backoff = K_INITIAL_BACKOFF;
     while shared.running.load(Ordering::Acquire) {
         if shared.idle_dropped.load(Ordering::Acquire) {
             let mut wake = shared.wake_mutex.lock();
@@ -1288,16 +1313,7 @@ fn run_loop(shared: &Arc<SharedState>) {
             if !shared.running.load(Ordering::Acquire) {
                 break;
             }
-            let mut wake = shared.wake_mutex.lock();
-            let deadline = Instant::now() + backoff;
-            while !*wake && shared.running.load(Ordering::Acquire) {
-                if shared.wake_cv.wait_until(&mut wake, deadline).timed_out() {
-                    break;
-                }
-            }
-            let was_woken = *wake;
-            *wake = false;
-            backoff = if was_woken {
+            backoff = if wait_before_connecting(shared, backoff) {
                 K_INITIAL_BACKOFF
             } else {
                 (backoff * 2).min(K_MAX_BACKOFF)
@@ -1306,7 +1322,24 @@ fn run_loop(shared: &Arc<SharedState>) {
         };
 
         backoff = K_INITIAL_BACKOFF;
+        shared.reconnect_now.store(false, Ordering::Release);
+        let connected_at = Instant::now();
         active_loop(shared, &pipe);
+        drop(pipe);
+
+        if shared.idle_dropped.load(Ordering::Acquire)
+            || shared.reconnect_now.swap(false, Ordering::AcqRel)
+        {
+            continue;
+        }
+        if connected_at.elapsed() >= K_REFUSED_CONNECTION_LIFETIME {
+            refused_backoff = K_INITIAL_BACKOFF;
+        }
+        refused_backoff = if wait_before_connecting(shared, refused_backoff) {
+            K_INITIAL_BACKOFF
+        } else {
+            (refused_backoff * 2).min(K_MAX_REFUSED_BACKOFF)
+        };
     }
 
     set_state(

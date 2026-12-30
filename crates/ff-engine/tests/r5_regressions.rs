@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::ptr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -3474,4 +3474,50 @@ fn z4_shared_failing_directory_delivers_error_to_all_queued_requesters() {
     server.stop();
     publisher.stop();
     pipeline.close();
+}
+
+/// A service that drops every connection right away, as it does with a second signed-in user's
+/// engine, must not be hammered: each attempt also interrupts the engine's own crawl.
+#[test]
+fn p4_refused_engine_connects_less_and_less_often() {
+    let tmp = TempDir::new().expect("tempdir");
+    let pipe_name = format!(r"\\.\pipe\FastFiles.P4.{}", unique_token("refused"));
+    let sd = build_current_user_pipe_security_descriptor().expect("pipe SD");
+    let sa = sd.as_security_attributes();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&connections);
+    let listener = PipeListener::new();
+    listener
+        .start_with_shutdown(&pipe_name, Some(&sa), 4, move |server_pipe, shutdown| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let _ = read_svc_frame(&server_pipe, &shutdown, deadline);
+            let ack = HandshakeAckPayload {
+                negotiated_version: ProtocolVersion { major: 2, minor: 3 },
+            };
+            let _ = PipeFraming::write_frame_overlapped(
+                &server_pipe,
+                MessageType::HandshakeAck.to_u16(),
+                &ack.to_le_bytes(),
+                Some(shutdown.as_ref()),
+                Some(deadline),
+            );
+            counted.fetch_add(1, Ordering::AcqRel);
+            // SAFETY: `server_pipe` is an open server pipe handle owned by this worker.
+            unsafe {
+                let _ = FlushFileBuffers(server_pipe.as_raw());
+                let _ = DisconnectNamedPipe(server_pipe.as_raw());
+            }
+        })
+        .expect("start mock service pipe");
+
+    let conn = PrivilegedConnection::new();
+    conn.set_control_pipe_name_for_testing(pipe_name);
+    conn.set_service_identity_verifier_for_testing(Arc::new(|_| true));
+    conn.start(tmp.path().to_path_buf(), Arc::new(|_, _| {}));
+    thread::sleep(Duration::from_secs(5));
+    conn.stop();
+    listener.stop();
+    // At once, then after about 1 and 2 more seconds.
+    let count = connections.load(Ordering::Acquire);
+    assert!((2..=4).contains(&count), "{count} connections in 5 s");
 }
