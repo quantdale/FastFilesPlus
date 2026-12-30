@@ -4,7 +4,8 @@ use std::mem::size_of;
 use std::path::{Path, PathBuf};
 
 use ff_installer::install_steps::{
-    approved_signers_for_payload, query_install_status, run_install, run_uninstall,
+    approved_signers_for_payload, get_current_user_sam_name, query_install_status, run_install,
+    run_uninstall,
 };
 use ff_setup::authenticode::verify_authenticode_and_get_thumbprint_at_path;
 use ff_setup::identifiers::SETUP_EXE_NAME;
@@ -268,19 +269,43 @@ fn verify_installer_before_elevation(own_path: &Path, require_package_manifest: 
     !require_package_manifest && verify_approved_signature_only(own_path)
 }
 
-fn parse_command(args: &[String]) -> Option<InstallerCommand> {
+/// Tells the elevated process who started Setup; see `elevated_arguments`.
+const CLIENT_USER_ARGUMENT: &str = "/user:";
+
+/// The command, and for an install the user named by `elevated_arguments`.
+fn parse_command(args: &[String]) -> Option<(InstallerCommand, Option<&str>)> {
     if args.len() <= 1 {
-        return Some(InstallerCommand::Install);
+        return Some((InstallerCommand::Install, None));
     }
-    if args.len() != 2 {
-        return None;
-    }
-    match args[1].as_str() {
-        "/install" | "install" => Some(InstallerCommand::Install),
-        "/upgrade" | "upgrade" => Some(InstallerCommand::Upgrade),
-        "/uninstall" | "/uninstall-final" | "uninstall" => Some(InstallerCommand::Uninstall),
-        "/status" | "status" => Some(InstallerCommand::Status),
+    let command = match args[1].as_str() {
+        "/install" | "install" => InstallerCommand::Install,
+        "/upgrade" | "upgrade" => InstallerCommand::Upgrade,
+        "/uninstall" | "/uninstall-final" | "uninstall" => InstallerCommand::Uninstall,
+        "/status" | "status" => InstallerCommand::Status,
+        _ => return None,
+    };
+    match &args[2..] {
+        [] => Some((command, None)),
+        [user]
+            if matches!(
+                command,
+                InstallerCommand::Install | InstallerCommand::Upgrade
+            ) =>
+        {
+            Some((command, Some(user.strip_prefix(CLIENT_USER_ARGUMENT)?)))
+        }
         _ => None,
+    }
+}
+
+/// Command line of the elevated process. `client_user` is quoted because names may hold spaces;
+/// account names cannot contain a quote or end in a backslash.
+fn elevated_arguments(command: InstallerCommand, client_user: &str) -> String {
+    match command {
+        InstallerCommand::Install => format!("/install \"{CLIENT_USER_ARGUMENT}{client_user}\""),
+        InstallerCommand::Upgrade => format!("/upgrade \"{CLIENT_USER_ARGUMENT}{client_user}\""),
+        InstallerCommand::Uninstall => "/uninstall".to_owned(),
+        InstallerCommand::Status => "/status".to_owned(),
     }
 }
 
@@ -292,7 +317,7 @@ fn main() {
     }
 
     let args: Vec<String> = std::env::args().collect();
-    let Some(command) = parse_command(&args) else {
+    let Some((command, client_user)) = parse_command(&args) else {
         eprintln!(
             "usage: FastFilesSetup [install|/install|upgrade|/upgrade|uninstall|/uninstall|/uninstall-final|status|/status]"
         );
@@ -328,16 +353,17 @@ fn main() {
         if !verify_installer_before_elevation(&own_path, require_manifest) {
             std::process::exit(1);
         }
-        let relaunch_arg = match command {
-            InstallerCommand::Install => "/install",
-            InstallerCommand::Upgrade => "/upgrade",
-            InstallerCommand::Uninstall => "/uninstall",
-            InstallerCommand::Status => "/status",
-        };
+        let own_user = get_current_user_sam_name();
+        let client_user = client_user.or(own_user.as_deref());
+        if require_manifest && client_user.is_none() {
+            eprintln!("FastFilesSetup: could not determine the current user -- aborting");
+            std::process::exit(1);
+        }
+        let relaunch_args = elevated_arguments(command, client_user.unwrap_or_default());
         // Initialize COM for ShellExecuteExW if needed.
         // SAFETY: Best-effort STA COM init for `ShellExecuteExW("runas")`.
         let com_hr = unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
-        let code = relaunch_elevated(&own_path, relaunch_arg);
+        let code = relaunch_elevated(&own_path, &relaunch_args);
         if com_hr >= 0 {
             // SAFETY: Paired with `CoInitializeEx` on this thread.
             unsafe {
@@ -352,7 +378,7 @@ fn main() {
     }
 
     let exit_code = match command {
-        InstallerCommand::Install | InstallerCommand::Upgrade => run_install(),
+        InstallerCommand::Install | InstallerCommand::Upgrade => run_install(client_user),
         InstallerCommand::Uninstall => {
             let result = run_uninstall(Some(&own_path));
             if result == 0
@@ -374,7 +400,60 @@ mod tests {
     use std::cell::RefCell;
     use std::process::{Command, Stdio};
 
+    use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
+
     use super::*;
+
+    fn split_command_line(command_line: &str) -> Vec<String> {
+        let wide = to_wide_null(command_line);
+        let mut count = 0;
+        // SAFETY: `wide` is NUL-terminated and `count` is writable.
+        let argv = unsafe { CommandLineToArgvW(wide.as_ptr(), &mut count) };
+        assert!(!argv.is_null());
+        // SAFETY: `argv` holds `count` pointers to NUL-terminated strings. It is never freed.
+        let argv = unsafe { std::slice::from_raw_parts(argv, count as usize) };
+        argv.iter()
+            .map(|&arg| {
+                let mut len = 0;
+                // SAFETY: Each argument is NUL-terminated.
+                while unsafe { *arg.add(len) } != 0 {
+                    len += 1;
+                }
+                // SAFETY: `len` units precede the terminator.
+                String::from_utf16(unsafe { std::slice::from_raw_parts(arg, len) }).unwrap()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_elevated_setup_learns_who_started_it() {
+        let user = "PC-1\\Zo\u{eb} van Dam";
+        for command in [InstallerCommand::Install, InstallerCommand::Upgrade] {
+            let line = format!("Setup.exe {}", elevated_arguments(command, user));
+            assert_eq!(
+                parse_command(&split_command_line(&line)),
+                Some((command, Some(user)))
+            );
+        }
+        let line = format!(
+            "Setup.exe {}",
+            elevated_arguments(InstallerCommand::Uninstall, user)
+        );
+        assert_eq!(
+            parse_command(&split_command_line(&line)),
+            Some((InstallerCommand::Uninstall, None))
+        );
+
+        let parse = |line: &str| parse_command(&split_command_line(line)).is_some();
+        assert!(parse("Setup.exe") && parse("Setup.exe upgrade"));
+        for refused in [
+            "/install Jane",
+            "/uninstall /user:Jane",
+            "/install /user:Jane Doe",
+        ] {
+            assert!(!parse(&format!("Setup.exe {refused}")), "{refused}");
+        }
+    }
 
     #[test]
     fn a_setup_installed_again_before_the_restart_is_not_deleted_by_it() {

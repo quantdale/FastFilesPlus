@@ -14,9 +14,9 @@ use windows_sys::Win32::Security::{
     CreateWellKnownSid, GetAclInformation, GetSecurityDescriptorDacl, GetTokenInformation,
     InitializeSecurityDescriptor, IsValidSecurityDescriptor, LookupAccountNameW,
     MakeSelfRelativeSD, NO_INHERITANCE, OBJECT_INHERIT_ACE, PSECURITY_DESCRIPTOR, PSID,
-    SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE, SetSecurityDescriptorDacl,
-    TOKEN_QUERY, TOKEN_USER, TokenUser, WELL_KNOWN_SID_TYPE, WinBuiltinAdministratorsSid,
-    WinBuiltinUsersSid, WinLocalSystemSid,
+    SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE, SID_NAME_USE,
+    SetSecurityDescriptorDacl, SidTypeUser, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    WELL_KNOWN_SID_TYPE, WinBuiltinAdministratorsSid, WinBuiltinUsersSid, WinLocalSystemSid,
 };
 
 const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
@@ -262,6 +262,15 @@ fn get_well_known_sid(sid_type: WELL_KNOWN_SID_TYPE) -> Option<OwnedSid> {
 
 /// Resolves an account or local group name to its SID.
 pub fn lookup_account_sid(account_name: &str) -> Option<OwnedSid> {
+    lookup_account(account_name).map(|(sid, _)| sid)
+}
+
+/// Whether `account_name` names one person's account, not a group or a well-known identity.
+pub fn is_user_account(account_name: &str) -> bool {
+    lookup_account(account_name).is_some_and(|(_, sid_use)| sid_use == SidTypeUser)
+}
+
+fn lookup_account(account_name: &str) -> Option<(OwnedSid, SID_NAME_USE)> {
     if account_name.is_empty() {
         return None;
     }
@@ -288,7 +297,7 @@ pub fn lookup_account_sid(account_name: &str) -> Option<OwnedSid> {
         return None;
     }
     sid_buf.truncate(sid_size as usize);
-    Some(OwnedSid::from_bytes(sid_buf))
+    Some((OwnedSid::from_bytes(sid_buf), sid_use))
 }
 
 /// Returns the well-known `NT AUTHORITY\SYSTEM` (`S-1-5-18`) SID.

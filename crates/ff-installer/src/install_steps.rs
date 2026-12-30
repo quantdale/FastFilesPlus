@@ -30,7 +30,7 @@ use ff_setup::pinned_signatures::{
 };
 use ff_setup::scheduled_task::{register_engine_scheduled_task, unregister_engine_scheduled_task};
 use ff_setup::security_descriptors::{
-    build_admin_or_system_security_descriptor, lookup_account_sid,
+    build_admin_or_system_security_descriptor, is_user_account, lookup_account_sid,
 };
 use ff_setup::service_registration::{
     ServiceAccountOptions, ServiceAccountType, query_index_service_account, register_index_service,
@@ -293,7 +293,8 @@ pub(crate) fn get_install_directory() -> Option<PathBuf> {
     Some(program_files_dir()?.join("FastFiles"))
 }
 
-fn get_current_user_sam_name() -> Option<String> {
+/// `DOMAIN\name` of the user this process runs as.
+pub fn get_current_user_sam_name() -> Option<String> {
     let mut buf = vec![0u16; 512];
     let mut size = buf.len() as u32;
     // SAFETY: `buf` has capacity `size` UTF-16 code units.
@@ -301,6 +302,16 @@ fn get_current_user_sam_name() -> Option<String> {
         return None;
     }
     Some(wide_null_to_string(&buf[..size as usize]))
+}
+
+/// The user who gets access to the service: the one who started Setup. After a UAC prompt that was
+/// answered with another account this process runs as that account, so the unelevated process says
+/// in `requested` who it was. Only a person's account is accepted, never a group.
+fn client_user_to_enrol(requested: Option<&str>) -> Option<String> {
+    match requested {
+        Some(name) => is_user_account(name).then(|| name.to_owned()),
+        None => get_current_user_sam_name(),
+    }
 }
 
 pub fn approved_signers_for_payload(exe_name: &str) -> Vec<Thumbprint> {
@@ -1434,7 +1445,9 @@ fn delete_installed_binaries(install_dir: &Path) {
 }
 
 /// Runs a fresh install or transactional upgrade (`0` = success, `1` = failure).
-pub fn run_install() -> i32 {
+///
+/// `client_user` is the account that started Setup, if that was a process before elevation.
+pub fn run_install(client_user: Option<&str>) -> i32 {
     let Some(mutex_sd) = build_admin_or_system_security_descriptor() else {
         eprintln!(
             "FastFilesSetup: failed to construct admin mutex security descriptor -- aborting"
@@ -1504,7 +1517,7 @@ pub fn run_install() -> i32 {
     };
 
     let group_created_this_run = lookup_account_sid(AUTHORIZED_CLIENT_GROUP_NAME).is_none();
-    let Some(user_name) = get_current_user_sam_name() else {
+    let Some(user_name) = client_user_to_enrol(client_user) else {
         eprintln!("FastFilesSetup: failed to create/populate the authorized client group");
         return 1;
     };
@@ -1856,6 +1869,16 @@ pub fn query_install_status() -> InstallStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_persons_account_is_given_access_to_the_service() {
+        let me = get_current_user_sam_name().expect("current user");
+        assert_eq!(client_user_to_enrol(None).as_ref(), Some(&me));
+        assert_eq!(client_user_to_enrol(Some(&me)).as_ref(), Some(&me));
+        for not_a_person in ["", r"NT SERVICE\TrustedInstaller", r"no-such-host\nobody"] {
+            assert_eq!(client_user_to_enrol(Some(not_a_person)), None);
+        }
+    }
 
     #[test]
     fn a_backup_left_by_an_interrupted_upgrade_is_replaced() {
