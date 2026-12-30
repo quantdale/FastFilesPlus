@@ -2744,6 +2744,147 @@ fn j2_j3_backlog_split_batches_replacement_write_failure_filtered_tail_and_resta
 // and watch enumeration failures (normal & overflow) without stale rows.
 // ---------------------------------------------------------------------------
 
+/// A folder the user keeps out of the index is not in it, but still exists: its parent is listed
+/// from disk, and the size of the parent says it is not complete.
+#[test]
+fn a_folder_kept_out_of_the_index_is_still_listed() {
+    use ff_engine::volume_identity::resolve_volume_key_for_drive_letter;
+    use ff_protocol::settings::{DirectoryRule, VolumeSetting};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let shown = fs::canonicalize(tmp.path()).expect("canonical path");
+    let shown = shown
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .to_owned();
+    for folder in ["Private", "Open"] {
+        fs::create_dir(tmp.path().join(folder)).expect("folder");
+        fs::write(tmp.path().join(folder).join("a.txt"), b"abc").expect("file");
+    }
+    let drive = shown.chars().next().expect("drive letter");
+    let key = resolve_volume_key_for_drive_letter(drive as u16).expect("volume key");
+
+    let pipeline = Arc::new(IndexPipeline::new());
+    let db = tmp.path().join("index.db");
+    assert!(pipeline.open(&db.to_string_lossy(), None));
+    let volume = pipeline.resolve_volume(&key);
+    assert!(pipeline.set_volume_available(volume, true, 1));
+    let private = format!(r"{shown}\Private");
+    pipeline.set_volume_rules(
+        volume,
+        VolumeSetting {
+            key: format!("{drive}:\\"),
+            enabled: true,
+            rules: vec![DirectoryRule {
+                path: private.clone(),
+                include: false,
+            }],
+        },
+    );
+
+    const DIR: u32 = 0x10;
+    let mut records = vec![make_mft_v2(5, 5, &format!("{drive}:"), 0, 0, DIR)];
+    let mut parent = 5;
+    for (id, name) in (100..).zip(shown.split('\\').skip(1)) {
+        records.push(make_mft_v2(id, parent, name, 0, 0, DIR));
+        parent = id;
+    }
+    records.extend([
+        make_mft_v2(200, parent, "Private", 0, 0, DIR),
+        make_mft_v2(201, 200, "a.txt", 3, 8, 0x20),
+        make_mft_v2(210, parent, "Open", 0, 0, DIR),
+        make_mft_v2(211, 210, "a.txt", 3, 8, 0x20),
+    ]);
+    assert!(pipeline.apply_mft_batch_v2(volume, &records));
+
+    let complete = |id: u64| {
+        pipeline
+            .get_folder_aggregate(volume, ff_indexstore::identity::FileId::from_ntfs(id))
+            .expect("folder size")
+            .complete
+    };
+    assert!(!complete(parent), "part of the folder is not indexed");
+    assert!(!complete(5));
+    assert!(complete(210));
+
+    let token = unique_token("excluded");
+    let session = current_session_id();
+    let publisher = Arc::new(SnapshotPublisher::new());
+    let prefix = format!(r"Local\FastFiles.Excluded.{token}");
+    assert!(publisher.start(session, Some(&prefix)));
+    let vm = Arc::new(VolumeSessionManager::new(
+        Arc::new(PrivilegedConnection::new()),
+        Arc::clone(&pipeline),
+    ));
+    let server = Arc::new(UiServer::new(
+        Arc::clone(&pipeline),
+        Arc::clone(&publisher),
+        Arc::new(DirectoryWatcher::new()),
+        Arc::clone(&vm),
+        Arc::new(BackgroundVolumeCrawler::new(
+            Arc::clone(&pipeline),
+            Arc::clone(&vm),
+        )),
+    ));
+    server.assume_index_current_for_testing();
+    let pipe_name = format!(r"\\.\pipe\FastFiles.Excluded.{token}");
+    assert!(server.start(session, Some(&pipe_name)));
+    server.publish_snapshot();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let client = connect_pipe_client(&pipe_name);
+    assert!(PipeFraming::write_frame_overlapped(
+        &client,
+        UiMessageType::Subscribe.to_u16(),
+        &[],
+        None,
+        Some(deadline),
+    ));
+    let frame = read_ui_frame_timeout(&client, Duration::from_secs(3)).expect("SubscribeAck");
+    let ack = SubscribeAckPayload::decode(&frame.payload).expect("decode SubscribeAck");
+    let section = String::from_utf16_lossy(&ack.section_name);
+    let names_in = |path: &str| -> Option<Vec<String>> {
+        let generation = publisher.current_generation();
+        let name = format!("{section}.{generation}");
+        let snapshot = read_mapped_snapshot_section(&name, generation)?;
+        let path = to_u16(path);
+        let (_, dir) = snapshot
+            .iter()
+            .find(|(p, _)| windows_path_equal_u16(p, &path))?;
+        Some(
+            dir.entries
+                .iter()
+                .map(|e| String::from_utf16_lossy(&e.name))
+                .collect(),
+        )
+    };
+
+    // The root is offered unasked. It must not lack what the rules keep out of the index.
+    let root = names_in(&format!("{drive}:\\")).expect("root listing");
+    assert!(root.len() > 1, "not listed from disk: {root:?}");
+
+    for (path, expected) in [(&shown, "Private"), (&private, "a.txt")] {
+        let request = RequestDirectoryPayload { path: to_u16(path) };
+        assert!(PipeFraming::write_frame_overlapped(
+            &client,
+            UiMessageType::RequestDirectory.to_u16(),
+            &request.encode().unwrap(),
+            None,
+            Some(deadline),
+        ));
+        let listed = || names_in(path).is_some_and(|names| names.iter().any(|n| n == expected));
+        while !listed() {
+            assert!(Instant::now() < deadline, "{path}: {:?}", names_in(path));
+            thread::sleep(Duration::from_millis(15));
+        }
+        // Later publications must not take the listing from the index either.
+        server.publish_snapshot();
+        assert!(listed());
+    }
+    server.stop();
+    publisher.stop();
+}
+
 #[test]
 fn d1_d2_indexed_shallow_deep_refresh_disable_and_watch_overflow_failures() {
     use ff_engine::volume_identity::resolve_volume_key_for_drive_letter;

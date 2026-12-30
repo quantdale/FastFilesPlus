@@ -1910,6 +1910,14 @@ impl UiServer {
                         break;
                     }
                     let norm = normalize_path_u16(&path);
+                    let mut dir = dir;
+                    if self.pipeline.index_may_omit_entries(vol_id, &norm) {
+                        // Only the root is needed, to tell clients the drive is indexed.
+                        if path != prefix {
+                            continue;
+                        }
+                        dir = snapshot_dir_to_pooled(&self.enumerate_degraded_to_snapshot(&norm).0);
+                    }
                     if let std::collections::btree_map::Entry::Vacant(e) = warmup_map.entry(norm) {
                         e.insert(dir);
                         remaining_global_warmup = remaining_global_warmup.saturating_sub(1);
@@ -1936,7 +1944,12 @@ impl UiServer {
                     } => {
                         if let Some(info) = active_vols_info.get(&volume_row_id) {
                             // `relist_folders_without_current_index` replaces the others.
-                            if info.is_current && source_epoch != info.epoch {
+                            if info.is_current
+                                && source_epoch != info.epoch
+                                && !self
+                                    .pipeline
+                                    .index_may_omit_entries(volume_row_id, &entry.canonical_path)
+                            {
                                 stale_indexed.push(PendingIndexedRefresh {
                                     key: key.clone(),
                                     canonical_path: entry.canonical_path.clone(),
@@ -1970,7 +1983,12 @@ impl UiServer {
                                 index_epoch: info.epoch,
                             });
                         }
-                        if let Some(info) = covering_volume.filter(|info| info.is_current) {
+                        if let Some(info) = covering_volume.filter(|info| {
+                            info.is_current
+                                && !self
+                                    .pipeline
+                                    .index_may_omit_entries(info.volume_id, &entry.canonical_path)
+                        }) {
                             promotable_degraded.push(PendingIndexedRefresh {
                                 key: key.clone(),
                                 canonical_path: entry.canonical_path.clone(),
@@ -2658,6 +2676,7 @@ impl UiServer {
                 self.volume_drive_cache.lock().clear();
                 self.volume_manager.reload_settings();
                 self.background_crawler.notify_settings_changed();
+                self.relist_folders_without_current_index();
             }
             UiMessageType::RequestUnavailableVolumes => {
                 let vols = self.volume_manager.get_unavailable_volumes();
@@ -3009,24 +3028,31 @@ impl UiServer {
         }
     }
 
-    /// Lists folders from disk that were served from an index that is no longer kept current.
+    /// Lists folders from disk that were served from an index that is no longer kept current, or
+    /// that new rules keep partly out of the index.
     fn relist_folders_without_current_index(&self) {
         /// Enough for every folder on screen without crowding out what clients ask for.
         const K_MAX_RELISTED_FOLDERS: usize = 16;
 
-        let volumes: HashSet<VolumeRowId> = self
+        let indexed: Vec<(VolumeRowId, Vec<u16>)> = self
             .working_set
             .lock()
             .directories
             .values()
             .filter_map(|entry| match entry.source {
-                WatchSource::Indexed { volume_row_id, .. } => Some(volume_row_id),
+                WatchSource::Indexed { volume_row_id, .. } => {
+                    Some((volume_row_id, entry.canonical_path.clone()))
+                }
                 WatchSource::Degraded { .. } => None,
             })
             .collect();
-        let outdated: HashSet<VolumeRowId> = volumes
+        let outdated: HashSet<Vec<u16>> = indexed
             .into_iter()
-            .filter(|&volume_row_id| !self.is_index_current(volume_row_id))
+            .filter(|(volume_row_id, path)| {
+                !self.is_index_current(*volume_row_id)
+                    || self.pipeline.index_may_omit_entries(*volume_row_id, path)
+            })
+            .map(|(_, path)| path)
             .collect();
         if outdated.is_empty() {
             return;
@@ -3035,8 +3061,8 @@ impl UiServer {
         {
             let mut ws = self.working_set.lock();
             for entry in ws.directories.values() {
-                if let WatchSource::Indexed { volume_row_id, .. } = entry.source
-                    && outdated.contains(&volume_row_id)
+                if matches!(entry.source, WatchSource::Indexed { .. })
+                    && outdated.contains(&entry.canonical_path)
                 {
                     relisted.push((entry.last_touch, entry.canonical_path.clone()));
                 }
@@ -3075,6 +3101,9 @@ impl UiServer {
             && let Some((vol_row_id, drive_prefix)) =
                 self.resolve_volume_and_prefix_for_path(&work.path_u16)
             && self.is_index_current(vol_row_id)
+            && !self
+                .pipeline
+                .index_may_omit_entries(vol_row_id, &work.path_u16)
         {
             let pre_epoch = self.pipeline.volume_snapshot_epoch(vol_row_id);
             if let Some(matched_dir) = self.pipeline.export_single_directory_snapshot(

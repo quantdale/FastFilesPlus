@@ -1207,7 +1207,7 @@ impl CompactSearchIndex {
             return Some(cur);
         }
         for segment in rest.split(['\\', '/']).filter(|s| !s.is_empty()) {
-            let seg_folded = fold_ascii_str(segment);
+            let seg_folded = segment.to_ascii_lowercase();
             let mut found = None;
             for &child_idx in self.children_of(cur) {
                 let rec = &self.records[child_idx as usize];
@@ -2331,18 +2331,6 @@ const fn ascii_char_mask_bit(b: u8) -> u32 {
 }
 
 #[inline]
-fn fold_ascii_str(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        out.push(if b.is_ascii_uppercase() {
-            (b + 0x20) as char
-        } else {
-            b as char
-        });
-    }
-    out
-}
-
 /// Galloping/merge intersection for two sorted `u32` posting slices.
 /// Uses exponential (galloping) search when `right.len() >= left.len() * 8`.
 pub fn intersect_sorted_gallop(out: &mut Vec<u32>, left: &[u32], right: &[u32]) {

@@ -86,6 +86,12 @@ impl OverlayLog {
         self.base = None;
     }
 
+    /// Forgets the worked-out rows, which leave out what the rules exclude.
+    pub(crate) fn rules_changed(&mut self) {
+        self.revision += 1;
+        self.resolved = None;
+    }
+
     /// The generation an index must cover for this log to bring it up to `generation`.
     pub(crate) fn base_generation(&self, generation: u64) -> Option<u64> {
         self.span
@@ -209,33 +215,16 @@ fn record_id(rec: &CompactRecord) -> FileId {
     }
 }
 
-/// Records are laid out as one contiguous subtree per volume root, with anything that has no
-/// path to a root in between or after.
 fn unreachable_records(index: &CompactSearchIndex) -> Option<Vec<u32>> {
-    let total = index.records.len();
-    if index.subtree_end.len() != total {
+    if index.subtree_end.len() != index.records.len() {
         return None;
     }
-    let mut trees: Vec<(usize, usize)> = index
-        .volumes
-        .iter()
-        .filter_map(|v| {
-            let end = *index.subtree_end.get(v.root_idx as usize)? as usize;
-            Some((v.root_idx as usize, end))
-        })
-        .collect();
-    trees.sort_unstable();
-    trees.push((total, total));
     let mut unreachable = Vec::new();
-    let mut next = 0usize;
-    for (start, end) in trees {
-        if start > next {
-            if unreachable.len() + (start - next) > K_MAX_OVERLAY_ENTRIES {
-                return None;
-            }
-            unreachable.extend(next as u32..start as u32);
+    for gap in crate::compact_exclusions::unreachable_records(index) {
+        if unreachable.len() + gap.len() > K_MAX_OVERLAY_ENTRIES {
+            return None;
         }
-        next = next.max(end);
+        unreachable.extend(gap);
     }
     Some(unreachable)
 }

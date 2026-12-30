@@ -7,12 +7,14 @@
 
 use std::collections::HashMap;
 use std::io;
+use std::ops::Range;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
+use crate::compact_exclusions::is_excluded;
 use ff_indexstore::compact_index::{
     CompactRecord, CompactSearchIndex, ExtLookupRef, TrigramLookupRef, compute_needle_char_mask,
     folded_extension, intersect_sorted_gallop,
@@ -1729,6 +1731,27 @@ pub fn search_compact_index(
         request,
         query_str,
         scope_path_str,
+        &[],
+        is_cancelled,
+        None,
+    )
+}
+
+/// Searches `index` as if the records in `excluded` (ascending, disjoint) were not in it.
+pub(crate) fn search_included_entries(
+    index: &CompactSearchIndex,
+    request: &IndexedSearchRequest,
+    query_str: &str,
+    scope_path_str: &str,
+    excluded: &[Range<u32>],
+    is_cancelled: &dyn Fn() -> bool,
+) -> Option<IndexedSearchResponse> {
+    search_compact_index_inner(
+        index,
+        request,
+        query_str,
+        scope_path_str,
+        excluded,
         is_cancelled,
         None,
     )
@@ -1749,6 +1772,7 @@ pub fn search_compact_index_sync(
         request,
         query_str,
         scope_path_str,
+        &[],
         is_cancelled,
         Some(is_cancelled),
     )
@@ -1759,6 +1783,7 @@ fn search_compact_index_inner(
     request: &IndexedSearchRequest,
     query_str: &str,
     scope_path_str: &str,
+    excluded: &[Range<u32>],
     is_cancelled: &dyn Fn() -> bool,
     sync_cancelled: Option<&(dyn Fn() -> bool + Sync)>,
 ) -> Option<IndexedSearchResponse> {
@@ -1767,6 +1792,7 @@ fn search_compact_index_inner(
         request,
         query_str,
         scope_path_str,
+        excluded,
         is_cancelled,
         sync_cancelled,
         0,
@@ -1799,7 +1825,9 @@ fn search_compact_index_inner(
     })
 }
 
-/// Searches `index` as if the records in `hidden` (ascending) were not in it.
+/// Searches `index` as if the records in `hidden` (ascending) and in the `excluded` ranges were
+/// not in it.
+#[allow(clippy::too_many_arguments)]
 ///
 /// The best `max_results` of the remaining hits are always included. More may be, so the caller
 /// has to cut the list again. When `truncated` is not set, every remaining hit is included.
@@ -1809,6 +1837,7 @@ pub(crate) fn search_unchanged_entries(
     query_str: &str,
     scope_path_str: &str,
     hidden: &[u32],
+    excluded: &[Range<u32>],
     is_cancelled: &dyn Fn() -> bool,
 ) -> Option<CompactHits<Candidate>> {
     // At most `hidden.len()` of the best `max_results + hidden.len()` hits are dropped below.
@@ -1817,6 +1846,7 @@ pub(crate) fn search_unchanged_entries(
         request,
         query_str,
         scope_path_str,
+        excluded,
         is_cancelled,
         None,
         hidden.len(),
@@ -1880,6 +1910,7 @@ fn search_compact_hits<T>(
     request: &IndexedSearchRequest,
     query_str: &str,
     scope_path_str: &str,
+    excluded: &[Range<u32>],
     is_cancelled: &dyn Fn() -> bool,
     sync_cancelled: Option<&(dyn Fn() -> bool + Sync)>,
     extra_results: usize,
@@ -1899,12 +1930,16 @@ fn search_compact_hits<T>(
     let mut vol_mask = 0u64;
     let scope_drive = extract_drive_prefix(scope_path_str);
     for (vi, vol) in index.volumes.iter().enumerate() {
-        if vi >= 64 || !vol.available || vol.prefix.is_empty() {
+        if !vol.available || vol.prefix.is_empty() {
             continue;
         }
         if scope == SearchScope::AllIndexedLocations
             || scope_drive.is_some_and(|d| vol.prefix.eq_ignore_ascii_case(d))
         {
+            if vi >= 64 {
+                // The mask cannot name this volume, so the read plane has to search it.
+                return None;
+            }
             vol_mask |= 1u64 << vi;
         }
     }
@@ -2007,6 +2042,7 @@ fn search_compact_hits<T>(
         index,
         query_str,
         scope_path_str,
+        excluded,
         lazy_parsed: &lazy_parsed,
         plan: plan.as_ref(),
         primary_term: &primary_term,
@@ -2292,6 +2328,7 @@ fn select_candidates<'a>(
 
 struct EvalContext<'a> {
     index: &'a CompactSearchIndex,
+    excluded: &'a [Range<u32>],
     query_str: &'a str,
     scope_path_str: &'a str,
     lazy_parsed: &'a OnceLock<Query>,
@@ -2791,6 +2828,30 @@ fn finalize_scored_hit(
 
 #[inline(always)]
 fn test_single_record(
+    ctx: &EvalContext<'_>,
+    rec_idx: u32,
+    rec: &CompactRecord,
+    cutoff: &WorkerCutoff,
+    worker_regexes: Option<&[(CompiledRegexFilter, bool)]>,
+    u16_buf: &mut Vec<u16>,
+    folder_cache: &mut ParentFolderMetaCache,
+) -> Option<ScoredHit> {
+    // Few records match, so the rules are looked at last.
+    match_single_record(
+        ctx,
+        rec_idx,
+        rec,
+        cutoff,
+        worker_regexes,
+        u16_buf,
+        folder_cache,
+    )
+    .filter(|_| !is_excluded(ctx.excluded, rec_idx))
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn match_single_record(
     ctx: &EvalContext<'_>,
     rec_idx: u32,
     rec: &CompactRecord,
@@ -4378,6 +4439,7 @@ mod tests {
         let plan = CompactQueryPlan::compile_direct("a", &idx);
         let ctx = EvalContext {
             index: &idx,
+            excluded: &[],
             query_str: "a",
             scope_path_str: "",
             lazy_parsed: &lazy_parsed,

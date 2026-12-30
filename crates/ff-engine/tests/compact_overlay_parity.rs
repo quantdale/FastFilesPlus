@@ -372,6 +372,73 @@ fn unusual_names_match_the_read_plane() {
     assert_eq!(pair.compare(&requests), requests.len());
 }
 
+/// Nested include and exclude rules, on folders, files and the whole drive, give the results of
+/// the read plane, before and after files change.
+#[test]
+fn indexing_rules_match_the_read_plane() {
+    let entries = vec![
+        Entry::dir(5, 5, "C:"),
+        Entry::dir(10, 5, "Work"),
+        Entry::file(11, 10, "report 1.txt"),
+        Entry::dir(12, 10, "Private"),
+        Entry::file(13, 12, "report 2.txt"),
+        Entry::dir(14, 12, "Shared"),
+        Entry::file(15, 14, "report 3.txt"),
+        Entry::dir(20, 5, "Work2"),
+        Entry::file(21, 20, "report 4.txt"),
+        Entry::dir(30, 5, "Résumés"),
+        Entry::file(31, 30, "report 5.txt"),
+        Entry::dir(40, 5, "$RECYCLE.BIN"),
+        Entry::file(41, 40, "report 6.txt"),
+        Entry::file(50, 5, "report 7.txt"),
+    ];
+    let rule = |path: &str, include: bool| DirectoryRule {
+        path: path.to_owned(),
+        include,
+    };
+    let mut requests = Vec::new();
+    for query in ["report", "ext:txt", "is:file", "é", "regex:^r", "a OR r"] {
+        for (scope, path) in [
+            (ALL, ""),
+            (SUBTREE, r"C:\Work"),
+            (SUBTREE, r"C:\Work\Private"),
+            (FOLDER, r"C:\Résumés"),
+        ] {
+            for limit in [2, 500] {
+                requests.push(request(query, scope, path, 0, limit));
+            }
+        }
+    }
+    let sets = [
+        vec![rule(r"C:\$Recycle.Bin", false)],
+        vec![rule(r"C:\Work", false)],
+        vec![
+            rule(r"c:\work\private\", false),
+            rule(r"C:\Work\Private\Shared", true),
+        ],
+        vec![
+            rule(r"C:\Work\Private\Shared", true),
+            rule(r"C:\Work", false),
+        ],
+        vec![rule(r"C:\RÉSUMÉS", false), rule(r"C:\report 7.txt", false)],
+        vec![rule(r"C:\", false), rule(r"C:\Work", true)],
+        vec![rule(r"C:\Work", true), rule(r"C:\Work", false)],
+        vec![rule(r"C:\Missing", false), rule(r"D:\Work", false)],
+    ];
+    for rules in sets {
+        let pair = Pair::new(&entries);
+        for pipe in [&*pair.indexed, &pair.plain] {
+            pipe.set_volume_rules(pair.volume, setting(rules.clone()));
+        }
+        assert_eq!(pair.compare(&requests), requests.len(), "{rules:?}");
+        pair.commit(&[
+            Entry::file(60, 12, "report 8.txt").usn(CREATE),
+            Entry::file(61, 5, "report 9.txt").usn(CREATE),
+        ]);
+        assert_eq!(pair.compare(&requests), requests.len(), "{rules:?}");
+    }
+}
+
 #[test]
 fn random_file_changes_match_the_read_plane() {
     let scopes = [
@@ -571,9 +638,10 @@ fn changes_that_reach_past_single_entries_use_the_read_plane() {
         for pipe in [&*pair.indexed, &pair.plain] {
             pipe.set_volume_rules(pair.volume, setting(rules.clone()));
         }
-        assert_eq!(pair.compare(&requests), 0);
+        // Rules decide what a search shows, not what the index holds, so it stays in use.
+        assert_eq!(pair.compare(&requests), requests.len());
         pair.commit(&[Entry::file(401, 5, "report 3.txt").usn(0)]);
-        assert_eq!(pair.compare(&requests), 0);
+        assert_eq!(pair.compare(&requests), requests.len());
     }
 
     // The drive letter changed.

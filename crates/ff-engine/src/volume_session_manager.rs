@@ -2162,21 +2162,9 @@ fn enqueue_session_activation(
 }
 
 fn find_setting_for_drive(settings: &[VolumeSetting], drive_letter: u16) -> VolumeSetting {
-    let upper_drive = ascii_upper_u16(drive_letter);
-    let key = if upper_drive != 0 {
-        format!("{}:", char::from_u32(u32::from(upper_drive)).unwrap_or('C'))
-    } else {
-        String::new()
-    };
-    for s in settings {
-        if !key.is_empty() && s.key.eq_ignore_ascii_case(&key) {
-            return s.clone();
-        }
-    }
-    VolumeSetting {
-        key,
-        enabled: true,
-        rules: Vec::new(),
+    match char::from_u32(u32::from(drive_letter)) {
+        Some(letter) if letter.is_ascii_alphabetic() => VolumeSetting::for_drive(settings, letter),
+        _ => VolumeSetting::default(),
     }
 }
 

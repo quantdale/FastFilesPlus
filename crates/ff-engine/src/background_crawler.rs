@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use ff_indexstore::identity::{VolumeKey, VolumeRowId};
+use ff_indexstore::identity::VolumeRowId;
 use ff_protocol::records::{MftRecordFixedV2, MftRecordV2};
 use ff_protocol::settings::{VolumeSetting, is_path_included, load_settings};
 use parking_lot::{Condvar, Mutex};
@@ -952,12 +952,14 @@ impl BackgroundVolumeCrawler {
             let Some(key) = resolve_volume_key_for_drive_letter(drive) else {
                 continue;
             };
-            let setting = find_setting(settings, drive, &key);
-            if !setting.enabled {
-                continue;
-            }
+            let setting = find_setting(settings, drive);
             let row_id = self.pipeline.resolve_volume(&key);
             if row_id.0 <= 0 {
+                continue;
+            }
+            if !setting.enabled {
+                // Entries stored before the drive was turned off must not turn up in searches.
+                self.pipeline.set_volume_rules(row_id, setting);
                 continue;
             }
             let root_frn = self
@@ -976,7 +978,7 @@ impl BackgroundVolumeCrawler {
                 drive_letter: drive,
                 volume_row_id: row_id,
                 root_frn,
-                setting,
+                setting: setting.without_system_folder_rules(),
             });
         }
         out
@@ -1380,21 +1382,9 @@ fn ascii_upper_u16(ch: u16) -> u16 {
     }
 }
 
-fn find_setting(settings: &[VolumeSetting], drive_letter: u16, _key: &VolumeKey) -> VolumeSetting {
-    let prefix = format!(
-        "{}:",
-        char::from_u32(u32::from(drive_letter)).unwrap_or('C')
-    );
-    for s in settings {
-        if s.key.eq_ignore_ascii_case(&prefix) {
-            return s.clone();
-        }
-    }
-    VolumeSetting {
-        key: prefix,
-        enabled: true,
-        rules: Vec::new(),
-    }
+fn find_setting(settings: &[VolumeSetting], drive_letter: u16) -> VolumeSetting {
+    let letter = char::from_u32(u32::from(drive_letter)).unwrap_or('C');
+    VolumeSetting::for_drive(settings, letter)
 }
 
 fn query_user_profile_u16() -> Option<Vec<u16>> {
@@ -1419,6 +1409,7 @@ mod tests {
     use super::*;
     use crate::index_pipeline::VolumeWriteFaultBoundary;
     use crate::privileged_connection::PrivilegedConnection;
+    use ff_indexstore::identity::VolumeKey;
 
     struct SyntheticDirSpec {
         handle_id: Option<u64>,

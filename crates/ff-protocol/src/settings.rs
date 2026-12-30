@@ -53,6 +53,51 @@ pub struct VolumeSetting {
     pub rules: Vec<DirectoryRule>,
 }
 
+impl VolumeSetting {
+    /// The stored setting for a drive, or an unrestricted one when there is none.
+    #[must_use]
+    pub fn for_drive(settings: &[Self], drive_letter: char) -> Self {
+        let key = format!("{}:", drive_letter.to_ascii_uppercase());
+        settings
+            .iter()
+            .find(|s| {
+                s.key
+                    .trim_end_matches(['\\', '/'])
+                    .eq_ignore_ascii_case(&key)
+            })
+            .cloned()
+            .unwrap_or(Self {
+                key,
+                enabled: true,
+                rules: Vec::new(),
+            })
+    }
+
+    /// This setting without the exclusions Windows' own folders get by default.
+    ///
+    /// Those only keep noise out of search results. The index still holds the folders, so the
+    /// Recycle Bin counts as used space and a restored folder can be found at once.
+    #[must_use]
+    pub fn without_system_folder_rules(&self) -> Self {
+        let mut out = self.clone();
+        out.rules.retain(|rule| {
+            let path = rule.path.trim_end_matches(['\\', '/']);
+            rule.include
+                || !path.split_once('\\').is_some_and(|(drive, rest)| {
+                    drive.len() == 2
+                        && drive.ends_with(':')
+                        && K_SYSTEM_FOLDERS
+                            .iter()
+                            .any(|name| rest.eq_ignore_ascii_case(name))
+                })
+        });
+        out
+    }
+}
+
+/// Folders Windows keeps on every drive, excluded from search by [`default_settings`].
+const K_SYSTEM_FOLDERS: [&str; 2] = ["$Recycle.Bin", "System Volume Information"];
+
 impl Default for VolumeSetting {
     fn default() -> Self {
         Self {
@@ -1076,16 +1121,13 @@ pub fn default_settings() -> Settings {
         settings.indexing.push(VolumeSetting {
             key: root.clone(),
             enabled: true,
-            rules: vec![
-                DirectoryRule {
-                    path: format!("{root}$Recycle.Bin"),
+            rules: K_SYSTEM_FOLDERS
+                .iter()
+                .map(|name| DirectoryRule {
+                    path: format!("{root}{name}"),
                     include: false,
-                },
-                DirectoryRule {
-                    path: format!("{root}System Volume Information"),
-                    include: false,
-                },
-            ],
+                })
+                .collect(),
         });
     }
     settings.storage_categories = vec![
@@ -1334,6 +1376,41 @@ pub fn is_path_included(volume: &VolumeSetting, canonical_path: &str) -> bool {
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn a_drive_finds_its_setting_however_the_key_is_written() {
+        let stored = |key: &str| VolumeSetting {
+            key: key.to_owned(),
+            enabled: false,
+            rules: Vec::new(),
+        };
+        for key in [r"C:\", "C:", "c:/", r"c:\"] {
+            let settings = [stored(r"D:\"), stored(key)];
+            assert_eq!(VolumeSetting::for_drive(&settings, 'C'), stored(key));
+            assert_eq!(VolumeSetting::for_drive(&settings, 'c'), stored(key));
+        }
+        let unknown = VolumeSetting::for_drive(&[stored(r"D:\")], 'C');
+        assert_eq!((unknown.key.as_str(), unknown.enabled), ("C:", true));
+    }
+
+    #[test]
+    fn default_rules_cover_only_system_folders() {
+        for volume in default_settings().indexing {
+            assert_eq!(volume.rules.len(), 2);
+            assert!(volume.without_system_folder_rules().rules.is_empty());
+        }
+        let mut own = VolumeSetting {
+            key: r"C:\".to_owned(),
+            enabled: true,
+            rules: vec![DirectoryRule {
+                path: r"C:\Work\$Recycle.Bin".to_owned(),
+                include: false,
+            }],
+        };
+        assert_eq!(own.without_system_folder_rules(), own);
+        own.rules[0].path = r"c:\$RECYCLE.BIN\".to_owned();
+        assert!(own.without_system_folder_rules().rules.is_empty());
+    }
 
     #[test]
     fn longest_prefix_wins_include_exclude_rules() {

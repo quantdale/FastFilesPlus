@@ -3,6 +3,7 @@
 //! snapshot exports, folder aggregates, store maintenance, and reconciliation.
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -64,11 +65,12 @@ use ff_search::search::{
 };
 use parking_lot::{Condvar, Mutex};
 
+use crate::compact_exclusions::excluded_records;
 use crate::compact_overlay::{
     EntryIdentity, OverlayLog, OverlayRows, ResolvedOverlay, resolve_overlay,
 };
 use crate::volume_identity::resolve_drive_letter_for_volume_key;
-use crate::win32_util::normalize_volume_prefix_u16;
+use crate::win32_util::{normalize_path_u16, normalize_volume_prefix_u16};
 
 const K_FILE_ATTRIBUTE_HIDDEN: u32 = 0x0000_0002;
 const K_FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
@@ -1055,6 +1057,8 @@ pub struct CompactTestHooks {
 
 struct PublishedCompactIndex {
     index: Arc<CompactSearchIndex>,
+    /// Records the current rules keep out of searches. Replaced whenever a rule changes.
+    excluded: Arc<[Range<u32>]>,
     covered_generation: u64,
     proven_fresh: bool,
     pre_open_loaded: bool,
@@ -1256,15 +1260,11 @@ impl IndexPipeline {
 
     #[inline]
     fn recompute_compact_bypass_locked(&self, s: &PipelineState) {
-        let any_custom_rules = s
-            .volume_rules
-            .values()
-            .any(|r| !r.enabled || !r.rules.is_empty());
         let has_search_hooks = s.search_test_hooks.on_phase.is_some()
             || s.search_test_hooks.candidate_planner_probe.is_some()
             || s.search_test_hooks.force_canonical_cold_scan;
         self.compact_bypass_active
-            .store(any_custom_rules || has_search_hooks, Ordering::Release);
+            .store(has_search_hooks, Ordering::Release);
     }
 
     #[doc(hidden)]
@@ -1303,6 +1303,7 @@ impl IndexPipeline {
         }
         let cur_gen = self.compact_source_generation.load(Ordering::Acquire);
         *self.compact_index.write() = Some(PublishedCompactIndex {
+            excluded: excluded_records_locked(&s, &loaded),
             index: Arc::new(loaded),
             covered_generation: cur_gen,
             proven_fresh: true,
@@ -1333,6 +1334,7 @@ impl IndexPipeline {
         }
         let cur_gen = self.compact_source_generation.load(Ordering::Acquire);
         *self.compact_index.write() = Some(PublishedCompactIndex {
+            excluded: excluded_records_locked(&s, &loaded),
             index: Arc::new(loaded),
             covered_generation: cur_gen,
             proven_fresh: true,
@@ -1788,6 +1790,7 @@ impl IndexPipeline {
                 (false, true)
             } else {
                 *slot = Some(PublishedCompactIndex {
+                    excluded: excluded_records_locked(&s, &arc),
                     index: Arc::clone(&arc),
                     covered_generation: build_gen,
                     proven_fresh: true,
@@ -2552,6 +2555,20 @@ impl IndexPipeline {
         s.store.is_open() && s.volume_rules.get(&volume_id).is_none_or(|r| r.enabled)
     }
 
+    /// Whether the user's rules keep something in the folder's tree out of the index, which then
+    /// can neither list the folder nor add up its size.
+    #[must_use]
+    pub fn index_may_omit_entries(&self, volume_id: VolumeRowId, folder: &[u16]) -> bool {
+        let s = self.state.lock();
+        s.compiled_volume_rules
+            .get(&volume_id)
+            .filter(|rules| !rules.rules.is_empty())
+            .is_some_and(|rules| {
+                let (included, has_rule_below) = rules.eval_path(&normalize_path_u16(folder));
+                !included || has_rule_below
+            })
+    }
+
     #[must_use]
     pub fn volume_snapshot_epoch(&self, volume_id: VolumeRowId) -> (u64, u64) {
         let s = self.state.lock();
@@ -2582,6 +2599,10 @@ impl IndexPipeline {
         false
     }
 
+    /// Applies the user's setting for a volume.
+    ///
+    /// The published compact index survives a rule change: it holds entries whatever the rules
+    /// say, and [`PublishedCompactIndex::excluded`] leaves them out of searches.
     pub fn set_volume_rules(&self, volume_id: VolumeRowId, setting: VolumeSetting) {
         let mut s = self.state.lock();
         if let Some(prev) = s.volume_rules.get(&volume_id)
@@ -2589,41 +2610,48 @@ impl IndexPipeline {
         {
             return;
         }
-        let prev = s.volume_rules.get(&volume_id).cloned();
-        let prev_had_custom_rules = prev
-            .as_ref()
-            .is_some_and(|p| !p.enabled || !p.rules.is_empty());
-        let compiled = CompiledVolumeRules::from_setting(&setting);
+        let had_setting = s.volume_rules.contains_key(&volume_id);
+        let compiled = CompiledVolumeRules::from_setting(&setting.without_system_folder_rules());
         let normalized_prefix = normalize_volume_prefix_u16(&setting.key);
         let normalized_prefix_str = String::from_utf16_lossy(&normalized_prefix);
         let setting_enabled = setting.enabled;
-        let setting_rules_empty = setting.rules.is_empty();
         s.volume_rules.insert(volume_id, setting);
         s.compiled_volume_rules.insert(volume_id, compiled);
-        self.recompute_compact_bypass_locked(&s);
+        s.compact_overlay.rules_changed();
 
         let cur_gen = self.compact_source_generation.load(Ordering::Acquire);
+        let overlay_base_gen = s.compact_overlay.base_generation(cur_gen);
         let (has_compact, already_covered_by_compact) = {
-            let guard = self.compact_index.read();
-            let covered = !prev_had_custom_rules
-                && setting_enabled
-                && setting_rules_empty
-                && !self.compact_bypass_active.load(Ordering::Acquire)
-                && !normalized_prefix_str.is_empty()
-                && guard.as_ref().is_some_and(|pub_idx| {
-                    pub_idx.proven_fresh
-                        && pub_idx.covered_generation == cur_gen
-                        && pub_idx.index.volumes.iter().any(|v| {
-                            v.row_id == volume_id
-                                && v.prefix.eq_ignore_ascii_case(&normalized_prefix_str)
-                        })
-                });
+            let mut guard = self.compact_index.write();
+            if let Some(published) = guard.as_mut() {
+                published.excluded = excluded_records_locked(&s, &published.index);
+            }
+            // The index has to hold the volume under this drive letter, or not at all when the
+            // volume is turned off.
+            let covered = guard.as_ref().is_some_and(|published| {
+                let held = published
+                    .index
+                    .volumes
+                    .iter()
+                    .find(|v| v.row_id == volume_id);
+                published.proven_fresh
+                    && (published.covered_generation == cur_gen
+                        || overlay_base_gen == Some(published.covered_generation))
+                    && if setting_enabled {
+                        !normalized_prefix_str.is_empty()
+                            && held.is_some_and(|v| {
+                                v.prefix.eq_ignore_ascii_case(&normalized_prefix_str)
+                            })
+                    } else {
+                        held.is_none()
+                    }
+            });
             (guard.is_some(), covered)
         };
         if !already_covered_by_compact {
             self.compact_source_generation
                 .fetch_add(1, Ordering::AcqRel);
-            if prev.is_some() || has_compact {
+            if had_setting || has_compact {
                 self.compact_mutations_since_build
                     .fetch_add(1, Ordering::Release);
             }
@@ -4580,7 +4608,9 @@ impl IndexPipeline {
                 if let Some(rule) = s.volume_rules.get(&meta.row_id)
                     && !rule.rules.is_empty()
                 {
-                    compiled_rules_opt = Some(CompiledVolumeRules::from_setting(rule));
+                    compiled_rules_opt = Some(CompiledVolumeRules::from_setting(
+                        &rule.without_system_folder_rules(),
+                    ));
                 }
                 break;
             }
@@ -4920,6 +4950,9 @@ impl IndexPipeline {
             }
             return (None, stats);
         }
+        let folder = reader.reconstruct_path(volume_id, parent_frn);
+        let omits_entries =
+            folder.reached_root && self.index_may_omit_entries(volume_id, &folder.path);
         (
             Some(FolderAggregate {
                 item_count: durable.item_count,
@@ -4927,7 +4960,7 @@ impl IndexPipeline {
                 total_allocated_size_bytes: durable.total_allocated_size_bytes,
                 allocated_bytes_known_count: durable.allocated_bytes_known_count,
                 allocated_bytes_total_count: durable.allocated_bytes_total_count,
-                complete: durable.complete,
+                complete: durable.complete && !omits_entries,
                 truncated_or_overflowed: durable.truncated_or_overflowed,
             }),
             stats,
@@ -5008,14 +5041,17 @@ impl IndexPipeline {
             && request.query.len() <= K_MAX_INDEXED_SEARCH_QUERY_LENGTH_CHARS as usize
             && request.scope_path.len() <= K_MAX_PATH_LENGTH_CHARS as usize
             && request.max_results != 0
-            && let Some(compact) = {
+            && let Some((compact, excluded)) = {
                 let guard = self.compact_index.read();
                 guard.as_ref().and_then(|published| {
                     if published.proven_fresh
                         && published.covered_generation == current_compact_gen
                         && !published.index.is_empty()
                     {
-                        Some(Arc::clone(&published.index))
+                        Some((
+                            Arc::clone(&published.index),
+                            Arc::clone(&published.excluded),
+                        ))
                     } else {
                         None
                     }
@@ -5035,11 +5071,12 @@ impl IndexPipeline {
             };
             let _lease =
                 CounterLease::new(&self.counters.active_searches, &self.counters.peak_searches);
-            if let Some(resp) = crate::compact_search::search_compact_index(
+            if let Some(resp) = crate::compact_search::search_included_entries(
                 &compact,
                 request,
                 &query_str,
                 &scope_path_str,
+                &excluded,
                 &is_cancelled,
             ) {
                 match resp.status {
@@ -5108,7 +5145,7 @@ impl IndexPipeline {
                 || cancelled.is_some_and(|cb| cb())
         };
 
-        let (index, overlay) = self.capture_compact_overlay(&is_cancelled)?;
+        let (index, excluded, overlay) = self.capture_compact_overlay(&is_cancelled)?;
         let _lease =
             CounterLease::new(&self.counters.active_searches, &self.counters.peak_searches);
         let from_index = crate::compact_search::search_unchanged_entries(
@@ -5117,6 +5154,7 @@ impl IndexPipeline {
             &query_str,
             &scope_path_str,
             &overlay.hidden,
+            &excluded,
             &is_cancelled,
         )?;
         let search_request = build_search_request(request, &query_str, scope_path_str);
@@ -5164,10 +5202,7 @@ impl IndexPipeline {
     }
 
     /// The published index and the changes that bring it up to the current generation.
-    fn capture_compact_overlay(
-        &self,
-        is_cancelled: &dyn Fn() -> bool,
-    ) -> Option<(Arc<CompactSearchIndex>, Arc<ResolvedOverlay>)> {
+    fn capture_compact_overlay(&self, is_cancelled: &dyn Fn() -> bool) -> Option<CapturedOverlay> {
         let mut s = self.state.lock();
         // Injected read faults are meant for the read plane.
         if !s.store.is_open()
@@ -5178,21 +5213,22 @@ impl IndexPipeline {
         }
         let generation = self.compact_source_generation.load(Ordering::Acquire);
         let base_generation = s.compact_overlay.base_generation(generation)?;
-        let index = self
+        let (index, excluded) = self
             .compact_index
             .read()
             .as_ref()
             .filter(|p| {
                 p.proven_fresh && p.covered_generation == base_generation && !p.index.is_empty()
             })
-            .map(|p| Arc::clone(&p.index))?;
+            .map(|p| (Arc::clone(&p.index), Arc::clone(&p.excluded)))?;
         if !compact_volumes_are_current_locked(&s, &index) {
             return None;
         }
         if let Some(resolved) = s.compact_overlay.resolved(&index) {
-            return Some((index, resolved));
+            return Some((index, excluded, resolved));
         }
 
+        let rules = s.volume_rules.clone();
         let base = s.compact_overlay.base(&index);
         let revision = s.compact_overlay.revision();
         let changed = s.compact_overlay.changed();
@@ -5213,12 +5249,16 @@ impl IndexPipeline {
             prefixes: &prefixes,
             is_cancelled,
         };
-        let resolved = Arc::new(resolve_overlay(&index, &base, &changed, &mut rows)?);
+        let mut resolved = resolve_overlay(&index, &base, &changed, &mut rows)?;
+        resolved
+            .current
+            .retain(|c| candidate_included_by_rules(&rules, c));
+        let resolved = Arc::new(resolved);
         self.state
             .lock()
             .compact_overlay
             .store_resolved(revision, &resolved);
-        Some((index, resolved))
+        Some((index, excluded, resolved))
     }
 
     fn search_indexed_read_plane(
@@ -7186,6 +7226,18 @@ fn to_indexed_candidate(c: Candidate) -> IndexedSearchCandidate {
         allocated_size_known: c.allocated_size_known,
     }
 }
+
+/// The records of `index` the current rules keep out of searches.
+fn excluded_records_locked(s: &PipelineState, index: &CompactSearchIndex) -> Arc<[Range<u32>]> {
+    excluded_records(index, |volume_id| s.volume_rules.get(&volume_id)).into()
+}
+
+/// A compact index, the records its rules exclude, and the changes since it was built.
+type CapturedOverlay = (
+    Arc<CompactSearchIndex>,
+    Arc<[Range<u32>]>,
+    Arc<ResolvedOverlay>,
+);
 
 /// `true` when `index` holds exactly the volumes the read plane would search, under the same
 /// drive letters.
