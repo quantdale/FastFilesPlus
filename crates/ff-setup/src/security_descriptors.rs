@@ -16,7 +16,7 @@ use windows_sys::Win32::Security::{
     MakeSelfRelativeSD, NO_INHERITANCE, OBJECT_INHERIT_ACE, PSECURITY_DESCRIPTOR, PSID,
     SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE, SetSecurityDescriptorDacl,
     TOKEN_QUERY, TOKEN_USER, TokenUser, WELL_KNOWN_SID_TYPE, WinBuiltinAdministratorsSid,
-    WinLocalSystemSid,
+    WinBuiltinUsersSid, WinLocalSystemSid,
 };
 
 const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
@@ -407,7 +407,12 @@ pub fn build_service_object_security_descriptor(
 
 /// Install-directory security descriptor constructed from pre-resolved SIDs:
 /// - `LocalSystem` & `Administrators`: `FILE_ALL_ACCESS`
-/// - `service_sid` & `client_group_sid`: `GENERIC_READ | GENERIC_EXECUTE`
+/// - `service_sid`, `client_group_sid` & `BUILTIN\Users`: `GENERIC_READ | GENERIC_EXECUTE`
+///
+/// `BUILTIN\Users` gets what `%ProgramFiles%` grants by default, which this protected DACL would
+/// otherwise take away. Without it only administrators and members of `FastFilesUsers` could start
+/// FastFiles, and a new member counts only after signing in again. The folder holds only the
+/// published programs and manifest; the right to reach the service still comes from the pipe DACL.
 pub fn build_install_dir_security_descriptor_for_sids(
     client_group_sid: PSID,
     service_sid: PSID,
@@ -417,12 +422,15 @@ pub fn build_install_dir_security_descriptor_for_sids(
     }
     let system_sid = get_local_system_sid()?;
     let admin_sid = get_builtin_administrators_sid()?;
+    let users_sid = get_well_known_sid(WinBuiltinUsersSid)?;
     let inherit = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
+    let read = GENERIC_READ | GENERIC_EXECUTE;
     let mut entries = [
         make_grant(system_sid.as_psid(), FILE_ALL_ACCESS, inherit),
         make_grant(admin_sid.as_psid(), FILE_ALL_ACCESS, inherit),
-        make_grant(service_sid, GENERIC_READ | GENERIC_EXECUTE, inherit),
-        make_grant(client_group_sid, GENERIC_READ | GENERIC_EXECUTE, inherit),
+        make_grant(service_sid, read, inherit),
+        make_grant(client_group_sid, read, inherit),
+        make_grant(users_sid.as_psid(), read, inherit),
     ];
     build_from_explicit_access(&mut entries)
 }

@@ -9,7 +9,9 @@ use std::path::Path;
 use std::process::Command;
 
 use tempfile::TempDir;
-use windows_sys::Win32::Foundation::ERROR_SERVICE_MARKED_FOR_DELETE;
+use windows_sys::Win32::Foundation::{
+    ERROR_SERVICE_MARKED_FOR_DELETE, GENERIC_EXECUTE, GENERIC_READ,
+};
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
     CreateWellKnownSid, EqualSid, GetAce, GetAclInformation, GetSecurityDescriptorDacl,
@@ -291,6 +293,16 @@ fn security_descriptors_enforce_d4_acl_invariants() {
     let client_dir_mask =
         find_access_mask(&install_sa, users_sid.as_psid()).expect("client dir ace");
     assert_eq!(client_dir_mask & (DELETE | WRITE_DAC | WRITE_OWNER), 0);
+
+    // 4b. Everyone who signs in can start the installed programs, and nothing more: read and
+    // execute is what %ProgramFiles% gives them, and the protected DACL does not inherit it.
+    let install_sd =
+        build_install_dir_security_descriptor_for_sids(svc_sid.as_psid(), svc_sid.as_psid())
+            .expect("install sd");
+    assert_eq!(
+        find_access_mask(&install_sd.as_security_attributes(), users_sid.as_psid()),
+        Some(GENERIC_READ | GENERIC_EXECUTE)
+    );
 
     // 5. Admin-only SD: client group is completely absent.
     let admin_only =

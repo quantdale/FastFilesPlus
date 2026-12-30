@@ -16,7 +16,7 @@ use crate::setup_result::SetupResult;
 use crate::win32_util::path_to_wide_null;
 
 /// Applies the protected install-directory DACL (Admin/System full access,
-/// service & `FastFilesUsers` read+execute) to `install_dir_path`.
+/// service, `FastFilesUsers` & `BUILTIN\Users` read+execute) to `install_dir_path`.
 pub fn apply_install_directory_security(install_dir_path: &Path) -> SetupResult {
     let Some(client_group_sid) = lookup_account_sid(AUTHORIZED_CLIENT_GROUP_NAME) else {
         return SetupResult::from_last_error();
