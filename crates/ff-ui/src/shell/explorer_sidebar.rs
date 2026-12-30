@@ -1636,7 +1636,8 @@ fn enumerate_immediate_subfolders(directory_path: &str) -> Vec<(String, String)>
                 let name = from_wide_null(&ffd.cFileName);
                 if name != "." && name != ".." {
                     let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
-                    let is_cloud_tag = (ffd.dwReserved0 & 0xFFFF_F000) == 0x9000_0000;
+                    let is_cloud_tag = (ffd.dwReserved0 & 0xFFFF_F000) == 0x9000_0000
+                        || ff_ui_core::preview_model::is_cloud_folder_tag(ffd.dwReserved0);
                     if !is_reparse || is_cloud_tag {
                         let child_path = join_path(&clean_dir, &name);
                         subfolders.push((name, child_path));

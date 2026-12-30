@@ -1722,7 +1722,9 @@ fn fuzzy_score(text_value: &str, query_value: &str) -> i32 {
             .position(|&c| c == q_ch)
             .map(|off| text_index + off);
         let Some(pos) = found else {
-            if tolerated_typo {
+            // A single letter that does not occur is not a typo: tolerating it would make
+            // every command match.
+            if tolerated_typo || query.chars().count() == 1 {
                 return -1;
             }
             tolerated_typo = true;
@@ -2008,5 +2010,13 @@ mod tests {
             0
         );
         assert_eq!(command_display_glyph("app.settings"), "\u{E713}");
+    }
+
+    #[test]
+    fn a_letter_that_no_name_contains_matches_nothing() {
+        assert!(fuzzy_score("Copy", "z") < 0);
+        assert!(fuzzy_score("Copy", "p") > 0);
+        // Longer queries still forgive one letter.
+        assert!(fuzzy_score("Copy", "copz") > 0);
     }
 }

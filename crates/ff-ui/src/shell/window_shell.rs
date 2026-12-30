@@ -161,7 +161,8 @@ use super::explorer_chrome::{
 };
 use super::explorer_sidebar::{ExplorerSidebar, SidebarItemKind, is_shell_uri};
 use super::file_list_view::{
-    FileListCallbacks, FileListView, ListRefreshOutcome, ListReplaceMode, ListSortOrder,
+    FileListCallbacks, FileListView, K_TIMER_TYPE_AHEAD, ListRefreshOutcome, ListReplaceMode,
+    ListSortOrder,
 };
 use super::folder_worker::{
     AsyncFolderWorker, DirectoryRenderSignature, FolderFilterRequest, FolderFilterResult,
@@ -189,7 +190,9 @@ use crate::shell::session_store::{self, SaveScope};
 const K_SHELL_CLASS_NAME: &str = "FastFilesMainWindow";
 
 const K_TIMER_NOTICE_CLEAR: usize = 2;
-const K_TIMER_DRIVES_CHANGED: usize = 6;
+const K_TIMER_DRIVES_CHANGED: usize = 7;
+// The file list starts its own timer on this window.
+const _: () = assert!(K_TIMER_DRIVES_CHANGED != K_TIMER_TYPE_AHEAD);
 const K_TIMER_MARQUEE_SCROLL: usize = 3;
 const K_TIMER_STORAGE_SCAN_POLL: usize = 4;
 /// Collects worker results whose wake message could not be posted (Q6).
@@ -7354,6 +7357,22 @@ impl WindowShell {
                     {
                         self.stop_storage_scan_poll_timer();
                     }
+                } else if wparam.0 == K_TIMER_TYPE_AHEAD {
+                    // SAFETY: `GetTickCount64` takes no pointers.
+                    let now =
+                        unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
+                    let mut active = false;
+                    for pane in &mut self.panes {
+                        let _ = pane.file_list.clear_expired_type_ahead(now);
+                        active |= pane.file_list.has_active_type_ahead();
+                    }
+                    if !active {
+                        // SAFETY: Stopping a timer of the live shell window on its thread.
+                        unsafe {
+                            let _ = KillTimer(Some(self.hwnd), K_TIMER_TYPE_AHEAD);
+                        }
+                    }
+                    self.request_repaint();
                 } else if wparam.0 == K_TIMER_WORKER_DELIVERY_POLL {
                     self.poll_worker_delivery_at(Instant::now());
                 }

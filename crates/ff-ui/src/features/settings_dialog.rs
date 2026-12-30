@@ -3399,6 +3399,7 @@ unsafe extern "system" fn settings_wnd_proc(
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_DPICHANGED => {
+                ff_ui_win32::util::apply_suggested_dpi_bounds(hwnd, lparam);
                 inner.layout_controls();
                 LRESULT(0)
             }
@@ -3745,5 +3746,30 @@ mod tests {
         lv_select_row(inner.volume_list, 1);
         inner.apply_volume_statuses(Vec::new());
         assert_eq!(lv_selected_index(inner.volume_list), Some(1));
+    }
+
+    #[test]
+    fn moving_to_a_monitor_with_another_scale_resizes_the_dialog() {
+        let mut dialog = SettingsDialog::new(BridgeHwnd(0));
+        dialog.inner.ensure_dialog();
+        let hwnd = dialog.inner.dialog;
+        let suggested = RECT {
+            left: 40,
+            top: 30,
+            right: 940,
+            bottom: 730,
+        };
+        let mut actual = RECT::default();
+        // SAFETY: Synchronous message to the dialog of this thread; both rectangles outlive it.
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_DPICHANGED,
+                Some(WPARAM(144 | (144 << 16))),
+                Some(LPARAM((&raw const suggested) as isize)),
+            );
+            GetWindowRect(hwnd, &raw mut actual).unwrap();
+        }
+        assert_eq!(actual, suggested);
     }
 }

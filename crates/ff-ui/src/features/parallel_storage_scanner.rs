@@ -1207,10 +1207,20 @@ fn ensure_volume_identity(session: &Session, h_dir: HANDLE) -> (u64, bool) {
     (vol_id, hl_support != 1)
 }
 
+/// Junctions and symbolic links to folders are not scanned: their contents are somewhere else.
+/// Folders of a cloud sync engine are reparse points too, but their contents are right there.
+fn is_link_to_folder(attrs: u32, reparse_tag: u32) -> bool {
+    const FOLDER_REPARSE_POINT: u32 = FILE_ATTRIBUTE_DIRECTORY.0 | FILE_ATTRIBUTE_REPARSE_POINT.0;
+    attrs & FOLDER_REPARSE_POINT == FOLDER_REPARSE_POINT
+        && !ff_ui_core::preview_model::is_cloud_folder_tag(reparse_tag)
+}
+
 #[derive(Debug, Clone)]
 struct FallbackRawEntry {
     name_w: Vec<u16>,
     attrs: u32,
+    /// Only meaningful for a reparse point.
+    reparse_tag: u32,
     logical_bytes: u64,
     modified_time: u64,
 }
@@ -1235,8 +1245,7 @@ fn process_fallback_stream<F>(
                     continue;
                 }
                 let is_dir = (raw.attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
-                let is_reparse = (raw.attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
-                if is_dir && is_reparse {
+                if is_link_to_folder(raw.attrs, raw.reparse_tag) {
                     continue;
                 }
                 if local_entries.is_empty() {
@@ -1337,6 +1346,7 @@ fn scan_directory_fallback(
         Ok(Some(FallbackRawEntry {
             name_w: ffd.cFileName[..nul_pos].to_vec(),
             attrs: ffd.dwFileAttributes,
+            reparse_tag: ffd.dwReserved0,
             logical_bytes: logical,
             modified_time: mod_time,
         }))
@@ -1352,6 +1362,7 @@ fn scan_directory_fallback(
 fn push_scanned_dir_entry(
     name_slice: &[u16],
     attrs: u32,
+    reparse_tag: u32,
     logical: u64,
     allocated: u64,
     modified_time: u64,
@@ -1366,8 +1377,7 @@ fn push_scanned_dir_entry(
         return;
     }
     let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
-    let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
-    if is_dir && is_reparse {
+    if is_link_to_folder(attrs, reparse_tag) {
         return;
     }
     if local_entries.is_empty() {
@@ -1586,6 +1596,7 @@ fn scan_single_directory(
                     push_scanned_dir_entry(
                         name_slice,
                         info.FileAttributes,
+                        info.ReparsePointTag,
                         info.EndOfFile.max(0) as u64,
                         info.AllocationSize.max(0) as u64,
                         info.LastWriteTime as u64,
@@ -1630,6 +1641,7 @@ fn scan_single_directory(
                     push_scanned_dir_entry(
                         name_slice,
                         info.FileAttributes,
+                        info.EaSize, // Holds the tag of a reparse point.
                         info.EndOfFile.max(0) as u64,
                         info.AllocationSize.max(0) as u64,
                         info.LastWriteTime as u64,
@@ -1672,6 +1684,7 @@ fn scan_single_directory(
                     push_scanned_dir_entry(
                         name_slice,
                         info.FileAttributes,
+                        info.EaSize, // Holds the tag of a reparse point.
                         info.EndOfFile.max(0) as u64,
                         info.AllocationSize.max(0) as u64,
                         info.LastWriteTime as u64,
@@ -2321,9 +2334,25 @@ impl Drop for ActiveSessionCleanupGuard {
         if !st.shutdown
             && st.active_session.is_none()
             && st.in_flight_coordinators < K_MAX_RETIRED_SCANS
-            && let Some(next_req) = st.pending_replacement.take()
+            && let Some(mut next_req) = st.pending_replacement.take()
         {
-            let _ = self.runtime.spawn_session_locked(&mut st, next_req);
+            // Its caller was told that the scan starts, so a failure has to be reported as its
+            // end. Outside the lock, since the callback is foreign code.
+            let callback = next_req.callback.take().map(Arc::new);
+            if let Some(cb) = callback.as_ref().map(Arc::clone) {
+                next_req.callback = Some(Box::new(move |event| cb(event)));
+            }
+            let started = self.runtime.spawn_session_locked(&mut st, next_req);
+            drop(st);
+            if !started && let Some(cb) = callback {
+                cb(ScanEvent::Finished {
+                    state: ScanTerminalState::Failed,
+                    files: 0,
+                    folders: 0,
+                    bytes: 0,
+                    tree: None,
+                });
+            }
         }
         self.runtime.cv.notify_all();
     }
@@ -3592,6 +3621,7 @@ mod tests {
         let make_raw = |name: &str, size: u64| FallbackRawEntry {
             name_w: name.encode_utf16().collect(),
             attrs: 0x80, // FILE_ATTRIBUTE_NORMAL
+            reparse_tag: 0,
             logical_bytes: size,
             modified_time: 100,
         };
@@ -4199,5 +4229,104 @@ mod tests {
         );
         drop(scanner);
         pool.shutdown_and_join();
+    }
+
+    #[test]
+    fn a_queued_scan_that_cannot_start_reports_its_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_string_lossy().into_owned();
+        // Keeps every coordinator from starting its work until the test drops the sender.
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let spawned = std::sync::atomic::AtomicUsize::new(0);
+        let spawn = default_thread_spawner();
+        let pool = ScannerWorkerPool::with_spawner(1, default_thread_spawner());
+        let scanner = ParallelStorageScanner::with_pool_and_coord_spawner(
+            Arc::clone(&pool),
+            Arc::new(move |name, body| {
+                if spawned.fetch_add(1, Ordering::AcqRel) < K_MAX_RETIRED_SCANS {
+                    let gate = Arc::clone(&release_rx);
+                    spawn(
+                        name,
+                        Box::new(move || {
+                            let _ = gate.lock().recv();
+                            body();
+                        }),
+                    )
+                } else {
+                    Err(io::Error::other("no more threads"))
+                }
+            }),
+        );
+        for _ in 0..K_MAX_RETIRED_SCANS {
+            assert!(scanner.start_scan(&root, None, ScanOptions::default()));
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let tx = Mutex::new(tx);
+        // Accepted, but only queued: too many scans are winding down.
+        assert!(scanner.start_scan_events(
+            &root,
+            Some(Box::new(move |event| {
+                let _ = tx.lock().send(event);
+            })),
+            ScanOptions::default(),
+        ));
+        assert!(scanner.has_pending_replacement());
+        drop(release_tx);
+        let event = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the queued scan must end");
+        assert!(matches!(
+            event,
+            ScanEvent::Finished {
+                state: ScanTerminalState::Failed,
+                ..
+            }
+        ));
+        drop(scanner);
+        pool.shutdown_and_join();
+    }
+
+    #[test]
+    fn cloud_folders_are_scanned_and_links_are_not() {
+        let listed = |attrs: u32, tag: u32| {
+            let (mut names, mut entries) = (Vec::new(), Vec::new());
+            let name: Vec<u16> = "Folder".encode_utf16().collect();
+            push_scanned_dir_entry(
+                &name,
+                attrs,
+                tag,
+                0,
+                0,
+                1,
+                1,
+                1,
+                0,
+                false,
+                &mut names,
+                &mut entries,
+            );
+            let mut raw = Some(FallbackRawEntry {
+                name_w: name,
+                attrs,
+                reparse_tag: tag,
+                logical_bytes: 0,
+                modified_time: 1,
+            });
+            process_fallback_stream(
+                &AtomicBool::new(false),
+                &mut names,
+                &mut entries,
+                &mut false,
+                || Ok(raw.take()),
+            );
+            entries.len()
+        };
+        let folder = FILE_ATTRIBUTE_DIRECTORY.0;
+        let reparse = folder | FILE_ATTRIBUTE_REPARSE_POINT.0;
+        assert_eq!(listed(folder, 0), 2);
+        assert_eq!(listed(reparse, 0x9000_601A), 2, "OneDrive folder");
+        assert_eq!(listed(reparse, 0xA000_0003), 0, "junction");
+        assert_eq!(listed(reparse, 0xA000_000C), 0, "symbolic link");
     }
 }

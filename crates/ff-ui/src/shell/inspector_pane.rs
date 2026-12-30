@@ -35,8 +35,8 @@ use windows_core::Interface;
 use crate::shell_bridge::{BridgePreviewKind, BridgePreviewResult, BridgePreviewState};
 
 use super::helpers::{
-    UIA_CONTROL_BUTTON, UIA_CONTROL_PANE, UIA_CONTROL_TEXT, UiaSurfaceNodeDesc, format_filetime,
-    format_size, format_with_commas, resolve_effective_theme,
+    UIA_CONTROL_BUTTON, UIA_CONTROL_PANE, UIA_CONTROL_TEXT, UiaSurfaceNodeDesc, fit_rect,
+    format_filetime, format_size, format_with_commas, resolve_effective_theme,
 };
 use super::icon_cache::{IconCache, K_FOLDER_ICON_KEY, icon_key_for_extension};
 use super::thumbnail_cache::{ContentRevision, ThumbnailCache};
@@ -115,6 +115,20 @@ fn point_in_rect(r: RectF, x: f32, y: f32) -> bool {
 fn count_label(count: u64, noun: &str) -> String {
     let plural = if count == 1 { "" } else { "s" };
     format!("{} {noun}{plural}", format_with_commas(count))
+}
+
+/// Height the preview image takes below `top`, and where the image goes in it: over the full
+/// width unless that makes it too tall, and always with its own proportions.
+fn preview_image_layout(
+    left: f32,
+    top: f32,
+    width: f32,
+    image_width: f32,
+    image_height: f32,
+) -> (f32, RectF) {
+    let height = (width * image_height / image_width).clamp(64.0, 360.0);
+    let area = RectF::new(left, top, left + width, top + height);
+    (height, fit_rect(area, image_width, image_height))
 }
 
 fn draw_clipped(
@@ -1100,9 +1114,10 @@ impl ExplorerInspectorPane {
             if let Some(bmp) = tc.get_with_revision(ctx, &item.full_path, 256, rev) {
                 // SAFETY: Drawing cached shell thumbnail bitmap.
                 unsafe {
+                    let size = bmp.GetSize();
                     ctx.DrawBitmap(
                         &bmp,
-                        Some(&to_d2d_rect(thumb_box)),
+                        Some(&to_d2d_rect(fit_rect(thumb_box, size.width, size.height))),
                         1.0,
                         D2D1_INTERPOLATION_MODE_LINEAR,
                         None,
@@ -1588,10 +1603,8 @@ impl ExplorerInspectorPane {
             && res.width > 0
             && res.height > 0
         {
-            let aspect = (res.height as f32) / (res.width as f32);
-            let draw_w = width;
-            let draw_h = (draw_w * aspect).clamp(64.0, 360.0);
-            let img_rect = RectF::new(left, y, left + draw_w, y + draw_h);
+            let (draw_h, img_rect) =
+                preview_image_layout(left, y, width, res.width as f32, res.height as f32);
             // SAFETY: Drawing decoded BGRA preview bitmap bound to `ctx`.
             unsafe {
                 ctx.DrawBitmap(
@@ -1633,7 +1646,7 @@ impl ExplorerInspectorPane {
                         ctx,
                         renderer,
                         &mono_fmt,
-                        line,
+                        ff_ui_core::preview_model::drawable_line_part(line),
                         RectF::new(left + 8.0, ly, right - 8.0, ly + 18.0),
                         theme.text,
                     );
@@ -1981,6 +1994,18 @@ mod tests {
             let viewport = RectF::new(0.0, 0.0, 200.0, height as f32);
             let bar = pane.compute_scrollbar(viewport, 0.0, 900.0);
             assert!(bar.thumb_rect.height() <= bar.track_rect.height().max(1.0) + 0.01);
+        }
+    }
+
+    #[test]
+    fn the_preview_image_keeps_its_proportions() {
+        for (w, h) in [(300.0, 2000.0), (2000.0, 100.0), (400.0, 300.0)] {
+            let (height, rect) = preview_image_layout(10.0, 20.0, 280.0, w, h);
+            assert!((64.0..=360.0).contains(&height));
+            let drawn = rect.width() / rect.height();
+            assert!((drawn / (w / h) - 1.0).abs() < 0.01, "{w}x{h}: {drawn}");
+            assert!(rect.left >= 9.99 && rect.right <= 290.01);
+            assert!(rect.top >= 19.99 && rect.bottom <= 20.01 + height);
         }
     }
 }

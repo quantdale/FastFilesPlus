@@ -84,10 +84,14 @@ const K_MARQUEE_THRESHOLD_DIP: f32 = 4.0;
 const K_DIVIDER_HIT_HALF_WIDTH: f32 = 4.0;
 const K_MARQUEE_AUTO_SCROLL_MARGIN: f32 = 28.0;
 const K_TYPE_AHEAD_TIMEOUT_MS: u64 = 1100;
+/// Timer the list starts on its parent window while text typed ahead is shown. The parent then
+/// calls [`FileListView::clear_expired_type_ahead`].
+pub const K_TIMER_TYPE_AHEAD: usize = 6;
 const K_RENAME_SUBCLASS_ID: usize = 0xFF22;
 const EM_SETSEL_MSG: u32 = 0x00B1;
 const DLGC_WANTALLKEYS_VAL: isize = 0x0004;
 
+const K_COL_PREFERRED_WIDTHS: [f32; 5] = [340.0, 156.0, 136.0, 108.0, 240.0];
 const K_COL_MIN_WIDTHS: [f32; 5] = [140.0, 110.0, 80.0, 76.0, 120.0];
 const K_COL_MAX_WIDTH: f32 = 1200.0;
 
@@ -353,7 +357,7 @@ impl FileListView {
             is_focused: true,
             custom_empty_headline: String::new(),
             custom_empty_action_label: String::new(),
-            col_widths: [340.0, 156.0, 136.0, 108.0, 240.0],
+            col_widths: K_COL_PREFERRED_WIDTHS,
             user_resized_columns: false,
             resizing_column: None,
             resize_start_x: 0.0,
@@ -1149,6 +1153,14 @@ impl FileListView {
         self.loading
     }
 
+    /// Whether the keyboard position needs an outline of its own: Ctrl+arrows move it without
+    /// selecting, and Enter and Ctrl+Space act on it. A single selected item shows it already.
+    fn shows_focus_outline(&self, index: usize) -> bool {
+        self.is_focused
+            && self.focused_index == Some(index)
+            && !(self.selected.len() == 1 && self.selected.contains(&index))
+    }
+
     pub fn set_focused(&mut self, focused: bool) {
         self.is_focused = focused;
     }
@@ -1738,7 +1750,14 @@ impl FileListView {
         if self.rename_edit == 0 {
             return;
         }
-        let r = self.compute_inline_rename_rect(idx, bounds);
+        let mut r = self.compute_inline_rename_rect(idx, bounds);
+        let center = (r.top + r.bottom) * 0.5;
+        if center < self.list_top(bounds) || center > bounds.bottom {
+            // Scrolled out of the list: moved away rather than hidden, so that it keeps the
+            // focus and the text typed so far.
+            let height = r.height();
+            (r.top, r.bottom) = (-10_000.0, -10_000.0 + height);
+        }
         let scale = dpi_scale.max(0.5);
         let hwnd = HWND(self.rename_edit as *mut core::ffi::c_void);
         // SAFETY: Repositioning live inline rename `EDIT`.
@@ -1836,6 +1855,7 @@ impl FileListView {
         if let Some(col) = self.resizing_column {
             let delta = x - self.resize_start_x;
             let min_w = K_COL_MIN_WIDTHS.get(col).copied().unwrap_or(80.0);
+            self.adopt_shown_column_widths(bounds);
             self.col_widths[col] = (self.resize_start_width + delta).clamp(min_w, K_COL_MAX_WIDTH);
             self.user_resized_columns = true;
             return true;
@@ -1845,6 +1865,7 @@ impl FileListView {
             let span = (sb.track.height() - sb.thumb.height()).max(1.0);
             let top = (y - sb.track.top - self.scrollbar_drag_offset_y).clamp(0.0, span);
             self.scroll_y = (top / span) * sb.max_scroll_y;
+            self.update_inline_rename_bounds(bounds, self.last_dpi_scale);
             return true;
         }
         if self.pending_drag && (wparam & 0x0001) != 0 {
@@ -1976,6 +1997,7 @@ impl FileListView {
                     / (sb.track.height() - sb.thumb.height()).max(1.0))
                 .clamp(0.0, 1.0);
                 self.scroll_y = ratio * sb.max_scroll_y;
+                self.update_inline_rename_bounds(bounds, self.last_dpi_scale);
             }
             return true;
         }
@@ -1997,7 +2019,7 @@ impl FileListView {
             if let Some(dcol) = div_col {
                 self.resizing_column = Some(dcol);
                 self.resize_start_x = x;
-                self.resize_start_width = self.col_widths[dcol];
+                self.resize_start_width = cols.right[dcol] - cols.left[dcol];
                 return true;
             }
             if let Some(hcol) = hdr_col {
@@ -2192,6 +2214,7 @@ impl FileListView {
         let next = (self.scroll_y + step).clamp(0.0, max_scroll);
         if (next - self.scroll_y).abs() > 0.1 {
             self.scroll_y = next;
+            self.update_inline_rename_bounds(bounds, self.last_dpi_scale);
             return true;
         }
         false
@@ -2325,6 +2348,17 @@ impl FileListView {
             self.type_ahead_buffer.clear();
         }
         self.type_ahead_timestamp_ms = now;
+        if self.parent_hwnd != 0 {
+            // SAFETY: Restarting a message timer of the owning window on its thread.
+            unsafe {
+                windows::Win32::UI::WindowsAndMessaging::SetTimer(
+                    Some(HWND(self.parent_hwnd as *mut core::ffi::c_void)),
+                    K_TIMER_TYPE_AHEAD,
+                    K_TYPE_AHEAD_TIMEOUT_MS as u32 + 50,
+                    None,
+                );
+            }
+        }
 
         let lower: String = ch.to_lowercase().collect();
         let single_char_repeat =
@@ -2730,6 +2764,8 @@ impl FileListView {
         // Before its first layout the pane has no width that columns could be fitted to.
         if !self.user_resized_columns && bounds.width() > 0.0 {
             fit_column_widths(&mut widths[..layout.visible_count], total_avail);
+        } else {
+            restore_dropped_columns(&mut widths[..layout.visible_count], total_avail);
         }
 
         for (i, &w) in widths.iter().enumerate().take(layout.visible_count) {
@@ -2813,6 +2849,18 @@ impl FileListView {
         (None, None)
     }
 
+    /// Until the user sizes a column, the shown widths are fitted to the pane and `col_widths`
+    /// only holds the preferred ones. Sizing one column starts from what is shown, so that the
+    /// others stay as they are.
+    fn adopt_shown_column_widths(&mut self, bounds: RectF) {
+        if !self.user_resized_columns && bounds.width() > 0.0 {
+            let cols = self.compute_details_columns(bounds);
+            for i in 0..cols.visible_count {
+                self.col_widths[i] = cols.right[i] - cols.left[i];
+            }
+        }
+    }
+
     fn auto_fit_details_column(&mut self, col_index: usize, bounds: RectF) {
         if col_index >= 5 {
             return;
@@ -2827,7 +2875,7 @@ impl FileListView {
                 max_w = max_w.max(20.0 + (item.type_label.len() as f32) * 7.2);
             }
         }
-        let _ = bounds;
+        self.adopt_shown_column_widths(bounds);
         self.col_widths[col_index] = max_w.clamp(K_COL_MIN_WIDTHS[col_index], 520.0);
         self.user_resized_columns = true;
     }
@@ -3069,6 +3117,11 @@ impl FileListView {
             {
                 draw_rounded_rect(ctx, to_d2d_rect(row_rect), brush, K_ROW_CORNER_RADIUS, 1.0);
             }
+            if self.shows_focus_outline(idx)
+                && let Some(brush) = renderer.solid_brush_base(to_d2d_color(theme.focus_stroke))
+            {
+                draw_rounded_rect(ctx, to_d2d_rect(row_rect), brush, K_ROW_CORNER_RADIUS, 1.0);
+            }
             if is_drop
                 && let Some(brush) =
                     renderer.solid_brush_base(to_d2d_color(theme.drop_target_stroke))
@@ -3285,6 +3338,11 @@ impl FileListView {
             if is_sel
                 && self.is_focused
                 && let Some(brush) = renderer.solid_brush_base(to_d2d_color(theme.selection_stroke))
+            {
+                draw_rounded_rect(ctx, to_d2d_rect(cell), brush, 6.0, 1.0);
+            }
+            if self.shows_focus_outline(idx)
+                && let Some(brush) = renderer.solid_brush_base(to_d2d_color(theme.focus_stroke))
             {
                 draw_rounded_rect(ctx, to_d2d_rect(cell), brush, 6.0, 1.0);
             }
@@ -4331,6 +4389,17 @@ fn fit_column_widths(widths: &mut [f32], available: f32) {
     widths[0] = (available - room).clamp(K_COL_MIN_WIDTHS[0], 680.0);
 }
 
+/// Brings back columns that had no room when the user began to size another one, as soon as
+/// there is room for them.
+fn restore_dropped_columns(widths: &mut [f32], available: f32) {
+    for i in 1..widths.len() {
+        let free = available - widths.iter().sum::<f32>();
+        if widths[i] <= 0.0 && free >= K_COL_MIN_WIDTHS[i] {
+            widths[i] = K_COL_PREFERRED_WIDTHS[i].min(free);
+        }
+    }
+}
+
 fn draw_fmt_text(
     ctx: &ID2D1DeviceContext,
     renderer: &mut D2DRenderer,
@@ -4956,5 +5025,144 @@ mod tests {
         unsafe {
             DestroyWindow(parent).expect("destroy test window");
         }
+    }
+
+    #[test]
+    fn sizing_a_column_leaves_the_others_where_they_are() {
+        let shown = |view: &FileListView, bounds: RectF| {
+            let cols = view.compute_details_columns(bounds);
+            (0..cols.visible_count)
+                .map(|i| cols.right[i] - cols.left[i])
+                .collect::<Vec<_>>()
+        };
+        for pane_width in [420.0, 700.0, 1400.0] {
+            let bounds = RectF::new(0.0, 0.0, pane_width, 600.0);
+            let mut view = FileListView::new();
+            view.set_items(named(&["a.txt", "b.txt"]), false);
+            view.display_mode = FileDisplayMode::Details;
+            let before = shown(&view, bounds);
+            let cols = view.compute_details_columns(bounds);
+            let (x, y) = (cols.right[0], bounds.top + 8.0);
+            assert!(view.on_lbutton_down(x, y, bounds, false, false));
+            // Pressing the divider alone changes nothing.
+            assert_eq!(shown(&view, bounds), before);
+            view.on_mouse_move(x - 10.0, y, bounds, 1);
+            let after = shown(&view, bounds);
+            let sized = (before[0] - 10.0).max(K_COL_MIN_WIDTHS[0]);
+            assert!((after[0] - sized).abs() < 0.01, "{before:?} {after:?}");
+            for i in 1..before.len() {
+                assert!(
+                    (after[i] - before[i]).abs() < 0.01,
+                    "{pane_width}: column {i}"
+                );
+            }
+            // Columns that had no room come back in a wide pane.
+            let wide = shown(&view, RectF::new(0.0, 0.0, 1400.0, 600.0));
+            assert!(wide.iter().all(|&w| w > 0.0), "{wide:?}");
+        }
+    }
+
+    #[test]
+    fn the_keyboard_position_is_visible_when_it_leaves_the_selection() {
+        let mut view = FileListView::new();
+        view.set_items(named(&["a.txt", "b.txt", "c.txt"]), false);
+        view.set_focused(true);
+        view.select_index(0, true);
+        assert!(!(0..3).any(|i| view.shows_focus_outline(i)));
+        assert!(view.on_key_down(VK_DOWN.0, true, false));
+        assert_eq!(view.selected_paths().len(), 1);
+        assert!(view.shows_focus_outline(1) && !view.shows_focus_outline(0));
+        view.select_all();
+        let focus = view.focused_index.expect("a focused row");
+        assert!(view.shows_focus_outline(focus));
+        view.set_focused(false);
+        assert!(!view.shows_focus_outline(focus));
+    }
+
+    fn hidden_host_window() -> ff_ui_win32::guards::OwnedHwnd {
+        // SAFETY: Creates a hidden window owned by this thread.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                &HSTRING::from("STATIC"),
+                None,
+                Default::default(),
+                0,
+                0,
+                800,
+                400,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("test window")
+        };
+        ff_ui_win32::guards::OwnedHwnd::from_raw(hwnd).expect("test window")
+    }
+
+    #[test]
+    fn the_rename_box_follows_its_row_when_the_list_scrolls() {
+        use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+        let bounds = RectF::new(0.0, 0.0, 800.0, 400.0);
+        let host = hidden_host_window();
+        let mut view = FileListView::new();
+        view.set_items(make_items(200), false);
+        view.display_mode = FileDisplayMode::Details;
+        view.last_dpi_scale = 1.0;
+        view.select_index(3, false);
+        assert!(view.begin_inline_rename(host.as_raw(), bounds, 1.0, false));
+        let top = |view: &FileListView| {
+            let mut rc = windows::Win32::Foundation::RECT::default();
+            // SAFETY: `rc` is valid storage and the edit box is live.
+            unsafe { GetWindowRect(view.rename_edit_hwnd(), &raw mut rc).unwrap() };
+            rc.top
+        };
+        let before = top(&view);
+        assert!(view.on_mouse_wheel(-120, 10.0, 200.0, bounds));
+        assert_eq!(top(&view), before - view.scroll_y.round() as i32);
+        // Out of the list it covers nothing else, and it comes back.
+        for _ in 0..10 {
+            view.on_mouse_wheel(-120, 10.0, 200.0, bounds);
+        }
+        assert!(top(&view) < before - 5000);
+        for _ in 0..11 {
+            view.on_mouse_wheel(120, 10.0, 200.0, bounds);
+        }
+        assert_eq!(top(&view), before);
+        view.cancel_inline_rename();
+    }
+
+    #[test]
+    fn the_typed_text_disappears_when_typing_stops() {
+        use windows::Win32::UI::WindowsAndMessaging::{MSG, PM_REMOVE, PeekMessageW, WM_TIMER};
+        let host = hidden_host_window();
+        let mut view = FileListView::new();
+        view.attach_parent_hwnd(host.as_raw());
+        view.set_items(make_items(3), false);
+        assert!(view.on_char('i'));
+        assert!(view.has_active_type_ahead());
+        let mut msg = MSG::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        // SAFETY: Takes timer messages of the live test window on its own thread.
+        while !unsafe {
+            PeekMessageW(
+                &raw mut msg,
+                Some(host.as_raw()),
+                WM_TIMER,
+                WM_TIMER,
+                PM_REMOVE,
+            )
+        }
+        .as_bool()
+        {
+            assert!(std::time::Instant::now() < deadline, "no timer came");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // SAFETY: `GetTickCount64` takes no pointers.
+        let now = unsafe { GetTickCount64() };
+        assert_eq!(msg.wParam.0, K_TIMER_TYPE_AHEAD);
+        assert!(view.clear_expired_type_ahead(now));
+        assert!(!view.has_active_type_ahead());
     }
 }
