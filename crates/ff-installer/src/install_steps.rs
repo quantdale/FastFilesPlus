@@ -509,6 +509,12 @@ fn validate_installed_set(install_dir: &Path, manifest: &PackageManifest) -> boo
     )
 }
 
+/// The manifest of the current installation, if all of its files are what it says.
+fn read_valid_installation(install_dir: &Path) -> Option<PackageManifest> {
+    read_authenticated_package_manifest(install_dir, &approved_package_signers(), None)
+        .filter(|manifest| validate_installed_set(install_dir, manifest))
+}
+
 fn stage_and_install_binary(
     scratch_dir: &Path,
     source_dir: &Path,
@@ -1238,7 +1244,7 @@ fn read_backup_service_account(install_dir: &Path) -> Option<ServiceAccountOptio
 }
 
 fn restore_service_state(install_dir: &Path, scratch_dir: &Path, client_group_sid: PSID) -> bool {
-    eprintln!("FastFilesSetup: rolling back upgrade to prior known-good state");
+    eprintln!("FastFilesSetup: restoring the prior known-good state from its backup");
     let Some(prior_account) = read_backup_service_account(install_dir) else {
         eprintln!("FastFilesSetup: rollback aborted -- prior account state unreadable");
         return false;
@@ -1560,20 +1566,19 @@ pub fn run_install(client_user: Option<&str>) -> i32 {
     }
 
     if is_upgrade {
-        let Some(prior_manifest) =
-            read_authenticated_package_manifest(&install_dir, &approved_package_signers(), None)
-        else {
+        let mut prior_manifest = read_valid_installation(&install_dir);
+        if prior_manifest.is_none()
+            && restore_service_state(&install_dir, &scratch_dir, client_group_sid.as_psid())
+        {
+            // An upgrade that was cut off had replaced some of the files. Its backup is intact.
+            prior_manifest = read_valid_installation(&install_dir);
+        }
+        let Some(prior_manifest) = prior_manifest else {
             eprintln!(
                 "FastFilesSetup: prior installation is untrusted or incomplete; automatic rollback unavailable"
             );
             return 1;
         };
-        if !validate_installed_set(&install_dir, &prior_manifest) {
-            eprintln!(
-                "FastFilesSetup: prior installation is untrusted or incomplete; automatic rollback unavailable"
-            );
-            return 1;
-        }
         let version_order = compare_product_versions(
             &source_manifest.release.product_version,
             &prior_manifest.release.product_version,
