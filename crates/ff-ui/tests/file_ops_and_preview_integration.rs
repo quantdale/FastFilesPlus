@@ -3372,3 +3372,34 @@ fn a_locked_file_is_reported_as_a_failure_and_the_rest_can_be_undone() {
         ops.stop();
     }
 }
+
+/// A folder dropped into itself is refused, and that must still be reported when the other
+/// items are skipped or the conflict question is cancelled.
+#[test]
+fn a_folder_moved_into_itself_is_reported_when_the_rest_is_skipped_or_cancelled() {
+    for choice in [ConflictChoice::Skip, ConflictChoice::Cancel] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let host = TestHostWindow::new(choice);
+        let ops = FileOperations::new();
+        assert!(ops.start(host.bridge_hwnd()));
+        let dest = dir.path().join("dest");
+        fs::create_dir(&dest).expect("dest");
+        let file = dir.path().join("a.txt");
+        fs::write(&file, b"new").expect("source");
+        fs::write(dest.join("a.txt"), b"old").expect("existing");
+
+        ops.enqueue(BridgeFileOpRequest {
+            sources: vec![
+                dest.to_string_lossy().into_owned(),
+                file.to_string_lossy().into_owned(),
+            ],
+            ..simple_request(BridgeFileOpKind::Move, &file, &dest, "")
+        });
+        let done = host.wait_for_file_op_terminal(&ops, Duration::from_secs(10));
+        assert_eq!(done.bridge.failures.len(), 1, "{:?}", done.bridge);
+        assert_eq!(done.bridge.failures[0].path, dest.to_string_lossy());
+        assert_eq!(done.bridge.total, 2);
+        assert_ne!(done.bridge.percent, 100);
+        ops.stop();
+    }
+}

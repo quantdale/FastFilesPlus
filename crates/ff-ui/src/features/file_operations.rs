@@ -5499,7 +5499,8 @@ fn execute_request(ctx: &WorkerCtx, mut req: QueuedRequest) {
             },
         ) else {
             let mut ev = empty_event(BridgeFileOpEventKind::Cancelled, req.bridge.kind);
-            ev.total = planned_src_count.max(1) as u32;
+            ev.total = (planned_src_count + rejected_sources.len()).max(1) as u32;
+            ev.failures = rejected_sources;
             ctx.poster.post(req.operation_id, ev, None);
             return;
         };
@@ -5508,8 +5509,11 @@ fn execute_request(ctx: &WorkerCtx, mut req: QueuedRequest) {
         skipped = (planned_src_count - req.bridge.sources.len()) as u32 + same_folder_move_noops;
         if req.bridge.sources.is_empty() {
             let mut ev = empty_event(BridgeFileOpEventKind::Completed, req.bridge.kind);
-            ev.total = (planned_src_count + same_folder_move_noops as usize) as u32;
-            ev.percent = 100;
+            ev.total = (planned_src_count
+                + same_folder_move_noops as usize
+                + rejected_sources.len()) as u32;
+            ev.percent = if rejected_sources.is_empty() { 100 } else { 0 };
+            ev.failures = rejected_sources;
             ev.skipped = skipped;
             ctx.poster.post(req.operation_id, ev, None);
             return;
