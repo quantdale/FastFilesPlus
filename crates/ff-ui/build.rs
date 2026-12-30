@@ -127,7 +127,7 @@ fn main() {
         .set("InternalName", "FastFiles.exe")
         .set("LegalCopyright", "Copyright (c) FastFiles Contributors")
         .set("OriginalFilename", "FastFiles.exe")
-        .set("ProductName", "FastFiles+")
+        .set("ProductName", "FastFiles")
         .set("ProductVersion", &ver_str)
         .set("PrivateBuild", &build_id)
         .set("SpecialBuild", &build_special)
