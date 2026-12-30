@@ -21,8 +21,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_DISPOSITION_FLAG_DELETE,
     FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
     FILE_DISPOSITION_INFO_EX, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FileDispositionInfoEx, MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW,
-    OPEN_EXISTING, SetFileInformationByHandle,
+    FILE_SHARE_WRITE, FileDispositionInfoEx, MOVEFILE_DELAY_UNTIL_REBOOT,
+    MOVEFILE_REPLACE_EXISTING, MoveFileExW, OPEN_EXISTING, SetFileInformationByHandle,
 };
 use windows_sys::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -171,7 +171,8 @@ fn is_installed_uninstaller(own_path: &Path) -> bool {
         .eq_ignore_ascii_case(&expected.to_string_lossy())
 }
 
-fn schedule_self_deletion(own_path: &Path) -> bool {
+/// Deletes the running image, now or at the next restart through `delete_at_restart`.
+fn schedule_self_deletion(own_path: &Path, delete_at_restart: &dyn Fn(&Path) -> bool) -> bool {
     let wide = path_to_wide_null(own_path);
     // SAFETY: Opening own image with `DELETE` and `FILE_FLAG_OPEN_REPARSE_POINT`.
     let handle = unsafe {
@@ -208,7 +209,25 @@ fn schedule_self_deletion(own_path: &Path) -> bool {
             return true;
         }
     }
-    // SAFETY: System-managed deletion fallback at reboot.
+
+    // Windows deletes by name at the restart. Give up the name first, or a setup that is installed
+    // again before then would be deleted in place of this one.
+    let aside = PathBuf::from(format!("{}.old", own_path.to_string_lossy()));
+    let wide_aside = path_to_wide_null(&aside);
+    // SAFETY: Both paths are NUL-terminated. A running image can be renamed.
+    let renamed = unsafe {
+        MoveFileExW(
+            wide.as_ptr(),
+            wide_aside.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING,
+        )
+    } != 0;
+    delete_at_restart(if renamed { &aside } else { own_path })
+}
+
+fn delete_at_restart(path: &Path) -> bool {
+    let wide = path_to_wide_null(path);
+    // SAFETY: `wide` is NUL-terminated; a null target asks for deletion at the next restart.
     unsafe { MoveFileExW(wide.as_ptr(), std::ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT) != 0 }
 }
 
@@ -338,7 +357,7 @@ fn main() {
             let result = run_uninstall(Some(&own_path));
             if result == 0
                 && is_installed_uninstaller(&own_path)
-                && !schedule_self_deletion(&own_path)
+                && !schedule_self_deletion(&own_path, &delete_at_restart)
             {
                 1
             } else {
@@ -348,4 +367,44 @@ fn main() {
         InstallerCommand::Status => 0,
     };
     std::process::exit(exit_code);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::process::{Command, Stdio};
+
+    use super::*;
+
+    #[test]
+    fn a_setup_installed_again_before_the_restart_is_not_deleted_by_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let setup = dir.path().join(SETUP_EXE_NAME);
+        // Any program that runs for a while: a running image cannot simply be deleted.
+        std::fs::copy(
+            Path::new(&std::env::var("SystemRoot").unwrap()).join(r"System32\ping.exe"),
+            &setup,
+        )
+        .unwrap();
+        let mut running = Command::new(&setup)
+            .args(["-n", "60", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+
+        let at_restart = RefCell::new(Vec::new());
+        let scheduled = schedule_self_deletion(&setup, &|path| {
+            at_restart.borrow_mut().push(path.to_path_buf());
+            true
+        });
+        let name_is_free = !setup.exists();
+        running.kill().unwrap();
+        running.wait().unwrap();
+
+        assert!(scheduled);
+        assert!(name_is_free);
+        let at_restart = at_restart.into_inner();
+        assert!(!at_restart.contains(&setup), "{at_restart:?}");
+        assert!(at_restart.iter().all(|path| path.exists()));
+    }
 }
