@@ -1661,17 +1661,32 @@ impl ShortcutMap {
             return None;
         }
         let (version, on_disk) = entries_of(on_disk).ok()?;
+        let mut base_map = Self::new();
+        let _ = base_map.load_json_str(base, registry, |_| {});
         let base = entries_of(base).map_or_else(|_| Vec::new(), |(_, entries)| entries);
         let edited = entries_of(&self.save_json_str()?).ok()?.1;
         let write = |bindings| {
             serde_json::to_string_pretty(&ShortcutDocumentJson { version, bindings }).ok()
         };
 
+        let chord_in = |map: &Self, id: &str| map.find_by_command(id).map(|binding| binding.chord);
         let is_changed = |id: &str| {
             let find = |entries: &[ShortcutEntryJson]| {
                 entries.iter().find(|entry| entry.command_id == id).cloned()
             };
-            find(&base) != find(&edited)
+            if find(&base) == find(&edited) {
+                return false;
+            }
+            // A command that only lost its key to another one keeps the new key that a different
+            // window gave it meanwhile.
+            let lost = chord_in(&base_map, id).filter(|_| chord_in(self, id).is_none());
+            let was_displaced = lost.is_some()
+                && chord_in(&disk, id) != lost
+                && self
+                    .effective_bindings()
+                    .iter()
+                    .any(|binding| Some(binding.chord) == lost);
+            !was_displaced
         };
         let merged_entries: Vec<_> = on_disk
             .iter()

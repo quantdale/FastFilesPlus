@@ -3738,6 +3738,27 @@ mod tests {
             (None, None)
         );
 
+        // A command that one window took the key of keeps the new key from the other window,
+        // unless that is wanted as well.
+        for (wanted, renames_with) in [(false, Some(chord(b'R'))), (true, None)] {
+            std::fs::remove_file(&path).unwrap();
+            let (mut first, mut second) = (open(), open());
+            let _ = first
+                .shortcut_draft
+                .rebind("file.rename", chord(b'R'), true);
+            let _ = second.shortcut_draft.rebind("file.delete", f2, true);
+            if wanted {
+                let _ = second.shortcut_draft.rebind("file.copy", chord(b'R'), true);
+            }
+            assert_eq!(save(&mut first), DestinationSaveStatus::Saved);
+            assert_eq!(save(&mut second), DestinationSaveStatus::Saved);
+            let mut loaded = ShortcutMap::new();
+            assert!(loaded.load_json_str(&text(), second.registry(), |_| {}));
+            let key_of = |id: &str| loaded.find_by_command(id).map(|binding| binding.chord);
+            assert_eq!(key_of("file.delete"), Some(f2));
+            assert_eq!(key_of("file.rename"), renames_with);
+        }
+
         // A file that cannot be understood is kept as a copy.
         for damaged in [
             b"\xff\xfe{\0".as_slice(),

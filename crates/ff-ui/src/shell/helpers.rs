@@ -852,6 +852,23 @@ pub fn is_thumbnail_eligible_extension(ext_lower: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn match_tiers_of_names() {
+        for (name, primary, tier) in [
+            ("report", "report", SearchMatchTier::Exact),
+            ("REPORT", "report", SearchMatchTier::Exact),
+            ("reports.txt", "report", SearchMatchTier::Prefix),
+            ("my report.txt", "report", SearchMatchTier::WordPrefix),
+            ("myreport.txt", "report", SearchMatchTier::Substring),
+            ("other.txt", "report", SearchMatchTier::Subsequence),
+        ] {
+            let name_w: Vec<u16> = name.encode_utf16().collect();
+            let got = search_match_tier(&name_w, &AsciiFoldNeedle::new(primary));
+            assert_eq!(got, tier, "{name}");
+        }
+    }
+
     use std::cmp::Ordering;
 
     #[test]

@@ -6491,12 +6491,12 @@ fn execute_shell_file_op(
         unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER) };
     let Ok(operation) = operation_res else {
         let err = operation_res.err().map_or(E_FAIL.0, |e| e.code().0);
-        post_setup_failure(ctx, req, skipped, err);
+        post_setup_failure(ctx, req, skipped, &rejected_sources, err);
         return;
     };
     // SAFETY: Setting Shell operation flags.
     if let Err(e) = unsafe { operation.SetOperationFlags(op_flags) } {
-        post_setup_failure(ctx, req, skipped, e.code().0);
+        post_setup_failure(ctx, req, skipped, &rejected_sources, e.code().0);
         return;
     }
 
@@ -6505,12 +6505,12 @@ fn execute_shell_file_op(
         let Ok(rep_op): Result<IFileOperation> =
             (unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER) })
         else {
-            post_setup_failure(ctx, req, skipped, E_FAIL.0);
+            post_setup_failure(ctx, req, skipped, &rejected_sources, E_FAIL.0);
             return;
         };
         // SAFETY: Setting non-colliding replacement flags.
         if let Err(e) = unsafe { rep_op.SetOperationFlags(base_flags) } {
-            post_setup_failure(ctx, req, skipped, e.code().0);
+            post_setup_failure(ctx, req, skipped, &rejected_sources, e.code().0);
             return;
         }
         Some(rep_op)
@@ -6533,7 +6533,7 @@ fn execute_shell_file_op(
     let cookie = match unsafe { operation.Advise(&sink_com) } {
         Ok(c) => c,
         Err(e) => {
-            post_setup_failure(ctx, req, skipped, e.code().0);
+            post_setup_failure(ctx, req, skipped, &rejected_sources, e.code().0);
             return;
         }
     };
@@ -7212,9 +7212,15 @@ fn execute_shell_file_op(
         .post_with_outcomes(req.operation_id, ev, reversible, history_outcomes);
 }
 
-fn post_setup_failure(ctx: &WorkerCtx, req: &QueuedRequest, skipped: u32, err: i32) {
-    let total = (req.bridge.sources.len() + skipped as usize).max(1) as u32;
-    let failures = if req.bridge.sources.is_empty() {
+fn post_setup_failure(
+    ctx: &WorkerCtx,
+    req: &QueuedRequest,
+    skipped: u32,
+    rejected: &[BridgeFileOpFailure],
+    err: i32,
+) {
+    let total = (req.bridge.sources.len() + rejected.len() + skipped as usize).max(1) as u32;
+    let mut failures = if req.bridge.sources.is_empty() {
         vec![BridgeFileOpFailure {
             path: req.bridge.destination.clone(),
             hresult: err,
@@ -7233,6 +7239,7 @@ fn post_setup_failure(ctx: &WorkerCtx, req: &QueuedRequest, skipped: u32, err: i
             })
             .collect()
     };
+    failures.extend_from_slice(rejected);
     let mut ev = empty_event(BridgeFileOpEventKind::Completed, req.bridge.kind);
     ev.total = total;
     ev.skipped = skipped;

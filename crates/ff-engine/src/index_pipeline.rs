@@ -2987,7 +2987,8 @@ impl IndexPipeline {
     pub fn apply_usn_batch_v2(&self, volume_id: VolumeRowId, records: &[UsnDeltaV2]) -> bool {
         let mut changes = Vec::with_capacity(records.len());
         let mut renamed_dirs = HashSet::new();
-        // What is new has no contents that could have been left out.
+        // What was created in this batch has no contents that could have been left out. A later
+        // record repeats the creation as long as the folder is kept open.
         let mut created = HashSet::new();
         for record in records {
             if (record.fixed.reason & K_USN_REASON_FILE_DELETE) != 0 {
@@ -2999,13 +3000,13 @@ impl IndexPipeline {
                     return false;
                 };
                 let entry = usn_v2_to_entry_record(record);
-                if (record.fixed.reason & K_USN_REASON_FILE_CREATE) != 0 {
-                    created.insert(entry.id);
-                } else if (record.fixed.reason & K_USN_REASON_RENAME_NEW_NAME) != 0
+                if (record.fixed.reason & K_USN_REASON_RENAME_NEW_NAME) != 0
                     && !created.contains(&entry.id)
                     && (entry.attributes & K_FILE_ATTRIBUTE_DIRECTORY) != 0
                 {
                     renamed_dirs.insert(entry.id);
+                } else if (record.fixed.reason & K_USN_REASON_FILE_CREATE) != 0 {
+                    created.insert(entry.id);
                 }
                 changes.push(EntryChange::upsert_partial(entry, fields));
             }
@@ -3016,7 +3017,8 @@ impl IndexPipeline {
     pub fn apply_usn_batch_v3(&self, volume_id: VolumeRowId, records: &[UsnDeltaV3]) -> bool {
         let mut changes = Vec::with_capacity(records.len());
         let mut renamed_dirs = HashSet::new();
-        // What is new has no contents that could have been left out.
+        // What was created in this batch has no contents that could have been left out. A later
+        // record repeats the creation as long as the folder is kept open.
         let mut created = HashSet::new();
         for record in records {
             if (record.fixed.reason & K_USN_REASON_FILE_DELETE) != 0 {
@@ -3028,13 +3030,13 @@ impl IndexPipeline {
                     return false;
                 };
                 let entry = usn_v3_to_entry_record(record);
-                if (record.fixed.reason & K_USN_REASON_FILE_CREATE) != 0 {
-                    created.insert(entry.id);
-                } else if (record.fixed.reason & K_USN_REASON_RENAME_NEW_NAME) != 0
+                if (record.fixed.reason & K_USN_REASON_RENAME_NEW_NAME) != 0
                     && !created.contains(&entry.id)
                     && (entry.attributes & K_FILE_ATTRIBUTE_DIRECTORY) != 0
                 {
                     renamed_dirs.insert(entry.id);
+                } else if (record.fixed.reason & K_USN_REASON_FILE_CREATE) != 0 {
+                    created.insert(entry.id);
                 }
                 changes.push(EntryChange::upsert_partial(entry, fields));
             }
@@ -7739,7 +7741,8 @@ fn request_rescan_locked(s: &mut PipelineState, volume_id: VolumeRowId) {
 }
 
 /// Whether the rules include a folder at the place that the store has for it. Works without the
-/// projection, which may not be loaded, and says no if the way to the drive's root is not stored.
+/// projection, which may not be loaded. If the way to the drive's root is not stored, an included
+/// place lies below an excluded one: its folders are stored, and those of excluded places are not.
 fn is_stored_folder_included(s: &PipelineState, volume_id: VolumeRowId, folder: FileId) -> bool {
     let Some(rules) = s.compiled_volume_rules.get(&volume_id) else {
         return false;
@@ -7748,7 +7751,8 @@ fn is_stored_folder_included(s: &PipelineState, volume_id: VolumeRowId, folder: 
     let mut id = folder;
     loop {
         let Some(entry) = s.store.find_entry(volume_id, id) else {
-            return false;
+            // The folder itself and the one that it is in.
+            return names.len() >= 2;
         };
         if entry.parent_id == id {
             break;

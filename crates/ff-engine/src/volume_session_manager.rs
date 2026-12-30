@@ -1764,7 +1764,6 @@ impl VolumeSessionManager {
             return;
         }
 
-        let rescan = self.pipeline.take_rescan_request(row_id);
         let mut cleared_degraded = false;
         {
             let mut guard = self.state.lock();
@@ -1774,7 +1773,8 @@ impl VolumeSessionManager {
                 && session.journal_active
             {
                 session.last_usn = target_usn;
-                session.reconcile_now |= rescan;
+                // Only now: a stream that was closed meanwhile leaves the request to the next one.
+                session.reconcile_now |= self.pipeline.take_rescan_request(row_id);
                 if session.journal_retry.phase != RetryPhase::None
                     || session.journal_retry.attempt_count > 0
                 {
@@ -2723,10 +2723,12 @@ mod tests {
             VolumeSetting {
                 key: "Z:\\".to_owned(),
                 enabled: true,
-                rules: vec![ff_protocol::settings::DirectoryRule {
-                    path: "Z:\\Secret".to_owned(),
-                    include: false,
-                }],
+                rules: [("Z:\\Secret", false), ("Z:\\Secret\\Kept", true)]
+                    .map(|(path, include)| ff_protocol::settings::DirectoryRule {
+                        path: path.to_owned(),
+                        include,
+                    })
+                    .to_vec(),
             },
         );
         let rows = [
@@ -2753,6 +2755,7 @@ mod tests {
             engine.pipeline.take_rescan_request(engine.row)
         };
         const RENAMED: u32 = 0x2000;
+        assert!(!step(30, 10, "new", 0x100));
         assert!(!step(30, 10, "new, then renamed", 0x100 | RENAMED));
         assert!(!step(20, 5, "Secret", RENAMED), "still left out");
         assert!(!step(21, 20, "proj", RENAMED), "still left out");
@@ -2764,6 +2767,16 @@ mod tests {
         assert!(!step(11, 10, "known2", RENAMED), "was indexed all along");
         assert!(!step(22, 20, "other", RENAMED), "still left out");
         assert!(step(22, 10, "other", RENAMED), "came out");
+
+        // Kept open since it was created, so that the record still tells of the creation.
+        assert!(!step(25, 20, "held", 0x100));
+        assert!(step(25, 10, "held", 0x100 | RENAMED), "came out");
+
+        // An included place below the excluded one.
+        assert!(!step(26, 20, "Kept", 0x100));
+        assert!(!step(27, 20, "late", RENAMED), "still left out");
+        assert!(step(27, 26, "late", RENAMED), "came out");
+        assert!(!step(27, 26, "later", RENAMED), "was indexed all along");
         engine.pipeline.close();
     }
 
