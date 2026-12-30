@@ -3387,10 +3387,18 @@ impl IndexPipeline {
         ok
     }
 
-    /// Durably asks for a full scan of the volume, whose rules let more files in than before. What
-    /// is indexed stays in use until then.
-    pub fn require_full_scan(&self, id: VolumeRowId) -> bool {
-        self.lock_state_for_write().store.require_full_scan(id)
+    /// The rules, as [`scan_rules_text`] writes them, that the volume was last scanned with.
+    #[must_use]
+    pub fn scanned_rules(&self, id: VolumeRowId) -> Option<String> {
+        self.state.lock().store.scanned_rules(id)
+    }
+
+    /// Records the rules in force when a scan began, once its result is stored. Files that they
+    /// left out are missing from the index until a full scan with others.
+    pub fn set_scanned_rules(&self, id: VolumeRowId, rules: &str) -> bool {
+        self.lock_state_for_write()
+            .store
+            .set_scanned_rules(id, rules)
     }
 
     pub fn complete_reconciliation_metadata(
@@ -8553,6 +8561,18 @@ fn candidate_canonical_path(c: &Candidate) -> String {
     } else {
         format!("{}\\{}", c.folder, c.name)
     }
+}
+
+/// The rules of `setting` that decide what a scan stores, in a form to compare and keep.
+#[must_use]
+pub fn scan_rules_text(setting: &VolumeSetting) -> String {
+    let mut text = String::new();
+    for rule in setting.without_system_folder_rules().rules {
+        text.push(if rule.include { '+' } else { '-' });
+        text.push_str(&rule.path);
+        text.push('\n');
+    }
+    text
 }
 
 fn candidate_included_by_rules(rules: &HashMap<VolumeRowId, VolumeSetting>, c: &Candidate) -> bool {

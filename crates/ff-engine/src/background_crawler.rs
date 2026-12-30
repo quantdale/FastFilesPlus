@@ -32,7 +32,7 @@ use windows_sys::Win32::System::Threading::{
     GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_BELOW_NORMAL,
 };
 
-use crate::index_pipeline::IndexPipeline;
+use crate::index_pipeline::{IndexPipeline, scan_rules_text};
 use crate::volume_identity::{
     resolve_volume_guid_for_drive_letter, resolve_volume_key_for_drive_letter,
 };
@@ -51,6 +51,8 @@ const K_BATCH_RECORD_LIMIT: usize = 4096;
 const K_DIR_INFO_BUFFER_BYTES: usize = 64 * 1024;
 const K_PUBLISH_CADENCE: Duration = Duration::from_millis(1500);
 const K_PAUSE_POLL_INTERVAL: Duration = Duration::from_secs(2);
+/// How often a drive that could not be identified is looked at again during a pause.
+const K_UNIDENTIFIED_DRIVE_INTERVAL: Duration = Duration::from_secs(10);
 const K_COMPLETED_DRIVE_REFRESH_INTERVAL: Duration = Duration::from_secs(30 * 60);
 const K_PARTIAL_DRIVE_REFRESH_INTERVAL: Duration = Duration::from_secs(15 * 60);
 const K_RETRY_BASE_BACKOFF: Duration = Duration::from_secs(10);
@@ -658,7 +660,7 @@ impl BackgroundVolumeCrawler {
 
         let mut cached_settings: Option<(u64, Vec<VolumeSetting>)> = None;
         let mut last_idle_signature: Option<(u64, u32, u32, u32)> = None;
-        let mut last_paused_drive_mask: Option<u32> = None;
+        let mut last_paused_look: Option<(u32, bool, Instant)> = None;
 
         while !self.stopping.load(Ordering::Acquire) {
             let settings_gen = self.settings_generation_atomic.load(Ordering::Acquire);
@@ -670,9 +672,20 @@ impl BackgroundVolumeCrawler {
                 if self.volume_manager.is_paused() {
                     // SAFETY: `GetLogicalDrives` takes no pointers and returns a drive mask.
                     let mask = unsafe { GetLogicalDrives() };
-                    if last_paused_drive_mask.replace(mask) != Some(mask) {
+                    // A drive may take a while, or a password, before it can be identified.
+                    let up_to_date = last_paused_look.is_some_and(|(seen, all_known, at)| {
+                        seen == mask && (all_known || at.elapsed() < K_UNIDENTIFIED_DRIVE_INTERVAL)
+                    });
+                    if !up_to_date {
                         let (present, unidentified) = present_volumes(mask);
-                        self.follow_drives_while_paused(&present, &unidentified);
+                        let all_known =
+                            unidentified.is_empty() && present.iter().all(|p| p.key.is_some());
+                        self.follow_drives_while_paused(
+                            &load_settings(false).indexing,
+                            &present,
+                            &unidentified,
+                        );
+                        last_paused_look = Some((mask, all_known, Instant::now()));
                     }
                 }
                 let mut guard = self.state.lock();
@@ -683,6 +696,7 @@ impl BackgroundVolumeCrawler {
                 continue;
             }
 
+            last_paused_look = None;
             // SAFETY: `GetLogicalDrives` takes no pointers and returns a 26-bit drive mask.
             let current_drive_mask = unsafe { GetLogicalDrives() };
             let current_paused_mask = self.paused_drives_mask.load(Ordering::Acquire);
@@ -996,6 +1010,9 @@ impl BackgroundVolumeCrawler {
                 .pipeline
                 .complete_reconciliation_metadata(work.volume_row_id, now_secs, None)
         {
+            let _ = self
+                .pipeline
+                .set_scanned_rules(work.volume_row_id, &scan_rules_text(&work.setting));
             CrawlOutcome::Complete
         } else {
             CrawlOutcome::Failed {
@@ -1087,16 +1104,29 @@ impl BackgroundVolumeCrawler {
     }
 
     /// Nothing is crawled during a pause, but drives still come and go. One that is back is shown as
-    /// it was when it left.
-    fn follow_drives_while_paused(&self, present: &[PresentVolume], unidentified: &[u16]) {
+    /// it was when it left, under the letter and the settings that it has now.
+    fn follow_drives_while_paused(
+        &self,
+        settings: &[VolumeSetting],
+        present: &[PresentVolume],
+        unidentified: &[u16],
+    ) {
         self.hide_absent_volumes(present, unidentified);
         let now_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         for volume in self.pipeline.get_all_volumes_metadata() {
-            if !volume.available && present.iter().any(|p| p.key == Some(volume.key)) {
-                self.pipeline
-                    .set_volume_available(volume.row_id, true, now_secs);
+            if volume.available {
+                continue;
+            }
+            if let Some(back) = present.iter().find(|p| p.key == Some(volume.key)) {
+                let setting = find_setting(settings, back.letter);
+                let enabled = setting.enabled;
+                self.pipeline.set_volume_rules(volume.row_id, setting);
+                if enabled {
+                    self.pipeline
+                        .set_volume_available(volume.row_id, true, now_secs);
+                }
             }
         }
     }
@@ -1465,6 +1495,7 @@ impl BackgroundVolumeCrawler {
 /// A volume that a drive letter leads to. The serial number is unknown while it cannot be read, for
 /// example because it is locked.
 struct PresentVolume {
+    letter: u16,
     guid: [u8; 16],
     key: Option<VolumeKey>,
 }
@@ -1487,6 +1518,7 @@ fn present_volumes(drive_mask: u32) -> (Vec<PresentVolume>, Vec<u16>) {
         let root = [letter, b':' as u16, b'\\' as u16, 0];
         match resolve_volume_guid_for_drive_letter(letter) {
             Some(guid) => present.push(PresentVolume {
+                letter,
                 guid,
                 key: resolve_volume_key_for_drive_letter(letter),
             }),
@@ -3116,6 +3148,7 @@ mod tests {
         };
         crawler.record_drive_outcome(row, CrawlOutcome::Complete, Instant::now());
         let locked = PresentVolume {
+            letter: u16::from(b'Q'),
             guid: key.volume_guid,
             key: None,
         };
@@ -3137,6 +3170,7 @@ mod tests {
         let other = VolumeKey::new([0x77; 16], 1);
         crawler.hide_absent_volumes(
             &[PresentVolume {
+                letter: u16::from(b'Q'),
                 guid: other.volume_guid,
                 key: Some(other),
             }],
@@ -3146,13 +3180,25 @@ mod tests {
         assert!(crawler.state.lock().drive_schedules.is_empty());
 
         // During a pause it leaves and comes back without a crawl.
-        let back = PresentVolume {
+        let back = [PresentVolume {
+            letter: u16::from(b'R'),
             guid: key.volume_guid,
             key: Some(key),
+        }];
+        let off = VolumeSetting {
+            key: "R:".to_owned(),
+            enabled: false,
+            rules: Vec::new(),
         };
-        crawler.follow_drives_while_paused(&[back], &[]);
+        crawler.follow_drives_while_paused(&[off], &back, &[]);
+        assert!(!available(), "turned off in the settings");
+        crawler.follow_drives_while_paused(&[], &back, &[]);
         assert!(available());
-        crawler.follow_drives_while_paused(&[], &[]);
+        assert_eq!(
+            fixture.pipeline.volume_rule_drive_letter(row),
+            Some(u16::from(b'R'))
+        );
+        crawler.follow_drives_while_paused(&[], &[], &[]);
         assert!(!available());
         assert!(fixture.pipeline.set_volume_available(row, true, 2));
         assert_eq!(fixture.indexed_files().len(), 3);

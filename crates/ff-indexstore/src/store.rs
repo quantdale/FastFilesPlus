@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS volumes (
   scan_complete INTEGER NOT NULL DEFAULT 0,
   last_reconciliation_time INTEGER NOT NULL DEFAULT 0,
   recovery_pending INTEGER NOT NULL DEFAULT 0,
+  scanned_rules TEXT,
   UNIQUE(volume_guid, serial_number)
 );
 CREATE TABLE IF NOT EXISTS entries (
@@ -664,6 +665,13 @@ impl Store {
                     && match table_has_column(conn, "volumes", "recovery_pending") {
                         Ok(true) => true,
                         Ok(false) => add_recovery_pending_column(conn),
+                        Err(_) => false,
+                    }
+                    && match table_has_column(conn, "volumes", "scanned_rules") {
+                        Ok(true) => true,
+                        Ok(false) => {
+                            exec_sql(conn, "ALTER TABLE volumes ADD COLUMN scanned_rules TEXT;")
+                        }
                         Err(_) => false,
                     }
             };
@@ -1410,14 +1418,23 @@ impl Store {
         .is_ok()
     }
 
-    /// Records that only a full reconciliation may complete this volume, without giving up the
-    /// coverage and the journal position it has. Pending until
-    /// [`Self::complete_reconciliation_metadata`].
-    pub fn require_full_scan(&self, volume_row_id: VolumeRowId) -> bool {
+    /// The folder rules in force when the scan began that the volume's coverage comes from.
+    pub fn scanned_rules(&self, volume_row_id: VolumeRowId) -> Option<String> {
+        self.conn
+            .as_ref()?
+            .query_row(
+                "SELECT scanned_rules FROM volumes WHERE id=?1;",
+                params![volume_row_id.0],
+                |row| row.get(0),
+            )
+            .ok()?
+    }
+
+    pub fn set_scanned_rules(&self, volume_row_id: VolumeRowId, rules: &str) -> bool {
         self.conn.as_ref().is_some_and(|conn| {
             conn.execute(
-                "UPDATE volumes SET scan_cursor=NULL, recovery_pending=1 WHERE id=?1;",
-                params![volume_row_id.0],
+                "UPDATE volumes SET scanned_rules=?1 WHERE id=?2;",
+                params![rules, volume_row_id.0],
             )
             .is_ok()
         })
