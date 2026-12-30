@@ -22,7 +22,7 @@ use crate::app_messages::{
     WM_APP_GALLERY_ITEMS_READY, WM_APP_ICON_READY, WM_APP_THUMBNAIL_READY,
 };
 use std::cell::RefCell;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -353,6 +353,61 @@ fn terminal_launch_candidates(preferred_terminal: &str) -> Vec<&'static str> {
 thread_local! {
     static LIVE_SHELL_HWNDS: RefCell<HashSet<isize>> = RefCell::new(HashSet::new());
     static UNADOPTED_SHELL_PTRS: RefCell<HashSet<usize>> = RefCell::new(HashSet::new());
+    /// Calls into each shell that are still on the stack, and whether its window is gone.
+    static SHELL_FRAMES: RefCell<HashMap<usize, (u32, bool)>> = RefCell::new(HashMap::new());
+}
+
+/// A call into a `WindowShell` that is on the stack.
+///
+/// Closing a tab, a menu, a message box or a drag can destroy the window while such a call is
+/// still running. The shell is therefore freed when the outermost call returns, not when
+/// `WM_NCDESTROY` arrives.
+struct ShellFrame(*mut WindowShell);
+
+impl ShellFrame {
+    fn enter(shell: *mut WindowShell) -> Self {
+        SHELL_FRAMES.with(|frames| {
+            frames
+                .borrow_mut()
+                .entry(shell as usize)
+                .or_insert((0, false))
+                .0 += 1;
+        });
+        Self(shell)
+    }
+
+    /// Hands the shell over to the outermost frame, which frees it.
+    fn retire(&self) {
+        SHELL_FRAMES.with(|frames| {
+            if let Some(frame) = frames.borrow_mut().get_mut(&(self.0 as usize)) {
+                frame.1 = true;
+            }
+        });
+    }
+}
+
+impl Drop for ShellFrame {
+    fn drop(&mut self) {
+        let free = SHELL_FRAMES.with(|frames| {
+            let mut frames = frames.borrow_mut();
+            let key = self.0 as usize;
+            let Some(frame) = frames.get_mut(&key) else {
+                return false;
+            };
+            frame.0 -= 1;
+            if frame.0 > 0 {
+                return false;
+            }
+            let retired = frame.1;
+            frames.remove(&key);
+            retired
+        });
+        if free {
+            // SAFETY: `WM_NCDESTROY` detached the pointer from the window and retired it exactly
+            // once, and this was the last frame that could still use it.
+            drop(unsafe { Box::from_raw(self.0) });
+        }
+    }
 }
 
 /// Captured per-pane search request context so replies, fallback, cancellation,
@@ -1101,7 +1156,8 @@ impl WindowShell {
         if ptr.is_null() {
             return false;
         }
-        // SAFETY: Borrowed exclusively on the UI thread inside the message loop.
+        let _frame = ShellFrame::enter(ptr);
+        // SAFETY: Used only on the UI thread, and `_frame` keeps the shell allocated.
         let shell = unsafe { &mut *ptr };
         if let Some(palette) = shell.command_palette.as_mut()
             && palette.is_visible()
@@ -6171,6 +6227,12 @@ impl WindowShell {
                 PostQuitMessage(0);
             }
         }
+
+        // Code that was running when the window went away finds nothing left to act on.
+        if let Ok(mut actions) = self.actions.lock() {
+            actions.clear();
+        }
+        self.hwnd = HWND::default();
     }
 
     fn dip_from_lparam(&self, lparam: LPARAM) -> (f32, f32) {
@@ -6498,21 +6560,23 @@ impl WindowShell {
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
 
-        // SAFETY: `ptr` lives until `WM_NCDESTROY` on the UI thread.
-        let shell = unsafe { &mut *ptr };
+        let frame = ShellFrame::enter(ptr);
 
         if msg == WM_NCDESTROY {
             LIVE_SHELL_HWNDS.with(|set| {
                 set.borrow_mut().remove(&(hwnd.0 as isize));
             });
-            // SAFETY: Clearing `GWLP_USERDATA` and reclaiming `Box<WindowShell>` once destroyed.
+            frame.retire();
+            // SAFETY: Detaching the shell so no later message can reach it through the window.
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                drop(Box::from_raw(ptr));
                 return DefWindowProcW(hwnd, msg, wparam, lparam);
             }
         }
 
+        // SAFETY: Used only on the UI thread, and `frame` keeps the shell allocated even if
+        // the message destroys the window.
+        let shell = unsafe { &mut *ptr };
         shell.handle_message(hwnd, msg, wparam, lparam)
     }
 
@@ -8286,7 +8350,7 @@ mod tests {
     use super::*;
     use ff_protocol::snapshot_format::SnapshotDirectoryEntry;
     use tempfile::TempDir;
-    use windows::Win32::UI::WindowsAndMessaging::MSG;
+    use windows::Win32::UI::WindowsAndMessaging::{MSG, SW_HIDE};
 
     mod selection_tests;
     mod storage_refresh_tests;
@@ -8970,6 +9034,40 @@ mod tests {
             uia_tree_dirty: false,
             uia_last_published: None,
         }
+    }
+
+    /// Closing the window from a menu, a queued action or a modal loop returns into code of
+    /// that window, which must still find its data (S2).
+    #[test]
+    fn a_window_destroyed_inside_its_own_code_outlives_that_code() {
+        let tmp = TempDir::new().expect("tempdir");
+        let hwnd = WindowShell::create(tmp.path().to_str(), SW_HIDE.0).expect("window");
+        // SAFETY: `hwnd` is a live shell window created on this thread.
+        let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowShell;
+        let outer = ShellFrame::enter(ptr);
+        // SAFETY: `outer` keeps the shell allocated until it is dropped below.
+        let shell = unsafe { &mut *ptr };
+        let alive = Arc::downgrade(&shell.uia_owner_state);
+        let queue = Arc::clone(&shell.actions);
+        queue.lock().unwrap().extend([
+            ShellAction::CloseWindow,
+            ShellAction::NavigatePath("This PC".to_owned()),
+        ]);
+        shell.drain_actions();
+
+        // SAFETY: Querying a window handle that is no longer valid.
+        assert!(!unsafe { IsWindow(Some(hwnd)) }.as_bool());
+        assert!(alive.upgrade().is_some(), "freed while still in use");
+        assert!(shell.hwnd.0.is_null());
+        assert_ne!(
+            location_of(shell.workspace.active_context()).path(),
+            "This PC",
+            "an action ran after its window was gone"
+        );
+        shell.request_repaint();
+        drop(outer);
+        assert!(alive.upgrade().is_none(), "the shell must be freed at last");
+        assert!(SHELL_FRAMES.with(|frames| frames.borrow().is_empty()));
     }
 
     #[test]
