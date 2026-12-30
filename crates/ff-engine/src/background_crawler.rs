@@ -660,7 +660,7 @@ impl BackgroundVolumeCrawler {
 
         let mut cached_settings: Option<(u64, Vec<VolumeSetting>)> = None;
         let mut last_idle_signature: Option<(u64, u32, u32, u32)> = None;
-        let mut last_paused_look: Option<(u32, bool, Instant)> = None;
+        let mut last_paused_look: Option<((u32, u64), bool, Instant)> = None;
 
         while !self.stopping.load(Ordering::Acquire) {
             let settings_gen = self.settings_generation_atomic.load(Ordering::Acquire);
@@ -674,18 +674,20 @@ impl BackgroundVolumeCrawler {
                     let mask = unsafe { GetLogicalDrives() };
                     // A drive may take a while, or a password, before it can be identified.
                     let up_to_date = last_paused_look.is_some_and(|(seen, all_known, at)| {
-                        seen == mask && (all_known || at.elapsed() < K_UNIDENTIFIED_DRIVE_INTERVAL)
+                        seen == (mask, settings_gen)
+                            && (all_known || at.elapsed() < K_UNIDENTIFIED_DRIVE_INTERVAL)
                     });
                     if !up_to_date {
                         let (present, unidentified) = present_volumes(mask);
                         let all_known =
                             unidentified.is_empty() && present.iter().all(|p| p.key.is_some());
-                        self.follow_drives_while_paused(
+                        self.hide_absent_volumes(&present, &unidentified);
+                        self.show_returned_volumes(
                             &load_settings(false).indexing,
                             &present,
-                            &unidentified,
+                            &|_| true,
                         );
-                        last_paused_look = Some((mask, all_known, Instant::now()));
+                        last_paused_look = Some(((mask, settings_gen), all_known, Instant::now()));
                     }
                 }
                 let mut guard = self.state.lock();
@@ -740,6 +742,9 @@ impl BackgroundVolumeCrawler {
             };
             let (present, unidentified) = present_volumes(current_drive_mask);
             self.hide_absent_volumes(&present, &unidentified);
+            self.show_returned_volumes(indexing_settings, &present, &|letter| {
+                current_paused_mask & drive_letter_bit(letter) != 0
+            });
             self.volume_manager
                 .forget_absent_drive_letters(current_drive_mask);
             let drives = self.discover_eligible_drives(indexing_settings);
@@ -1105,21 +1110,30 @@ impl BackgroundVolumeCrawler {
 
     /// Nothing is crawled during a pause, but drives still come and go. One that is back is shown as
     /// it was when it left, under the letter and the settings that it has now.
-    fn follow_drives_while_paused(
+    fn show_returned_volumes(
         &self,
         settings: &[VolumeSetting],
         present: &[PresentVolume],
-        unidentified: &[u16],
+        is_paused: &dyn Fn(u16) -> bool,
     ) {
-        self.hide_absent_volumes(present, unidentified);
+        let served = self.volume_manager.served_volumes();
         let now_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         for volume in self.pipeline.get_all_volumes_metadata() {
-            if volume.available {
+            if served.iter().any(|&(_, row)| row == volume.row_id) {
                 continue;
             }
-            if let Some(back) = present.iter().find(|p| p.key == Some(volume.key)) {
+            let here = || present.iter().filter(|p| p.key == Some(volume.key));
+            if volume.available
+                && self
+                    .pipeline
+                    .volume_rule_drive_letter(volume.row_id)
+                    .is_none_or(|letter| here().any(|p| p.letter == letter))
+            {
+                continue;
+            }
+            if let Some(back) = here().find(|p| is_paused(p.letter)) {
                 let setting = find_setting(settings, back.letter);
                 let enabled = setting.enabled;
                 self.pipeline.set_volume_rules(volume.row_id, setting);
@@ -3190,15 +3204,28 @@ mod tests {
             enabled: false,
             rules: Vec::new(),
         };
-        crawler.follow_drives_while_paused(&[off], &back, &[]);
+        crawler.show_returned_volumes(&[off], &back, &|_| true);
         assert!(!available(), "turned off in the settings");
-        crawler.follow_drives_while_paused(&[], &back, &[]);
+        crawler.show_returned_volumes(&[], &back, &|_| false);
+        assert!(!available(), "not paused, so it is crawled first");
+        crawler.show_returned_volumes(&[], &back, &|_| true);
         assert!(available());
         assert_eq!(
             fixture.pipeline.volume_rule_drive_letter(row),
             Some(u16::from(b'R'))
         );
-        crawler.follow_drives_while_paused(&[], &[], &[]);
+        // It may also get another letter without leaving.
+        let moved = [PresentVolume {
+            letter: u16::from(b'S'),
+            guid: key.volume_guid,
+            key: Some(key),
+        }];
+        crawler.show_returned_volumes(&[], &moved, &|_| true);
+        assert_eq!(
+            fixture.pipeline.volume_rule_drive_letter(row),
+            Some(u16::from(b'S'))
+        );
+        crawler.hide_absent_volumes(&[], &[]);
         assert!(!available());
         assert!(fixture.pipeline.set_volume_available(row, true, 2));
         assert_eq!(fixture.indexed_files().len(), 3);

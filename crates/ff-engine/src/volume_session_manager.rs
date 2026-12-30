@@ -45,8 +45,6 @@ use crate::volume_identity::{
 const K_BATCH_PUBLISH_INTERVAL: Duration = Duration::from_millis(1500);
 /// Gives a drive that was just plugged in time to become readable.
 const K_RELIST_DELAY: Duration = Duration::from_secs(2);
-/// Stored in place of the scanned rules when several applied since. No rules are written like it.
-const K_MIXED_RULES: &str = "?";
 const K_SCHEDULER_INTERVAL: Duration = Duration::from_secs(10 * 60);
 const K_FAILED_SCAN_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 const K_RECONCILIATION_INTERVAL_SECS: u64 = 6 * 60 * 60;
@@ -418,7 +416,6 @@ impl VolumeSessionManager {
         let settings_list = loaded.indexing;
         let mut commands = Vec::new();
         let mut any_rule_changed = false;
-        let mut rows_with_mixed_rules = Vec::new();
         {
             let mut guard = self.state.lock();
             guard.settings_cache = settings_list.clone();
@@ -435,13 +432,7 @@ impl VolumeSessionManager {
                     any_rule_changed = true;
                 }
                 // Stays set until a scan begins from the start, however long that has to wait.
-                if new_setting.rules != session.setting.rules {
-                    if session.rules_changed || session.reconciling {
-                        // The rules may be back to the stored ones, but others applied meanwhile.
-                        rows_with_mixed_rules.push(session.volume_row_id);
-                    }
-                    session.rules_changed = true;
-                }
+                session.rules_changed |= new_setting.rules != session.setting.rules;
                 session.setting = new_setting;
                 self.pipeline
                     .set_volume_rules(session.volume_row_id, session.setting.clone());
@@ -513,9 +504,6 @@ impl VolumeSessionManager {
         }
         self.update_bulk_scan_flag();
         self.execute_commands(&commands);
-        for row_id in rows_with_mixed_rules {
-            let _ = self.pipeline.set_scanned_rules(row_id, K_MIXED_RULES);
-        }
         if any_rule_changed {
             self.publish_snapshot();
         }
@@ -2888,23 +2876,19 @@ mod tests {
         let engine = J5Engine::open(&db);
         engine.connect();
         engine.serve_scan(None);
-        engine.manager.set_paused(true);
-        for _ in 0..2 {
+        let scanned = VolumeSetting::for_drive(&[], 'Z');
+        let mut other = scanned.clone();
+        other.rules.push(ff_protocol::settings::DirectoryRule {
+            path: "Z:\\Other".to_owned(),
+            include: false,
+        });
+        engine.pipeline.set_volume_rules(engine.row, other);
+        assert!(
             engine
-                .manager
-                .state
-                .lock()
-                .sessions_by_ephemeral
-                .get_mut(&K_J5_VOLUME.0)
-                .unwrap()
-                .setting
-                .rules
-                .push(ff_protocol::settings::DirectoryRule {
-                    path: "Z:\\Other".to_owned(),
-                    include: false,
-                });
-            engine.manager.reload_settings();
-        }
+                .pipeline
+                .apply_mft_batch_v2(engine.row, &j5_present()[0])
+        );
+        engine.pipeline.set_volume_rules(engine.row, scanned);
         engine.pipeline.close();
 
         let next = J5Engine::open(&db);

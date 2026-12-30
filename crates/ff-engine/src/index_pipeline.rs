@@ -1105,6 +1105,8 @@ struct PipelineState {
     managed_artifact_log_dirs: Vec<Vec<u16>>,
     volume_data_epochs: HashMap<VolumeRowId, u64>,
     volume_configuration_epochs: HashMap<VolumeRowId, u64>,
+    /// Volumes whose stored scan rules are known to describe the rules that new rows come under.
+    scan_rules_checked: HashSet<VolumeRowId>,
     volume_rules: HashMap<VolumeRowId, VolumeSetting>,
     compiled_volume_rules: HashMap<VolumeRowId, CompiledVolumeRules>,
     records_since_analyze: u64,
@@ -1215,6 +1217,7 @@ impl IndexPipeline {
                 managed_artifact_log_dirs: Vec::new(),
                 volume_data_epochs: HashMap::new(),
                 volume_configuration_epochs: HashMap::new(),
+                scan_rules_checked: HashSet::new(),
                 volume_rules: HashMap::new(),
                 compiled_volume_rules: HashMap::new(),
                 records_since_analyze: 0,
@@ -2104,6 +2107,7 @@ impl IndexPipeline {
         s.projection = Projection::new();
         s.volume_data_epochs.clear();
         s.volume_configuration_epochs.clear();
+        s.scan_rules_checked.clear();
         s.cached_volume_prefixes.clear();
         s.cached_volume_root_frns.clear();
         s.managed_artifact_data_dirs.clear();
@@ -2240,6 +2244,7 @@ impl IndexPipeline {
         s.managed_artifact_log_dirs.clear();
         s.volume_data_epochs.clear();
         s.volume_configuration_epochs.clear();
+        s.scan_rules_checked.clear();
         advance_query_visible_epoch_locked(
             &mut s,
             &self.counters,
@@ -2689,6 +2694,7 @@ impl IndexPipeline {
         let setting_enabled = setting.enabled;
         s.volume_rules.insert(volume_id, setting);
         s.compiled_volume_rules.insert(volume_id, compiled);
+        s.scan_rules_checked.remove(&volume_id);
         s.compact_overlay.rules_changed();
 
         let cur_gen = self.compact_source_generation.load(Ordering::Acquire);
@@ -2776,6 +2782,7 @@ impl IndexPipeline {
         if s.volume_write_fault_injector
             .as_ref()
             .is_some_and(|f| f(VolumeWriteFaultBoundary::ApplyMftBatch, volume_id))
+            || !note_rules_of_new_rows_locked(s, volume_id)
         {
             return false;
         }
@@ -3050,6 +3057,9 @@ impl IndexPipeline {
         renamed_dirs: &HashSet<FileId>,
         evidence: &mut Option<AdmittedEvidence>,
     ) -> Option<Option<VolumeReconciliationCallback>> {
+        if !note_rules_of_new_rows_locked(s, volume_id) {
+            return None;
+        }
         let mut non_internal_mutations = 0usize;
         let has_rules = s.volume_rules.contains_key(&volume_id);
         let mut prev_unindexed_moved_dirs = HashSet::new();
@@ -3396,9 +3406,9 @@ impl IndexPipeline {
     /// Records the rules in force when a scan began, once its result is stored. Files that they
     /// left out are missing from the index until a full scan with others.
     pub fn set_scanned_rules(&self, id: VolumeRowId, rules: &str) -> bool {
-        self.lock_state_for_write()
-            .store
-            .set_scanned_rules(id, rules)
+        let mut s = self.lock_state_for_write();
+        s.scan_rules_checked.remove(&id);
+        s.store.set_scanned_rules(id, rules)
     }
 
     pub fn complete_reconciliation_metadata(
@@ -8561,6 +8571,31 @@ fn candidate_canonical_path(c: &Candidate) -> String {
     } else {
         format!("{}\\{}", c.folder, c.name)
     }
+}
+
+/// Stored in place of the scanned rules once rows were added under others. No rules are written
+/// like it.
+const K_MIXED_RULES: &str = "?";
+
+/// Called before rows are stored. Those that the current rules exclude are left out or removed, so
+/// from here on the volume is not what a scan with the recorded rules would have produced.
+fn note_rules_of_new_rows_locked(s: &mut PipelineState, volume_id: VolumeRowId) -> bool {
+    if s.scan_rules_checked.contains(&volume_id) {
+        return true;
+    }
+    let Some(setting) = s.volume_rules.get(&volume_id) else {
+        return true;
+    };
+    let rules = scan_rules_text(setting);
+    let noted = match s.store.scanned_rules(volume_id) {
+        None => s.store.set_scanned_rules(volume_id, &rules),
+        Some(scanned) if scanned == rules || scanned == K_MIXED_RULES => true,
+        Some(_) => s.store.set_scanned_rules(volume_id, K_MIXED_RULES),
+    };
+    if noted {
+        s.scan_rules_checked.insert(volume_id);
+    }
+    noted
 }
 
 /// The rules of `setting` that decide what a scan stores, in a form to compare and keep.
