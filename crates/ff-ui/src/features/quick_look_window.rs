@@ -50,12 +50,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RIGHT, VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetClientRect,
-    GetWindowLongPtrW, GetWindowRect, IDC_ARROW, IsWindow, IsWindowVisible, LoadCursorW,
-    RegisterClassExW, SW_SHOW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow, WM_CLOSE,
-    WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_PAINT, WM_SIZE, WNDCLASSEXW,
-    WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
+    CREATESTRUCTW, CS_DBLCLKS, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA,
+    GetClientRect, GetWindowLongPtrW, GetWindowRect, IDC_ARROW, IsWindow, IsWindowVisible,
+    LoadCursorW, RegisterClassExW, SW_SHOW, SetForegroundWindow, SetWindowLongPtrW, ShowWindow,
+    WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_PAINT, WM_SIZE,
+    WNDCLASSEXW, WS_CLIPCHILDREN, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
 };
 use windows_core::{HSTRING, Interface, PCWSTR};
 
@@ -572,6 +572,8 @@ impl QuickLookWindow {
             let arrow_cursor = unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() };
             let wc = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                // Without this style Windows never sends `WM_LBUTTONDBLCLK`.
+                style: CS_DBLCLKS,
                 lpfnWndProc: Some(quick_look_wnd_proc),
                 hInstance: instance,
                 hCursor: arrow_cursor,
@@ -1569,7 +1571,7 @@ unsafe extern "system" fn quick_look_wnd_proc(
                 }
                 LRESULT(0)
             }
-            WM_LBUTTONDOWN => {
+            WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
                 let (px, py) = unpack(lparam);
                 let xd = to_dip(px);
                 let yd = to_dip(py);
@@ -1602,7 +1604,15 @@ unsafe extern "system" fn quick_look_wnd_proc(
                     }
                     return LRESULT(0);
                 }
-                if inner.preview.kind == BridgePreviewKind::Image && !inner.fit_mode {
+                if msg == WM_LBUTTONDBLCLK {
+                    if inner.preview.kind == BridgePreviewKind::Image {
+                        inner.fit_mode = !inner.fit_mode;
+                        inner.zoom = 1.0;
+                        inner.pan_x = 0.0;
+                        inner.pan_y = 0.0;
+                        inner.invalidate();
+                    }
+                } else if inner.preview.kind == BridgePreviewKind::Image && !inner.fit_mode {
                     inner.panning = true;
                     inner.last_mouse = POINT { x: px, y: py };
                     SetCapture(hwnd);
@@ -1613,16 +1623,6 @@ unsafe extern "system" fn quick_look_wnd_proc(
                 if inner.panning {
                     inner.panning = false;
                     let _ = ReleaseCapture();
-                }
-                LRESULT(0)
-            }
-            WM_LBUTTONDBLCLK => {
-                if inner.preview.kind == BridgePreviewKind::Image {
-                    inner.fit_mode = !inner.fit_mode;
-                    inner.zoom = 1.0;
-                    inner.pan_x = 0.0;
-                    inner.pan_y = 0.0;
-                    inner.invalidate();
                 }
                 LRESULT(0)
             }
@@ -1733,5 +1733,32 @@ mod tests {
         // SAFETY: `actual` is valid storage for the live window's bounds.
         unsafe { GetWindowRect(window.inner.hwnd, &raw mut actual).unwrap() };
         assert_eq!(actual, suggested);
+    }
+
+    #[test]
+    fn a_double_click_switches_the_image_size_but_two_fast_clicks_stay_two_button_presses() {
+        let mut window = shown_window(4);
+        // SAFETY: Querying the class style of a live window.
+        let style = unsafe {
+            windows::Win32::UI::WindowsAndMessaging::GetClassLongPtrW(
+                window.inner.hwnd,
+                windows::Win32::UI::WindowsAndMessaging::GCL_STYLE,
+            )
+        };
+        assert_ne!(style as u32 & CS_DBLCLKS.0, 0, "Windows must report them");
+
+        window.inner.preview.kind = BridgePreviewKind::Image;
+        let fit = window.inner.fit_mode;
+        send(&window, WM_LBUTTONDBLCLK, 1, (300 << 16) | 300);
+        assert_ne!(window.inner.fit_mode, fit);
+
+        // The second press on "next file" of a fast pair arrives as a double-click.
+        window.inner.header_btn_rects[1] = RectF::new(0.0, 0.0, 20.0, 20.0);
+        window.inner.header_btn_rects[0] = RectF::default();
+        send(&window, WM_LBUTTONDOWN, 1, (5 << 16) | 5);
+        window.inner.header_btn_rects[1] = RectF::new(0.0, 0.0, 20.0, 20.0);
+        window.inner.header_btn_rects[0] = RectF::default();
+        send(&window, WM_LBUTTONDBLCLK, 1, (5 << 16) | 5);
+        assert_eq!(window.inner.current_index, 2);
     }
 }
