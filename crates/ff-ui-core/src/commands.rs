@@ -1198,7 +1198,7 @@ const fn default_version() -> u32 {
     1
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ShortcutEntryJson {
     command_id: String,
@@ -1640,6 +1640,50 @@ impl ShortcutMap {
             }
         }
         true
+    }
+
+    /// The text to save when `base` was loaded, `self` edited and `on_disk` is the file as it is
+    /// now. Only the commands changed since `base` are written, so that changes by another window
+    /// and commands this version does not know stay. `None` when `on_disk` is no shortcut file.
+    #[must_use]
+    pub fn merge_into_json_str(
+        &self,
+        base: &str,
+        on_disk: &str,
+        registry: &CommandRegistry,
+    ) -> Option<String> {
+        let entries_of = |json: &str| {
+            serde_json::from_str::<ShortcutDocumentJson>(json)
+                .map(|doc| (doc.version, doc.bindings))
+        };
+        let (version, on_disk) = entries_of(on_disk).ok()?;
+        let base = entries_of(base).map_or_else(|_| Vec::new(), |(_, entries)| entries);
+        let edited = entries_of(&self.save_json_str()?).ok()?.1;
+        let write = |bindings| {
+            serde_json::to_string_pretty(&ShortcutDocumentJson { version, bindings }).ok()
+        };
+
+        let is_changed = |id: &str| {
+            let find = |entries: &[ShortcutEntryJson]| {
+                entries.iter().find(|entry| entry.command_id == id).cloned()
+            };
+            find(&base) != find(&edited)
+        };
+        let merged: Vec<_> = on_disk
+            .iter()
+            .filter(|entry| !is_changed(&entry.command_id))
+            .chain(edited.iter().filter(|entry| is_changed(&entry.command_id)))
+            .cloned()
+            .collect();
+        let merged = write(merged)?;
+        if Self::new().load_json_str(&merged, registry, |_| {}) {
+            return Some(merged);
+        }
+        // Two windows gave one key to different commands. What this one shows was checked.
+        let unknown = on_disk
+            .into_iter()
+            .filter(|entry| registry.find(&entry.command_id).is_none());
+        write(edited.iter().cloned().chain(unknown).collect())
     }
 
     #[must_use]

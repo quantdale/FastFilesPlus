@@ -21,6 +21,7 @@ use crate::app_messages::{
     K_WM_APP_STORAGE_SCAN_EVENT, K_WM_APP_UIA_MUTATION, K_WM_APP_UPDATE_DROP_FEEDBACK,
     WM_APP_GALLERY_ITEMS_READY, WM_APP_ICON_READY, WM_APP_THUMBNAIL_READY,
 };
+use crate::features::command_palette::load_shortcuts_from_disk;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
@@ -30,8 +31,7 @@ use std::time::Instant;
 
 use ff_protocol::settings::{
     BrowseViewMode, DensityPreference, Settings, SettingsPatch, ThemePreference,
-    commit_settings_patch, load_legacy_shortcut_settings, load_settings, logs_directory,
-    settings_commit_generation, shortcut_settings_path,
+    commit_settings_patch, load_settings, logs_directory, settings_commit_generation,
 };
 use ff_protocol::snapshot_format::{DirectoryEnumerationStatus, SnapshotDirectory};
 use ff_protocol::ui_protocol::{
@@ -5050,21 +5050,7 @@ impl WindowShell {
         let mut registry = CommandRegistry::new();
         let _ = register_baseline_commands(&mut registry, &|_| noop_handler());
         let mut map = ShortcutMap::new();
-        map.reset_defaults(&registry);
-
-        let mut loaded = false;
-        if let Some(path) = shortcut_settings_path()
-            && let Ok(json) = std::fs::read_to_string(path)
-        {
-            loaded = map.load_json_str(&json, &registry, |_| {});
-        }
-        if !loaded {
-            let legacy = load_legacy_shortcut_settings();
-            if !legacy.bindings.is_empty() {
-                let entries: Vec<(String, String)> = legacy.bindings.into_iter().collect();
-                let _ = map.import_legacy(&entries, &registry, |_| {});
-            }
-        }
+        load_shortcuts_from_disk(&registry, &mut map);
         self.shortcuts = map;
     }
 

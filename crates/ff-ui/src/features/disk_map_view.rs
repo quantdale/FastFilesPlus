@@ -192,6 +192,14 @@ impl ScrollbarState {
         self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll_y);
     }
 
+    /// The rows in view, always within `row_count`, also when the list has just become shorter.
+    fn shown_rows(&self, row_height: f32, row_count: usize) -> std::ops::Range<usize> {
+        let first = ((self.scroll_y / row_height).floor().max(0.0) as usize).min(row_count);
+        let viewport_height = self.viewport.bottom - self.viewport.top;
+        let rows = (viewport_height / row_height).ceil().max(0.0) as usize + 2;
+        first..(first + rows).min(row_count)
+    }
+
     fn scroll_by_wheel(&mut self, wheel_delta: i32, step_dip: f32) -> bool {
         if self.max_scroll_y <= 0.5 {
             return false;
@@ -1533,12 +1541,15 @@ impl DiskMapView {
     fn rebuild_visible_tree_rows(&mut self) {
         self.tree_rows_dirty = false;
         self.visible_rows.clear();
-        let Some(tree) = self.tree.as_ref() else {
+        let Some(tree) = self
+            .tree
+            .as_ref()
+            .filter(|tree| (self.zoom_root_idx as usize) < tree.nodes.len())
+        else {
+            self.tree_scrollbar
+                .set_metrics(self.tree_viewport_rect, 0.0);
             return;
         };
-        if (self.zoom_root_idx as usize) >= tree.nodes.len() {
-            return;
-        }
         let tree_arc = Arc::clone(tree);
         let root_idx = self.zoom_root_idx;
         let root_metric = tree_arc.metric_bytes(root_idx, self.use_allocated);
@@ -1638,10 +1649,13 @@ impl DiskMapView {
     fn rebuild_extension_list(&mut self) {
         self.ext_rows_dirty = false;
         self.sorted_extensions.clear();
-        if self.is_classification_pending() {
-            return;
-        }
-        let Some(tree) = self.tree.as_ref() else {
+        let Some(tree) = self
+            .tree
+            .as_ref()
+            .filter(|_| !self.is_classification_pending())
+        else {
+            self.ext_scrollbar
+                .set_metrics(self.legend_viewport_rect, 0.0);
             return;
         };
         self.sorted_extensions = (*tree.extension_breakdown).clone();
@@ -2238,14 +2252,11 @@ impl DiskMapView {
                 windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_ALIASED,
             );
         }
-        let first_row = (self.tree_scrollbar.scroll_y / K_TREE_ROW_HEIGHT)
-            .floor()
-            .max(0.0) as usize;
-        let max_rows = ((vp.bottom - vp.top) / K_TREE_ROW_HEIGHT).ceil().max(0.0) as usize + 2;
-        let end_row = (first_row + max_rows).min(self.visible_rows.len());
+        let shown = self
+            .tree_scrollbar
+            .shown_rows(K_TREE_ROW_HEIGHT, self.visible_rows.len());
 
-        for (offset, row) in self.visible_rows[first_row..end_row].iter().enumerate() {
-            let row_idx = first_row + offset;
+        for (row_idx, row) in shown.clone().zip(&self.visible_rows[shown]) {
             let y0 = vp.top + (row_idx as f32 * K_TREE_ROW_HEIGHT) - self.tree_scrollbar.scroll_y;
             let y1 = y0 + K_TREE_ROW_HEIGHT;
             let row_rect = RectF::new(vp.left, y0, vp.right - 12.0, y1);
@@ -2371,15 +2382,11 @@ impl DiskMapView {
                 windows::Win32::Graphics::Direct2D::D2D1_ANTIALIAS_MODE_ALIASED,
             );
         }
-        let first_row = (self.ext_scrollbar.scroll_y / 26.0).floor().max(0.0) as usize;
-        let max_rows = ((vp.bottom - vp.top) / 26.0).ceil().max(0.0) as usize + 2;
-        let end_row = (first_row + max_rows).min(self.sorted_extensions.len());
+        let shown = self
+            .ext_scrollbar
+            .shown_rows(26.0, self.sorted_extensions.len());
 
-        for (offset, ext) in self.sorted_extensions[first_row..end_row]
-            .iter()
-            .enumerate()
-        {
-            let row_idx = first_row + offset;
+        for (row_idx, ext) in shown.clone().zip(&self.sorted_extensions[shown]) {
             let y0 = vp.top + (row_idx as f32 * 26.0) - self.ext_scrollbar.scroll_y;
             let y1 = y0 + 26.0;
             let active = self.highlight_ext_id == ext.ext_id;
@@ -3337,6 +3344,34 @@ mod tests {
             let thumb = bar.thumb_rect();
             assert!(thumb.top >= 0.0 && thumb.bottom <= (height as f32).max(1.0) + 0.01);
         }
+    }
+
+    #[test]
+    fn rows_in_view_stay_inside_a_list_that_became_shorter() {
+        let mut bar = ScrollbarState::default();
+        let viewport = RectF::new(0.0, 0.0, 300.0, 100.0);
+        bar.set_metrics(viewport, 200.0 * 26.0);
+        bar.scroll_y = bar.max_scroll_y;
+        assert_eq!(bar.shown_rows(26.0, 200).end, 200);
+        assert!(bar.shown_rows(26.0, 200).start > 190);
+        for rows in [0, 3, 195] {
+            assert!(vec![(); rows].get(bar.shown_rows(26.0, rows)).is_some());
+        }
+    }
+
+    #[test]
+    fn a_scrolled_file_type_list_can_be_emptied() {
+        let mut view = DiskMapView::new();
+        let tall = |bar: &mut ScrollbarState| {
+            bar.set_metrics(RectF::new(0.0, 0.0, 300.0, 100.0), 5000.0);
+            bar.scroll_y = 3000.0;
+        };
+        tall(&mut view.ext_scrollbar);
+        tall(&mut view.tree_scrollbar);
+        view.rebuild_extension_list();
+        view.rebuild_visible_tree_rows();
+        assert_eq!(view.ext_scrollbar.scroll_y, 0.0);
+        assert_eq!(view.tree_scrollbar.scroll_y, 0.0);
     }
 
     #[test]

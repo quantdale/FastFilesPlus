@@ -6,6 +6,7 @@
 use crate::app_messages::{
     K_WM_FINISH_CATEGORY_EDIT, K_WM_FINISH_SHORTCUT_EDIT, K_WM_VOLUME_STATUS_READY,
 };
+use crate::features::command_palette::load_shortcuts_from_disk;
 use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::Arc;
@@ -203,6 +204,7 @@ impl SettingsDraftSession {
             &mut self.settings_draft,
             &mut self.shortcut_base_json,
             &self.shortcut_draft,
+            &self.registry,
             settings_file,
             shortcuts_file,
             force_shortcut_serialize_failure,
@@ -229,12 +231,38 @@ fn describe_save_status(label: &str, status: DestinationSaveStatus) -> Option<St
     }
 }
 
+/// Writes the shortcuts that `draft` changed since `base`, or all of them (`json`) to a new file.
+fn save_shortcuts(
+    draft: &ShortcutMap,
+    base: &str,
+    json: &str,
+    registry: &CommandRegistry,
+    path: &str,
+) -> DestinationSaveStatus {
+    let path = std::path::Path::new(path);
+    let text = match std::fs::read_to_string(path) {
+        Ok(on_disk) => match draft.merge_into_json_str(base, &on_disk, registry) {
+            Some(merged) => merged,
+            None => return DestinationSaveStatus::ReadFailed,
+        },
+        // Anything but a file is left for the write to report.
+        Err(_) if !path.is_file() => json.to_owned(),
+        Err(_) => return DestinationSaveStatus::ReadFailed,
+    };
+    if write_bytes_atomically(path, text.as_bytes()) {
+        DestinationSaveStatus::Saved
+    } else {
+        DestinationSaveStatus::WriteFailed
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn commit_staged_drafts(
     settings_base: &mut Settings,
     settings_draft: &mut Settings,
     shortcut_base_json: &mut Option<String>,
     shortcut_draft: &ShortcutMap,
+    registry: &CommandRegistry,
     settings_file: Option<&str>,
     shortcuts_file: Option<&str>,
     force_shortcut_serialize_failure: bool,
@@ -276,12 +304,12 @@ fn commit_staged_drafts(
             if shortcut_base_json.as_deref() == Some(json.as_str()) {
                 DestinationSaveStatus::Unchanged
             } else if let Some(path) = shortcuts_file {
-                if write_bytes_atomically(std::path::Path::new(path), json.as_bytes()) {
+                let base = shortcut_base_json.as_deref().unwrap_or_default();
+                let status = save_shortcuts(shortcut_draft, base, &json, registry, path);
+                if status == DestinationSaveStatus::Saved {
                     *shortcut_base_json = Some(json);
-                    DestinationSaveStatus::Saved
-                } else {
-                    DestinationSaveStatus::WriteFailed
                 }
+                status
             } else {
                 DestinationSaveStatus::MissingPath
             }
@@ -2310,6 +2338,7 @@ impl SettingsInner {
             &mut self.settings_draft,
             &mut self.shortcut_base_json,
             &self.shortcut_draft,
+            &self.registry,
             s_path.as_deref(),
             sc_path.as_deref(),
             false,
@@ -3505,20 +3534,18 @@ unsafe extern "system" fn settings_wnd_proc(
 
 impl SettingsDialogHost for SettingsDialog {
     fn show(&mut self) {
+        if self.is_visible() {
+            // Loading everything again would throw away edits that are not saved yet.
+            // SAFETY: Focusing the live Settings dialog.
+            unsafe {
+                let _ = SetForegroundWindow(self.inner.dialog);
+            }
+            return;
+        }
         let loaded = load_settings(false);
         self.inner.settings_base = loaded.clone();
         self.inner.settings_draft = loaded;
-        self.inner
-            .shortcut_draft
-            .reset_defaults(&self.inner.registry);
-        if let Some(path) = shortcut_settings_path()
-            && let Ok(json) = std::fs::read_to_string(&path)
-        {
-            let _ = self
-                .inner
-                .shortcut_draft
-                .load_json_str(&json, &self.inner.registry, |_| {});
-        }
+        load_shortcuts_from_disk(&self.inner.registry, &mut self.inner.shortcut_draft);
         self.inner.shortcut_base_json = self.inner.shortcut_draft.save_json_str();
         self.inner.ensure_dialog();
         self.inner.populate_all_pages();
@@ -3614,6 +3641,63 @@ mod tests {
                 .iter()
                 .any(|v| v.key == r"Z:\")
         );
+    }
+
+    #[test]
+    fn saving_a_shortcut_keeps_what_other_windows_and_versions_wrote() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("shortcuts.json");
+        let path_str = path.to_string_lossy().into_owned();
+        let open = || SettingsDraftSession::load_from_paths(None, Some(&path_str));
+        let chord = |key: u8| {
+            KeyChord::new(
+                u16::from(key),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT | KeyModifiers::ALT,
+            )
+        };
+        let save = |session: &mut SettingsDraftSession| {
+            session
+                .commit_to_paths(None, Some(&path_str), false, &mut || {}, &mut || {})
+                .shortcuts_status
+        };
+        let text = || std::fs::read_to_string(&path).unwrap();
+
+        std::fs::write(
+            &path,
+            r#"{"version":1,"bindings":[{"commandId":"future.command","unbound":true}]}"#,
+        )
+        .unwrap();
+        let (mut first, mut second, mut third) = (open(), open(), open());
+        let _ = first
+            .shortcut_draft
+            .rebind("file.new-folder", chord(b'J'), true);
+        let _ = second
+            .shortcut_draft
+            .rebind("file.delete", chord(b'K'), true);
+        assert_eq!(save(&mut first), DestinationSaveStatus::Saved);
+        assert_eq!(save(&mut second), DestinationSaveStatus::Saved);
+        for kept in ["future.command", "file.new-folder", "file.delete"] {
+            assert!(text().contains(kept), "{kept}: {}", text());
+        }
+
+        // The same key for another command: the file stays valid and the last choice counts.
+        let _ = third
+            .shortcut_draft
+            .rebind("file.rename", chord(b'J'), true);
+        assert_eq!(save(&mut third), DestinationSaveStatus::Saved);
+        let mut loaded = ShortcutMap::new();
+        assert!(loaded.load_json_str(&text(), third.registry(), |_| {}));
+        assert_eq!(loaded.save_json_str(), third.shortcut_draft.save_json_str());
+        assert!(text().contains("future.command"));
+
+        // A file that cannot be understood is not replaced.
+        std::fs::write(&path, "{ half").unwrap();
+        let mut fourth = open();
+        let _ = fourth
+            .shortcut_draft
+            .rebind("file.delete", chord(b'L'), true);
+        assert_eq!(save(&mut fourth), DestinationSaveStatus::ReadFailed);
+        assert_eq!(text(), "{ half");
     }
 
     #[test]

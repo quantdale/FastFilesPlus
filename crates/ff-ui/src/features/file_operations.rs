@@ -544,6 +544,25 @@ fn make_shell_item_from_idlist(pidl_bytes: &[u8]) -> Option<IShellItem> {
     unsafe { SHCreateItemFromIDList(pidl_bytes.as_ptr().cast::<ITEMIDLIST>()).ok() }
 }
 
+/// Whether a recycled item has certainly left the Recycle Bin of a drive that is still there.
+fn recycled_item_is_gone(pidl_bytes: &[u8]) -> bool {
+    recycled_path_is_gone(&get_path_from_idlist_bytes(pidl_bytes))
+}
+
+fn recycled_path_is_gone(path: &str) -> bool {
+    let mut parts = path.split('\\');
+    let (Some(drive), Some(bin)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    if !bin.eq_ignore_ascii_case("$Recycle.Bin") || !path_exists_win32(&format!("{drive}\\")) {
+        return false;
+    }
+    matches!(
+        Win32ExtendedFs.get_file_attributes(&extended_length_path(path)),
+        Err(err) if err == ERROR_FILE_NOT_FOUND.0 || err == ERROR_PATH_NOT_FOUND.0
+    )
+}
+
 fn get_path_from_idlist_bytes(pidl_bytes: &[u8]) -> String {
     if pidl_bytes.is_empty() {
         return String::new();
@@ -1535,6 +1554,31 @@ fn mark_handle_for_deletion(handle: HANDLE) -> std::result::Result<(), u32> {
     }
 }
 
+/// Deletes a file or an empty folder that `refused` came from being read-only, as deleting on a
+/// short path does. Links are deleted themselves, never what they point to.
+fn delete_if_read_only(path_ext: &str, refused: u32) -> i32 {
+    let refused_hr = hresult_from_win32(refused);
+    if refused != ERROR_ACCESS_DENIED.0
+        || !Win32ExtendedFs
+            .get_file_attributes(path_ext)
+            .is_ok_and(|attributes| (attributes & FILE_ATTRIBUTE_READONLY.0) != 0)
+    {
+        return refused_hr;
+    }
+    let Ok(handle) = open_for_transfer(
+        path_ext,
+        DELETE.0 | FILE_READ_ATTRIBUTES.0 | FILE_WRITE_ATTRIBUTES.0,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+    ) else {
+        return refused_hr;
+    };
+    match mark_handle_for_deletion(handle.as_raw()) {
+        Ok(()) => S_OK.0,
+        Err(err) => hresult_from_win32(err),
+    }
+}
+
 /// A pending unlink of a verified original. It commits when the handle closes and can be withdrawn
 /// until then.
 struct PendingUnlink {
@@ -2500,6 +2544,9 @@ fn publication_error(err: u32, dst_ext: &str) -> PublishError {
     )))
 }
 
+const K_COPIED_ATTRIBUTES: u32 =
+    FILE_ATTRIBUTE_READONLY.0 | FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0;
+
 /// Writes the source's timestamps and safe attributes to the staged file. Creation and last-access
 /// times are optional; last-write time and attributes are required.
 fn stage_metadata(
@@ -2512,8 +2559,7 @@ fn stage_metadata(
         LastAccessTime: filetime_to_i64(source.ftLastAccessTime),
         LastWriteTime: filetime_to_i64(source.ftLastWriteTime),
         ChangeTime: 0,
-        FileAttributes: source.dwFileAttributes
-            & (FILE_ATTRIBUTE_READONLY.0 | FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_SYSTEM.0),
+        FileAttributes: source.dwFileAttributes & K_COPIED_ATTRIBUTES,
     };
     if ops
         .set_basic_info(stage_handle, &info, BasicInfoPurpose::PublishAll)
@@ -2678,8 +2724,27 @@ fn open_pinned_directory(
 
 struct PinnedDirectories {
     pair: CopiedDirPair,
-    _src: OwnedHandle,
-    _dst: OwnedHandle,
+    src: OwnedHandle,
+    dst: OwnedHandle,
+    /// This copy made the destination; a folder that was there keeps its own times.
+    created: bool,
+}
+
+impl PinnedDirectories {
+    /// Gives a new folder the write time and attributes of the original. That comes after its
+    /// children, whose creation changes its time. A copy without them is still a good copy.
+    fn finish(&self, ops: &dyn ExtendedFsOps) {
+        if self.created
+            && let Ok((source, _)) = query_handle_file_info(self.src.as_raw())
+        {
+            let info = FILE_BASIC_INFO {
+                LastWriteTime: filetime_to_i64(source.ftLastWriteTime),
+                FileAttributes: source.dwFileAttributes & K_COPIED_ATTRIBUTES,
+                ..Default::default()
+            };
+            let _ = ops.set_basic_info(self.dst.as_raw(), &info, BasicInfoPurpose::PublishRequired);
+        }
+    }
 }
 
 /// Creates the destination directory, copies directory-owned named streams and records the evidence
@@ -2712,7 +2777,31 @@ fn copy_directory_shell(
     if dir_hr < 0 {
         return Err(ExtendedOpError::new(dir_hr, dst_ext));
     }
-    let (dst_handle, dst_identity, _) = open_pinned_directory(dst_ext, 0, true)?;
+    // The right to change attributes is only needed for the metadata, which is optional.
+    let (dst_handle, mut dst_identity, _) =
+        open_pinned_directory(dst_ext, FILE_WRITE_ATTRIBUTES.0, true)
+            .or_else(|_| open_pinned_directory(dst_ext, 0, true))?;
+    if !dst_existed {
+        // Now rather than at the end, because the creation time is part of the identity that is
+        // checked before the original is removed.
+        let creation_time = FILE_BASIC_INFO {
+            CreationTime: src_identity.creation_time as i64,
+            ..Default::default()
+        };
+        if ctx
+            .ops
+            .set_basic_info(
+                dst_handle.as_raw(),
+                &creation_time,
+                BasicInfoPurpose::PublishAll,
+            )
+            .is_ok()
+        {
+            let (info, _) = query_handle_file_info(dst_handle.as_raw())
+                .map_err(|e| ExtendedOpError::new(hresult_from_win32(e), dst_ext))?;
+            dst_identity.creation_time = filetime_to_u64(info.ftCreationTime);
+        }
+    }
 
     if !streams.is_empty()
         && !matches!(
@@ -2742,8 +2831,9 @@ fn copy_directory_shell(
             dst: dst_identity,
             named_streams,
         },
-        _src: src_handle,
-        _dst: dst_handle,
+        src: src_handle,
+        dst: dst_handle,
+        created: !dst_existed,
     })
 }
 
@@ -3135,7 +3225,7 @@ impl ExtendedFsOps for Win32ExtendedFs {
             S_OK.0
         } else {
             // SAFETY: Capturing immediate Win32 error.
-            hresult_from_win32(unsafe { GetLastError().0 })
+            delete_if_read_only(path_ext, unsafe { GetLastError().0 })
         }
     }
 
@@ -3146,7 +3236,7 @@ impl ExtendedFsOps for Win32ExtendedFs {
             S_OK.0
         } else {
             // SAFETY: Capturing immediate Win32 error.
-            hresult_from_win32(unsafe { GetLastError().0 })
+            delete_if_read_only(dir_ext, unsafe { GetLastError().0 })
         }
     }
 
@@ -3383,6 +3473,7 @@ fn copy_tree_extended_inner(
             }
         }
     }
+    pinned.finish(ctx.ops);
     Ok(())
 }
 
@@ -7047,6 +7138,18 @@ fn execute_shell_file_op(
                 };
             }
         }
+        if req.bridge.kind == BridgeFileOpKind::Restore {
+            // Without this, an undo that can never work would block the ones before it.
+            for (entry, restore) in outcomes.iter_mut().zip(&req.restore_paths) {
+                if matches!(entry.outcome, HistoryItemOutcome::Retryable)
+                    && recycled_item_is_gone(&restore.shell_item_id)
+                {
+                    entry.outcome = HistoryItemOutcome::Irreversible {
+                        reason: "No longer in the Recycle Bin".to_owned(),
+                    };
+                }
+            }
+        }
         outcomes
     } else {
         Vec::new()
@@ -7261,6 +7364,129 @@ mod tests {
         );
         assert!(delete_tree_extended(&dst_dir.to_string_lossy(), &cancel).is_ok());
         assert!(!Path::new(&extended_length_path(&dst_file)).exists());
+    }
+
+    #[test]
+    fn deleting_on_a_long_path_removes_read_only_items() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let top = dir.path().join("a".repeat(120)).join("b".repeat(120));
+        let ext_top = extended_length_path(&top.to_string_lossy());
+        let locked = format!(r"{ext_top}\locked");
+        std::fs::create_dir_all(&locked).expect("mkdir");
+        let file = format!(r"{locked}\file.txt");
+        std::fs::write(&file, b"data").expect("write");
+        // Another name of the same file, which must not lose its attribute.
+        let twin = dir.path().join("twin.txt");
+        std::fs::hard_link(&file, &twin).expect("link");
+        for path in [&file, &locked] {
+            let mut permissions = std::fs::metadata(path).expect("meta").permissions();
+            permissions.set_readonly(true);
+            std::fs::set_permissions(path, permissions).expect("read-only");
+        }
+
+        delete_tree_extended(&top.to_string_lossy(), &AtomicBool::new(false))
+            .unwrap_or_else(|e| panic!("{:#x} at {}", e.hresult, e.path));
+        assert!(!Path::new(&ext_top).exists());
+        let twin_permissions = std::fs::metadata(&twin).expect("twin").permissions();
+        assert!(twin_permissions.readonly());
+        assert_eq!(Win32ExtendedFs.delete_file(&twin.to_string_lossy()), S_OK.0);
+    }
+
+    #[test]
+    fn a_copied_folder_keeps_its_times_and_attributes_unless_it_was_there() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base = dir.path().join("m".repeat(120)).join("n".repeat(120));
+        let src = base.join("src");
+        let sub = src.join("sub");
+        std::fs::create_dir_all(extended_length_path(&sub.to_string_lossy())).expect("mkdir");
+        std::fs::write(
+            extended_length_path(&sub.join("file.txt").to_string_lossy()),
+            b"data",
+        )
+        .expect("write");
+        let old = 130_000_000_000_000_000_i64;
+        let set = |path: &Path, attributes: u32| {
+            let ext = extended_length_path(&path.to_string_lossy());
+            let (handle, ..) =
+                open_pinned_directory(&ext, FILE_WRITE_ATTRIBUTES.0, false).expect("open");
+            let info = FILE_BASIC_INFO {
+                CreationTime: old,
+                LastWriteTime: old + 10_000_000,
+                FileAttributes: attributes,
+                ..Default::default()
+            };
+            set_handle_basic_info(handle.as_raw(), &info).expect("set");
+        };
+        set(&sub, FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_READONLY.0);
+        set(&src, 0);
+        let times = |path: &Path| {
+            use std::os::windows::fs::MetadataExt;
+            let meta =
+                std::fs::metadata(extended_length_path(&path.to_string_lossy())).expect("meta");
+            (
+                meta.creation_time() as i64,
+                meta.last_write_time() as i64,
+                meta.file_attributes() & K_COPIED_ATTRIBUTES,
+            )
+        };
+        let cancel = AtomicBool::new(false);
+
+        let existing = base.join("existing");
+        std::fs::create_dir_all(extended_length_path(&existing.to_string_lossy())).expect("mkdir");
+        copy_tree_extended(
+            &src.to_string_lossy(),
+            &existing.to_string_lossy(),
+            false,
+            &cancel,
+            &mut TransferScratch::new(),
+        )
+        .unwrap_or_else(|e| panic!("{:#x} at {}", e.hresult, e.path));
+        assert_ne!(times(&existing).0, old);
+
+        // A move across volumes copies, checks the copies by identity and removes the originals.
+        let moved = base.join("moved");
+        let fs_ops = FaultInjectingExtendedFs {
+            force_cross_device: true,
+            ..Default::default()
+        };
+        move_extended_with_ops(
+            &src.to_string_lossy(),
+            &moved.to_string_lossy(),
+            false,
+            &cancel,
+            &fs_ops,
+            K_DEFAULT_COPY_MANIFEST_MAX_BYTES,
+        )
+        .unwrap_or_else(|e| panic!("{:#x} at {}", e.hresult, e.path));
+        assert!(!Path::new(&extended_length_path(&src.to_string_lossy())).exists());
+        let hidden = FILE_ATTRIBUTE_HIDDEN.0 | FILE_ATTRIBUTE_READONLY.0;
+        for parent in [&existing, &moved] {
+            assert_eq!(times(&parent.join("sub")), (old, old + 10_000_000, hidden));
+        }
+        assert_eq!(times(&moved), (old, old + 10_000_000, 0));
+        // `tempfile` cannot remove read-only folders.
+        for parent in [&existing, &moved] {
+            assert!(delete_tree_extended(&parent.to_string_lossy(), &cancel).is_ok());
+        }
+    }
+
+    #[test]
+    fn only_an_item_missing_from_a_reachable_recycle_bin_is_gone() {
+        let drive = std::env::var("SystemDrive").expect("SystemDrive");
+        let missing = r"$Recycle.Bin\S-1-5-21-0\$RAAAAAA.txt";
+        assert!(recycled_path_is_gone(&format!(r"{drive}\{missing}")));
+        assert!(!recycled_path_is_gone(&format!(r"{drive}\$Recycle.Bin")));
+        assert!(!recycled_path_is_gone(&format!(r"{drive}\ff-missing.txt")));
+        assert!(!recycled_path_is_gone(&format!(
+            r"\\server\share\{missing}"
+        )));
+        assert!(!recycled_path_is_gone(""));
+        let absent = (b'D'..=b'Z')
+            .map(|letter| format!(r"{}:\", letter as char))
+            .find(|root| !path_exists_win32(root));
+        if let Some(root) = absent {
+            assert!(!recycled_path_is_gone(&format!("{root}{missing}")));
+        }
     }
 
     struct FaultyDirEnum {

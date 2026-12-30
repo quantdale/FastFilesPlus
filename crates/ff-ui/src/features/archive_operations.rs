@@ -9,6 +9,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, SystemTime};
 
 use ff_protocol::windows_path::strip_windows_path_prefix;
 use ff_ui_core::file_ops::generate_keep_both_name;
@@ -19,6 +20,7 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::features::file_operations::win32_form_names_another_object;
+use crate::shell::helpers::{local_time_of_filetime, system_time_of_local_time};
 
 const K_MAX_METADATA_LISTING_BYTES: usize = 32 * 1024 * 1024;
 const K_COPY_CHUNK_BYTES: usize = 64 * 1024;
@@ -57,6 +59,79 @@ impl ExtractBudget {
         }
         Ok(())
     }
+}
+
+/// The "downloaded from the internet" mark of an archive, which its files inherit.
+struct DownloadMark(Option<Vec<u8>>);
+
+impl DownloadMark {
+    /// Real marks are a few hundred bytes.
+    const MAX_BYTES: u64 = 64 * 1024;
+
+    fn stream_of(path: &Path) -> PathBuf {
+        let mut stream = path.as_os_str().to_owned();
+        stream.push(":Zone.Identifier");
+        PathBuf::from(stream)
+    }
+
+    fn of_archive(archive: &Path) -> Self {
+        let mut mark = Vec::new();
+        let read = File::open(Self::stream_of(archive))
+            .and_then(|stream| stream.take(Self::MAX_BYTES).read_to_end(&mut mark));
+        Self(read.is_ok_and(|len| len > 0).then_some(mark))
+    }
+
+    /// A volume without named streams cannot hold the mark; the file itself is still good.
+    fn apply_to(&self, file: &Path) {
+        if let Some(mark) = &self.0 {
+            let _ = fs::write(Self::stream_of(file), mark);
+        }
+    }
+}
+
+/// Marks a finished file and gives it the time recorded in the archive. The mark comes first,
+/// because writing it changes the file's time.
+fn finish_extracted_file(
+    out: &File,
+    target: &Path,
+    mark: &DownloadMark,
+    modified: Option<SystemTime>,
+) {
+    mark.apply_to(target);
+    if let Some(modified) = modified {
+        let _ = out.set_modified(modified);
+    }
+}
+
+/// The time of a ZIP entry, which is local time. `None` for 1980-01-01 00:00, which stands for
+/// "not recorded".
+fn zip_entry_time(recorded: Option<zip::DateTime>) -> Option<SystemTime> {
+    let at = recorded.filter(|at| at.is_valid() && *at != zip::DateTime::DEFAULT)?;
+    system_time_of_local_time(windows::Win32::Foundation::SYSTEMTIME {
+        wYear: at.year(),
+        wMonth: at.month().into(),
+        wDay: at.day().into(),
+        wHour: at.hour().into(),
+        wMinute: at.minute().into(),
+        wSecond: at.second().into(),
+        ..Default::default()
+    })
+}
+
+fn zip_time_of(meta: &fs::Metadata) -> zip::DateTime {
+    local_time_of_filetime(meta.last_write_time())
+        .and_then(|at| {
+            zip::DateTime::from_date_and_time(
+                at.wYear,
+                at.wMonth as u8,
+                at.wDay as u8,
+                at.wHour as u8,
+                at.wMinute as u8,
+                at.wSecond as u8,
+            )
+            .ok()
+        })
+        .unwrap_or_default()
 }
 
 fn copy_cancellable_bounded<R: Read, W: Write>(
@@ -539,7 +614,9 @@ fn add_path_to_zip<W: Write + io::Seek>(
         } else {
             format!("{archive_rel}/")
         };
-        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+        let opts = SimpleFileOptions::default()
+            .compression_method(CompressionMethod::Deflated)
+            .last_modified_time(zip_time_of(&meta));
         writer
             .add_directory(dir_name, opts)
             .map_err(|e| e.to_string())?;
@@ -559,6 +636,7 @@ fn add_path_to_zip<W: Write + io::Seek>(
     // grows a little when compressed.
     let opts = SimpleFileOptions::default()
         .compression_method(CompressionMethod::Deflated)
+        .last_modified_time(zip_time_of(&meta))
         .large_file(meta.len() >= K_ZIP64_FROM_BYTES);
     writer
         .start_file(archive_rel, opts)
@@ -751,6 +829,7 @@ fn extract_prepared_zip(
     archive: &mut ZipArchive<BufReader<File>>,
     validated: Vec<(usize, PathBuf, bool)>,
     extract_dir: &Path,
+    mark: &DownloadMark,
     cancelled: &AtomicBool,
     compressed_bytes: u64,
 ) -> Result<usize, String> {
@@ -772,6 +851,7 @@ fn extract_prepared_zip(
         let mut entry = archive.by_index(idx).map_err(|e| e.to_string())?;
         let mut out = create_exclusive_extract_file(&target)?;
         copy_cancellable_bounded(&mut entry, &mut out, cancelled, &mut runtime_budget)?;
+        finish_extracted_file(&out, &target, mark, zip_entry_time(entry.last_modified()));
         extracted += 1;
     }
 
@@ -781,6 +861,7 @@ fn extract_prepared_zip(
 fn extract_tar_reader<R: Read>(
     mut archive: tar::Archive<R>,
     extract_dir: &Path,
+    mark: &DownloadMark,
     cancelled: &AtomicBool,
     compressed_bytes: u64,
 ) -> Result<usize, String> {
@@ -827,6 +908,16 @@ fn extract_tar_reader<R: Read>(
             }
             let mut out = create_exclusive_extract_file(&target)?;
             copy_cancellable_bounded(&mut entry, &mut out, cancelled, &mut budget)?;
+            // Zero is what tools write that leave the time out.
+            let modified = entry
+                .header()
+                .mtime()
+                .ok()
+                .filter(|seconds| *seconds != 0)
+                .and_then(|seconds| {
+                    SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(seconds))
+                });
+            finish_extracted_file(&out, &target, mark, modified);
             extracted += 1;
         }
     }
@@ -872,6 +963,7 @@ fn extract_archive_with_limit(
     }
 
     let compressed_bytes = fs::metadata(src).map_or(0, |m| m.len());
+    let mark = DownloadMark::of_archive(src);
     let lower = archive_path.to_ascii_lowercase();
     let base_stem = if lower.ends_with(".tar.gz") {
         src.file_name()
@@ -930,6 +1022,7 @@ fn extract_archive_with_limit(
             &mut archive,
             validated,
             guard.path(),
+            &mark,
             cancelled,
             compressed_bytes,
         ) {
@@ -983,6 +1076,7 @@ fn extract_archive_with_limit(
         extract_tar_reader(
             tar::Archive::new(BufReader::new(archive_file)),
             guard.path(),
+            &mark,
             cancelled,
             compressed_bytes,
         )
@@ -991,6 +1085,7 @@ fn extract_archive_with_limit(
         extract_tar_reader(
             tar::Archive::new(gz),
             guard.path(),
+            &mark,
             cancelled,
             compressed_bytes,
         )
@@ -1004,10 +1099,15 @@ fn extract_archive_with_limit(
             let clean_rel = validate_archive_entry_path(out_name)?;
             let target = guard.path().join(clean_rel);
             ensure_within_root(guard.path(), &target)?;
+            let modified = archive_file
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .ok();
             let mut gz = GzipMembers::new(BufReader::new(archive_file));
             let mut out = create_exclusive_extract_file(&target)?;
             let mut budget = ExtractBudget::new(compressed_bytes);
             copy_cancellable_bounded(&mut gz, &mut out, cancelled, &mut budget)?;
+            finish_extracted_file(&out, &target, &mark, modified);
             Ok(1)
         })()
     } else {
@@ -1274,6 +1374,52 @@ mod tests {
         );
         assert!(!evil_res.succeeded);
         assert!(!dir.path().join("escape.txt").exists());
+    }
+
+    #[test]
+    fn files_keep_their_time_and_the_download_mark_of_their_archive() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let parent = dir.path().to_string_lossy().into_owned();
+        let cancel = AtomicBool::new(false);
+        // An even second, summer and winter: ZIP stores local time in steps of two seconds.
+        for (name, seconds) in [("winter", 1_705_300_000), ("summer", 1_720_000_000)] {
+            let time = SystemTime::UNIX_EPOCH + Duration::from_secs(seconds);
+            let source = dir.path().join(format!("{name}.txt"));
+            fs::write(&source, name).expect("write");
+            let file = OpenOptions::new().write(true).open(&source).expect("open");
+            file.set_modified(time).expect("time");
+            drop(file);
+
+            let made =
+                compress_to_zip_sync(&[source.to_string_lossy().into_owned()], &parent, &cancel);
+            assert!(made.succeeded, "{}", made.summary);
+            let mark = b"[ZoneTransfer]\r\nZoneId=3\r\n";
+            let mut header = tar::Header::new_gnu();
+            header.set_size(4);
+            header.set_mtime(seconds);
+            header.set_cksum();
+            let mut builder = tar::Builder::new(Vec::new());
+            builder
+                .append_data(&mut header, format!("{name}.txt"), b"data".as_slice())
+                .expect("entry");
+            let tar_path = dir.path().join(format!("{name}-tar.tar"));
+            fs::write(&tar_path, builder.into_inner().expect("tar")).expect("write");
+
+            for archive in [Path::new(&made.output_path), &tar_path] {
+                for marked in [false, true] {
+                    if marked {
+                        fs::write(DownloadMark::stream_of(archive), mark).expect("mark");
+                    }
+                    let done = extract_archive_sync(&archive.to_string_lossy(), &parent, &cancel);
+                    assert!(done.succeeded, "{}", done.summary);
+                    let out = Path::new(&done.output_path).join(format!("{name}.txt"));
+                    let modified = fs::metadata(&out).and_then(|m| m.modified());
+                    assert_eq!(modified.expect("time"), time, "{}", out.display());
+                    let got = fs::read(DownloadMark::stream_of(&out)).ok();
+                    assert_eq!(got.as_deref(), marked.then_some(mark.as_slice()));
+                }
+            }
+        }
     }
 
     #[test]
@@ -1611,6 +1757,7 @@ mod tests {
         let tar_err = extract_tar_reader(
             tar::Archive::new(tar_reader),
             guard.path(),
+            &DownloadMark(None),
             &c_tar,
             tar_bytes.len() as u64,
         )

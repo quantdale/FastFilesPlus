@@ -5,7 +5,7 @@
 
 use std::ffi::c_void;
 
-use ff_protocol::settings::shortcut_settings_path;
+use ff_protocol::settings::{load_legacy_shortcut_settings, shortcut_settings_path};
 use ff_ui_core::commands::{
     CommandContext, CommandRegistry, SelectionKind, ShortcutMap, command_display_glyph,
     noop_handler, register_baseline_commands, search_commands,
@@ -63,12 +63,19 @@ const K_LIST_SUBCLASS_ID: usize = 0x4643_5031; // 'FCP1'
 const K_EDIT_SUBCLASS_ID: usize = 0x4643_5032; // 'FCP2'
 const WA_INACTIVE_VAL: usize = 0;
 
-fn load_shortcuts_from_disk(registry: &CommandRegistry, shortcuts: &mut ShortcutMap) {
+/// Loads the shortcuts in effect: those of the shortcut file or, without a usable one, those that
+/// older versions kept in the settings file.
+pub(crate) fn load_shortcuts_from_disk(registry: &CommandRegistry, shortcuts: &mut ShortcutMap) {
     shortcuts.reset_defaults(registry);
     if let Some(path) = shortcut_settings_path()
         && let Ok(json) = std::fs::read_to_string(&path)
+        && shortcuts.load_json_str(&json, registry, |_| {})
     {
-        let _ = shortcuts.load_json_str(&json, registry, |_| {});
+        return;
+    }
+    let legacy = load_legacy_shortcut_settings().bindings;
+    if !legacy.is_empty() {
+        let _ = shortcuts.import_legacy(&legacy, registry, |_| {});
     }
 }
 
