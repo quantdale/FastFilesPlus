@@ -566,6 +566,10 @@ These are unsigned builds for your own computer. Do not pass them on to other pe
                 [Security.Principal.WindowsIdentity]::GetCurrent().Name
             }
             if (Test-IsElevatedAdministrator) {
+                # -CallerUser means that the unelevated script below built everything and started this one.
+                if ([string]::IsNullOrWhiteSpace($CallerUser)) {
+                    $null = Invoke-PrepareLocalServiceBuild
+                }
                 Invoke-ElevatedLocalServiceInstall -TargetUser $targetUser
             } else {
                 $prep = Invoke-PrepareLocalServiceBuild
