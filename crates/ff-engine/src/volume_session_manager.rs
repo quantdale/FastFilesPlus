@@ -2760,6 +2760,11 @@ mod tests {
         assert!(!step(24, 21, "deeper.txt", 0x100));
         assert!(engine.names().is_empty(), "nothing of it is found");
         assert!(step(21, 10, "proj", RENAMED), "came out");
+        // Kept open since it was created, with no row left to show that it was there before.
+        assert!(!step(28, 5, "Secret", 0x100));
+        assert!(!step(29, 28, "in it.txt", 0x100));
+        assert!(step(28, 5, "Public", 0x100 | RENAMED), "came out");
+        assert!(!step(28, 5, "Public 2", 0x100 | RENAMED), "only once");
         engine.pipeline.unload_volume_from_projection(engine.row);
         assert!(!step(11, 10, "known2", RENAMED), "was indexed all along");
         assert!(!step(22, 20, "other", RENAMED), "still left out");
@@ -2768,12 +2773,6 @@ mod tests {
         // Kept open since it was created, so that the record still tells of the creation.
         assert!(!step(25, 20, "held", 0x100));
         assert!(step(25, 10, "held", 0x100 | RENAMED), "came out");
-
-        // The same for the excluded folder itself, of which no row remains.
-        assert!(!step(28, 5, "Secret", 0x100));
-        assert!(!step(29, 28, "in it.txt", 0x100));
-        assert!(step(28, 5, "Public", 0x100 | RENAMED), "came out");
-        assert!(!step(28, 5, "Public 2", 0x100 | RENAMED), "only once");
 
         // Moves within the excluded place, also between folders whose rows remain.
         assert!(!step(26, 20, "one", RENAMED));
