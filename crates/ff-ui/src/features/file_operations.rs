@@ -106,6 +106,7 @@ use windows::Win32::UI::Shell::{
     IFileOperationProgressSink, IFileOperationProgressSink_Impl, IShellItem, IShellLinkW,
     SHCreateItemFromIDList, SHCreateItemFromParsingName, SHGetIDListFromObject,
     SHGetPathFromIDListEx, SICHINT_CANONICAL, SIGDN_FILESYSPATH, ShellLink,
+    TSF_DELETE_RECYCLE_IF_POSSIBLE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, MSG, MsgWaitForMultipleObjects, PM_NOREMOVE, PM_REMOVE, PeekMessageW,
@@ -495,6 +496,7 @@ fn needs_extended_path(path: &str) -> bool {
 }
 
 const K_RECYCLE_NAME_REFUSED: &str = "The Recycle Bin cannot take an item whose path has a name ending in a period or space, or a name reserved by Windows. Rename it first, or delete it permanently.";
+const K_NO_RECYCLE_BIN: &str = "There is no Recycle Bin for this location, or it is turned off, so the item was not deleted. Delete it permanently if you do not need it.";
 const K_LINK_NAME_REFUSED: &str = "A shortcut cannot point to a path with a name ending in a period or space, or a name reserved by Windows.";
 
 fn make_shell_item(path: &str) -> Option<IShellItem> {
@@ -3655,6 +3657,8 @@ struct SinkState {
     completed_paths: Vec<ReversiblePath>,
     completed_roots: Vec<CompletedRootRecord>,
     completed: u32,
+    /// The Shell was stopped because it would have deleted an item instead of recycling it.
+    recycling_refused: bool,
 }
 
 #[implement(IFileOperationProgressSink)]
@@ -3688,6 +3692,7 @@ impl ProgressSink {
                 completed_paths: Vec::new(),
                 completed_roots: Vec::new(),
                 completed: 0,
+                recycling_refused: false,
             }),
         }
     }
@@ -3756,11 +3761,17 @@ impl ProgressSink {
         if hr.is_err() {
             if !is_requested_cancellation_failure(hr.0, self.cancelled.load(Ordering::Acquire)) {
                 let p = item_path(item);
-                self.state.lock().failures.push(BridgeFileOpFailure {
+                let mut st = self.state.lock();
+                let details = if st.recycling_refused {
+                    K_NO_RECYCLE_BIN.to_owned()
+                } else {
+                    String::new()
+                };
+                st.failures.push(BridgeFileOpFailure {
                     path: p,
                     hresult: hr.0,
                     cleanup_hresult: S_OK.0,
-                    details: String::new(),
+                    details,
                 });
             }
         } else if let Some(item_ref) = item {
@@ -3897,7 +3908,16 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
         self.post_item(psiitem.as_ref(), hrcopy, psinewlycreated.as_ref())
     }
 
-    fn PreDeleteItem(&self, _dwflags: u32, psiitem: Ref<'_, IShellItem>) -> Result<()> {
+    fn PreDeleteItem(&self, dwflags: u32, psiitem: Ref<'_, IShellItem>) -> Result<()> {
+        if self.recycle && dwflags & TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32 == 0 {
+            // The Shell is about to delete this for good, and with its dialogs off it does not
+            // ask. An error is the only answer that stops it; it also ends the whole phase.
+            // `PostDeleteItem` then records the failure.
+            self.state.lock().recycling_refused = true;
+            return Err(windows_core::Error::from_hresult(HRESULT(
+                hresult_from_win32(ERROR_NOT_SUPPORTED.0),
+            )));
+        }
         self.pre_item(psiitem)
     }
 
@@ -6825,13 +6845,20 @@ fn execute_shell_file_op(
         }
     }
 
-    let (mut failures, mut all_completed_paths, mut all_completed_roots, sink_completed) = {
+    let (
+        mut failures,
+        mut all_completed_paths,
+        mut all_completed_roots,
+        sink_completed,
+        recycling_refused,
+    ) = {
         let mut st = sink_ref.state.lock();
         (
             std::mem::take(&mut st.failures),
             std::mem::take(&mut st.completed_paths),
             std::mem::take(&mut st.completed_roots),
             st.completed,
+            st.recycling_refused,
         )
     };
     failures.extend(submission_failures);
@@ -6859,6 +6886,28 @@ fn execute_shell_file_op(
             &[]
         },
     );
+    if recycling_refused {
+        // The refusal ended the phase, so later items were not tried.
+        let settled: BTreeSet<PathKey> = failures
+            .iter()
+            .map(|f| PathKey(f.path.clone()))
+            .chain(
+                all_completed_paths
+                    .iter()
+                    .map(|p| PathKey(p.original_path.clone())),
+            )
+            .collect();
+        for source in &req.bridge.sources {
+            if !settled.contains(&PathKey(source.clone())) {
+                failures.push(BridgeFileOpFailure {
+                    path: source.clone(),
+                    hresult: hresult_from_win32(ERROR_OPERATION_ABORTED.0),
+                    cleanup_hresult: S_OK.0,
+                    details: String::new(),
+                });
+            }
+        }
+    }
     failures.extend(rejected_sources.clone());
 
     let mut extra_locked = Vec::new();

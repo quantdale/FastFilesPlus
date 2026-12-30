@@ -3403,3 +3403,47 @@ fn a_folder_moved_into_itself_is_reported_when_the_rest_is_skipped_or_cancelled(
         ops.stop();
     }
 }
+
+/// A network folder has no Recycle Bin. The Shell then deletes for good without asking, so a
+/// request to recycle must stop before it does.
+#[test]
+fn nothing_is_deleted_for_good_when_there_is_no_recycle_bin() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let files: Vec<_> = ["a.txt", "b.txt"].map(|n| dir.path().join(n)).to_vec();
+    for file in &files {
+        fs::write(file, b"payload").expect("file");
+    }
+    // The administrative share of the local drive is the one network path every PC may have.
+    let shared: Vec<String> = files
+        .iter()
+        .map(|f| {
+            let path = f.to_string_lossy();
+            let (drive, rest) = path.split_once(':').expect("drive path");
+            format!(r"\\localhost\{drive}${rest}")
+        })
+        .collect();
+    if !Path::new(&shared[0]).is_file() {
+        eprintln!("skipped: no administrative share");
+        return;
+    }
+    let host = TestHostWindow::new(ConflictChoice::Cancel);
+    let ops = FileOperations::new();
+    assert!(ops.start(host.bridge_hwnd()));
+    ops.enqueue(BridgeFileOpRequest {
+        sources: shared.clone(),
+        recycle: true,
+        ..simple_request(BridgeFileOpKind::Delete, &files[0], Path::new(""), "")
+    });
+    let done = host.wait_for_file_op_terminal(&ops, Duration::from_secs(20));
+    assert!(files.iter().all(|f| f.is_file()), "{:?}", done.bridge);
+    assert_eq!(done.bridge.kind, BridgeFileOpEventKind::Completed);
+    assert_eq!(done.bridge.completed, 0);
+    let reported: Vec<_> = done.bridge.failures.iter().map(|f| &f.path).collect();
+    assert_eq!(reported, shared.iter().collect::<Vec<_>>());
+    assert!(
+        done.bridge.failures[0].details.contains("no Recycle Bin"),
+        "{:?}",
+        done.bridge.failures
+    );
+    ops.stop();
+}
