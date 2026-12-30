@@ -22,6 +22,7 @@ const K_BOMB_RATIO_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
 const K_MAX_BOMB_RATIO: u64 = 100;
 const K_DEFAULT_MAX_OUTPUT_CANDIDATES: u32 = 100_000;
 const K_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+const K_ZIP64_FROM_BYTES: u64 = u32::MAX as u64 - 16 * 1024 * 1024;
 
 struct ExtractBudget {
     compressed_bytes: u64,
@@ -525,7 +526,11 @@ fn add_path_to_zip<W: Write + io::Seek>(
         return Ok(());
     }
 
-    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    // Without ZIP64 an entry fails at 4 GiB, compressed or not. The margin covers data that
+    // grows a little when compressed.
+    let opts = SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Deflated)
+        .large_file(meta.len() >= K_ZIP64_FROM_BYTES);
     writer
         .start_file(archive_rel, opts)
         .map_err(|e| e.to_string())?;
@@ -1601,6 +1606,28 @@ mod tests {
             fs::read(gz_out.join("single.bin").join("keep.txt")).expect("gz sentinel"),
             b"GZ_KEEP"
         );
+    }
+
+    /// Compresses a file just over 4 GiB, which it needs as free space. Slow: run it with
+    /// `--profile release-test --features ff-setup/release-test -- --ignored`.
+    #[test]
+    #[ignore = "compresses more than 4 GiB"]
+    fn a_file_over_4_gib_can_be_compressed() {
+        const K_SIZE: u64 = u32::MAX as u64 + 2;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source = dir.path().join("big.bin");
+        let file = File::create(&source).expect("source");
+        file.set_len(K_SIZE).expect("size");
+        drop(file);
+        let done = compress_to_zip_sync(
+            &[source.to_string_lossy().into_owned()],
+            &dir.path().to_string_lossy(),
+            &AtomicBool::new(false),
+        );
+        assert!(done.succeeded, "{}", done.summary);
+        let zip = File::open(&done.output_path).expect("zip");
+        let mut archive = ZipArchive::new(BufReader::new(zip)).expect("readable");
+        assert_eq!(archive.by_index(0).expect("entry").size(), K_SIZE);
     }
 
     /// Sparse and contiguous entries hold ordinary file data under another type letter.
