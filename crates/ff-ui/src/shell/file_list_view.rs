@@ -84,6 +84,9 @@ const K_MARQUEE_THRESHOLD_DIP: f32 = 4.0;
 const K_DIVIDER_HIT_HALF_WIDTH: f32 = 4.0;
 const K_MARQUEE_AUTO_SCROLL_MARGIN: f32 = 28.0;
 const K_TYPE_AHEAD_TIMEOUT_MS: u64 = 1100;
+/// Timer the list starts on its parent window while text typed ahead is shown. The parent then
+/// calls [`FileListView::clear_expired_type_ahead`].
+pub const K_TIMER_TYPE_AHEAD: usize = 6;
 const K_RENAME_SUBCLASS_ID: usize = 0xFF22;
 const EM_SETSEL_MSG: u32 = 0x00B1;
 const DLGC_WANTALLKEYS_VAL: isize = 0x0004;
@@ -2333,6 +2336,17 @@ impl FileListView {
             self.type_ahead_buffer.clear();
         }
         self.type_ahead_timestamp_ms = now;
+        if self.parent_hwnd != 0 {
+            // SAFETY: Restarting a message timer of the owning window on its thread.
+            unsafe {
+                windows::Win32::UI::WindowsAndMessaging::SetTimer(
+                    Some(HWND(self.parent_hwnd as *mut core::ffi::c_void)),
+                    K_TIMER_TYPE_AHEAD,
+                    K_TYPE_AHEAD_TIMEOUT_MS as u32 + 50,
+                    None,
+                );
+            }
+        }
 
         let lower: String = ch.to_lowercase().collect();
         let single_char_repeat =
@@ -5105,5 +5119,38 @@ mod tests {
         }
         assert_eq!(top(&view), before);
         view.cancel_inline_rename();
+    }
+
+    #[test]
+    fn the_typed_text_disappears_when_typing_stops() {
+        use windows::Win32::UI::WindowsAndMessaging::{MSG, PM_REMOVE, PeekMessageW, WM_TIMER};
+        let host = hidden_host_window();
+        let mut view = FileListView::new();
+        view.attach_parent_hwnd(host.as_raw());
+        view.set_items(make_items(3), false);
+        assert!(view.on_char('i'));
+        assert!(view.has_active_type_ahead());
+        let mut msg = MSG::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        // SAFETY: Takes timer messages of the live test window on its own thread.
+        while !unsafe {
+            PeekMessageW(
+                &raw mut msg,
+                Some(host.as_raw()),
+                WM_TIMER,
+                WM_TIMER,
+                PM_REMOVE,
+            )
+        }
+        .as_bool()
+        {
+            assert!(std::time::Instant::now() < deadline, "no timer came");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // SAFETY: `GetTickCount64` takes no pointers.
+        let now = unsafe { GetTickCount64() };
+        assert_eq!(msg.wParam.0, K_TIMER_TYPE_AHEAD);
+        assert!(view.clear_expired_type_ahead(now));
+        assert!(!view.has_active_type_ahead());
     }
 }

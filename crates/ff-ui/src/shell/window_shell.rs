@@ -161,7 +161,8 @@ use super::explorer_chrome::{
 };
 use super::explorer_sidebar::{ExplorerSidebar, SidebarItemKind, is_shell_uri};
 use super::file_list_view::{
-    FileListCallbacks, FileListView, ListRefreshOutcome, ListReplaceMode, ListSortOrder,
+    FileListCallbacks, FileListView, K_TIMER_TYPE_AHEAD, ListRefreshOutcome, ListReplaceMode,
+    ListSortOrder,
 };
 use super::folder_worker::{
     AsyncFolderWorker, DirectoryRenderSignature, FolderFilterRequest, FolderFilterResult,
@@ -7209,6 +7210,22 @@ impl WindowShell {
                     {
                         self.stop_storage_scan_poll_timer();
                     }
+                } else if wparam.0 == K_TIMER_TYPE_AHEAD {
+                    // SAFETY: `GetTickCount64` takes no pointers.
+                    let now =
+                        unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
+                    let mut active = false;
+                    for pane in &mut self.panes {
+                        let _ = pane.file_list.clear_expired_type_ahead(now);
+                        active |= pane.file_list.has_active_type_ahead();
+                    }
+                    if !active {
+                        // SAFETY: Stopping a timer of the live shell window on its thread.
+                        unsafe {
+                            let _ = KillTimer(Some(self.hwnd), K_TIMER_TYPE_AHEAD);
+                        }
+                    }
+                    self.request_repaint();
                 } else if wparam.0 == K_TIMER_WORKER_DELIVERY_POLL {
                     self.poll_worker_delivery_at(Instant::now());
                 }
