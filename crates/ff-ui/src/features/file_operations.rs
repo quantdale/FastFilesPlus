@@ -544,9 +544,9 @@ fn make_shell_item_from_idlist(pidl_bytes: &[u8]) -> Option<IShellItem> {
     unsafe { SHCreateItemFromIDList(pidl_bytes.as_ptr().cast::<ITEMIDLIST>()).ok() }
 }
 
-/// Whether a recycled item has certainly left the Recycle Bin of a drive that is still there.
 const K_LEFT_RECYCLE_BIN: &str = "No longer in the Recycle Bin";
 
+/// Whether a recycled item has certainly left the Recycle Bin of a drive that is still there.
 fn recycled_item_is_gone(pidl_bytes: &[u8]) -> bool {
     recycled_path_is_gone(&get_path_from_idlist_bytes(pidl_bytes))
 }
