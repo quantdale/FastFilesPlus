@@ -39,6 +39,8 @@ function Invoke-Step {
         [Parameter(Mandatory)] [scriptblock] $Action
     )
     Write-Host "==> $Title" -ForegroundColor Cyan
+    # Only a program sets this. Without one it is missing, or left over from an earlier command.
+    $global:LASTEXITCODE = 0
     & $Action
     if ($LASTEXITCODE -ne 0) {
         throw "Step failed ($Title) with exit code $LASTEXITCODE"
