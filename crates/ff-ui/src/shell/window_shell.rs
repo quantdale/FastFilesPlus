@@ -40,8 +40,7 @@ use ff_protocol::ui_protocol::{
 use ff_protocol::windows_path::windows_path_equal;
 use ff_search::query::{FilterRegistry, parse_query};
 use ff_ui_core::commands::{
-    CommandRegistry, KeyChord, KeyModifiers, ShortcutMap, ShortcutScope, noop_handler,
-    register_baseline_commands,
+    CommandRegistry, KeyChord, KeyModifiers, ShortcutMap, noop_handler, register_baseline_commands,
 };
 use ff_ui_core::explorer_types::{
     EngineConnectionState, ExplorerFileItem, ExplorerSearchState, ExplorerShellRects,
@@ -86,17 +85,16 @@ use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBU
 use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::{
-    DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, IDropTarget, RegisterDragDrop,
-    RevokeDragDrop,
+    DROPEFFECT_COPY, DROPEFFECT_MOVE, IDropTarget, RegisterDragDrop, RevokeDragDrop,
 };
 use windows::Win32::UI::Accessibility::{
     ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded, ExpandCollapseState_LeafNode,
     IRawElementProviderSimple,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT,
-    TrackMouseEvent, VK_BACK, VK_CONTROL, VK_DELETE, VK_F2, VK_F4, VK_F5, VK_F6, VK_LEFT, VK_MENU,
-    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
+    GetFocus, GetKeyState, GetKeyboardLayout, GetKeyboardState, MAPVK_VK_TO_VSC, MapVirtualKeyExW,
+    ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, ToUnicodeEx, TrackMouseEvent,
+    VK_BACK, VK_CONTROL, VK_F6, VK_MENU, VK_RMENU, VK_SHIFT,
 };
 const K_WM_MOUSELEAVE: u32 = 0x02A3;
 use windows::Win32::UI::Shell::ShellExecuteW;
@@ -4090,19 +4088,11 @@ impl WindowShell {
             mods |= KeyModifiers::ALT;
         }
         let chord = KeyChord::new(vk, mods);
-        if let Some(binding) = self
+        let types_text = ctrl && alt && alt_gr_types_text(vk);
+        if let Some(id) = self
             .shortcuts
-            .find_by_chord(chord, ShortcutScope::Global)
-            .cloned()
-        {
-            self.execute_command_id(&binding.command_id);
-            return true;
-        }
-        if !is_edit_focused
-            && let Some(binding) = self
-                .shortcuts
-                .find_by_chord(chord, ShortcutScope::ActiveView)
-                .cloned()
+            .command_for_key(chord, is_edit_focused, types_text)
+            .map(ToOwned::to_owned)
         {
             if vk == VK_BACK.0
                 && self.panes[self.workspace.active_pane_index().min(1)]
@@ -4111,94 +4101,10 @@ impl WindowShell {
             {
                 return false;
             }
-            self.execute_command_id(&binding.command_id);
+            self.execute_command_id(&id);
             return true;
         }
-
-        if ctrl && shift && vk == b'2' as u16 {
-            self.execute_action(ShellAction::ToggleSplitPane);
-            return true;
-        }
-        if (ctrl && vk == b'K' as u16) || (ctrl && shift && vk == b'P' as u16) {
-            let ctx = self.build_command_context();
-            if let Some(pal) = self.command_palette.as_mut() {
-                if pal.is_visible() {
-                    pal.hide();
-                } else {
-                    pal.show(ctx);
-                }
-            }
-            return true;
-        }
-        if ctrl && vk == 0xBC {
-            self.open_settings();
-            return true;
-        }
-        if ctrl && (vk == b'F' as u16 || vk == b'E' as u16) {
-            self.chrome.focus_search_box(true);
-            return true;
-        }
-        if (ctrl && vk == b'L' as u16) || (alt && vk == b'D' as u16) || vk == VK_F4.0 {
-            let loc = location_of(self.workspace.active_context());
-            let p = display_path_for_location(&loc);
-            self.chrome.focus_address_bar(&p);
-            return true;
-        }
-        if ctrl && vk == b'T' as u16 {
-            self.execute_action(ShellAction::NewTab(None));
-            return true;
-        }
-        if ctrl && vk == b'W' as u16 {
-            let idx = self.workspace.active_tab_index();
-            self.execute_action(ShellAction::CloseTab(idx));
-            return true;
-        }
-        if ctrl && shift && vk == b'T' as u16 {
-            self.execute_command_id("tabs.reopen");
-            return true;
-        }
-        if ctrl && vk == VK_TAB.0 {
-            let count = self.workspace.tab_count();
-            if count > 1 {
-                let cur = self.workspace.active_tab_index();
-                let next = if shift {
-                    (cur + count - 1) % count
-                } else {
-                    (cur + 1) % count
-                };
-                self.execute_action(ShellAction::SelectTab(next));
-            }
-            return true;
-        }
-        if ctrl && vk == b'N' as u16 {
-            if shift {
-                self.create_new_folder_prompt();
-            } else {
-                self.execute_command_id("file.new_window");
-            }
-            return true;
-        }
-        if vk == VK_F5.0 {
-            self.execute_action(ShellAction::Refresh);
-            return true;
-        }
-        if alt && vk == VK_LEFT.0 {
-            self.execute_action(ShellAction::Back);
-            return true;
-        }
-        if alt && vk == VK_RIGHT.0 {
-            self.execute_action(ShellAction::Forward);
-            return true;
-        }
-        if alt && vk == VK_UP.0 {
-            self.execute_action(ShellAction::Up);
-            return true;
-        }
-        if alt && vk == VK_RETURN.0 && !is_edit_focused {
-            self.execute_command_id("file.properties");
-            return true;
-        }
-        if vk == VK_F6.0 {
+        if vk == VK_F6.0 && !ctrl && !alt {
             let prev_pane = self.workspace.active_pane_index().min(1);
             self.focus_region = match self.focus_region {
                 FocusRegion::Sidebar => FocusRegion::CenterView,
@@ -4238,57 +4144,6 @@ impl WindowShell {
             return true;
         }
 
-        if is_edit_focused {
-            return false;
-        }
-
-        if vk == VK_SPACE.0 {
-            self.open_quick_look_for_path(None);
-            return true;
-        }
-        if vk == VK_F2.0 {
-            self.begin_rename_or_batch();
-            return true;
-        }
-        if vk == VK_DELETE.0 {
-            let paths = self.active_selected_paths();
-            if !paths.is_empty() {
-                self.delete_paths(paths, !shift);
-                return true;
-            }
-        }
-        if ctrl && vk == b'C' as u16 {
-            self.copy_selection_to_clipboard(false);
-            return true;
-        }
-        if ctrl && vk == b'X' as u16 {
-            self.copy_selection_to_clipboard(true);
-            return true;
-        }
-        if ctrl && vk == b'V' as u16 {
-            self.paste_from_clipboard();
-            return true;
-        }
-        if ctrl && vk == b'A' as u16 {
-            self.execute_command_id("edit.select_all");
-            return true;
-        }
-        if ctrl && vk == b'Z' as u16 {
-            self.execute_command_id("edit.undo");
-            return true;
-        }
-        if ctrl && vk == b'Y' as u16 {
-            self.execute_command_id("edit.redo");
-            return true;
-        }
-        if vk == VK_BACK.0
-            && !self.panes[self.workspace.active_pane_index().min(1)]
-                .file_list
-                .has_active_type_ahead()
-        {
-            self.execute_action(ShellAction::Back);
-            return true;
-        }
         false
     }
 
@@ -7268,8 +7123,11 @@ impl WindowShell {
             }
             WM_KEYDOWN => {
                 let vk = wparam.0 as u16;
+                // AltGr holds Ctrl and Alt down, yet it types.
                 // SAFETY: Querying modifier key state on UI thread.
-                let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 };
+                let ctrl = unsafe {
+                    GetKeyState(VK_CONTROL.0 as i32) < 0 && GetKeyState(VK_MENU.0 as i32) >= 0
+                };
                 // SAFETY: Querying shift key state on UI thread.
                 let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
                 let mut repaint = false;
@@ -7884,6 +7742,23 @@ impl WindowShell {
     }
 }
 
+/// Whether AltGr is held and types a character with `vk` in the current keyboard layout.
+fn alt_gr_types_text(vk: u16) -> bool {
+    let mut state = [0u8; 256];
+    let mut typed = [0u16; 8];
+    // SAFETY: Both buffers are valid for the calls. Flag 4 leaves a pending dead key alone.
+    let written = unsafe {
+        if GetKeyState(VK_RMENU.0 as i32) >= 0 || GetKeyboardState(&mut state).is_err() {
+            return false;
+        }
+        let layout = GetKeyboardLayout(0);
+        let scan = MapVirtualKeyExW(vk.into(), MAPVK_VK_TO_VSC, Some(layout));
+        ToUnicodeEx(vk.into(), scan, &state, &mut typed, 4, Some(layout))
+    };
+    // A negative result is a dead key, which types with the next key press.
+    written < 0 || (written > 0 && typed[0] >= 0x20)
+}
+
 /// What to do with dropped files, given the effect that the drop target chose.
 fn drop_operation_kind(effect: u32) -> BridgeFileOpKind {
     if (effect & DROPEFFECT_MOVE.0) != 0 {
@@ -8353,6 +8228,10 @@ mod tests {
     use crate::shell_bridge::BridgeFileOpFailure;
     use ff_protocol::snapshot_format::SnapshotDirectoryEntry;
     use tempfile::TempDir;
+    use windows::Win32::System::Ole::DROPEFFECT_LINK;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SetKeyboardState, VIRTUAL_KEY, VK_F4, VK_LCONTROL, VK_SPACE,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{MSG, SW_HIDE};
 
     mod selection_tests;
@@ -9086,6 +8965,59 @@ mod tests {
         for event in [copied, cancelled, skipped, failed] {
             assert_eq!(finished_cut_sequence(&event), None);
         }
+    }
+
+    /// Runs the shortcut code as if `keys` were held while `vk` is pressed.
+    fn press(shell: &mut WindowShell, keys: &[VIRTUAL_KEY], vk: u16, in_edit: bool) -> bool {
+        let mut state = [0u8; 256];
+        for key in keys {
+            state[usize::from(key.0)] = 0x80;
+        }
+        // SAFETY: `state` is a full keyboard state; it applies to this test thread only.
+        unsafe { SetKeyboardState(&state) }.expect("keyboard state");
+        let handled = shell.handle_global_shortcut(vk, in_edit);
+        // SAFETY: As above, releasing every key again.
+        unsafe { SetKeyboardState(&[0u8; 256]) }.expect("keyboard state");
+        handled
+    }
+
+    fn shell_with_default_shortcuts() -> WindowShell {
+        let mut shell = new_headless_shell_for_uia_test();
+        let mut registry = CommandRegistry::new();
+        assert!(register_baseline_commands(&mut registry, &|_| {
+            noop_handler()
+        }));
+        shell.shortcuts.reset_defaults(&registry);
+        shell
+    }
+
+    #[test]
+    fn a_shortcut_the_user_removed_does_nothing() {
+        let mut shell = shell_with_default_shortcuts();
+        assert!(press(&mut shell, &[VK_CONTROL], b'T'.into(), false));
+        assert_eq!(shell.workspace.tab_count(), 2);
+        assert!(shell.shortcuts.remove("navigation.new-tab"));
+        assert!(!press(&mut shell, &[VK_CONTROL], b'T'.into(), false));
+        assert_eq!(shell.workspace.tab_count(), 2);
+
+        // The key of a removed command must not reach some other command either.
+        assert!(shell.shortcuts.remove("view.mode.details"));
+        let ctrl_shift = [VK_CONTROL, VK_SHIFT];
+        assert!(!press(&mut shell, &ctrl_shift, b'2'.into(), false));
+        assert!(!shell.workspace.is_dual_pane());
+    }
+
+    #[test]
+    fn keys_that_type_or_belong_to_windows_are_left_alone() {
+        let mut shell = shell_with_default_shortcuts();
+        let alt_gr = [VK_CONTROL, VK_LCONTROL, VK_MENU, VK_RMENU];
+        for vk in [b'E', b'Q', b'V', b'2', b'L', b'N'] {
+            assert!(!press(&mut shell, &alt_gr, vk.into(), false), "AltGr+{vk}");
+            assert!(!press(&mut shell, &alt_gr, vk.into(), true), "AltGr+{vk}");
+        }
+        assert!(!press(&mut shell, &[VK_MENU], VK_SPACE.0, false));
+        assert!(!press(&mut shell, &[VK_MENU], VK_F4.0, false));
+        assert_eq!(shell.workspace.tab_count(), 1);
     }
 
     /// Closing the window from a menu, a queued action or a modal loop returns into code of
