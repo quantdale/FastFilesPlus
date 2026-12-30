@@ -1409,6 +1409,7 @@ impl Projection {
                 );
             }
         }
+        self.parent_to_children.compact_values();
         self.dense_iteration_order_valid = true;
         self.structural_mutation_counter += 1;
     }
