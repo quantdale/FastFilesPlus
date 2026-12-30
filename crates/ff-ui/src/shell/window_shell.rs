@@ -717,6 +717,8 @@ struct PaneViewState {
     /// whether the folder has changed since it was submitted.
     reread_req_id: Option<u64>,
     reread_again: bool,
+    /// The quick folder filter has already answered the search in progress.
+    search_rows_are_new: bool,
     latest_filter_req_id: u64,
     pane_epoch: u64,
     is_partial_fallback: bool,
@@ -806,6 +808,7 @@ impl PaneViewState {
             latest_load_req_id: 0,
             reread_req_id: None,
             reread_again: false,
+            search_rows_are_new: false,
             latest_filter_req_id: 0,
             pane_epoch: 1,
             is_partial_fallback: false,
@@ -3360,11 +3363,7 @@ impl WindowShell {
             .is_some_and(|ctx| ctx.rows.keeps_interaction());
         self.panes[idx].search_state.result_count = result.items.len();
         self.panes[idx].file_list.set_items(result.items, keep);
-        if let Some(ctx) = self.panes[idx].active_search.as_mut()
-            && ctx.rows == SearchRows::Hold
-        {
-            ctx.rows = SearchRows::Extend; // These rows are current.
-        }
+        self.panes[idx].search_rows_are_new = true;
         true
     }
 
@@ -3595,6 +3594,7 @@ impl WindowShell {
         // Cancel ONLY this pane's prior engine and local search work (Q1).
         self.cancel_pane_search_work(pane_idx);
         self.panes[pane_idx].search_started_at = Instant::now();
+        self.panes[pane_idx].search_rows_are_new = false;
 
         let show_hidden = self.settings.show_hidden_files;
         let sort_field = self.panes[pane_idx].file_list.sort_field();
@@ -3638,6 +3638,7 @@ impl WindowShell {
                         self.panes[pane_idx]
                             .file_list
                             .set_items(instant, rows.keeps_interaction());
+                        self.panes[pane_idx].search_rows_are_new = true;
                     }
                 } else {
                     self.submit_folder_filter(FolderFilterRequest {
@@ -3773,7 +3774,7 @@ impl WindowShell {
         if pane
             .active_search
             .as_ref()
-            .is_some_and(|ctx| ctx.rows == SearchRows::Hold)
+            .is_some_and(|ctx| ctx.rows == SearchRows::Hold && !pane.search_rows_are_new)
         {
             pane.search_state.result_count = 0;
             pane.file_list.set_items(Vec::new(), false);

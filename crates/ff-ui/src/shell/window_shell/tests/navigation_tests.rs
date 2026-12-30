@@ -360,6 +360,13 @@ fn a_repeated_search_keeps_its_rows_and_the_selection() {
     settle(&mut shell);
     assert_eq!(shell.panes[0].file_list.selected_paths(), [hit]);
 
+    // The quick filter of the folder may have replaced the old rows already.
+    shell.sync_ui_to_active_context_with_mode(true, true);
+    assert!(!shell.panes[0].search_rows_are_new);
+    shell.panes[0].search_rows_are_new = true;
+    shell.fail_pane_search(0, "failed");
+    assert_eq!(shell.panes[0].file_list.items().len(), 1);
+
     // Without an answer the old rows do not stay, as if they were one.
     shell.sync_ui_to_active_context_with_mode(true, true);
     shell.fail_pane_search(0, "failed");

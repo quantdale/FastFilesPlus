@@ -650,6 +650,21 @@ impl FileListView {
                 HashMap::new()
             };
 
+        // A rename is remembered by the identity it began with, which its row may have lost before.
+        let mut prev_facts = prev_facts;
+        if let (Some(id), Some(item)) = (
+            &prev_rename_id,
+            prev_rename_idx.and_then(|idx| self.items.get(idx)),
+        ) {
+            prev_facts.entry(id.clone()).or_insert_with(|| {
+                (
+                    item.full_path.to_lowercase(),
+                    item.is_directory,
+                    item.created_time,
+                )
+            });
+        }
+
         self.items = items;
         self.path_to_index.clear();
         self.path_to_index.reserve(self.items.len());
@@ -774,7 +789,6 @@ impl FileListView {
                         outcome.rename_reindexed = true;
                     }
                     self.rename_index = Some(new_idx);
-                    self.rename_identity = Some(RowIdentity::from_item(&self.items[new_idx]));
                     if self.rename_edit != 0 {
                         self.update_inline_rename_bounds(self.last_bounds, self.last_dpi_scale);
                     }
@@ -4642,10 +4656,12 @@ mod tests {
         list.set_items(vec![row(8, 77)], false);
         list.select_by_path(r"C:\Work\a.txt", true);
         assert!(list.begin_inline_rename_draft_for_test("b.txt"));
-        for _ in 0..3 {
-            list.set_items(vec![row(0, 77)], true);
+        for frn in [0, 0, 8, 0] {
+            list.set_items(vec![row(frn, 77)], true);
             assert!(list.is_renaming());
         }
+        list.set_items(vec![row(9, 77)], true);
+        assert!(!list.is_renaming(), "another file");
     }
 
     #[test]
