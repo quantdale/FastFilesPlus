@@ -179,7 +179,8 @@ use super::helpers::{
 };
 use super::icon_cache::IconCache;
 use super::inspector_pane::{
-    ExplorerInspectorPane, InspectorCallbacks, InspectorMultiSelectionSummary,
+    ExplorerInspectorPane, InspectorCallbacks, InspectorFolderAggregateState,
+    InspectorMultiSelectionSummary,
 };
 use super::search_worker::{LocalSearchCoordinator, LocalSearchDeliverySlot, LocalSearchRequest};
 use super::special_views::{
@@ -726,6 +727,9 @@ struct PaneViewState {
     reread_again: bool,
     /// The quick folder filter has already answered the search in progress.
     search_rows_are_new: bool,
+    /// The list's replacement count when a new query began. While it is the same, the rows are
+    /// those from before that query.
+    replacements_before_query: Option<u64>,
     latest_filter_req_id: u64,
     pane_epoch: u64,
     is_partial_fallback: bool,
@@ -817,6 +821,7 @@ impl PaneViewState {
             reread_req_id: None,
             reread_again: false,
             search_rows_are_new: false,
+            replacements_before_query: None,
             latest_filter_req_id: 0,
             pane_epoch: 1,
             is_partial_fallback: false,
@@ -2483,13 +2488,18 @@ impl WindowShell {
     fn on_active_pane_changed(&mut self) {
         self.show_active_pane_search();
         let loc = location_of(self.workspace.active_context());
-        if matches!(
-            location_to_view_kind(&loc),
-            ExplorerViewKind::DiskMap | ExplorerViewKind::StorageAnalysis
-        ) {
+        let view = location_to_view_kind(&loc);
+        let display_path = display_path_for_location(&loc);
+        match view {
             // Both panes share one Disk Map and one Storage Analysis.
-            self.sync_storage_views_for_scope(&display_path_for_location(&loc));
+            ExplorerViewKind::DiskMap | ExplorerViewKind::StorageAnalysis => {
+                self.sync_storage_views_for_scope(&display_path);
+            }
+            ExplorerViewKind::Home => self.fill_home(),
+            _ => {}
         }
+        self.sidebar.set_active_destination(view, &display_path);
+        self.update_inspector_selection();
     }
 
     /// Selects a new item in the pane that shows its folder, the active one first.
@@ -2976,6 +2986,11 @@ impl WindowShell {
         preserve_interaction: bool,
     ) {
         let pane_count = if self.workspace.is_dual_pane() { 2 } else { 1 };
+        let active_pane = self.workspace.active_pane_index().min(1);
+        let active_pane_shows_storage = matches!(
+            location_to_view_kind(&location_of(self.workspace.active_context())),
+            ExplorerViewKind::DiskMap | ExplorerViewKind::StorageAnalysis
+        );
         for pane_idx in 0..pane_count {
             let Some(ctx) = self.workspace.pane_context(pane_idx).cloned() else {
                 continue;
@@ -2985,9 +3000,15 @@ impl WindowShell {
             // Going somewhere in one pane leaves the search, selection and scroll position of
             // the other one alone.
             if !preserve_interaction
-                && pane_idx != self.workspace.active_pane_index().min(1)
+                && pane_idx != active_pane
                 && self.panes[pane_idx].shown_location.as_ref() == Some(&loc)
             {
+                if vk == ExplorerViewKind::Folder {
+                    // The engine watches a limited number of folders and drops the one asked
+                    // for longest ago.
+                    self.engine
+                        .request_directory(&normalize_folder_path(loc.path()));
+                }
                 continue;
             }
             if preserve_interaction && self.panes[pane_idx].search_state.active {
@@ -3017,12 +3038,7 @@ impl WindowShell {
                 }
                 ExplorerViewKind::Home => {
                     self.invalidate_pane_async_work(pane_idx);
-                    let pinned = self.pinned_paths();
-                    self.home_view.populate_defaults(
-                        &pinned,
-                        &self.workspace.recent_folders_for_home(12),
-                        &[],
-                    );
+                    self.fill_home();
                 }
                 ExplorerViewKind::ThisPc => {
                     self.invalidate_pane_async_work(pane_idx);
@@ -3034,8 +3050,10 @@ impl WindowShell {
                 }
                 ExplorerViewKind::DiskMap | ExplorerViewKind::StorageAnalysis => {
                     self.invalidate_pane_async_work(pane_idx);
-                    let target = display_path_for_location(&loc);
-                    self.sync_storage_views_for_scope(&target);
+                    // Both panes share these views, which show the place of the active one.
+                    if pane_idx == active_pane || !active_pane_shows_storage {
+                        self.sync_storage_views_for_scope(&display_path_for_location(&loc));
+                    }
                 }
                 ExplorerViewKind::Search => {}
             }
@@ -3232,6 +3250,11 @@ impl WindowShell {
         }
 
         self.engine.request_directory(&norm);
+        self.panes[pane_idx].shown_location = self
+            .workspace
+            .pane_context(pane_idx)
+            .map(location_of)
+            .filter(|loc| windows_path_equal(&normalize_folder_path(loc.path()), &norm));
     }
 
     /// Tells a newly started engine which folders are on screen. It knows only those it was
@@ -3681,6 +3704,10 @@ impl WindowShell {
         self.cancel_pane_search_work(pane_idx);
         self.panes[pane_idx].search_started_at = Instant::now();
         self.panes[pane_idx].search_rows_are_new = false;
+        if rows == SearchRows::Replace {
+            self.panes[pane_idx].replacements_before_query =
+                Some(self.panes[pane_idx].file_list.replacement_count());
+        }
 
         let show_hidden = self.settings.show_hidden_files;
         let sort_field = self.panes[pane_idx].file_list.sort_field();
@@ -3976,14 +4003,8 @@ impl WindowShell {
         if !pane.search_state.active {
             return;
         }
-        // Until the first answer arrives, the rows are those from before this query.
-        let rows_are_older = pane.search_state.searching
-            && !pane.search_rows_are_new
-            && pane
-                .active_search
-                .as_ref()
-                .is_some_and(|ctx| ctx.rows == SearchRows::Replace);
-        if rows_are_older {
+        // Until the first answer arrives, the rows can be those from before this query.
+        if pane.replacements_before_query == Some(pane.file_list.replacement_count()) {
             return;
         }
         if let Some(first) = self.panes[pane_idx]
@@ -4102,12 +4123,14 @@ impl WindowShell {
                 let idx = self.workspace.active_tab_index();
                 if self.workspace.duplicate_tab(idx) {
                     self.clear_all_searches();
+                    self.invalidate_all_pane_async_work();
                     self.sync_ui_to_active_context(true);
                 }
             }
             "tabs.reopen" | "navigation.reopen-tab" => {
                 if self.workspace.reopen_closed_tab() {
                     self.clear_all_searches();
+                    self.invalidate_all_pane_async_work();
                     self.sync_ui_to_active_context(true);
                 }
             }
@@ -6258,10 +6281,16 @@ impl WindowShell {
 
     /// Shows the current pinned and recent folders in the sidebar and on Home.
     fn refresh_places(&mut self) {
-        let pinned = self.pinned_paths();
-        self.sidebar.refresh(&pinned);
-        self.home_view
-            .populate_defaults(&pinned, &self.workspace.recent_folders_for_home(12), &[]);
+        self.sidebar.refresh(&self.pinned_paths());
+        self.fill_home();
+    }
+
+    fn fill_home(&mut self) {
+        self.home_view.populate_defaults(
+            &self.pinned_paths(),
+            &self.workspace.recent_folders_for_home(12),
+            &[],
+        );
     }
 
     fn save_session(&mut self, scope: SaveScope) {
@@ -6581,6 +6610,7 @@ impl WindowShell {
                 1 => {
                     if shell.workspace.duplicate_tab(idx) {
                         shell.clear_all_searches();
+                        shell.invalidate_all_pane_async_work();
                         shell.sync_ui_to_active_context(true);
                     }
                 }
@@ -7453,7 +7483,7 @@ impl WindowShell {
                                 self.right_pane_rect,
                                 sp,
                             );
-                        } else {
+                        } else if point_in_rect(self.left_pane_rect, x, y) {
                             let _ = self.panes[0].file_list.on_rbutton_up(
                                 x,
                                 y,
@@ -7683,6 +7713,13 @@ impl WindowShell {
                 if state_changed {
                     if state == EngineConnectionState::Connected {
                         self.request_visible_folders();
+                        if !matches!(
+                            self.inspector.folder_aggregate_state(),
+                            InspectorFolderAggregateState::Resolved { .. }
+                        ) {
+                            // The answer that did not come counts as asked for.
+                            self.aggregate_tracker = FolderAggregateTracker::default();
+                        }
                     }
                     // A folder size that was waited for may now never come, or be there to ask for.
                     self.update_inspector_selection();
@@ -8800,7 +8837,6 @@ mod tests {
     #[test]
     fn g1_g2_inspector_units_known_zero_rapid_aba_dual_pane_replacement_and_cold_arrival() {
         use super::super::engine_client::AllocationCoverage;
-        use super::super::inspector_pane::InspectorFolderAggregateState;
 
         let make_folder_item = |path: &str, vol: i64, frn: u64| ExplorerFileItem {
             name: file_name_of(path),

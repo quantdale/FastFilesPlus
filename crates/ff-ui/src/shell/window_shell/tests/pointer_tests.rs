@@ -157,10 +157,15 @@ fn clicks_outside_the_panes_change_neither_pane_nor_selection() {
         let sidebar = shell.current_rects.sidebar;
         let below = (window.right * 0.5, window.bottom - 3.0);
         let beside = ((sidebar.left + sidebar.right) * 0.5, sidebar.bottom - 3.0);
+        let menus = std::rc::Rc::new(std::cell::Cell::new(0));
+        let opened = std::rc::Rc::clone(&menus);
+        shell.panes[0].file_list.callbacks.on_context_menu =
+            Some(Box::new(move |_, _| opened.set(opened.get() + 1)));
         for (x, y) in [below, beside] {
-            for message in [WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN] {
+            for message in [WM_LBUTTONDOWN, WM_LBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP] {
                 mouse(shell, message, x, y);
             }
+            assert_eq!(menus.get(), 0, "no menu for the file selected on the left");
             assert_eq!(shell.workspace.active_pane_index(), 1, "{x} {y}");
             assert_eq!(shell.panes[0].file_list.selected_items().len(), 1);
             assert_eq!(shell.focus_region, FocusRegion::SplitRightView);

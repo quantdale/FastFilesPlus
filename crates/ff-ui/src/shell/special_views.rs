@@ -2971,7 +2971,7 @@ impl GalleryView {
         let scanning = Arc::clone(&self.scanning);
         let notify = Arc::clone(&self.notify_hwnd);
 
-        let started = WorkerPool::images().start("ff-gallery-scan", move || {
+        let started = WorkerPool::gallery_scans().start("ff-gallery-scan", move || {
             let items = scan_gallery_images(&roots, &cancel);
             let groups = group_gallery_by_month(&items);
             if let Ok(mut guard) = pending.lock() {

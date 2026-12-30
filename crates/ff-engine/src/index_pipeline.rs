@@ -2271,6 +2271,11 @@ impl IndexPipeline {
         self.state.lock().read_session_fault_injector = injector;
     }
 
+    #[cfg(test)]
+    pub fn request_rescan_for_testing(&self, volume_id: VolumeRowId) {
+        request_rescan_locked(&mut self.state.lock(), volume_id);
+    }
+
     /// Whether a folder came out of a place that a rule leaves out, so that only a scan can find
     /// what is in it. Asked once per move.
     pub fn take_rescan_request(&self, volume_id: VolumeRowId) -> bool {
@@ -3306,7 +3311,7 @@ impl IndexPipeline {
             .iter()
             .any(|&dir| is_stored_folder_included(s, volume_id, dir))
         {
-            s.rescan_requests.insert(volume_id);
+            request_rescan_locked(s, volume_id);
         }
         true
     }
@@ -7724,6 +7729,13 @@ fn degrade_volume_cold_locked(
     }
     maybe_report_projection_memory_pressure_locked(s);
     !(recon_active || has_rules)
+}
+
+/// Asks for a full scan of a volume. The need for it stays until one is complete, also over a
+/// restart.
+fn request_rescan_locked(s: &mut PipelineState, volume_id: VolumeRowId) {
+    s.rescan_requests.insert(volume_id);
+    let _ = s.store.set_scanned_rules(volume_id, K_MIXED_RULES);
 }
 
 /// Whether the rules include a folder at the place that the store has for it. Works without the

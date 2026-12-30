@@ -1679,11 +1679,28 @@ impl ShortcutMap {
         if Self::new().load_json_str(&merged, registry, |_| {}) {
             return Some(merged);
         }
-        // Two windows gave one key to different commands. What this one shows was checked.
-        let unknown = on_disk
-            .into_iter()
-            .filter(|entry| registry.find(&entry.command_id).is_none());
-        write(edited.iter().cloned().chain(unknown).collect())
+        // Two windows gave one key to different commands. What this one shows was checked; the other
+        // commands take what the file has for them as far as that agrees with it.
+        let is_known = |entry: &ShortcutEntryJson| registry.find(&entry.command_id).is_some();
+        let unknown = on_disk.iter().filter(|entry| !is_known(entry)).cloned();
+        let mut result: Vec<_> = edited.iter().cloned().chain(unknown).collect();
+        let mut ids: Vec<&str> = on_disk
+            .iter()
+            .chain(&edited)
+            .filter(|entry| is_known(entry) && !is_changed(&entry.command_id))
+            .map(|entry| entry.command_id.as_str())
+            .collect();
+        ids.sort_unstable();
+        ids.dedup();
+        for id in ids {
+            let mut candidate = result.clone();
+            candidate.retain(|entry| entry.command_id != id);
+            candidate.extend(on_disk.iter().find(|entry| entry.command_id == id).cloned());
+            if Self::new().load_json_str(&write(candidate.clone())?, registry, |_| {}) {
+                result = candidate;
+            }
+        }
+        write(result)
     }
 
     #[must_use]

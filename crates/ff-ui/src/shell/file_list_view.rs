@@ -572,6 +572,9 @@ impl FileListView {
         let mut outcome = ListRefreshOutcome::default();
 
         let preserve = mode == ListReplaceMode::SameFolderRefresh;
+        if mode == ListReplaceMode::Navigation {
+            self.type_ahead_buffer.clear();
+        }
         let prev_selected_ids: Vec<RowIdentity> = if preserve && !self.selected.is_empty() {
             self.selected
                 .iter()
@@ -5244,6 +5247,9 @@ mod tests {
             ..Default::default()
         };
         view.set_items(make_items(3), false);
+        assert!(view.on_char('i'));
+        view.replace_items(make_items(3), ListReplaceMode::Navigation);
+        assert!(!view.has_active_type_ahead(), "typed in the folder before");
         assert!(view.on_char('i'));
         assert!(view.on_key_down(VK_BACK.0, false, false));
         assert!(!view.has_active_type_ahead());

@@ -5389,10 +5389,24 @@ fn all_retryable_outcomes(req: &QueuedRequest) -> Vec<HistoryRootOutcome> {
         .max(req.restore_paths.len())
         .max(req.bridge.batch_rename_pairs.len())
         .max(req.bridge.sources.len());
+    // An undo that can never work would otherwise block the ones before it.
+    let is_gone = |index: usize| {
+        req.bridge.kind == BridgeFileOpKind::Restore
+            && req
+                .restore_paths
+                .get(index)
+                .is_some_and(|item| recycled_item_is_gone(&item.shell_item_id))
+    };
     (0..count)
         .map(|root_index| HistoryRootOutcome {
             root_index,
-            outcome: HistoryItemOutcome::Retryable,
+            outcome: if is_gone(root_index) {
+                HistoryItemOutcome::Irreversible {
+                    reason: "No longer in the Recycle Bin".to_owned(),
+                }
+            } else {
+                HistoryItemOutcome::Retryable
+            },
         })
         .collect()
 }
@@ -5662,7 +5676,16 @@ fn execute_request(ctx: &WorkerCtx, mut req: QueuedRequest) {
             }
             orig.to_owned()
         };
-        let Some(plan) = build_restore_plan(&req.restore_paths, path_exists_win32, |src, dst| {
+        // Nothing is asked about an item that has left the Recycle Bin: there is nothing to put in
+        // the place of the file that is there now.
+        let is_in_the_way = |original: &str| {
+            path_exists_win32(original)
+                && !req.restore_paths.iter().any(|item| {
+                    windows_path_equal(&item.original_path, original)
+                        && recycled_item_is_gone(&item.shell_item_id)
+                })
+        };
+        let Some(plan) = build_restore_plan(&req.restore_paths, is_in_the_way, |src, dst| {
             ctx.request_conflict_decision(&resolve_restore_src(src), dst)
         }) else {
             let mut ev = empty_event(BridgeFileOpEventKind::Cancelled, req.bridge.kind);
@@ -7138,18 +7161,6 @@ fn execute_shell_file_op(
                 };
             }
         }
-        if req.bridge.kind == BridgeFileOpKind::Restore {
-            // Without this, an undo that can never work would block the ones before it.
-            for (entry, restore) in outcomes.iter_mut().zip(&req.restore_paths) {
-                if matches!(entry.outcome, HistoryItemOutcome::Retryable)
-                    && recycled_item_is_gone(&restore.shell_item_id)
-                {
-                    entry.outcome = HistoryItemOutcome::Irreversible {
-                        reason: "No longer in the Recycle Bin".to_owned(),
-                    };
-                }
-            }
-        }
         outcomes
     } else {
         Vec::new()
@@ -7481,6 +7492,49 @@ mod tests {
             r"\\server\share\{missing}"
         )));
         assert!(!recycled_path_is_gone(""));
+
+        // Such an item is settled, however the undo ends; the others can be tried again.
+        let restore_item = |path: &str| {
+            // SAFETY: The path is NUL-terminated and the list is read up to its own size, then
+            // freed once.
+            let shell_item_id = unsafe {
+                let list = windows::Win32::UI::Shell::SHSimpleIDListFromPath(PCWSTR(
+                    to_wide_null(path).as_ptr(),
+                ));
+                assert!(!list.is_null());
+                let size = windows::Win32::UI::Shell::ILGetSize(Some(list)) as usize;
+                let bytes = std::slice::from_raw_parts(list.cast::<u8>(), size).to_vec();
+                CoTaskMemFree(Some(list.cast()));
+                bytes
+            };
+            ReversiblePath {
+                original_path: format!(r"{drive}\ff-original.txt"),
+                shell_item_id,
+                ..Default::default()
+            }
+        };
+        let mut req = QueuedRequest::from(BridgeFileOpRequest {
+            kind: BridgeFileOpKind::Restore,
+            sources: Vec::new(),
+            destination: String::new(),
+            new_name: String::new(),
+            recycle: true,
+            record_history: false,
+            clears_cut_clipboard: false,
+            cut_clipboard_sequence: 0,
+            undo_token: 1,
+            batch_rename_pairs: Vec::new(),
+        });
+        req.restore_paths = vec![
+            restore_item(&format!(r"{drive}\{missing}")),
+            restore_item(&format!(r"{drive}\Windows")),
+        ];
+        let outcomes = all_retryable_outcomes(&req);
+        assert!(matches!(
+            outcomes[0].outcome,
+            HistoryItemOutcome::Irreversible { .. }
+        ));
+        assert!(matches!(outcomes[1].outcome, HistoryItemOutcome::Retryable));
         let absent = (b'D'..=b'Z')
             .map(|letter| format!(r"{}:\", letter as char))
             .find(|root| !path_exists_win32(root));

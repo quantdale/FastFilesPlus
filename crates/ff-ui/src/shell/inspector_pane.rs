@@ -399,6 +399,11 @@ impl ExplorerInspectorPane {
         self.copied_payload = None;
     }
 
+    #[cfg(test)]
+    pub fn shows_an_item(&self) -> bool {
+        !self.items.is_empty()
+    }
+
     #[must_use]
     pub const fn multi_selection_summary(&self) -> Option<InspectorMultiSelectionSummary> {
         self.multi_selection

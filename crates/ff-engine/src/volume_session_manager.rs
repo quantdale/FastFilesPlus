@@ -48,6 +48,9 @@ const K_RELIST_DELAY: Duration = Duration::from_secs(2);
 const K_SCHEDULER_INTERVAL: Duration = Duration::from_secs(10 * 60);
 const K_FAILED_SCAN_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 const K_RECONCILIATION_INTERVAL_SECS: u64 = 6 * 60 * 60;
+/// The least time between the scans that folder moves ask for. A program that keeps moving folders
+/// out of an excluded place would otherwise keep the drive busy.
+const K_REQUESTED_RECONCILIATION_INTERVAL_SECS: u64 = 5 * 60;
 const K_MAX_FAILED_SCAN_RETRIES: u32 = 3;
 const K_SCAN_CURSOR_CAPACITY: usize = K_MAX_SCAN_CURSOR_LENGTH_BYTES as usize;
 
@@ -120,6 +123,12 @@ struct VolumeSession {
 }
 
 impl VolumeSession {
+    fn requested_reconciliation_is_due(&self, now_unix: u64) -> bool {
+        self.reconcile_now
+            && now_unix.saturating_sub(self.last_reconciliation_time)
+                >= K_REQUESTED_RECONCILIATION_INTERVAL_SECS
+    }
+
     fn begin_reconciliation_pass(&mut self, pipeline: &IndexPipeline) {
         self.reconcile_pass_id = pipeline.begin_crawl_reconciliation_pass(self.volume_row_id);
         self.rules_changed = false;
@@ -2025,7 +2034,7 @@ impl VolumeSessionManager {
                         || guard
                             .sessions_by_ephemeral
                             .values()
-                            .any(|session| session.reconcile_now)
+                            .any(|session| session.requested_reconciliation_is_due(now_unix))
                     {
                         for session in guard.sessions_by_ephemeral.values_mut() {
                             if paused_drives.contains(&ascii_upper_u16(session.drive_letter))
@@ -2037,7 +2046,9 @@ impl VolumeSessionManager {
                                 continue;
                             }
                             let elapsed = now_unix.saturating_sub(session.last_reconciliation_time);
-                            if elapsed >= K_RECONCILIATION_INTERVAL_SECS || session.reconcile_now {
+                            if elapsed >= K_RECONCILIATION_INTERVAL_SECS
+                                || session.requested_reconciliation_is_due(now_unix)
+                            {
                                 session.reconcile_now = false;
                                 if session.journal_active || session.journal_opening {
                                     commands.push(OutboundCommand::CloseJournal {
@@ -2991,6 +3002,49 @@ mod tests {
             assert!(!last.state().scan_active && last.state().scan_complete);
             last.pipeline.close();
         }
+    }
+
+    /// The scan that a folder move asks for waits a while after the last one, and is still made if
+    /// the engine stops before it.
+    #[test]
+    fn a_requested_scan_waits_and_outlives_the_engine() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("asked.db");
+        let engine = J5Engine::open(&db);
+        assert!(
+            engine
+                .pipeline
+                .apply_mft_batch_v2(engine.row, &j5_present().concat())
+        );
+        assert!(engine.pipeline.mark_scan_complete(engine.row));
+        let rules = scan_rules_text(&VolumeSetting::for_drive(&[], 'Z'));
+        assert!(engine.pipeline.set_scanned_rules(engine.row, &rules));
+        engine.connect();
+        assert!(!engine.state().scan_active);
+        {
+            let mut guard = engine.manager.state.lock();
+            let session = guard.sessions_by_ephemeral.get_mut(&K_J5_VOLUME.0);
+            let session = session.expect("session");
+            session.last_reconciliation_time = 10_000;
+            session.reconcile_now = true;
+            assert!(!session.requested_reconciliation_is_due(10_001));
+            let due = 10_000 + K_REQUESTED_RECONCILIATION_INTERVAL_SECS;
+            assert!(session.requested_reconciliation_is_due(due));
+            session.reconcile_now = false;
+            assert!(!session.requested_reconciliation_is_due(due));
+        }
+        engine.pipeline.request_rescan_for_testing(engine.row);
+        engine.pipeline.close();
+
+        let next = J5Engine::open(&db);
+        next.connect();
+        assert!(next.state().scan_active && next.state().reconciling);
+        next.serve_scan(None);
+        next.pipeline.close();
+        let last = J5Engine::open(&db);
+        last.connect();
+        assert!(!last.state().scan_active);
+        last.pipeline.close();
     }
 
     /// Going back to the scanned rules does not bring back what the others removed meanwhile.

@@ -20,7 +20,7 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::features::file_operations::win32_form_names_another_object;
-use crate::shell::helpers::{local_time_of_filetime, system_time_of_local_time};
+use crate::local_time::{local_time_of_filetime, system_time_of_local_time};
 
 const K_MAX_METADATA_LISTING_BYTES: usize = 32 * 1024 * 1024;
 const K_COPY_CHUNK_BYTES: usize = 64 * 1024;

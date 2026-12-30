@@ -243,7 +243,15 @@ fn save_shortcuts(
     let text = match std::fs::read_to_string(path) {
         Ok(on_disk) => match draft.merge_into_json_str(base, &on_disk, registry) {
             Some(merged) => merged,
-            None => return DestinationSaveStatus::ReadFailed,
+            // Damaged. As for the settings, its text is kept next to the valid file.
+            None => {
+                let mut backup = path.as_os_str().to_owned();
+                backup.push(".bak");
+                if std::fs::copy(path, backup).is_err() {
+                    return DestinationSaveStatus::ReadFailed;
+                }
+                json.to_owned()
+            }
         },
         // Anything but a file is left for the write to report.
         Err(_) if !path.is_file() => json.to_owned(),
@@ -2316,6 +2324,7 @@ impl SettingsInner {
         self.finish_category_edit();
         self.finish_shortcut_edit();
         self.save_current_page();
+        self.warn_about_unmatchable_extensions();
 
         let s_path = settings_path();
         let sc_path = shortcut_settings_path();
@@ -2572,17 +2581,8 @@ impl SettingsInner {
         if let Some(row) = self.category_edit_row.take()
             && !self.category_edit.0.is_null()
         {
-            let mut warning = None;
             if pending.is_none_or(|p| p.accept) {
                 let val = read_ctrl_text(self.category_edit);
-                let unmatchable = unmatchable_rule_extensions(&val);
-                if self.category_edit_col != 0 && !unmatchable.is_empty() {
-                    warning = Some(format!(
-                        "These extensions match no files: {}\n\nStorage analysis goes by the part \
-                         after the last dot. For example, use .gz instead of .tar.gz.",
-                        unmatchable.join("; ")
-                    ));
-                }
                 if let Some(entry) = self.settings_draft.storage_categories.get_mut(row) {
                     if self.category_edit_col == 0 {
                         entry.0 = val;
@@ -2598,19 +2598,37 @@ impl SettingsInner {
                 let _ = DestroyWindow(self.category_edit);
             }
             self.category_edit = HWND::default();
-            if let Some(text) = warning {
-                let msg = to_wide_null(&text);
-                let cap = to_wide_null("Storage categories");
-                // SAFETY: Both texts are NUL-terminated and outlive the call.
-                unsafe {
-                    let _ = MessageBoxW(
-                        Some(self.dialog),
-                        PCWSTR(msg.as_ptr()),
-                        PCWSTR(cap.as_ptr()),
-                        MB_OK | MB_ICONWARNING,
-                    );
-                }
-            }
+        }
+    }
+
+    /// Tells about new category extensions that no file can have. Only when they are saved: a
+    /// message when the cell loses the focus would swallow the click that took it.
+    fn warn_about_unmatchable_extensions(&self) {
+        let before = &self.settings_base.storage_categories;
+        let unmatchable: Vec<&str> = self
+            .settings_draft
+            .storage_categories
+            .iter()
+            .filter(|entry| !before.contains(entry))
+            .flat_map(|(_, extensions)| unmatchable_rule_extensions(extensions))
+            .collect();
+        if unmatchable.is_empty() {
+            return;
+        }
+        let msg = to_wide_null(&format!(
+            "These extensions match no files: {}\n\nStorage analysis goes by the part after the \
+             last dot. For example, use .gz instead of .tar.gz.",
+            unmatchable.join("; ")
+        ));
+        let cap = to_wide_null("Storage categories");
+        // SAFETY: Both texts are NUL-terminated and outlive the call.
+        unsafe {
+            let _ = MessageBoxW(
+                Some(self.dialog),
+                PCWSTR(msg.as_ptr()),
+                PCWSTR(cap.as_ptr()),
+                MB_OK | MB_ICONWARNING,
+            );
         }
     }
 
@@ -3680,24 +3698,30 @@ mod tests {
             assert!(text().contains(kept), "{kept}: {}", text());
         }
 
-        // The same key for another command: the file stays valid and the last choice counts.
+        // The same key for another command: the file stays valid and the last choice counts,
+        // without taking the shortcuts that have nothing to do with it.
         let _ = third
             .shortcut_draft
             .rebind("file.rename", chord(b'J'), true);
         assert_eq!(save(&mut third), DestinationSaveStatus::Saved);
         let mut loaded = ShortcutMap::new();
         assert!(loaded.load_json_str(&text(), third.registry(), |_| {}));
-        assert_eq!(loaded.save_json_str(), third.shortcut_draft.save_json_str());
+        let key_of = |id: &str| loaded.find_by_command(id).map(|binding| binding.chord);
+        assert_eq!(key_of("file.rename"), Some(chord(b'J')));
+        assert_eq!(key_of("file.delete"), Some(chord(b'K')));
+        assert_ne!(key_of("file.new-folder"), Some(chord(b'J')));
         assert!(text().contains("future.command"));
 
-        // A file that cannot be understood is not replaced.
+        // A file that cannot be understood is kept as a copy.
         std::fs::write(&path, "{ half").unwrap();
         let mut fourth = open();
         let _ = fourth
             .shortcut_draft
             .rebind("file.delete", chord(b'L'), true);
-        assert_eq!(save(&mut fourth), DestinationSaveStatus::ReadFailed);
-        assert_eq!(text(), "{ half");
+        assert_eq!(save(&mut fourth), DestinationSaveStatus::Saved);
+        assert!(text().contains("file.delete"));
+        let copy = std::fs::read_to_string(dir.path().join("shortcuts.json.bak")).unwrap();
+        assert_eq!(copy, "{ half");
     }
 
     #[test]

@@ -458,29 +458,15 @@ fn enter_does_not_open_a_row_from_before_the_search() {
     let rows: Vec<_> = rows.collect();
     let before = location_of(shell.workspace.active_context());
     let pane = &mut shell.panes[0];
-    pane.file_list.set_items(rows, false);
+    pane.file_list.set_items(rows.clone(), false);
     pane.search_state.active = true;
     pane.search_state.searching = true;
-    pane.active_search = Some(ActiveSearchContext {
-        pane_epoch: pane.pane_epoch,
-        engine_request_id: 1,
-        local_gen: 0,
-        effective_query: "new".to_owned(),
-        scope_code: 0,
-        scope_path: r"C:\Work".to_owned(),
-        everywhere: false,
-        show_hidden: false,
-        sort_field: pane.file_list.sort_field(),
-        sort_ascending: true,
-        sort_supported_by_engine: true,
-        used_hidden_filter_clause: false,
-        scope_coverage: ScopeCoverage::Covered,
-        rows: SearchRows::Replace,
-    });
+    pane.replacements_before_query = Some(pane.file_list.replacement_count());
     shell.on_search_submit();
     assert_eq!(location_of(shell.workspace.active_context()), before);
 
-    shell.panes[0].search_rows_are_new = true;
+    // The answer, which may well have the same rows.
+    shell.panes[0].file_list.set_items(rows, false);
     shell.on_search_submit();
     assert_eq!(
         location_of(shell.workspace.active_context()).path(),
@@ -524,4 +510,64 @@ fn a_middle_click_on_a_storage_view_opens_that_view() {
         shell.drain_actions();
         assert_eq!(current_view(&shell), view);
     }
+}
+
+#[test]
+fn a_search_ended_by_emptying_the_box_leaves_the_pane_as_one_that_shows_its_folder() {
+    let tmp = TempDir::new().expect("tempdir");
+    let folder = tmp.path().to_string_lossy().into_owned();
+    let mut shell = new_headless_shell_for_uia_test();
+    shell.workspace.navigate_path(&folder);
+    shell.workspace.enable_dual_pane();
+    shell.workspace.activate_pane(1);
+    shell.workspace.navigate_path(&folder);
+    shell.sync_ui_to_active_context(true);
+    search(&mut shell, "report");
+    shell.on_search_query_changed("");
+    search(&mut shell, "again");
+    shell.workspace.activate_pane(0);
+    shell.execute_action(ShellAction::NavigatePath("This PC".to_owned()));
+    assert_eq!(shell.panes[1].search_state.query, "again");
+}
+
+#[test]
+fn storage_views_show_the_place_of_the_active_pane_after_a_refresh() {
+    let (one, two) = (
+        TempDir::new().expect("tempdir"),
+        TempDir::new().expect("tempdir"),
+    );
+    let mut shell = new_headless_shell_for_uia_test();
+    shell.workspace.enable_dual_pane();
+    for (pane, dir) in [(1, &two), (0, &one)] {
+        shell.workspace.activate_pane(pane);
+        shell
+            .workspace
+            .navigate_path(dir.path().to_string_lossy().into_owned());
+        shell.execute_command_id("tools.disk_map");
+    }
+    let shown = shell.displayed_storage_scope.clone();
+    assert!(!shown.is_empty());
+    shell.sync_ui_to_active_context_with_mode(true, true);
+    assert_eq!(shell.displayed_storage_scope, shown);
+    shell.invalidate_all_pane_async_work();
+    shell.sync_ui_to_active_context(true);
+    assert_eq!(shell.displayed_storage_scope, shown);
+}
+
+#[test]
+fn the_details_follow_the_active_pane() {
+    let mut shell = new_headless_shell_for_uia_test();
+    shell.workspace.navigate_path(r"C:\Left");
+    shell.workspace.enable_dual_pane();
+    shell.workspace.activate_pane(1);
+    shell.workspace.navigate_path(r"C:\Right");
+    shell.workspace.activate_pane(0);
+    let rows = file_rows(r"C:\Left", &["a.txt"]);
+    shell.panes[0].file_list.set_items(rows, false);
+    shell.select_new_item(r"C:\Left\a.txt");
+    shell.update_inspector_selection();
+    assert!(shell.inspector.shows_an_item());
+    shell.workspace.activate_pane(1);
+    shell.on_active_pane_changed();
+    assert!(!shell.inspector.shows_an_item());
 }

@@ -89,6 +89,8 @@ impl Default for WorkerLifetimeConfig {
 pub const K_MAX_PREVIEW_WORKERS: usize = 16;
 /// Icon and thumbnail workers alive in this process, counted the same way.
 pub const K_MAX_IMAGE_WORKERS: usize = 16;
+/// Gallery scans alive in this process, cancelled ones that have not ended yet included.
+pub const K_MAX_GALLERY_SCANS: usize = 16;
 /// An image worker without work ends after this time, so that other windows can have its place.
 pub const K_IMAGE_WORKER_IDLE: Duration =
     Duration::from_millis(if cfg!(test) { 200 } else { 5000 });
@@ -141,6 +143,16 @@ impl WorkerPool {
     pub fn images() -> Self {
         static POOL: LazyLock<WorkerPool> = LazyLock::new(|| {
             WorkerPool::new(K_MAX_IMAGE_WORKERS, WorkerLifetimeConfig::default().spawner)
+        });
+        POOL.clone()
+    }
+
+    /// The pool of the Gallery's folder scans. They have their own, because scans held up by a
+    /// network share would otherwise take the places of the icon workers.
+    #[must_use]
+    pub fn gallery_scans() -> Self {
+        static POOL: LazyLock<WorkerPool> = LazyLock::new(|| {
+            WorkerPool::new(K_MAX_GALLERY_SCANS, WorkerLifetimeConfig::default().spawner)
         });
         POOL.clone()
     }
