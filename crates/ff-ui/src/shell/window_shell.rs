@@ -3428,6 +3428,24 @@ impl WindowShell {
         self.panes[pane_idx].is_partial_fallback = status != DirectoryEnumerationStatus::Success;
     }
 
+    /// The engine reports a folder that it cannot publish each time the folder changes. If the disk
+    /// has been read in its place, that listing is out of date now.
+    fn reread_folder_the_engine_cannot_show(&mut self, idx: usize, reason: DirectoryErrorReason) {
+        let pane = &self.panes[idx];
+        if self.folder_worker.is_some()
+            && matches!(
+                reason,
+                DirectoryErrorReason::PublishFailed | DirectoryErrorReason::EnumerationFailed
+            )
+            && matches!(pane.cached_listing, Some(FolderListingSource::Local(_)))
+            && !pane.file_list.is_loading()
+            && self.pane_awaits_folder_load(idx)
+        {
+            let path = pane.current_loaded_path.clone();
+            self.submit_folder_load(idx, &path, true, None);
+        }
+    }
+
     /// The engine publishes an empty listing for a folder that it could not read or publish. That
     /// does not say that the folder is unreadable, so the disk is asked, if there is a worker to.
     fn engine_listing_is_final(&self, status: DirectoryEnumerationStatus) -> bool {
@@ -3718,10 +3736,26 @@ impl WindowShell {
             self.panes[idx].active_search = Some(ctx);
             self.sync_worker_delivery_poll_timer();
         } else {
-            self.panes[idx].search_state.searching = false;
-            self.panes[idx].file_list.set_loading(false);
-            self.set_transient_status("Local search worker unavailable.");
+            self.panes[idx].active_search = Some(ctx);
+            self.fail_pane_search(idx, "Local search worker unavailable.");
         }
+    }
+
+    /// Ends a search that has no answer. Rows of an earlier one must not pass for it.
+    fn fail_pane_search(&mut self, idx: usize, status: &str) {
+        let pane = &mut self.panes[idx];
+        pane.search_state.searching = false;
+        pane.file_list.set_loading(false);
+        if pane
+            .active_search
+            .as_ref()
+            .is_some_and(|ctx| ctx.rows == SearchRows::Hold)
+        {
+            pane.search_state.result_count = 0;
+            pane.file_list.set_items(Vec::new(), false);
+            self.update_inspector_selection();
+        }
+        self.set_transient_status(status);
     }
 
     fn has_outstanding_worker_delivery(&self) -> bool {
@@ -3789,9 +3823,7 @@ impl WindowShell {
             && self.panes[idx].search_state.active
         {
             if msg.failed {
-                self.panes[idx].search_state.searching = false;
-                self.panes[idx].file_list.set_loading(false);
-                self.set_transient_status("Local search failed to start.");
+                self.fail_pane_search(idx, "Local search failed to start.");
                 self.request_repaint();
             } else {
                 // Results are already ordered by `LocalSearchCoordinator` using the
@@ -7555,6 +7587,7 @@ impl WindowShell {
                         if location_to_view_kind(&loc) == ExplorerViewKind::Folder {
                             let pane_norm = normalize_folder_path(loc.path());
                             if windows_path_equal(&pane_norm, &err_norm) {
+                                self.reread_folder_the_engine_cannot_show(idx, msg.reason);
                                 self.apply_directory_error_to_pane(idx, msg.reason);
                                 affected = true;
                             }

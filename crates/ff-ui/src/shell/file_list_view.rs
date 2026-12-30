@@ -618,6 +618,32 @@ impl FileListView {
         let prev_selected_count = self.selected.len();
         let prev_focused = self.focused_index;
 
+        // Rows read from disk have no index identity. Where such a row takes the place of an
+        // indexed one, the path has to do, unless it is plainly another item.
+        let prev_facts: HashMap<RowIdentity, (String, bool, u64)> = if preserve {
+            self.selected
+                .iter()
+                .chain(&self.anchor_index)
+                .chain(&self.focused_index)
+                .chain(&self.clicked_index)
+                .chain(&self.marquee_base_selection)
+                .chain(&self.rename_index)
+                .filter_map(|&idx| self.items.get(idx))
+                .map(|item| {
+                    (
+                        RowIdentity::from_item(item),
+                        (
+                            item.full_path.to_lowercase(),
+                            item.is_directory,
+                            item.created_time,
+                        ),
+                    )
+                })
+                .collect()
+        } else {
+            HashMap::new()
+        };
+
         self.items = items;
         self.path_to_index.clear();
         self.path_to_index.reserve(self.items.len());
@@ -671,7 +697,17 @@ impl FileListView {
                     frn_high,
                 } => indexed_to_pos
                     .get(&(*volume_row_id, *frn, *frn_high))
-                    .copied(),
+                    .copied()
+                    .or_else(|| {
+                        let (path, is_directory, created) = prev_facts.get(id)?;
+                        let idx = *self.path_to_index.get(path)?;
+                        let row = &self.items[idx];
+                        (matches!(RowIdentity::from_item(row), RowIdentity::Path(_))
+                            && row.is_directory == *is_directory
+                            && *created != 0
+                            && row.created_time == *created)
+                            .then_some(idx)
+                    }),
                 RowIdentity::Path(p) => self.path_to_index.get(p).copied(),
             }
         };
@@ -718,13 +754,7 @@ impl FileListView {
 
             if prev_rename_active {
                 let matched_rename_idx = prev_rename_id.as_ref().and_then(|id| match id {
-                    RowIdentity::Indexed {
-                        volume_row_id,
-                        frn,
-                        frn_high,
-                    } => indexed_to_pos
-                        .get(&(*volume_row_id, *frn, *frn_high))
-                        .copied(),
+                    RowIdentity::Indexed { .. } => resolve_identity(id),
                     RowIdentity::Path(p) => self.path_to_index.get(p).copied().filter(|&idx| {
                         let candidate = &self.items[idx];
                         // Never transfer a degraded-path rename onto an indexed or replaced entry.
@@ -4572,6 +4602,32 @@ mod tests {
                 actual_tags, expected_tags,
                 "mismatch for ({field:?}, {asc})"
             );
+        }
+    }
+
+    /// A search or listing may come from the engine first and from the disk the next time.
+    #[test]
+    fn selection_survives_rows_that_lose_their_index_identity() {
+        let row = |frn: u64, created: u64| ExplorerFileItem {
+            name: "a.txt".to_owned(),
+            full_path: r"C:\Work\a.txt".to_owned(),
+            volume_row_id: i64::from(frn != 0),
+            frn,
+            created_time: created,
+            ..Default::default()
+        };
+        for (next, kept) in [
+            (row(0, 77), true),
+            (row(0, 78), false), // Another file has the name now.
+            (row(0, 0), false),
+            (row(9, 77), false),
+        ] {
+            let mut list = FileListView::new();
+            list.set_items(vec![row(8, 77)], false);
+            list.select_by_path(r"C:\Work\a.txt", true);
+            assert_eq!(list.selected_count(), 1);
+            list.set_items(vec![next], true);
+            assert_eq!(list.selected_count(), usize::from(kept));
         }
     }
 

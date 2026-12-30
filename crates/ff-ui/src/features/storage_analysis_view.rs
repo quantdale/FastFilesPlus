@@ -2546,8 +2546,9 @@ impl StorageAnalysisHost for StorageAnalysisView {
 
     fn on_lbutton_dblclk(&mut self, x_dip: f32, y_dip: f32) -> bool {
         let hit = self.hit_test(x_dip, y_dip);
-        if hit.kind == HitKind::ScanOrCancel {
-            return true; // The first press started the scan. The second must not cancel it.
+        if matches!(hit.kind, HitKind::ScanOrCancel | HitKind::DriveCardAnalyze) {
+            // The first press started the scan. The second must neither cancel nor restart it.
+            return true;
         }
         if hit.kind == HitKind::LeaderboardRow {
             let idx = hit.index as usize;

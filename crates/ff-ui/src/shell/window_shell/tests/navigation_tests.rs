@@ -203,6 +203,45 @@ fn an_engine_failure_does_not_empty_a_readable_folder() {
     assert!(shell.panes[0].file_list.items().is_empty());
 }
 
+#[test]
+fn a_folder_the_engine_cannot_publish_still_follows_changes() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let tmp = TempDir::new().expect("tempdir");
+    let path = tmp.path().to_string_lossy().into_owned();
+    let files = Arc::new(AtomicUsize::new(1));
+    let on_disk = Arc::clone(&files);
+    let mut shell = shell_with_folder_worker(move |_| {
+        Some(SnapshotDirectory {
+            status: DirectoryEnumerationStatus::Success,
+            entries: (0..on_disk.load(Ordering::SeqCst))
+                .map(|i| SnapshotDirectoryEntry {
+                    name: format!("{i}.txt").encode_utf16().collect(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        })
+    });
+    shell.workspace.navigate_path(&path);
+    shell.sync_ui_to_active_context(true);
+    settle_folder_work(&mut shell);
+    assert_eq!(shell.panes[0].file_list.items().len(), 1);
+
+    files.store(2, Ordering::SeqCst);
+    let msg = Box::into_raw(Box::new(DirectoryErrorMsg {
+        path,
+        reason: DirectoryErrorReason::PublishFailed,
+    }));
+    shell.handle_message(
+        HWND::default(),
+        K_WM_APP_ENGINE_DIRECTORY_ERROR,
+        WPARAM(0),
+        LPARAM(msg as isize),
+    );
+    settle_folder_work(&mut shell);
+    assert_eq!(shell.panes[0].file_list.items().len(), 2);
+}
+
 /// Along with the error, the engine publishes an empty listing for the folder.
 #[test]
 fn an_empty_listing_after_an_engine_failure_does_not_empty_a_readable_folder() {
@@ -293,6 +332,11 @@ fn a_repeated_search_keeps_its_rows_and_the_selection() {
     assert_eq!(rows(&shell), SearchRows::Hold);
     settle(&mut shell);
     assert_eq!(shell.panes[0].file_list.selected_paths(), [hit]);
+
+    // Without an answer the old rows do not stay, as if they were one.
+    shell.sync_ui_to_active_context_with_mode(true, true);
+    shell.fail_pane_search(0, "failed");
+    assert!(shell.panes[0].file_list.items().is_empty());
 
     // A new query starts afresh.
     search(&mut shell, "hi");
