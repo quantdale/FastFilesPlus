@@ -42,7 +42,7 @@ use crate::install_dir_acl::apply_directory_dacl;
 use crate::package_trust::{
     INSTALL_BACKUP_DIRECTORY_NAME, PACKAGE_MANIFEST_FILE_NAME, PACKAGE_MANIFEST_SCHEMA_V2,
     PACKAGE_MANIFEST_SIGNATURE_FILE_NAME, PackageManifest, PackageManifestEntry,
-    PackageReleaseIdentity, RETIRED_SETUP_FILE_NAME, approved_package_signers,
+    PackageReleaseIdentity, RETIRED_PROGRAM_SUFFIX, approved_package_signers,
     compare_product_versions, compute_sha256_file_at_path, copy_trusted_package_file,
     has_exact_package_directory_inventory, has_exact_package_file_set,
     has_installed_directory_inventory, is_within_directory, open_trusted_package_file,
@@ -749,7 +749,7 @@ fn package_trust_roles_versions_manifest_antimix_and_promote() {
     let installed = || has_installed_directory_inventory(&pkg_root, &["FastFilesEngine.exe"]);
     let packaged = || has_exact_package_directory_inventory(&pkg_root, &["FastFilesEngine.exe"]);
     let backup = pkg_root.join(INSTALL_BACKUP_DIRECTORY_NAME);
-    let retired = pkg_root.join(RETIRED_SETUP_FILE_NAME);
+    let retired = pkg_root.join(format!("FastFilesEngine.exe{RETIRED_PROGRAM_SUFFIX}"));
     fs::create_dir(&backup).expect("backup");
     fs::write(&retired, b"old").expect("retired setup");
     assert!(installed() && !packaged());

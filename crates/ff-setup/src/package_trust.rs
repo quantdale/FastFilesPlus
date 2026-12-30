@@ -1324,8 +1324,9 @@ pub fn has_exact_package_directory_inventory(package_root: &Path, expected_names
 
 /// What an interrupted upgrade leaves in the installation directory.
 pub const INSTALL_BACKUP_DIRECTORY_NAME: &str = "Backup";
-/// What an uninstall leaves there until Windows restarts, if it could not delete its own program.
-pub const RETIRED_SETUP_FILE_NAME: &str = "FastFilesSetup.exe.old";
+/// Appended to the name of a program that is replaced or removed while it runs. The file goes away
+/// when Windows restarts.
+pub const RETIRED_PROGRAM_SUFFIX: &str = ".old";
 
 /// Like [`has_exact_package_directory_inventory`] for an installation directory, where Setup itself
 /// may have left something. A link never passes for that.
@@ -1358,7 +1359,13 @@ fn has_package_directory_inventory(
         let is_leftover = allow_setup_leftovers
             && ((kind == FILE_ATTRIBUTE_DIRECTORY
                 && ordinal_eq_ignore_case(&name, INSTALL_BACKUP_DIRECTORY_NAME))
-                || (kind == 0 && ordinal_eq_ignore_case(&name, RETIRED_SETUP_FILE_NAME)));
+                || (kind == 0
+                    && expected_names.iter().any(|expected| {
+                        ordinal_eq_ignore_case(
+                            &name,
+                            &format!("{expected}{RETIRED_PROGRAM_SUFFIX}"),
+                        )
+                    })));
         if name != "." && name != ".." && !is_leftover {
             if kind != 0 {
                 valid = false;

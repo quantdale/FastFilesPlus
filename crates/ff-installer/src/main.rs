@@ -214,7 +214,11 @@ fn schedule_self_deletion(own_path: &Path, delete_at_restart: &dyn Fn(&Path) -> 
 
     // Windows deletes by name at the restart. Give up the name first, or a setup that is installed
     // again before then would be deleted in place of this one.
-    let aside = own_path.with_file_name(ff_setup::package_trust::RETIRED_SETUP_FILE_NAME);
+    let aside = PathBuf::from(format!(
+        "{}{}",
+        own_path.to_string_lossy(),
+        ff_setup::package_trust::RETIRED_PROGRAM_SUFFIX
+    ));
     let wide_aside = path_to_wide_null(&aside);
     // SAFETY: Both paths are NUL-terminated. A running image can be renamed.
     let renamed = unsafe {

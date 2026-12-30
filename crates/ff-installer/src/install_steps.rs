@@ -19,8 +19,8 @@ use ff_setup::identifiers::{
 use ff_setup::install_dir_acl::apply_install_directory_security;
 use ff_setup::package_trust::{
     PACKAGE_MANIFEST_FILE_NAME, PACKAGE_MANIFEST_SIGNATURE_FILE_NAME, PackageManifest,
-    approved_package_signers, compare_product_versions, copy_trusted_package_file,
-    find_package_manifest_entry, has_exact_package_file_set, open_trusted_package_file,
+    RETIRED_PROGRAM_SUFFIX, approved_package_signers, compare_product_versions,
+    copy_trusted_package_file, find_package_manifest_entry, open_trusted_package_file,
     promote_verified_package_file, read_authenticated_package_manifest, serialize_package_manifest,
     validate_installed_package_set, validate_trusted_package_set, verify_package_file_at_path,
 };
@@ -536,7 +536,10 @@ fn stage_and_install_binary(
     let wide_install = path_to_wide_null(&install_file_path);
 
     let aside_path = if same_file_location(&source_dir.join(exe_name), &install_file_path) {
-        let aside = PathBuf::from(format!("{}.old", install_file_path.to_string_lossy()));
+        let aside = PathBuf::from(format!(
+            "{}{RETIRED_PROGRAM_SUFFIX}",
+            install_file_path.to_string_lossy()
+        ));
         let wide_aside = path_to_wide_null(&aside);
         // SAFETY: Renaming currently-mapped image aside before promotion.
         if unsafe {
@@ -1492,13 +1495,13 @@ pub fn run_install(client_user: Option<&str>) -> i32 {
         );
         return 1;
     };
-    if !has_exact_package_file_set(&source_manifest, &PACKAGE_BINARY_NAMES)
-        || !ff_setup::package_trust::has_exact_package_directory_inventory(
-            &source_dir,
-            &PACKAGE_BINARY_NAMES,
-        )
-        || !validate_payload_set(&source_dir, &source_manifest)
-    {
+    // Setup can also be started from the installation, to repair it.
+    let source_ok = if same_file_location(&source_dir, &install_dir) {
+        validate_installed_set(&source_dir, &source_manifest)
+    } else {
+        validate_payload_set(&source_dir, &source_manifest)
+    };
+    if !source_ok {
         eprintln!(
             "FastFilesSetup: authenticated package manifest or payload inventory is invalid -- aborting"
         );
