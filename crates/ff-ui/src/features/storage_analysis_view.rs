@@ -2548,7 +2548,10 @@ impl StorageAnalysisHost for StorageAnalysisView {
         let hit = self.hit_test(x_dip, y_dip);
         if hit.kind == HitKind::LeaderboardRow {
             let idx = hit.index as usize;
-            if let Some(row) = self.leaderboard_rows.get(idx).cloned() {
+            // A new ranking between the two clicks may have put another row here.
+            if self.selected_row == Some(idx)
+                && let Some(row) = self.leaderboard_rows.get(idx).cloned()
+            {
                 if self.active_tab == LeaderboardTab::FileExtensions {
                     let scope = self.scope_path.clone();
                     if let Some(cb) = self.callbacks.as_ref() {

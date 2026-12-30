@@ -2416,6 +2416,12 @@ impl EngineClient {
     }
 
     #[doc(hidden)]
+    /// Stands in for a snapshot that the engine has published.
+    #[cfg(test)]
+    pub(crate) fn set_cached_snapshot_for_testing(&self, snapshot: SnapshotReadResult) {
+        self.inner.mapping_state.lock().cached_snapshot = Some(Arc::new(snapshot));
+    }
+
     pub fn set_outbound_limits_for_testing(
         &self,
         max_frames: usize,

@@ -2700,6 +2700,16 @@ impl DiskMapHost for DiskMapView {
         &self.scope_path
     }
 
+    fn shown_folder(&self) -> String {
+        self.tree
+            .as_ref()
+            .filter(|tree| (self.zoom_root_idx as usize) < tree.nodes.len())
+            .map_or_else(
+                || self.scope_path.clone(),
+                |tree| tree.full_path_of(self.zoom_root_idx),
+            )
+    }
+
     fn refresh_drives(&mut self) {
         self.cached_drives = query_all_drive_metadata();
         self.rebuild_header_layout();

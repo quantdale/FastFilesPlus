@@ -970,6 +970,13 @@ impl ExplorerSidebar {
             }
         }
 
+        // Drives come and go while the button is down. The press stays with its item.
+        let pressed = self
+            .pressed_row
+            .take()
+            .and_then(|row| self.rows.get(row))
+            .map(|row| self.nodes[row.node_id].item.clone());
+
         self.nodes.clear();
         self.root_node_ids.clear();
         self.this_pc_node_id = None;
@@ -1142,6 +1149,12 @@ impl ExplorerSidebar {
         );
 
         self.rebuild_visible_rows();
+        self.pressed_row = pressed.and_then(|pressed| {
+            self.rows.iter().position(|row| {
+                let item = &self.nodes[row.node_id].item;
+                (item.kind, item.depth, &item.path) == (pressed.kind, pressed.depth, &pressed.path)
+            })
+        });
     }
 
     fn restore_expanded_subtree(&mut self, node_id: usize, expanded_paths: &HashSet<String>) {
@@ -1752,5 +1765,52 @@ mod tests {
                 sidebar.compute_scrollbar_geometry(RectF::new(0.0, 0.0, 200.0, height as f32));
             assert!(bar.thumb_rect.height() <= bar.hit_rect.height().max(1.0) + 0.01);
         }
+    }
+
+    #[test]
+    fn a_drive_that_appears_during_a_press_does_not_change_what_opens() {
+        use std::sync::{Arc, Mutex};
+        let bounds = RectF::new(0.0, 0.0, 240.0, 4000.0);
+        let mut sidebar = ExplorerSidebar::new();
+        let opened = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&opened);
+        sidebar.on_navigate = Some(Box::new(move |item: &SidebarItem| {
+            sink.lock().unwrap().push(item.label.clone());
+        }));
+        sidebar.last_bounds = bounds;
+        sidebar.set_drives(Vec::new());
+        let middle_of = |sidebar: &ExplorerSidebar, label: &str| {
+            let row = sidebar
+                .rows
+                .iter()
+                .position(|row| sidebar.nodes[row.node_id].item.label == label)
+                .expect("row");
+            let rect = sidebar.compute_row_geometry(row, bounds, false).row_rect;
+            (
+                rect.left + rect.width() * 0.8,
+                (rect.top + rect.bottom) / 2.0,
+            )
+        };
+        let drive = DriveMetadata {
+            root_path: r"Q:\".to_owned(),
+            ..Default::default()
+        };
+
+        let (x, y) = middle_of(&sidebar, "Network");
+        assert!(sidebar.on_lbutton_down(x, y, bounds));
+        sidebar.this_pc_expanded = true;
+        sidebar.set_drives(vec![drive]);
+        sidebar.on_lbutton_up(x, y);
+        assert!(
+            opened.lock().unwrap().is_empty(),
+            "another row is there now"
+        );
+
+        // An unrelated refresh does not swallow the click.
+        let (x, y) = middle_of(&sidebar, "Home");
+        assert!(sidebar.on_lbutton_down(x, y, bounds));
+        sidebar.set_drives(Vec::new());
+        sidebar.on_lbutton_up(x, y);
+        assert_eq!(*opened.lock().unwrap(), ["Home"]);
     }
 }

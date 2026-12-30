@@ -203,6 +203,89 @@ fn an_engine_failure_does_not_empty_a_readable_folder() {
     assert!(shell.panes[0].file_list.items().is_empty());
 }
 
+/// Along with the error, the engine publishes an empty listing for the folder.
+#[test]
+fn an_empty_listing_after_an_engine_failure_does_not_empty_a_readable_folder() {
+    let tmp = TempDir::new().expect("tempdir");
+    let path = tmp.path().to_string_lossy().into_owned();
+    let mut shell = shell_with_folder_worker(|_| {
+        Some(SnapshotDirectory {
+            status: DirectoryEnumerationStatus::Success,
+            entries: vec![SnapshotDirectoryEntry {
+                name: "kept.txt".encode_utf16().collect(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+    });
+    let publish = |shell: &WindowShell, status| {
+        shell.engine.set_cached_snapshot_for_testing(
+            crate::shell::engine_client::SnapshotReadResult {
+                generation: 1,
+                directories: std::iter::once((
+                    normalize_folder_path(&path).encode_utf16().collect(),
+                    SnapshotDirectory {
+                        status,
+                        ..Default::default()
+                    },
+                ))
+                .collect(),
+            },
+        );
+    };
+    shell.workspace.navigate_path(&path);
+
+    // Opening the folder with such a listing already there reads the disk.
+    publish(&shell, DirectoryEnumerationStatus::IoError);
+    shell.sync_ui_to_active_context(true);
+    settle_folder_work(&mut shell);
+    assert_eq!(shell.panes[0].file_list.items().len(), 1);
+
+    // One that arrives later changes nothing.
+    assert!(shell.refresh_pane_from_snapshot(0, &path).is_none());
+    settle_folder_work(&mut shell);
+    assert_eq!(shell.panes[0].file_list.items().len(), 1);
+
+    // What the engine did find out is still shown.
+    publish(&shell, DirectoryEnumerationStatus::AccessDenied);
+    let _ = shell.refresh_pane_from_snapshot(0, &path);
+    assert!(shell.panes[0].file_list.items().is_empty());
+}
+
+#[test]
+fn a_repeated_search_keeps_its_rows_and_the_selection() {
+    let mut shell = shell_with_local_search(true);
+    shell
+        .workspace
+        .start_at(NavigationLocation::from_path(r"C:\Root".to_owned()));
+    shell.settings.default_search_scope = "Current Folder + Subfolders".to_owned();
+    let settle = |shell: &mut WindowShell| {
+        // The engine's refusal is posted to a window, which this shell does not have.
+        let ctx = shell.panes[0].active_search.clone().expect("search");
+        shell.submit_local_fallback_search(0, ctx);
+        crate::worker_lane::test_support::wait_for("search", || {
+            poll_worker_delivery(shell);
+            !shell.panes[0].search_state.searching
+        });
+    };
+    search(&mut shell, "hit");
+    settle(&mut shell);
+    let hit = r"C:\Root\child\hit.txt";
+    shell.panes[0].file_list.select_by_path(hit, true);
+
+    // Any finished file operation repeats the search.
+    shell.sync_ui_to_active_context_with_mode(true, true);
+    assert_eq!(shell.panes[0].file_list.items().len(), 1, "not blank");
+    settle(&mut shell);
+    assert_eq!(shell.panes[0].file_list.selected_paths(), [hit]);
+
+    // A new query starts afresh.
+    search(&mut shell, "hi");
+    assert!(shell.panes[0].file_list.items().is_empty());
+    settle(&mut shell);
+    assert!(shell.panes[0].file_list.selected_paths().is_empty());
+}
+
 #[test]
 fn a_drive_that_is_plugged_in_or_removed_updates_the_window() {
     with_window(|shell| {

@@ -123,3 +123,21 @@ fn quick_clicks_on_a_toolbar_button_all_count() {
         );
     });
 }
+
+/// Windows reports the second of two quick presses as a double-click wherever it lands.
+#[test]
+fn a_double_click_that_opens_nothing_is_a_second_press() {
+    with_window(|shell| {
+        shell.recompute_layout();
+        show_two_rows(shell);
+        let ((x, y), _) = row_and_empty_point(shell);
+        // The first press was on a row that a refresh has taken away.
+        mouse(shell, WM_LBUTTONDBLCLK, x, y);
+        assert_eq!(
+            shell.panes[0].file_list.selected_paths(),
+            [r"C:\Work\a.txt"]
+        );
+        mouse(shell, WM_LBUTTONUP, x, y);
+        assert!(!holds_capture(shell));
+    });
+}

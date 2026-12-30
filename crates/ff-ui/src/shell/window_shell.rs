@@ -413,6 +413,25 @@ impl Drop for ShellFrame {
     }
 }
 
+/// What a search does with the rows that are in the list when its results arrive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SearchRows {
+    /// They belong to something else.
+    Replace,
+    /// They answer the same query, which is only repeated because files changed. They stay until
+    /// the new answer is complete.
+    Hold,
+    /// They are the first part of this answer.
+    Extend,
+}
+
+impl SearchRows {
+    /// Whether the selection, the scroll position and a rename in progress are kept.
+    fn keeps_interaction(self) -> bool {
+        self != Self::Replace
+    }
+}
+
 /// Captured per-pane search request context so replies, fallback, cancellation,
 /// and policy changes always bind to the originating pane, root, sort, and visibility (Q1-Q3).
 #[derive(Debug, Clone)]
@@ -431,6 +450,7 @@ struct ActiveSearchContext {
     sort_supported_by_engine: bool,
     used_hidden_filter_clause: bool,
     scope_coverage: ScopeCoverage,
+    rows: SearchRows,
 }
 
 /// Wire scope of a search that must not leave its folder.
@@ -2893,7 +2913,7 @@ impl WindowShell {
             let vk = location_to_view_kind(&loc);
             if preserve_interaction && self.panes[pane_idx].search_state.active {
                 let query = self.panes[pane_idx].search_state.query.clone();
-                self.execute_pane_search(pane_idx, &query);
+                self.start_pane_search(pane_idx, &query, SearchRows::Hold);
                 continue;
             }
             if vk != ExplorerViewKind::Folder && !self.panes[pane_idx].search_state.active {
@@ -2983,6 +3003,19 @@ impl WindowShell {
         let show_ext = true;
         let snap = self.engine.read_snapshot_cached()?;
         let dir = snap.find_directory(&norm)?;
+        if !self.engine_listing_is_final(dir.status) {
+            // Unless the disk has already turned out to be no more readable.
+            let pane = &self.panes[pane_idx];
+            if pane.current_dir_from_snapshot
+                || pane.directory_status == DirectoryEnumerationStatus::Success
+            {
+                self.apply_directory_error_to_pane(
+                    pane_idx,
+                    DirectoryErrorReason::EnumerationFailed,
+                );
+            }
+            return None;
+        }
         self.panes[pane_idx].current_dir_from_snapshot = true;
         self.panes[pane_idx].cached_listing = Some(FolderListingSource::Snapshot {
             snapshot: Arc::clone(&snap),
@@ -3055,6 +3088,7 @@ impl WindowShell {
         let show_ext = true;
         if let Some(snap) = self.engine.read_snapshot_cached()
             && let Some(dir) = snap.find_directory(&norm)
+            && self.engine_listing_is_final(dir.status)
         {
             self.panes[pane_idx].current_dir_from_snapshot = true;
             self.panes[pane_idx].cached_listing = Some(FolderListingSource::Snapshot {
@@ -3296,10 +3330,12 @@ impl WindowShell {
             }
             return false;
         }
+        let keep = self.panes[idx]
+            .active_search
+            .as_ref()
+            .is_some_and(|ctx| ctx.rows.keeps_interaction());
         self.panes[idx].search_state.result_count = result.items.len();
-        self.panes[idx]
-            .file_list
-            .replace_items(result.items, ListReplaceMode::Navigation);
+        self.panes[idx].file_list.set_items(result.items, keep);
         true
     }
 
@@ -3307,7 +3343,10 @@ impl WindowShell {
     fn current_listing_source(&self, pane_idx: usize, norm: &str) -> Option<FolderListingSource> {
         self.engine
             .read_snapshot_cached()
-            .filter(|snap| snap.find_directory(norm).is_some())
+            .filter(|snap| {
+                snap.find_directory(norm)
+                    .is_some_and(|dir| self.engine_listing_is_final(dir.status))
+            })
             .map(|snap| FolderListingSource::Snapshot {
                 snapshot: snap,
                 path: norm.to_owned(),
@@ -3377,6 +3416,12 @@ impl WindowShell {
         self.panes[pane_idx].is_partial_fallback = status != DirectoryEnumerationStatus::Success;
     }
 
+    /// The engine publishes an empty listing for a folder that it could not read or publish. That
+    /// does not say that the folder is unreadable, so the disk is asked, if there is a worker to.
+    fn engine_listing_is_final(&self, status: DirectoryEnumerationStatus) -> bool {
+        status != DirectoryEnumerationStatus::IoError || self.folder_worker.is_none()
+    }
+
     fn apply_directory_error_to_pane(&mut self, pane_idx: usize, reason: DirectoryErrorReason) {
         // Neither reason says that the folder is unreadable; the disk itself decides that.
         if matches!(
@@ -3409,6 +3454,10 @@ impl WindowShell {
     }
 
     fn execute_pane_search(&mut self, pane_idx: usize, query: &str) {
+        self.start_pane_search(pane_idx, query, SearchRows::Replace);
+    }
+
+    fn start_pane_search(&mut self, pane_idx: usize, query: &str, rows: SearchRows) {
         let pane_idx = pane_idx.min(1);
         let trimmed = query.trim().to_owned();
         if trimmed.is_empty() {
@@ -3532,7 +3581,9 @@ impl WindowShell {
                         )
                     {
                         self.panes[pane_idx].search_state.result_count = instant.len();
-                        self.panes[pane_idx].file_list.set_items(instant, false);
+                        self.panes[pane_idx]
+                            .file_list
+                            .set_items(instant, rows.keeps_interaction());
                     }
                 } else {
                     self.submit_folder_filter(FolderFilterRequest {
@@ -3554,8 +3605,10 @@ impl WindowShell {
                     self.panes[pane_idx].latest_filter_req_id =
                         worker.latest_filter_request_id(pane_idx);
                 }
-                self.panes[pane_idx].search_state.result_count = 0;
-                self.panes[pane_idx].file_list.set_items(Vec::new(), false);
+                if rows == SearchRows::Replace {
+                    self.panes[pane_idx].search_state.result_count = 0;
+                    self.panes[pane_idx].file_list.set_items(Vec::new(), false);
+                }
             }
         } else {
             if let Some(worker) = self.folder_worker.as_ref() {
@@ -3563,8 +3616,10 @@ impl WindowShell {
                 self.panes[pane_idx].latest_filter_req_id =
                     worker.latest_filter_request_id(pane_idx);
             }
-            self.panes[pane_idx].search_state.result_count = 0;
-            self.panes[pane_idx].file_list.set_items(Vec::new(), false);
+            if rows == SearchRows::Replace {
+                self.panes[pane_idx].search_state.result_count = 0;
+                self.panes[pane_idx].file_list.set_items(Vec::new(), false);
+            }
         }
 
         // Wire scope enum: 0=CurrentDirectory, 1=CurrentSubtree, 2=CurrentVolume, 3=AllIndexedLocations.
@@ -3616,6 +3671,7 @@ impl WindowShell {
             sort_supported_by_engine,
             used_hidden_filter_clause,
             scope_coverage,
+            rows,
         };
         self.panes[pane_idx].active_search = Some(ctx.clone());
         if req_id == 0 {
@@ -3729,6 +3785,13 @@ impl WindowShell {
                 // Results are already ordered by `LocalSearchCoordinator` using the
                 // requested sort/direction and pre-cap visibility; never overwrite with
                 // an implicit alphabetical sort (Q3/Q4).
+                let rows = ctx.rows;
+                if rows == SearchRows::Hold && !msg.final_batch {
+                    return;
+                }
+                if let Some(ctx) = self.panes[idx].active_search.as_mut() {
+                    ctx.rows = SearchRows::Extend;
+                }
                 self.panes[idx].search_state.searching = !msg.final_batch;
                 self.panes[idx].file_list.set_loading(!msg.final_batch);
                 self.panes[idx].search_state.result_count = msg.items.len();
@@ -3737,7 +3800,9 @@ impl WindowShell {
                 self.panes[idx].search_state.truncated = msg.truncated || msg.coverage_limited;
                 self.panes[idx].search_state.elapsed_ms = msg.elapsed_ms;
                 self.panes[idx].is_partial_fallback = true;
-                self.panes[idx].file_list.set_items(msg.items, false);
+                self.panes[idx]
+                    .file_list
+                    .set_items(msg.items, rows.keeps_interaction());
                 self.update_inspector_selection();
                 self.mark_or_refresh_uia_structure(false);
                 self.notify_uia_event(UiaEventKind::StructureChanged);
@@ -4678,11 +4743,15 @@ impl WindowShell {
             ExplorerViewKind::Home => self.home_view.selected_item(),
             ExplorerViewKind::ThisPc => self.this_pc_view.selected_item(),
             ExplorerViewKind::Gallery => self.gallery_view.selected_item(),
-            // The map marks the scanned folder itself until something is picked in it.
+            // The map marks the scanned folder itself until something is picked in it, and keeps
+            // a folder marked after opening it. Commands are for what is in the folder on screen.
             ExplorerViewKind::DiskMap => self
                 .disk_map
                 .selected_item()
-                .filter(|item| !windows_path_equal(&item.full_path, self.disk_map.scope_path()))
+                .filter(|item| {
+                    !windows_path_equal(&item.full_path, self.disk_map.scope_path())
+                        && !windows_path_equal(&item.full_path, &self.disk_map.shown_folder())
+                })
                 .map(explorer_item_from_storage),
             ExplorerViewKind::StorageAnalysis => self
                 .storage_analysis
@@ -7087,6 +7156,10 @@ impl WindowShell {
                         }
                     }
                 }
+                if !repaint && point_in_rect(rects.content, x, y) {
+                    // The view had no use for a double-click there, so it was a second press.
+                    return self.handle_message(hwnd, WM_LBUTTONDOWN, wparam, lparam);
+                }
                 self.drain_actions();
                 if repaint {
                     self.request_repaint();
@@ -7624,7 +7697,9 @@ impl WindowShell {
                         let sort_limited = !ctx.sort_supported_by_engine && resp.truncated;
                         self.panes[idx].is_partial_fallback =
                             !persistent || resp.truncated || coverage_limited || sort_limited;
-                        self.panes[idx].file_list.set_items(items, false);
+                        self.panes[idx]
+                            .file_list
+                            .set_items(items, ctx.rows.keeps_interaction());
                         self.update_inspector_selection();
                         self.mark_or_refresh_uia_structure(false);
                         self.notify_uia_event(UiaEventKind::StructureChanged);
@@ -7717,7 +7792,11 @@ impl WindowShell {
                             .failures
                             .iter()
                             .map(|failure| {
-                                let reason = HRESULT(failure.hresult).message();
+                                let reason = if failure.details.is_empty() {
+                                    HRESULT(failure.hresult).message()
+                                } else {
+                                    failure.details.clone()
+                                };
                                 format!("{}\n{}", failure.path, reason.trim())
                             })
                             .collect();
@@ -8364,7 +8443,9 @@ fn convert_surface_nodes(
 }
 
 fn show_shell_properties(owner: HWND, path: &str) {
-    if path.is_empty() {
+    if path.is_empty()
+        || crate::features::quick_actions::refuse_name_windows_would_change(owner, path)
+    {
         return;
     }
     let verb = to_wide_null("properties");
@@ -8968,6 +9049,7 @@ mod tests {
             sort_supported_by_engine: true,
             used_hidden_filter_clause: true,
             scope_coverage: cov,
+            rows: SearchRows::Replace,
         };
 
         // Proven covered empty response is authoritative -> NO redundant local scan!
@@ -9783,6 +9865,7 @@ mod tests {
             sort_supported_by_engine: true,
             used_hidden_filter_clause: true,
             scope_coverage: ScopeCoverage::Uncertain,
+            rows: SearchRows::Replace,
         }
     }
 
