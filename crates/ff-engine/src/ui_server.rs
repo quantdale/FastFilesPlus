@@ -3287,6 +3287,8 @@ impl UiServer {
                 return;
             }
         }
+        // Without the index service nothing else tells the index about this change.
+        self.background_crawler.note_folder_changed(&canonical);
 
         let (fresh_dir, error_reason) = self.enumerate_degraded_to_snapshot(&canonical);
 
@@ -3880,6 +3882,75 @@ mod tests {
         assert_eq!(ws.degraded_count, K_MAX_DEGRADED_WATCHED_DIRECTORIES);
         assert_eq!(ws.indexed_count, 0);
         assert_eq!(retired_total, 5);
+    }
+
+    struct ServerFixture {
+        server: Arc<UiServer>,
+        crawler: Arc<BackgroundVolumeCrawler>,
+    }
+
+    impl ServerFixture {
+        fn new() -> Self {
+            let pipeline = Arc::new(IndexPipeline::new());
+            let volume_mgr = Arc::new(VolumeSessionManager::new(
+                Arc::new(crate::privileged_connection::PrivilegedConnection::new()),
+                Arc::clone(&pipeline),
+            ));
+            let crawler = Arc::new(BackgroundVolumeCrawler::new(
+                Arc::clone(&pipeline),
+                Arc::clone(&volume_mgr),
+            ));
+            let server = Arc::new(UiServer::new(
+                pipeline,
+                Arc::new(SnapshotPublisher::new()),
+                Arc::new(DirectoryWatcher::new()),
+                volume_mgr,
+                Arc::clone(&crawler),
+            ));
+            server.running.store(true, Ordering::Release);
+            Self { server, crawler }
+        }
+
+        /// Lists `path` from the disk as an opened folder and returns its owner token.
+        fn open_folder(&self, path: &[u16]) -> u64 {
+            let (listing, error) = self.server.enumerate_degraded_to_snapshot(path);
+            assert!(error.is_none());
+            let source = WatchSource::Degraded {
+                watch_state: DegradedWatchState::Active,
+            };
+            self.server
+                .working_set
+                .lock()
+                .touch_or_insert(path.to_vec(), listing, source)
+                .0
+        }
+    }
+
+    impl Drop for ServerFixture {
+        fn drop(&mut self) {
+            self.server.running.store(false, Ordering::Release);
+        }
+    }
+
+    fn wide_path(path: &std::path::Path) -> Vec<u16> {
+        normalize_path_u16(&path.to_string_lossy().encode_utf16().collect::<Vec<u16>>())
+    }
+
+    #[test]
+    fn e3_watcher_changes_are_passed_on_to_the_index() {
+        let fixture = ServerFixture::new();
+        fixture.crawler.accept_changed_folders_for_testing();
+        let dir = tempfile::tempdir().unwrap();
+        let path = wide_path(dir.path());
+        let token = fixture.open_folder(&path);
+        fixture
+            .server
+            .on_watched_directory_changed(&path, token + 1, false);
+        assert_eq!(fixture.crawler.changed_folder_count(), 0);
+        fixture
+            .server
+            .on_watched_directory_changed(&path, token, false);
+        assert_eq!(fixture.crawler.changed_folder_count(), 1);
     }
 
     #[test]

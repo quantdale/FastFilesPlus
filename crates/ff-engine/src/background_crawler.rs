@@ -36,6 +36,10 @@ use crate::volume_identity::resolve_volume_key_for_drive_letter;
 use crate::volume_session_manager::VolumeSessionManager;
 use crate::win32_util::{RawHandleGuard, extended_api_path_u16, to_wide_nul, wide_to_string};
 
+mod folder_sync;
+
+use folder_sync::{ChangedFolders, FileLocation};
+
 const DRIVE_FIXED: u32 = 3;
 const K_SHALLOW_PASS_MAX_DEPTH: usize = 3;
 const K_SHALLOW_PASS_MAX_DIRS: usize = 4096;
@@ -226,6 +230,40 @@ struct CrawledDirEntry {
     name_u16: Vec<u16>,
 }
 
+impl CrawledDirEntry {
+    fn to_record(&self, file_ref: u64, parent_ref: u64) -> MftRecordV2 {
+        MftRecordV2 {
+            fixed: MftRecordFixedV2 {
+                file_reference_number: file_ref,
+                parent_file_reference_number: parent_ref,
+                creation_time: self.creation_time,
+                last_modified_time: self.last_modified_time,
+                last_access_time: self.last_access_time,
+                size_bytes: self.size_bytes,
+                allocated_size_bytes: self.allocated_size_bytes,
+                file_attributes: self.attributes,
+                file_name_length_chars: u16::try_from(self.name_u16.len()).unwrap_or(u16::MAX),
+            },
+            file_name: self.name_u16.clone(),
+        }
+    }
+}
+
+fn join_path(dir: &[u16], name: &[u16]) -> Vec<u16> {
+    let mut path = Vec::with_capacity(dir.len() + 1 + name.len());
+    path.extend_from_slice(dir);
+    if !path.ends_with(&[b'\\' as u16]) {
+        path.push(b'\\' as u16);
+    }
+    path.extend_from_slice(name);
+    path
+}
+
+fn split_file_id(id: [u8; 16]) -> (u64, u64) {
+    let id = u128::from_le_bytes(id);
+    (id as u64, (id >> 64) as u64)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DirOpenError {
     AccessDenied,
@@ -252,6 +290,8 @@ trait CrawlDirSource: Send + Sync {
     fn query_dir_id(&self, path: &[u16]) -> Option<[u8; 16]>;
     /// Whether `drive_letter` still leads to the readable volume identified by `key`.
     fn volume_present(&self, drive_letter: u16, key: &VolumeKey) -> bool;
+    /// Finds where file `id`, no longer listed in its folder, is now.
+    fn locate_file(&self, drive_letter: u16, id: [u8; 16]) -> FileLocation;
 }
 
 struct Win32DirPageStream {
@@ -411,6 +451,10 @@ impl CrawlDirSource for Win32CrawlDirSource {
     fn volume_present(&self, drive_letter: u16, key: &VolumeKey) -> bool {
         resolve_volume_key_for_drive_letter(drive_letter).as_ref() == Some(key)
     }
+
+    fn locate_file(&self, drive_letter: u16, id: [u8; 16]) -> FileLocation {
+        folder_sync::locate_file(drive_letter, id)
+    }
 }
 
 fn drive_letter_bit(drive_letter: u16) -> u32 {
@@ -430,9 +474,12 @@ struct CrawlerState {
     settings_generation: u64,
     drive_schedules: HashMap<u16, DriveScheduleState>,
     fallback_ids: HashMap<VolumeRowId, FallbackIdTable>,
+    /// Drives the crawler indexes, by letter, with the settings generation they were found under.
+    known_drives: HashMap<u16, (u64, DriveWork)>,
     last_publish: Option<Instant>,
 }
 
+#[derive(Clone)]
 struct DriveWork {
     drive_letter: u16,
     volume_key: VolumeKey,
@@ -454,6 +501,10 @@ pub struct BackgroundVolumeCrawler {
     paused_drives_mask: AtomicU32,
     stopping: AtomicBool,
     worker_thread: Mutex<Option<JoinHandle<()>>>,
+    /// Folders whose watcher reported a change, read one at a time by `folder_sync_thread`.
+    changed_folders: Mutex<ChangedFolders>,
+    changed_cv: Condvar,
+    folder_sync_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Drop for BackgroundVolumeCrawler {
@@ -485,6 +536,9 @@ impl BackgroundVolumeCrawler {
             paused_drives_mask: AtomicU32::new(0),
             stopping: AtomicBool::new(false),
             worker_thread: Mutex::new(None),
+            changed_folders: Mutex::new(ChangedFolders::default()),
+            changed_cv: Condvar::new(),
+            folder_sync_thread: Mutex::new(None),
         }
     }
 
@@ -509,6 +563,11 @@ impl BackgroundVolumeCrawler {
             .spawn(move || crawler.coordinator_loop())
             .ok();
         *self.worker_thread.lock() = handle;
+        let crawler = Arc::clone(self);
+        *self.folder_sync_thread.lock() = thread::Builder::new()
+            .name("ff-folder-sync".to_owned())
+            .spawn(move || crawler.folder_sync_loop())
+            .ok();
     }
 
     pub fn stop(&self) {
@@ -520,8 +579,16 @@ impl BackgroundVolumeCrawler {
             }
             self.wake_cv.notify_all();
         }
-        if let Some(handle) = self.worker_thread.lock().take() {
-            let _ = handle.join();
+        {
+            // Held so that the thread is either waiting, or yet to see that it must stop.
+            let _guard = self.changed_folders.lock();
+            self.changed_cv.notify_all();
+        }
+        for thread in [&self.worker_thread, &self.folder_sync_thread] {
+            let handle = thread.lock().take();
+            if let Some(handle) = handle {
+                let _ = handle.join();
+            }
         }
     }
 
@@ -530,6 +597,7 @@ impl BackgroundVolumeCrawler {
             let mut guard = self.state.lock();
             guard.settings_generation = guard.settings_generation.wrapping_add(1);
             guard.drive_schedules.clear();
+            guard.known_drives.clear();
             self.settings_generation_atomic
                 .store(guard.settings_generation, Ordering::Release);
         }
@@ -633,6 +701,7 @@ impl BackgroundVolumeCrawler {
                 }
             };
             let drives = self.discover_eligible_drives(indexing_settings);
+            self.remember_drives(&drives, settings_gen);
 
             if drives.is_empty() {
                 last_idle_signature = Some(idle_sig);
@@ -738,13 +807,7 @@ impl BackgroundVolumeCrawler {
                     }
                     let crawler = Arc::clone(self);
                     let confirmed_ref = Arc::clone(&confirmed_shallow);
-                    let w = DriveWork {
-                        drive_letter: work.drive_letter,
-                        volume_key: work.volume_key,
-                        volume_row_id: work.volume_row_id,
-                        root_frn: work.root_frn,
-                        setting: work.setting.clone(),
-                    };
+                    let w = work.clone();
                     handles.push(
                         thread::Builder::new()
                             .name(format!(
@@ -958,6 +1021,17 @@ impl BackgroundVolumeCrawler {
         }
     }
 
+    fn remember_drives(&self, drives: &[DriveWork], settings_gen: u64) {
+        let mut guard = self.state.lock();
+        if guard.settings_generation == settings_gen {
+            for work in drives {
+                guard
+                    .known_drives
+                    .insert(work.drive_letter, (settings_gen, work.clone()));
+            }
+        }
+    }
+
     fn discover_eligible_drives(&self, settings: &[VolumeSetting]) -> Vec<DriveWork> {
         // Snapshot pause/schedule tables and release `state` lock before any I/O or pipeline calls.
         let (paused_drives, drive_schedules) = {
@@ -1035,20 +1109,7 @@ impl BackgroundVolumeCrawler {
         parent_path: &[u16],
         name_u16: &[u16],
     ) -> Option<u64> {
-        let id_low = u64::from_le_bytes([
-            file_id[0], file_id[1], file_id[2], file_id[3], file_id[4], file_id[5], file_id[6],
-            file_id[7],
-        ]);
-        let id_high = u64::from_le_bytes([
-            file_id[8],
-            file_id[9],
-            file_id[10],
-            file_id[11],
-            file_id[12],
-            file_id[13],
-            file_id[14],
-            file_id[15],
-        ]);
+        let (id_low, id_high) = split_file_id(file_id);
         if id_low != 0 && id_high == 0 && (id_low & K_SYNTHETIC_PARENT_BASE) == 0 {
             return Some(id_low);
         }
@@ -1227,22 +1288,7 @@ impl BackgroundVolumeCrawler {
                             let is_reparse = (entry.attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
 
                             if !skip_duplicate_files {
-                                let name_len =
-                                    u16::try_from(entry.name_u16.len()).unwrap_or(u16::MAX);
-                                batch.push(MftRecordV2 {
-                                    fixed: MftRecordFixedV2 {
-                                        file_reference_number: file_ref,
-                                        parent_file_reference_number: dir_frn,
-                                        creation_time: entry.creation_time,
-                                        last_modified_time: entry.last_modified_time,
-                                        last_access_time: entry.last_access_time,
-                                        size_bytes: entry.size_bytes,
-                                        allocated_size_bytes: entry.allocated_size_bytes,
-                                        file_attributes: entry.attributes,
-                                        file_name_length_chars: name_len,
-                                    },
-                                    file_name: entry.name_u16.clone(),
-                                });
+                                batch.push(entry.to_record(file_ref, dir_frn));
                             }
 
                             if is_dir
@@ -1250,13 +1296,7 @@ impl BackgroundVolumeCrawler {
                                 && depth < max_depth
                                 && !seen_in_pass.contains(&file_ref)
                             {
-                                let mut child_path =
-                                    Vec::with_capacity(dir_path.len() + 1 + entry.name_u16.len());
-                                child_path.extend_from_slice(&dir_path);
-                                if !child_path.ends_with(&[b'\\' as u16]) {
-                                    child_path.push(b'\\' as u16);
-                                }
-                                child_path.extend_from_slice(&entry.name_u16);
+                                let child_path = join_path(&dir_path, &entry.name_u16);
                                 queue.push_back((child_path, depth + 1, file_ref));
                             }
 
@@ -1596,6 +1636,10 @@ mod tests {
 
         fn volume_present(&self, _drive_letter: u16, _key: &VolumeKey) -> bool {
             self.mounted.load(Ordering::Acquire)
+        }
+
+        fn locate_file(&self, _drive_letter: u16, _id: [u8; 16]) -> FileLocation {
+            FileLocation::Unknown
         }
     }
 

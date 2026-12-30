@@ -3331,6 +3331,18 @@ impl IndexPipeline {
         push_unique_managed_dir(&mut s.managed_artifact_log_dirs, dir);
     }
 
+    /// Whether `path` is one of the engine's own data or log directories.
+    #[must_use]
+    pub fn is_managed_artifact_dir(&self, path: &[u16]) -> bool {
+        use std::os::windows::ffi::OsStringExt;
+        let path = std::ffi::OsString::from_wide(path);
+        let Some(dir) = normalize_windows_dir_u16(Path::new(&path)) else {
+            return false;
+        };
+        let s = self.state.lock();
+        s.managed_artifact_data_dirs.contains(&dir) || s.managed_artifact_log_dirs.contains(&dir)
+    }
+
     pub fn set_last_reconciliation_time(&self, id: VolumeRowId, now_timestamp: u64) -> bool {
         let s = self.state.lock();
         if s.volume_write_fault_injector
@@ -3459,6 +3471,40 @@ impl IndexPipeline {
             drop(s);
             drop(retired);
         }
+    }
+
+    /// Lists the indexed direct children of `dir` as `(id, is_directory)`.
+    #[must_use]
+    pub fn indexed_children(&self, id: VolumeRowId, dir: FileId) -> Option<Vec<(FileId, bool)>> {
+        let is_dir = |attributes: u32| (attributes & K_FILE_ATTRIBUTE_DIRECTORY) != 0;
+        let mut reader = {
+            let s = self.state.lock();
+            if !s.store.is_open() {
+                return None;
+            }
+            if !s.projection.needs_reload(id) {
+                let children = s.projection.child_indices(id, dir).iter();
+                return Some(
+                    children
+                        .map(|&index| s.projection.entry_at(index))
+                        .map(|child| (child.frn, is_dir(child.attributes)))
+                        .collect(),
+                );
+            }
+            s.store
+                .open_read_session_with_options(make_read_session_options(&s, None))?
+        };
+        let _lease = CounterLease::new(
+            &self.counters.active_durable_readers,
+            &self.counters.peak_durable_readers,
+        );
+        let mut children = Vec::new();
+        reader
+            .for_each_direct_child_until(id, dir, |child| {
+                children.push((child.id, is_dir(child.attributes)));
+                true
+            })
+            .then_some(children)
     }
 
     /// Counts everything indexed below `dirs` as seen by crawl pass `pass_id`, so that finishing the
