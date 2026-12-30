@@ -24,6 +24,7 @@ use ff_ui_core::commands::{
 };
 use ff_ui_core::seams::settings_pages::{SettingsPageControls, settings_control_on_page};
 use ff_ui_core::storage::CategoryEngine;
+use ff_ui_core::storage::ranking::unmatchable_rule_extensions;
 use ff_ui_core::ui_theme::get_ui_theme;
 use ff_ui_win32::dark_dialog::{DarkStrip, erase_dialog_background};
 use ff_ui_win32::drive_info::{DRIVE_FIXED_TYPE, DRIVE_REMOVABLE_TYPE, query_all_drive_metadata};
@@ -2542,8 +2543,17 @@ impl SettingsInner {
         if let Some(row) = self.category_edit_row.take()
             && !self.category_edit.0.is_null()
         {
+            let mut warning = None;
             if pending.is_none_or(|p| p.accept) {
                 let val = read_ctrl_text(self.category_edit);
+                let unmatchable = unmatchable_rule_extensions(&val);
+                if self.category_edit_col != 0 && !unmatchable.is_empty() {
+                    warning = Some(format!(
+                        "These extensions match no files: {}\n\nStorage analysis goes by the part \
+                         after the last dot. For example, use .gz instead of .tar.gz.",
+                        unmatchable.join("; ")
+                    ));
+                }
                 if let Some(entry) = self.settings_draft.storage_categories.get_mut(row) {
                     if self.category_edit_col == 0 {
                         entry.0 = val;
@@ -2559,6 +2569,19 @@ impl SettingsInner {
                 let _ = DestroyWindow(self.category_edit);
             }
             self.category_edit = HWND::default();
+            if let Some(text) = warning {
+                let msg = to_wide_null(&text);
+                let cap = to_wide_null("Storage categories");
+                // SAFETY: Both texts are NUL-terminated and outlive the call.
+                unsafe {
+                    let _ = MessageBoxW(
+                        Some(self.dialog),
+                        PCWSTR(msg.as_ptr()),
+                        PCWSTR(cap.as_ptr()),
+                        MB_OK | MB_ICONWARNING,
+                    );
+                }
+            }
         }
     }
 

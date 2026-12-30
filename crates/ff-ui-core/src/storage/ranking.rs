@@ -126,6 +126,20 @@ fn normalize_rule_extension(raw: &str) -> Option<String> {
     Some(normalized)
 }
 
+/// The entries of a `;`-separated extension list that no file name can match. A file counts by the
+/// part after its last dot, so `.tar.gz` is one of them.
+#[must_use]
+pub fn unmatchable_rule_extensions(list: &str) -> Vec<&str> {
+    list.split(';')
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty())
+        .filter(|entry| {
+            normalize_rule_extension(entry)
+                .is_none_or(|ext| StorageTree::extract_lower_extension(&format!("x{ext}")) != ext)
+        })
+        .collect()
+}
+
 impl StorageCategoryRuleset {
     /// Constructs the built-in 10-category default ruleset matching [`StorageTree::classify_extension`].
     #[must_use]
@@ -1819,6 +1833,16 @@ mod tests {
             tree.category_breakdown
                 .iter()
                 .any(|c| c.label == "Research" && c.file_count == 2)
+        );
+    }
+
+    #[test]
+    fn rules_that_no_file_name_can_match_are_found() {
+        assert!(unmatchable_rule_extensions(".jpg; PNG;;\u{e9}t\u{e9};").is_empty());
+        let long = format!(".{}", "x".repeat(40));
+        assert_eq!(
+            unmatchable_rule_extensions(&format!("gz;.tar.gz;d.ts;a b;{long}")),
+            [".tar.gz", "d.ts", "a b", long.as_str()]
         );
     }
 
