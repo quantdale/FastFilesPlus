@@ -7,7 +7,9 @@ use std::path::Path;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use crate::features::file_operations::path_for_other_programs;
 use ff_protocol::windows_path::windows_path_equal;
+use ff_ui_win32::extended_path::strip_extended_length_prefix;
 use ff_ui_win32::guards::GlobalLockGuard;
 use ff_ui_win32::util::{from_wide, to_wide_null};
 use windows::Win32::Foundation::{
@@ -200,7 +202,9 @@ fn extract_paths(object: Option<&IDataObject>) -> Vec<String> {
                     let mut buf = vec![0u16; (len as usize) + 1];
                     let written = DragQueryFileW(hdrop, idx, Some(&mut buf));
                     if written > 0 {
-                        paths.push(from_wide(&buf[..written as usize]));
+                        paths.push(strip_extended_length_prefix(&from_wide(
+                            &buf[..written as usize],
+                        )));
                     }
                 }
             }
@@ -250,7 +254,7 @@ struct FileDataObject {
 impl FileDataObject {
     fn new(paths: Vec<String>, preferred_effect: u32) -> Self {
         Self {
-            paths,
+            paths: paths.iter().map(|p| path_for_other_programs(p)).collect(),
             preferred_effect,
             state: Mutex::new(FileDataObjectState::default()),
         }

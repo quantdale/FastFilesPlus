@@ -50,7 +50,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows_core::PCWSTR;
 
-use crate::features::file_operations::win32_form_names_another_object;
+use crate::features::file_operations::{path_for_other_programs, win32_form_names_another_object};
 
 const K_EM_SETSEL: u32 = 0x00B1;
 
@@ -269,7 +269,7 @@ pub fn copy_files_to_clipboard(owner: HWND, paths: &[String], cut: bool) -> bool
         if p.is_empty() {
             return false;
         }
-        let w = to_wide_null(p);
+        let w = to_wide_null(&path_for_other_programs(p));
         let Some(next) = total_units.checked_add(w.len()) else {
             return false;
         };
@@ -377,7 +377,9 @@ pub fn read_drop_handle(
         // SAFETY: `buf` has space for `len + 1` UTF-16 code units.
         let written = unsafe { DragQueryFileW(hdrop, idx, Some(&mut buf)) };
         if written > 0 {
-            paths.push(from_wide(&buf[..written as usize]));
+            paths.push(strip_extended_length_prefix(&from_wide(
+                &buf[..written as usize],
+            )));
         }
     }
     let mut cut = false;
@@ -549,16 +551,16 @@ pub fn paths_relative_to(paths: &[String], base: &str) -> (Vec<String>, bool) {
     (result, used_fallback)
 }
 
-/// Tells the user why `path` is not handed to Windows when Windows would open another object
+/// Tells the user why `path` is not handed to Windows when Windows would use another object
 /// (`note.txt` for `note.txt.`). Returns `true` when it was refused.
-fn refuse_name_windows_would_change(owner: HWND, path: &str) -> bool {
+pub(crate) fn refuse_name_windows_would_change(owner: HWND, path: &str) -> bool {
     if !win32_form_names_another_object(path) {
         return false;
     }
     let msg = to_wide_null(&format!(
-        "Windows cannot open this item by its name, because a name in its path ends in a period or space, or is reserved. Rename it first.\n\n{path}"
+        "Windows cannot find this item by its name, because a name in its path ends in a period or space, or is reserved. Rename it first.\n\n{path}"
     ));
-    let cap = to_wide_null("Open");
+    let cap = to_wide_null("FastFiles+");
     // SAFETY: Displaying error message box owned by `owner`; both strings are NUL-terminated.
     unsafe {
         let _ = MessageBoxW(

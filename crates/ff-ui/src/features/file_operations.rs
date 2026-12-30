@@ -489,6 +489,17 @@ pub(crate) fn win32_form_names_another_object(path: &str) -> bool {
     len < full.len() && String::from_utf16_lossy(&full[..len]).starts_with(r"\\.\")
 }
 
+/// `path` as it is handed to another program. A name that Windows would change is given in the
+/// extended-length form: that either reaches exactly this item or is refused, but never means
+/// another one.
+pub(crate) fn path_for_other_programs(path: &str) -> String {
+    if win32_form_names_another_object(path) {
+        extended_length_path(path)
+    } else {
+        path.to_owned()
+    }
+}
+
 /// `true` when the Shell cannot be trusted with `path`: it is too long for it, or the Shell
 /// would act on another object.
 fn needs_extended_path(path: &str) -> bool {
@@ -5330,14 +5341,18 @@ pub fn format_file_op_terminal_status(
             }
         }
         BridgeFileOpEventKind::Cancelled => {
+            let mut text = "Operation cancelled".to_owned();
             if event.completed > 0 {
-                format!(
-                    "Operation cancelled ({} of {} completed)",
+                text.push_str(&format!(
+                    " ({} of {} completed)",
                     event.completed, event.total
-                )
-            } else {
-                "Operation cancelled".to_owned()
+                ));
             }
+            // An item that was refused before the cancel would otherwise go unnoticed.
+            if let Some(refused) = event.failures.iter().find(|f| !f.details.is_empty()) {
+                text.push_str(&format!(". {}", refused.details));
+            }
+            text
         }
         BridgeFileOpEventKind::Queued
         | BridgeFileOpEventKind::Started
@@ -5659,8 +5674,13 @@ fn query_path_file_id(path: &str) -> Option<FileObjectId> {
 enum StagedItemState {
     Staged,
     Committed,
+    /// Was renamed, but something else has its new name by now. The rename cannot be undone: that
+    /// would move the other item.
+    Displaced,
     Restored,
-    StrandedAtStaging { restore_hr: i32 },
+    StrandedAtStaging {
+        restore_hr: i32,
+    },
 }
 
 struct StagedRename {
@@ -5670,6 +5690,13 @@ struct StagedRename {
     target: String,
     file_id: Option<FileObjectId>,
     state: StagedItemState,
+}
+
+fn displaced_rename_reason(item: &StagedRename) -> String {
+    format!(
+        "{} was renamed to {}, but another program has moved or replaced it since",
+        item.source, item.target
+    )
 }
 
 fn rollback_staged_renames(
@@ -5710,6 +5737,7 @@ fn rollback_staged_renames(
                 (Some(_), None) => false,
             };
             if !identity_ok {
+                item.state = StagedItemState::Displaced;
                 continue;
             }
             let uncommit_hr = if let Some(hook) = before_uncommit
@@ -5946,6 +5974,16 @@ fn execute_batch_rename(ctx: &WorkerCtx, req: &QueuedRequest) {
                 affected.push(item.source.clone());
                 affected.push(item.target.clone());
             }
+            StagedItemState::Displaced => {
+                failures.push(BridgeFileOpFailure {
+                    path: item.target.clone(),
+                    hresult: hresult_from_win32(ERROR_FILE_NOT_FOUND.0),
+                    cleanup_hresult: S_OK.0,
+                    details: displaced_rename_reason(item),
+                });
+                affected.push(item.source.clone());
+                affected.push(item.target.clone());
+            }
             StagedItemState::StrandedAtStaging { restore_hr } => {
                 failures.push(BridgeFileOpFailure {
                     path: item.staging.clone(),
@@ -6009,6 +6047,11 @@ fn execute_batch_rename(ctx: &WorkerCtx, req: &QueuedRequest) {
                         resulting_path: item.target.clone(),
                         shell_item_id: Vec::new(),
                         replaced_existing: false,
+                    };
+                }
+                StagedItemState::Displaced => {
+                    outcomes[item.root_index].outcome = HistoryItemOutcome::Irreversible {
+                        reason: displaced_rename_reason(item),
                     };
                 }
                 StagedItemState::StrandedAtStaging { .. } => {
@@ -7110,7 +7153,8 @@ mod tests {
             },
         ];
         rollback_staged_renames(&mut items, None);
-        assert_eq!(items[0].state, StagedItemState::Committed);
+        // Not `Committed`, or Undo would move the foreign folder after all.
+        assert_eq!(items[0].state, StagedItemState::Displaced);
         assert!(dir.path().join("target").join("foreign.txt").is_file());
         assert!(!dir.path().join("source").exists());
     }
@@ -7147,6 +7191,7 @@ mod tests {
             r"C:\d\NUL",
         ] {
             assert!(win32_form_names_another_object(path), "{path}");
+            assert!(path_for_other_programs(path).starts_with(r"\\?\"), "{path}");
         }
         for path in [
             r"C:\",
@@ -7159,6 +7204,7 @@ mod tests {
             "https://example.com/a.",
         ] {
             assert!(!win32_form_names_another_object(path), "{path}");
+            assert_eq!(path_for_other_programs(path), path);
         }
     }
 

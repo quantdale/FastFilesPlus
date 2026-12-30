@@ -23,6 +23,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows_core::{Interface, PCSTR, PCWSTR};
 
+use crate::features::quick_actions::refuse_name_windows_would_change;
+
 const K_SHELL_CMD_FIRST: u32 = 1;
 const K_SHELL_CMD_LAST: u32 = 0x7FFF;
 const K_SHELL_MENU_SUBCLASS_ID: usize = 0x4653_4D31; // 'FSM1'
@@ -82,7 +84,12 @@ fn shell_menu_subclass_proc(
 /// Shows the native Windows Explorer context menu for `paths` (all sharing the same parent
 /// folder) at screen coordinates `pt`. Returns `true` when the menu was displayed.
 pub fn show_native_shell_context_menu(owner: HWND, paths: &[String], pt: POINT) -> bool {
-    if owner.0.is_null() || paths.is_empty() {
+    if owner.0.is_null()
+        || paths.is_empty()
+        || paths
+            .iter()
+            .any(|path| refuse_name_windows_would_change(owner, path))
+    {
         return false;
     }
 
