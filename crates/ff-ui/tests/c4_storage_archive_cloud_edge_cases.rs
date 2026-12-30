@@ -173,6 +173,11 @@ fn c4_archive_compress_skips_windows_directory_junction_cycles() {
         "compress_to_zip_sync must skip NTFS directory junction cycles instead of recursing/failing: {}",
         res.summary
     );
+    assert!(
+        res.summary.contains("1 file; 1 link"),
+        "a link that is not in the ZIP must be mentioned: {}",
+        res.summary
+    );
 }
 
 #[test]

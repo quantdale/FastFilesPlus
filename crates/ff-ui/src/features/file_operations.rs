@@ -55,9 +55,9 @@ use windows::Win32::Storage::FileSystem::{
     FIND_FIRST_EX_LARGE_FETCH, FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx,
     FileRenameInfo, FileStreamInfo, FindClose, FindExInfoBasic, FindExSearchNameMatch,
     FindFirstFileExW, FindNextFileW, GetFileAttributesW, GetFileInformationByHandle,
-    GetFileInformationByHandleEx, GetVolumeInformationByHandleW, INVALID_FILE_ATTRIBUTES,
-    MOVEFILE_REPLACE_EXISTING, MoveFileExW, OPEN_EXISTING, RemoveDirectoryW,
-    SetFileInformationByHandle, WIN32_FIND_DATAW,
+    GetFileInformationByHandleEx, GetFullPathNameW, GetVolumeInformationByHandleW,
+    INVALID_FILE_ATTRIBUTES, MOVEFILE_REPLACE_EXISTING, MoveFileExW, OPEN_EXISTING,
+    RemoveDirectoryW, SetFileInformationByHandle, WIN32_FIND_DATAW,
 };
 use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
 use windows::Win32::System::Com::{
@@ -100,11 +100,13 @@ unsafe extern "system" {
 }
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_RENAMEONCOLLISION, FOF_SILENT,
-    FOF_WANTNUKEWARNING, FOFX_ADDUNDORECORD, FOFX_RECYCLEONDELETE, FileOperation, GPFIDL_DEFAULT,
-    IFileOperation, IFileOperationProgressSink, IFileOperationProgressSink_Impl, IShellItem,
-    IShellLinkW, SHCreateItemFromIDList, SHCreateItemFromParsingName, SHGetIDListFromObject,
+    COPYENGINE_E_SHARING_VIOLATION_DEST, COPYENGINE_E_SHARING_VIOLATION_SRC, FOF_ALLOWUNDO,
+    FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_RENAMEONCOLLISION, FOF_SILENT, FOF_WANTNUKEWARNING,
+    FOFX_ADDUNDORECORD, FOFX_RECYCLEONDELETE, FileOperation, GPFIDL_DEFAULT, IFileOperation,
+    IFileOperationProgressSink, IFileOperationProgressSink_Impl, IShellItem, IShellLinkW,
+    SHCreateItemFromIDList, SHCreateItemFromParsingName, SHGetIDListFromObject,
     SHGetPathFromIDListEx, SICHINT_CANONICAL, SIGDN_FILESYSPATH, ShellLink,
+    TSF_DELETE_RECYCLE_IF_POSSIBLE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, MSG, MsgWaitForMultipleObjects, PM_NOREMOVE, PM_REMOVE, PeekMessageW,
@@ -126,8 +128,8 @@ const K_PROGRESS_POST_INTERVAL: Duration = Duration::from_millis(34);
 const K_DEFAULT_MAX_QUEUED_FILE_OPS: usize = 256;
 const K_WORKER_RETRY_POLL_MS: u32 = 25;
 
-const K_COPYENGINE_E_SHARING_VIOLATION_SRC: i32 = 0x8027_0001u32 as i32;
-const K_COPYENGINE_E_SHARING_VIOLATION_DEST: i32 = 0x8027_0002u32 as i32;
+const K_COPYENGINE_E_SHARING_VIOLATION_SRC: i32 = COPYENGINE_E_SHARING_VIOLATION_SRC.0;
+const K_COPYENGINE_E_SHARING_VIOLATION_DEST: i32 = COPYENGINE_E_SHARING_VIOLATION_DEST.0;
 
 const fn hresult_from_win32(err: u32) -> i32 {
     if err == 0 {
@@ -238,6 +240,14 @@ impl PartialOrd for PathKey {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
     }
+}
+
+/// `true` when a failure is an actual error. With its error dialogs off, the Shell reports a
+/// phase as aborted for any failed item, so an abort alone does not mean the user cancelled.
+fn has_real_failure(failures: &[BridgeFileOpFailure]) -> bool {
+    failures
+        .iter()
+        .any(|f| !is_requested_cancellation_failure(f.hresult, true))
 }
 
 /// Preserves an unreported phase error before recording unexecuted replacements.
@@ -457,8 +467,40 @@ fn path_exists_win32(path: &str) -> bool {
     unsafe { GetFileAttributesW(PCWSTR(ext_w.as_ptr())) != INVALID_FILE_ATTRIBUTES }
 }
 
+/// `true` when the ordinary Win32 form of `path` names a different object: Windows drops a
+/// trailing period or space, and turns names such as `NUL` into a device. Only the
+/// extended-length form reaches such an entry.
+pub(crate) fn win32_form_names_another_object(path: &str) -> bool {
+    let clean = strip_extended_length_prefix(path);
+    if extended_length_path(&clean) == clean {
+        return false; // Not a full drive or share path, so it has no extended-length form.
+    }
+    if clean
+        .split('\\')
+        .any(|part| part.ends_with(['.', ' ']) && part != "." && part != "..")
+    {
+        return true;
+    }
+    let clean_w = to_wide_null(&clean);
+    let mut full = [0u16; 16];
+    // SAFETY: `clean_w` is NUL-terminated and `full` is a writable buffer of the passed length.
+    // A result that does not fit leaves `full` unused, and a device path always fits.
+    let len = unsafe { GetFullPathNameW(PCWSTR(clean_w.as_ptr()), Some(&mut full), None) } as usize;
+    len < full.len() && String::from_utf16_lossy(&full[..len]).starts_with(r"\\.\")
+}
+
+/// `true` when the Shell cannot be trusted with `path`: it is too long for it, or the Shell
+/// would act on another object.
+fn needs_extended_path(path: &str) -> bool {
+    is_long_win32_path(path) || win32_form_names_another_object(path)
+}
+
+const K_RECYCLE_NAME_REFUSED: &str = "The Recycle Bin cannot take an item whose path has a name ending in a period or space, or a name reserved by Windows. Rename it first, or delete it permanently.";
+const K_NO_RECYCLE_BIN: &str = "There is no Recycle Bin for this location, or it is turned off, so the item was not deleted. Delete it permanently if you do not need it.";
+const K_LINK_NAME_REFUSED: &str = "A shortcut cannot point to a path with a name ending in a period or space, or a name reserved by Windows.";
+
 fn make_shell_item(path: &str) -> Option<IShellItem> {
-    if path.is_empty() {
+    if path.is_empty() || win32_form_names_another_object(path) {
         return None;
     }
     let clean = strip_extended_length_prefix(path);
@@ -3615,6 +3657,8 @@ struct SinkState {
     completed_paths: Vec<ReversiblePath>,
     completed_roots: Vec<CompletedRootRecord>,
     completed: u32,
+    /// The Shell was stopped because it would have deleted an item instead of recycling it.
+    recycling_refused: bool,
 }
 
 #[implement(IFileOperationProgressSink)]
@@ -3648,6 +3692,7 @@ impl ProgressSink {
                 completed_paths: Vec::new(),
                 completed_roots: Vec::new(),
                 completed: 0,
+                recycling_refused: false,
             }),
         }
     }
@@ -3716,11 +3761,17 @@ impl ProgressSink {
         if hr.is_err() {
             if !is_requested_cancellation_failure(hr.0, self.cancelled.load(Ordering::Acquire)) {
                 let p = item_path(item);
-                self.state.lock().failures.push(BridgeFileOpFailure {
+                let mut st = self.state.lock();
+                let details = if st.recycling_refused {
+                    K_NO_RECYCLE_BIN.to_owned()
+                } else {
+                    String::new()
+                };
+                st.failures.push(BridgeFileOpFailure {
                     path: p,
                     hresult: hr.0,
                     cleanup_hresult: S_OK.0,
-                    details: String::new(),
+                    details,
                 });
             }
         } else if let Some(item_ref) = item {
@@ -3857,7 +3908,16 @@ impl IFileOperationProgressSink_Impl for ProgressSink_Impl {
         self.post_item(psiitem.as_ref(), hrcopy, psinewlycreated.as_ref())
     }
 
-    fn PreDeleteItem(&self, _dwflags: u32, psiitem: Ref<'_, IShellItem>) -> Result<()> {
+    fn PreDeleteItem(&self, dwflags: u32, psiitem: Ref<'_, IShellItem>) -> Result<()> {
+        if self.recycle && dwflags & TSF_DELETE_RECYCLE_IF_POSSIBLE.0 as u32 == 0 {
+            // The Shell is about to delete this for good, and with its dialogs off it does not
+            // ask. An error is the only answer that stops it; it also ends the whole phase.
+            // `PostDeleteItem` then records the failure.
+            self.state.lock().recycling_refused = true;
+            return Err(windows_core::Error::from_hresult(HRESULT(
+                hresult_from_win32(ERROR_NOT_SUPPORTED.0),
+            )));
+        }
         self.pre_item(psiitem)
     }
 
@@ -4472,9 +4532,8 @@ impl FileOperations {
                 &event.history_outcomes,
             );
         }
-        if event.bridge.kind == BridgeFileOpEventKind::Completed
-            && let Some(op) = &event.reversible_operation
-        {
+        // A cancelled operation still moved, renamed or recycled whatever it lists here.
+        if let Some(op) = &event.reversible_operation {
             let _ = hist.record_completed_normal_with_id(event.operation_id, op.clone());
         }
         HistoryReconcileResult::default()
@@ -5460,7 +5519,8 @@ fn execute_request(ctx: &WorkerCtx, mut req: QueuedRequest) {
             },
         ) else {
             let mut ev = empty_event(BridgeFileOpEventKind::Cancelled, req.bridge.kind);
-            ev.total = planned_src_count.max(1) as u32;
+            ev.total = (planned_src_count + rejected_sources.len()).max(1) as u32;
+            ev.failures = rejected_sources;
             ctx.poster.post(req.operation_id, ev, None);
             return;
         };
@@ -5469,8 +5529,11 @@ fn execute_request(ctx: &WorkerCtx, mut req: QueuedRequest) {
         skipped = (planned_src_count - req.bridge.sources.len()) as u32 + same_folder_move_noops;
         if req.bridge.sources.is_empty() {
             let mut ev = empty_event(BridgeFileOpEventKind::Completed, req.bridge.kind);
-            ev.total = (planned_src_count + same_folder_move_noops as usize) as u32;
-            ev.percent = 100;
+            ev.total = (planned_src_count
+                + same_folder_move_noops as usize
+                + rejected_sources.len()) as u32;
+            ev.percent = if rejected_sources.is_empty() { 100 } else { 0 };
+            ev.failures = rejected_sources;
             ev.skipped = skipped;
             ctx.poster.post(req.operation_id, ev, None);
             return;
@@ -5577,7 +5640,8 @@ fn query_path_file_id(path: &str) -> Option<FileObjectId> {
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             None,
             OPEN_EXISTING,
-            FILE_FLAG_OPEN_REPARSE_POINT,
+            // Without backup semantics a folder cannot be opened and would have no identity.
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
             None,
         )
         .ok()?
@@ -6138,6 +6202,15 @@ fn execute_link(ctx: &WorkerCtx, req: &QueuedRequest) {
             });
             continue;
         }
+        if win32_form_names_another_object(src) {
+            failures.push(BridgeFileOpFailure {
+                path: src.clone(),
+                hresult: hresult_from_win32(ERROR_INVALID_NAME.0),
+                cleanup_hresult: S_OK.0,
+                details: K_LINK_NAME_REFUSED.to_owned(),
+            });
+            continue;
+        }
         let output = join_win32_path(&req.bridge.destination, &plan_item.destination_name);
         let src_w = to_wide_null(src);
         let write_res = (|| -> std::result::Result<(), (i32, i32)> {
@@ -6318,7 +6391,7 @@ fn execute_shell_file_op(
             req.bridge.kind,
             BridgeFileOpKind::Copy | BridgeFileOpKind::Move
         )
-        && is_long_win32_path(&req.bridge.destination)
+        && needs_extended_path(&req.bridge.destination)
         && path_exists_win32(&req.bridge.destination);
 
     if submit_hr >= 0
@@ -6365,9 +6438,9 @@ fn execute_shell_file_op(
             let (Some(src_item), Some(dst_item)) = (source, restore_folder) else {
                 let target_path =
                     join_win32_path(&strip_extended_length_prefix(&restore_folder_path), name);
-                if (is_long_win32_path(&restore.resulting_path)
-                    || is_long_win32_path(&restore_folder_path)
-                    || is_long_win32_path(&target_path))
+                if (needs_extended_path(&restore.resulting_path)
+                    || needs_extended_path(&restore_folder_path)
+                    || needs_extended_path(&target_path))
                     && path_exists_win32(&restore.resulting_path)
                     && path_exists_win32(&restore_folder_path)
                 {
@@ -6446,8 +6519,8 @@ fn execute_shell_file_op(
                 ) || (req.bridge.kind == BridgeFileOpKind::Delete
                     && !req.bridge.recycle))
                     && (long_dest_fallback
-                        || is_long_win32_path(source_path)
-                        || is_long_win32_path(&req.bridge.destination));
+                        || needs_extended_path(source_path)
+                        || needs_extended_path(&req.bridge.destination));
                 if eligible_long {
                     let leaf = dest_name
                         .map(str::to_owned)
@@ -6468,11 +6541,16 @@ fn execute_shell_file_op(
                     });
                     continue;
                 }
+                let (code, details) = if win32_form_names_another_object(source_path) {
+                    (ERROR_INVALID_NAME.0, K_RECYCLE_NAME_REFUSED.to_owned())
+                } else {
+                    (ERROR_FILE_NOT_FOUND.0, String::new())
+                };
                 submission_failures.push(BridgeFileOpFailure {
                     path: source_path.clone(),
-                    hresult: hresult_from_win32(ERROR_FILE_NOT_FOUND.0),
+                    hresult: hresult_from_win32(code),
                     cleanup_hresult: S_OK.0,
-                    details: String::new(),
+                    details,
                 });
                 continue;
             };
@@ -6613,7 +6691,8 @@ fn execute_shell_file_op(
         }
         // SAFETY: Checking whether Shell aborted operations.
         if let Ok(aborted) = unsafe { operation.GetAnyOperationsAborted() } {
-            operations_aborted = aborted;
+            operations_aborted =
+                (aborted.as_bool() && !has_real_failure(&sink_ref.state.lock().failures)).into();
         }
     }
 
@@ -6766,17 +6845,20 @@ fn execute_shell_file_op(
         }
     }
 
-    let cancelled = ctx.cancel_requested.load(Ordering::Acquire)
-        || operations_aborted.as_bool()
-        || submit_hr == hresult_from_win32(ERROR_CANCELLED.0);
-
-    let (mut failures, mut all_completed_paths, mut all_completed_roots, sink_completed) = {
+    let (
+        mut failures,
+        mut all_completed_paths,
+        mut all_completed_roots,
+        sink_completed,
+        recycling_refused,
+    ) = {
         let mut st = sink_ref.state.lock();
         (
             std::mem::take(&mut st.failures),
             std::mem::take(&mut st.completed_paths),
             std::mem::take(&mut st.completed_roots),
             st.completed,
+            st.recycling_refused,
         )
     };
     failures.extend(submission_failures);
@@ -6804,6 +6886,28 @@ fn execute_shell_file_op(
             &[]
         },
     );
+    if recycling_refused {
+        // The refusal ended the phase, so later items were not tried.
+        let settled: BTreeSet<PathKey> = failures
+            .iter()
+            .map(|f| PathKey(f.path.clone()))
+            .chain(
+                all_completed_paths
+                    .iter()
+                    .map(|p| PathKey(p.original_path.clone())),
+            )
+            .collect();
+        for source in &req.bridge.sources {
+            if !settled.contains(&PathKey(source.clone())) {
+                failures.push(BridgeFileOpFailure {
+                    path: source.clone(),
+                    hresult: hresult_from_win32(ERROR_OPERATION_ABORTED.0),
+                    cleanup_hresult: S_OK.0,
+                    details: String::new(),
+                });
+            }
+        }
+    }
     failures.extend(rejected_sources.clone());
 
     let mut extra_locked = Vec::new();
@@ -6818,6 +6922,10 @@ fn execute_shell_file_op(
         }
     }
     populate_lock_attribution(&mut failures, &extra_locked);
+
+    let cancelled = ctx.cancel_requested.load(Ordering::Acquire)
+        || ((operations_aborted.as_bool() || submit_hr == hresult_from_win32(ERROR_CANCELLED.0))
+            && !has_real_failure(&failures));
 
     let total =
         (req.bridge.sources.len() + rejected_sources.len() + skipped as usize).max(1) as u32;
@@ -6968,6 +7076,90 @@ mod tests {
             .filter_map(|e| e.ok())
             .filter(|e| e.file_name().to_string_lossy().starts_with(K_STAGE_PREFIX))
             .count()
+    }
+
+    /// A folder put at a renamed folder's new name by someone else is not ours to move.
+    #[test]
+    fn rename_rollback_leaves_a_foreign_folder_where_it_is() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let at = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        for name in ["ours", "blocked_staging", "blocked_source"] {
+            std::fs::create_dir(at(name)).expect("folder");
+        }
+        let ours_id = query_path_file_id(&at("ours"));
+        assert!(ours_id.is_some(), "folders have an identity too");
+        std::fs::create_dir(at("target")).expect("foreign folder");
+        std::fs::write(dir.path().join("target").join("foreign.txt"), b"x").expect("foreign");
+
+        let mut items = vec![
+            StagedRename {
+                root_index: 0,
+                source: at("source"),
+                staging: at("staging"),
+                target: at("target"),
+                file_id: ours_id,
+                state: StagedItemState::Committed,
+            },
+            StagedRename {
+                root_index: 1,
+                source: at("blocked_source"),
+                staging: at("blocked_staging"),
+                target: at("unused"),
+                file_id: query_path_file_id(&at("blocked_staging")),
+                state: StagedItemState::Staged,
+            },
+        ];
+        rollback_staged_renames(&mut items, None);
+        assert_eq!(items[0].state, StagedItemState::Committed);
+        assert!(dir.path().join("target").join("foreign.txt").is_file());
+        assert!(!dir.path().join("source").exists());
+    }
+
+    #[test]
+    fn items_moved_before_a_cancel_can_be_undone() {
+        let ops = FileOperations::new();
+        ops.record_completed_event(&FileOpPostedEvent {
+            operation_id: 5,
+            bridge: empty_event(BridgeFileOpEventKind::Cancelled, BridgeFileOpKind::Move),
+            reversible_operation: Some(ReversibleOperation {
+                kind: ReversibleOperationKind::Move,
+                paths: vec![ReversiblePath {
+                    original_path: r"C:\from\a.txt".to_owned(),
+                    resulting_path: r"C:\to\a.txt".to_owned(),
+                    shell_item_id: Vec::new(),
+                }],
+            }),
+            history_outcomes: Vec::new(),
+        });
+        assert!(ops.can_undo());
+    }
+
+    #[test]
+    fn names_windows_would_change_are_recognised() {
+        for path in [
+            r"C:\d\note.txt.",
+            r"C:\d\note.txt ",
+            r"\\?\C:\d\note.txt.",
+            r"C:\box.\a.txt",
+            "C:/box /a.txt",
+            r"\\server\share\x.",
+            r"C:\d\...",
+            r"C:\d\NUL",
+        ] {
+            assert!(win32_form_names_another_object(path), "{path}");
+        }
+        for path in [
+            r"C:\",
+            r"C:\d\note.txt",
+            r"C:\d\.gitignore",
+            r"C:\d\..\x",
+            r"\\server\share\a b.txt",
+            r"C:\d\NULL",
+            "",
+            "https://example.com/a.",
+        ] {
+            assert!(!win32_form_names_another_object(path), "{path}");
+        }
     }
 
     #[test]

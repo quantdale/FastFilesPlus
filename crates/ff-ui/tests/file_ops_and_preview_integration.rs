@@ -15,7 +15,8 @@ use ff_ui::app_messages::{
     K_MSG_PREVIEW_READY, K_WM_APP_FILE_OPERATION_CONFLICT, K_WM_APP_FILE_OPERATION_EVENT,
 };
 use ff_ui::features::file_operations::{
-    FileOpPostedEvent, FileOperations, FileOpsTestHooks, format_file_op_terminal_status,
+    FileOpPostedEvent, FileOperations, FileOpsTestHooks, describe_file_operation_failure,
+    format_file_op_terminal_status,
 };
 use ff_ui::features::{
     NewFileWriter, PreviewController, PreviewDelivery, PreviewDeliverySlot, PreviewProvider,
@@ -3166,4 +3167,283 @@ fn a_panicking_request_is_reported_and_the_worker_keeps_running() {
     );
     assert!(dir.path().join("after.txt").is_file());
     assert!(!ops.has_outstanding_work());
+}
+
+fn write_exact(path: &str, content: &[u8]) {
+    fs::write(extended_length_path(path), content).expect("write exact name");
+}
+
+fn read_exact(path: &str) -> Option<Vec<u8>> {
+    fs::read(extended_length_path(path)).ok()
+}
+
+/// Win32 drops a trailing period or space from a name, so `note.txt.` opened the usual way
+/// is `note.txt`. Every operation must act on the entry that was selected.
+#[test]
+fn names_with_a_trailing_dot_or_space_never_act_on_their_neighbour() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_string_lossy().into_owned();
+    let host = TestHostWindow::new(ConflictChoice::Cancel);
+    let ops = FileOperations::new();
+    assert!(ops.start(host.bridge_hwnd()));
+    let run = |request: BridgeFileOpRequest| {
+        ops.enqueue(request);
+        host.wait_for_file_op_terminal(&ops, Duration::from_secs(10))
+    };
+    let dest = format!(r"{root}\dest");
+    fs::create_dir(&dest).expect("dest");
+
+    for odd_leaf in ["note.txt.", "note.txt ", "note.txt. ."] {
+        let odd = format!(r"{root}\{odd_leaf}");
+        let plain = format!(r"{root}\note.txt");
+        write_exact(&odd, b"chosen");
+        write_exact(&plain, b"neighbour");
+        let request = |kind, destination: &str, recycle| BridgeFileOpRequest {
+            recycle,
+            ..simple_request(kind, Path::new(&odd), Path::new(destination), "")
+        };
+
+        let recycled = run(request(BridgeFileOpKind::Delete, "", true));
+        assert_eq!(read_exact(&odd).as_deref(), Some(&b"chosen"[..]));
+        assert_eq!(read_exact(&plain).as_deref(), Some(&b"neighbour"[..]));
+        assert_eq!(recycled.bridge.failures.len(), 1, "{odd_leaf:?}");
+        assert!(
+            recycled.bridge.failures[0].details.contains("Recycle Bin"),
+            "{:?}",
+            recycled.bridge.failures
+        );
+
+        let landed = format!(r"{dest}\{odd_leaf}");
+        let copied = run(request(BridgeFileOpKind::Copy, &dest, false));
+        assert!(
+            copied.bridge.failures.is_empty(),
+            "{odd_leaf:?}: {:?}",
+            copied.bridge.failures
+        );
+        assert_eq!(read_exact(&landed).as_deref(), Some(&b"chosen"[..]));
+        fs::remove_file(extended_length_path(&landed)).expect("clear copy");
+
+        let moved = run(request(BridgeFileOpKind::Move, &dest, false));
+        assert!(
+            moved.bridge.failures.is_empty(),
+            "{odd_leaf:?}: {:?}",
+            moved.bridge.failures
+        );
+        assert_eq!(read_exact(&landed).as_deref(), Some(&b"chosen"[..]));
+        assert_eq!(read_exact(&odd), None);
+        assert!(ops.execute_undo());
+        let undone = host.wait_for_file_op_terminal(&ops, Duration::from_secs(10));
+        assert!(
+            undone.bridge.failures.is_empty(),
+            "{odd_leaf:?}: {:?}",
+            undone.bridge.failures
+        );
+        assert_eq!(read_exact(&odd).as_deref(), Some(&b"chosen"[..]));
+
+        let linked = run(request(BridgeFileOpKind::Link, &dest, false));
+        assert_eq!(linked.bridge.failures.len(), 1, "{odd_leaf:?}");
+        assert_eq!(fs::read_dir(&dest).expect("dest").count(), 0);
+
+        let deleted = run(request(BridgeFileOpKind::Delete, "", false));
+        assert!(
+            deleted.bridge.failures.is_empty(),
+            "{odd_leaf:?}: {:?}",
+            deleted.bridge.failures
+        );
+        assert_eq!(read_exact(&odd), None);
+        assert_eq!(read_exact(&plain).as_deref(), Some(&b"neighbour"[..]));
+    }
+
+    // The same holds for the folder an operation reads from or writes to.
+    for odd_folder in ["box.", "box "] {
+        let odd = format!(r"{root}\{odd_folder}");
+        let plain = format!(r"{root}\box");
+        fs::create_dir(extended_length_path(&odd)).expect("odd folder");
+        fs::create_dir_all(&plain).expect("plain folder");
+        write_exact(&format!(r"{odd}\a.txt"), b"chosen");
+        write_exact(&format!(r"{plain}\a.txt"), b"neighbour");
+        write_exact(&format!(r"{root}\in.txt"), b"incoming");
+
+        let into = run(simple_request(
+            BridgeFileOpKind::Copy,
+            Path::new(&format!(r"{root}\in.txt")),
+            Path::new(&odd),
+            "",
+        ));
+        assert!(
+            into.bridge.failures.is_empty(),
+            "{:?}",
+            into.bridge.failures
+        );
+        assert_eq!(
+            read_exact(&format!(r"{odd}\in.txt")).as_deref(),
+            Some(&b"incoming"[..])
+        );
+        assert_eq!(read_exact(&format!(r"{plain}\in.txt")), None);
+
+        let inner = run(simple_request(
+            BridgeFileOpKind::Delete,
+            Path::new(&format!(r"{odd}\a.txt")),
+            Path::new(""),
+            "",
+        ));
+        assert!(
+            inner.bridge.failures.is_empty(),
+            "{:?}",
+            inner.bridge.failures
+        );
+        assert_eq!(read_exact(&format!(r"{odd}\a.txt")), None);
+        assert_eq!(
+            read_exact(&format!(r"{plain}\a.txt")).as_deref(),
+            Some(&b"neighbour"[..])
+        );
+        fs::remove_dir_all(extended_length_path(&odd)).expect("clear odd folder");
+    }
+    ops.stop();
+}
+
+/// A file another program holds open stops its own move only. The result is a failure that
+/// names it, and what did move can be undone.
+#[test]
+fn a_locked_file_is_reported_as_a_failure_and_the_rest_can_be_undone() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    for locked_index in 0..3 {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let host = TestHostWindow::new(ConflictChoice::Cancel);
+        let ops = FileOperations::new();
+        assert!(ops.start(host.bridge_hwnd()));
+        let dest = dir.path().join("dest");
+        fs::create_dir(&dest).expect("dest");
+        let paths: Vec<_> = ["a.txt", "b.txt", "c.txt"]
+            .iter()
+            .map(|name| dir.path().join(name))
+            .collect();
+        for path in &paths {
+            fs::write(path, b"payload").expect("source");
+        }
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&paths[locked_index])
+            .expect("lock");
+
+        ops.enqueue(BridgeFileOpRequest {
+            sources: paths
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect(),
+            ..simple_request(BridgeFileOpKind::Move, &paths[0], &dest, "")
+        });
+        let done = host.wait_for_file_op_terminal(&ops, Duration::from_secs(20));
+        drop(lock);
+        assert_eq!(done.bridge.kind, BridgeFileOpEventKind::Completed);
+        let locked = paths[locked_index].to_string_lossy();
+        let failure = done
+            .bridge
+            .failures
+            .iter()
+            .find(|f| f.path.eq_ignore_ascii_case(&locked))
+            .expect("the locked file is named");
+        assert!(
+            describe_file_operation_failure(failure.hresult).contains("in use"),
+            "{failure:?}"
+        );
+        assert!(paths[locked_index].is_file());
+        let moved = paths.iter().filter(|p| !p.exists()).count();
+        assert_eq!(done.bridge.completed as usize, moved);
+        assert_eq!(
+            moved + done.bridge.failures.len(),
+            paths.len(),
+            "every item is either moved or reported: {:?}",
+            done.bridge.failures
+        );
+        assert_eq!(ops.can_undo(), moved > 0);
+        if moved > 0 {
+            assert!(ops.execute_undo());
+            let undone = host.wait_for_file_op_terminal(&ops, Duration::from_secs(20));
+            assert!(
+                undone.bridge.failures.is_empty(),
+                "{:?}",
+                undone.bridge.failures
+            );
+        }
+        assert!(paths.iter().all(|p| p.is_file()));
+        ops.stop();
+    }
+}
+
+/// A folder dropped into itself is refused, and that must still be reported when the other
+/// items are skipped or the conflict question is cancelled.
+#[test]
+fn a_folder_moved_into_itself_is_reported_when_the_rest_is_skipped_or_cancelled() {
+    for choice in [ConflictChoice::Skip, ConflictChoice::Cancel] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let host = TestHostWindow::new(choice);
+        let ops = FileOperations::new();
+        assert!(ops.start(host.bridge_hwnd()));
+        let dest = dir.path().join("dest");
+        fs::create_dir(&dest).expect("dest");
+        let file = dir.path().join("a.txt");
+        fs::write(&file, b"new").expect("source");
+        fs::write(dest.join("a.txt"), b"old").expect("existing");
+
+        ops.enqueue(BridgeFileOpRequest {
+            sources: vec![
+                dest.to_string_lossy().into_owned(),
+                file.to_string_lossy().into_owned(),
+            ],
+            ..simple_request(BridgeFileOpKind::Move, &file, &dest, "")
+        });
+        let done = host.wait_for_file_op_terminal(&ops, Duration::from_secs(10));
+        assert_eq!(done.bridge.failures.len(), 1, "{:?}", done.bridge);
+        assert_eq!(done.bridge.failures[0].path, dest.to_string_lossy());
+        assert_eq!(done.bridge.total, 2);
+        assert_ne!(done.bridge.percent, 100);
+        ops.stop();
+    }
+}
+
+/// A network folder has no Recycle Bin. The Shell then deletes for good without asking, so a
+/// request to recycle must stop before it does.
+#[test]
+fn nothing_is_deleted_for_good_when_there_is_no_recycle_bin() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let files: Vec<_> = ["a.txt", "b.txt"].map(|n| dir.path().join(n)).to_vec();
+    for file in &files {
+        fs::write(file, b"payload").expect("file");
+    }
+    // The administrative share of the local drive is the one network path every PC may have.
+    let shared: Vec<String> = files
+        .iter()
+        .map(|f| {
+            let path = f.to_string_lossy();
+            let (drive, rest) = path.split_once(':').expect("drive path");
+            format!(r"\\localhost\{drive}${rest}")
+        })
+        .collect();
+    if !Path::new(&shared[0]).is_file() {
+        eprintln!("skipped: no administrative share");
+        return;
+    }
+    let host = TestHostWindow::new(ConflictChoice::Cancel);
+    let ops = FileOperations::new();
+    assert!(ops.start(host.bridge_hwnd()));
+    ops.enqueue(BridgeFileOpRequest {
+        sources: shared.clone(),
+        recycle: true,
+        ..simple_request(BridgeFileOpKind::Delete, &files[0], Path::new(""), "")
+    });
+    let done = host.wait_for_file_op_terminal(&ops, Duration::from_secs(20));
+    assert!(files.iter().all(|f| f.is_file()), "{:?}", done.bridge);
+    assert_eq!(done.bridge.kind, BridgeFileOpEventKind::Completed);
+    assert_eq!(done.bridge.completed, 0);
+    let reported: Vec<_> = done.bridge.failures.iter().map(|f| &f.path).collect();
+    assert_eq!(reported, shared.iter().collect::<Vec<_>>());
+    assert!(
+        done.bridge.failures[0].details.contains("no Recycle Bin"),
+        "{:?}",
+        done.bridge.failures
+    );
+    ops.stop();
 }

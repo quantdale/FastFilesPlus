@@ -15,15 +15,16 @@ use windows::Win32::System::RestartManager::{
     CCH_RM_SESSION_KEY, RM_PROCESS_INFO, RmEndSession, RmGetList, RmRebootReasonNone,
     RmRegisterResources, RmStartSession,
 };
+use windows::Win32::UI::Shell::{
+    COPYENGINE_E_SHARING_VIOLATION_DEST, COPYENGINE_E_SHARING_VIOLATION_SRC,
+};
 use windows_core::PCWSTR;
 
 /// Maximum number of paths registered with Restart Manager in a single query.
 pub const K_MAX_RESTART_MANAGER_PATHS: usize = 16;
 
-/// `COPYENGINE_E_SHARING_VIOLATION_SRC` (`0x80270001`).
-const K_COPYENGINE_E_SHARING_VIOLATION_SRC: i32 = 0x8027_0001u32 as i32;
-/// `COPYENGINE_E_SHARING_VIOLATION_DEST` (`0x80270002`).
-const K_COPYENGINE_E_SHARING_VIOLATION_DEST: i32 = 0x8027_0002u32 as i32;
+const K_COPYENGINE_E_SHARING_VIOLATION_SRC: i32 = COPYENGINE_E_SHARING_VIOLATION_SRC.0;
+const K_COPYENGINE_E_SHARING_VIOLATION_DEST: i32 = COPYENGINE_E_SHARING_VIOLATION_DEST.0;
 
 const fn hresult_from_win32(err: u32) -> i32 {
     if err == 0 {
