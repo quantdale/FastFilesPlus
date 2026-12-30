@@ -551,6 +551,22 @@ impl FoundPath {
             Self::Nothing
         }
     }
+
+    /// The same for an item picked in a view. One that needs a sign-in counts as a file, so that
+    /// Windows is asked to open it and can say so.
+    fn look_up_picked(path: &str) -> Self {
+        const REFUSALS: [i32; 7] = [5, 86, 1219, 1244, 1326, 1327, 1331];
+        let found = Self::look_up(path);
+        if found == Self::Nothing
+            && let Err(error) = std::fs::symlink_metadata(path)
+            && error
+                .raw_os_error()
+                .is_some_and(|code| REFUSALS.contains(&code))
+        {
+            return Self::File;
+        }
+        found
+    }
 }
 
 /// A path being looked up on the network, and where the user was when it was typed.
@@ -559,9 +575,17 @@ struct PathLookup {
     path: String,
     pane_idx: usize,
     from: NavigationLocation,
+    /// An item picked in a view, not a path typed as the place to go to.
+    is_picked: bool,
 }
 
 impl PathLookup {
+    /// Whether the answer still counts once the user has gone elsewhere: a picked file opens in its
+    /// own program, wherever this window is by then.
+    fn outlives_navigation(&self, found: FoundPath) -> bool {
+        self.is_picked && found == FoundPath::File
+    }
+
     fn status(&self) -> String {
         format!("Looking for {}\u{2026}", self.path)
     }
@@ -2284,7 +2308,7 @@ impl WindowShell {
             }
             ShellAction::OpenPath(path, false) if self.is_network_path(&path) => {
                 self.drop_path_lookup();
-                self.start_path_lookup(path, FoundPath::look_up);
+                self.start_path_lookup(path, true, FoundPath::look_up_picked);
             }
             ShellAction::OpenPath(path, is_dir) => {
                 if is_dir || is_directory_on_disk(&path) {
@@ -2640,7 +2664,7 @@ impl WindowShell {
             return;
         }
         if may_finish_later && self.is_network_path(&parsed.path) {
-            self.start_path_lookup(parsed.path, FoundPath::look_up);
+            self.start_path_lookup(parsed.path, false, FoundPath::look_up);
         } else {
             let found = FoundPath::look_up(&parsed.path);
             self.open_found_path(&parsed.path, found);
@@ -2672,11 +2696,12 @@ impl WindowShell {
             })
     }
 
-    fn start_path_lookup(&mut self, path: String, look_up: fn(&str) -> FoundPath) {
+    fn start_path_lookup(&mut self, path: String, is_picked: bool, look_up: fn(&str) -> FoundPath) {
         let lookup = PathLookup {
             path,
             pane_idx: self.workspace.active_pane_index().min(1),
             from: location_of(self.workspace.active_context()),
+            is_picked,
         };
         let actions = Arc::clone(&self.actions);
         let hwnd = self.hwnd.0 as usize;
@@ -2724,13 +2749,13 @@ impl WindowShell {
 
     /// Opens what was found, unless the user has gone elsewhere since.
     fn finish_path_lookup(&mut self, lookup: &PathLookup, found: FoundPath) {
-        if self.path_lookup.as_ref() != Some(lookup) {
-            return;
+        let is_awaited = self.path_lookup.as_ref() == Some(lookup);
+        if is_awaited {
+            self.drop_path_lookup();
         }
-        self.drop_path_lookup();
-        if self.workspace.active_pane_index().min(1) == lookup.pane_idx
-            && location_of(self.workspace.active_context()) == lookup.from
-        {
+        let is_here = self.workspace.active_pane_index().min(1) == lookup.pane_idx
+            && location_of(self.workspace.active_context()) == lookup.from;
+        if lookup.outlives_navigation(found) || (is_awaited && is_here) {
             self.open_found_path(&lookup.path, found);
         }
     }
@@ -9819,20 +9844,20 @@ mod tests {
         assert!(shell.is_network_path(r"\\server\share"));
         assert!(!shell.is_network_path(r"C:\Work"));
 
-        shell.start_path_lookup(r"\\server\share".to_owned(), |_| FoundPath::Nothing);
+        shell.start_path_lookup(r"\\server\share".to_owned(), false, |_| FoundPath::Nothing);
         assert!(shell.transient_status.starts_with("Looking for"));
         answer(&mut shell);
         assert_eq!(shell.transient_status, r"Path not found: \\server\share");
         assert_eq!(location_of(shell.workspace.active_context()), shown);
 
-        shell.start_path_lookup(r"\\server\share".to_owned(), |_| FoundPath::Folder);
+        shell.start_path_lookup(r"\\server\share".to_owned(), false, |_| FoundPath::Folder);
         answer(&mut shell);
         assert_eq!(shell.transient_status, "");
         let opened = location_of(shell.workspace.active_context());
         assert_eq!(opened.path(), r"\\server\share");
 
         // Whoever has gone elsewhere stays there.
-        shell.start_path_lookup(r"\\server\late".to_owned(), |_| FoundPath::Folder);
+        shell.start_path_lookup(r"\\server\late".to_owned(), false, |_| FoundPath::Folder);
         shell.navigate_to_input("This PC", true);
         assert_eq!(shell.transient_status, "");
         let elsewhere = location_of(shell.workspace.active_context());
@@ -9840,24 +9865,37 @@ mod tests {
         assert_eq!(location_of(shell.workspace.active_context()), elsewhere);
 
         // Nor does it open in another tab that shows the same place, or over a search.
-        shell.start_path_lookup(r"\\server\tab".to_owned(), |_| FoundPath::Folder);
+        shell.start_path_lookup(r"\\server\tab".to_owned(), false, |_| FoundPath::Folder);
         shell.execute_action(ShellAction::NewTab(None));
         shell.workspace.navigate(elsewhere.clone());
         answer(&mut shell);
         assert_eq!(location_of(shell.workspace.active_context()), elsewhere);
 
-        shell.start_path_lookup(r"\\server\search".to_owned(), |_| FoundPath::Folder);
+        shell.start_path_lookup(r"\\server\search".to_owned(), false, |_| FoundPath::Folder);
         shell.on_search_query_changed("report");
         answer(&mut shell);
         assert_eq!(location_of(shell.workspace.active_context()), elsewhere);
         assert_eq!(shell.panes[0].search_state.query, "report");
 
         // A search that is only repeated, as after a change on the disk, is not in its way.
-        shell.start_path_lookup(r"\\server\share".to_owned(), |_| FoundPath::Folder);
+        shell.start_path_lookup(r"\\server\share".to_owned(), false, |_| FoundPath::Folder);
         shell.execute_pane_search(0, "report");
         answer(&mut shell);
         let opened = location_of(shell.workspace.active_context());
         assert_eq!(opened.path(), r"\\server\share");
+
+        // A picked file opens even if another one was picked, or another place shown, meanwhile.
+        let mut lookup = PathLookup {
+            path: String::new(),
+            pane_idx: 0,
+            from: opened.clone(),
+            is_picked: true,
+        };
+        assert!(lookup.outlives_navigation(FoundPath::File));
+        assert!(!lookup.outlives_navigation(FoundPath::Folder));
+        assert!(!lookup.outlives_navigation(FoundPath::Nothing));
+        lookup.is_picked = false;
+        assert!(!lookup.outlives_navigation(FoundPath::File));
 
         // An item picked on Home and the like; this path only looks like one of a server.
         let windows = std::env::var("SystemRoot").expect("SystemRoot");
