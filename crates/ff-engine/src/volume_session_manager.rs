@@ -101,8 +101,8 @@ struct VolumeSession {
     /// finish: it has seen other files, and finishing it would remove the rest.
     reconcile_pass_id: u64,
     reconcile_failed: bool,
-    /// The rules changed while a scan was running, which has left files out by the old ones.
-    rules_changed_during_scan: bool,
+    /// The rules have changed since the last full scan began, which left files out by the old ones.
+    rules_changed: bool,
     /// Mirrors the durable marker: only a full reconciliation may complete this volume.
     recovery_pending: bool,
     journal_opening: bool,
@@ -118,12 +118,12 @@ struct VolumeSession {
 impl VolumeSession {
     fn begin_reconciliation_pass(&mut self, pipeline: &IndexPipeline) {
         self.reconcile_pass_id = pipeline.begin_crawl_reconciliation_pass(self.volume_row_id);
-        self.rules_changed_during_scan = false;
+        self.rules_changed = false;
     }
 
     /// After a complete scan: asks for another one if the rules changed meanwhile.
     fn rescan_for_changed_rules(&mut self) -> bool {
-        let needed = std::mem::take(&mut self.rules_changed_during_scan);
+        let needed = std::mem::take(&mut self.rules_changed);
         if needed {
             self.reconcile_failed = true;
             self.retry = RetryState {
@@ -428,6 +428,8 @@ impl VolumeSessionManager {
                 if changed {
                     any_rule_changed = true;
                 }
+                // Stays set until a scan begins from the start, however long that has to wait.
+                session.rules_changed |= new_setting.rules != session.setting.rules;
                 session.setting = new_setting;
                 self.pipeline
                     .set_volume_rules(session.volume_row_id, session.setting.clone());
@@ -452,9 +454,8 @@ impl VolumeSessionManager {
                         session.journal_generation = session.journal_generation.wrapping_add(1);
                     }
                     session.journal_retry = RetryState::default();
-                } else if changed && session.scan_active {
-                    session.rules_changed_during_scan = true;
                 } else if changed
+                    && !session.scan_active
                     && active
                     && !globally_paused
                     && !paused_drives.contains(&ascii_upper_u16(session.drive_letter))
@@ -1087,7 +1088,7 @@ impl VolumeSessionManager {
                     reconciling: false,
                     reconcile_pass_id: 0,
                     reconcile_failed: false,
-                    rules_changed_during_scan: false,
+                    rules_changed: false,
                     recovery_pending: meta.as_ref().is_some_and(|m| m.recovery_pending),
                     journal_opening: false,
                     journal_active: false,
@@ -2248,7 +2249,11 @@ fn enqueue_session_activation(
         return;
     }
     // A pause or reconnect ends the coverage of an unfinished reconciliation, so it starts over.
-    let reconcile = session.recovery_pending || session.reconciling || session.reconcile_failed;
+    // Going on from the cursor would not find what the old rules left out before it.
+    let reconcile = session.recovery_pending
+        || session.reconciling
+        || session.reconcile_failed
+        || session.rules_changed;
     if session.scan_complete && !reconcile {
         if !session.journal_active
             && !session.journal_opening
@@ -2797,9 +2802,41 @@ mod tests {
         let mut guard = engine.manager.state.lock();
         let session = guard.sessions_by_ephemeral.get_mut(&K_J5_VOLUME.0).unwrap();
         assert_eq!(session.retry.phase, RetryPhase::Immediate);
-        assert!(!session.rules_changed_during_scan, "asked for only once");
+        assert!(!session.rules_changed, "asked for only once");
         drop(guard);
         engine.pipeline.close();
+    }
+
+    #[test]
+    fn a_rule_edit_during_a_pause_leads_to_a_full_scan_on_resume() {
+        for finished in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let engine = J5Engine::open(&dir.path().join("rules.db"));
+            engine.connect();
+            engine.serve_scan((!finished).then_some(1));
+            engine.manager.set_paused(true);
+            engine
+                .manager
+                .state
+                .lock()
+                .sessions_by_ephemeral
+                .get_mut(&K_J5_VOLUME.0)
+                .unwrap()
+                .setting
+                .rules = vec![ff_protocol::settings::DirectoryRule {
+                path: "Z:\\Other".to_owned(),
+                include: false,
+            }];
+            engine.manager.reload_settings();
+            assert!(!engine.state().scan_active, "still paused");
+            engine.manager.set_paused(false);
+            let state = engine.state();
+            assert!(state.scan_active && state.reconciling, "{finished}");
+            assert!(engine.session_cursor().is_empty(), "from the start");
+            engine.serve_scan(None);
+            assert!(engine.state().scan_complete && !engine.state().reconcile_failed);
+            engine.pipeline.close();
+        }
     }
 
     /// The crawler may start its own pass on the volume while the service scans it. Finishing the
