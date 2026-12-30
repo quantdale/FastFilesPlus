@@ -15,9 +15,16 @@ pub struct ConnectionRegistry {
 
 #[derive(Debug, Default)]
 struct RegistryInner {
-    next_journal_lease_token: u64,
-    volume_scan_owners: BTreeMap<u32, ConnectionId>,
+    next_lease_token: u64,
+    volume_scan_owners: BTreeMap<u32, (ConnectionId, u64)>,
     usn_journal_owners: BTreeMap<u32, (ConnectionId, u64)>,
+}
+
+impl RegistryInner {
+    fn take_lease_token(&mut self) -> u64 {
+        self.next_lease_token = self.next_lease_token.wrapping_add(1).max(1);
+        self.next_lease_token
+    }
 }
 
 impl ConnectionRegistry {
@@ -26,23 +33,63 @@ impl ConnectionRegistry {
         Self::default()
     }
 
-    /// Grants scan ownership to `owner` if unowned or already owned by `owner`.
-    pub fn try_mark_volume_scan_started(&self, owner: ConnectionId, volume_id: VolumeId) -> bool {
+    /// Grants scan ownership to `owner` if unowned or already owned by `owner`, returning a unique
+    /// lease token with which the worker gives it up when the scan ends.
+    pub fn try_acquire_volume_scan_lease(
+        &self,
+        owner: ConnectionId,
+        volume_id: VolumeId,
+    ) -> Option<u64> {
         let mut guard = self.inner.lock();
-        if let Some(&existing) = guard.volume_scan_owners.get(&volume_id.0)
+        if let Some(&(existing, _)) = guard.volume_scan_owners.get(&volume_id.0)
             && existing != owner
         {
+            return None;
+        }
+        let token = guard.take_lease_token();
+        guard.volume_scan_owners.insert(volume_id.0, (owner, token));
+        Some(token)
+    }
+
+    /// Grants scan ownership to `owner` if unowned or already owned by `owner`.
+    pub fn try_mark_volume_scan_started(&self, owner: ConnectionId, volume_id: VolumeId) -> bool {
+        self.try_acquire_volume_scan_lease(owner, volume_id)
+            .is_some()
+    }
+
+    /// Releases scan ownership iff `(owner, lease_token)` still matches the active lease.
+    pub fn release_volume_scan_lease(
+        &self,
+        owner: ConnectionId,
+        volume_id: VolumeId,
+        lease_token: u64,
+    ) -> bool {
+        let mut guard = self.inner.lock();
+        if guard.volume_scan_owners.get(&volume_id.0) != Some(&(owner, lease_token)) {
             return false;
         }
-        guard.volume_scan_owners.insert(volume_id.0, owner);
+        guard.volume_scan_owners.remove(&volume_id.0);
         true
+    }
+
+    /// Returns `true` if another connection is scanning `volume_id`.
+    #[must_use]
+    pub fn is_volume_scan_owned_by_other(
+        &self,
+        requester: ConnectionId,
+        volume_id: VolumeId,
+    ) -> bool {
+        matches!(
+            self.inner.lock().volume_scan_owners.get(&volume_id.0),
+            Some(&(existing, _)) if existing != requester
+        )
     }
 
     /// Releases scan ownership iff `requester` currently owns `volume_id`.
     pub fn try_stop_volume_scan(&self, requester: ConnectionId, volume_id: VolumeId) -> bool {
         let mut guard = self.inner.lock();
         match guard.volume_scan_owners.get(&volume_id.0) {
-            Some(&existing) if existing == requester => {
+            Some(&(existing, _)) if existing == requester => {
                 guard.volume_scan_owners.remove(&volume_id.0);
                 true
             }
@@ -63,8 +110,7 @@ impl ConnectionRegistry {
         {
             return None;
         }
-        guard.next_journal_lease_token = guard.next_journal_lease_token.wrapping_add(1).max(1);
-        let token = guard.next_journal_lease_token;
+        let token = guard.take_lease_token();
         guard.usn_journal_owners.insert(volume_id.0, (owner, token));
         Some(token)
     }
@@ -135,7 +181,7 @@ impl ConnectionRegistry {
         let mut guard = self.inner.lock();
         guard
             .volume_scan_owners
-            .retain(|_, &mut entry_owner| entry_owner != owner);
+            .retain(|_, &mut (entry_owner, _)| entry_owner != owner);
         guard
             .usn_journal_owners
             .retain(|_, &mut (entry_owner, _)| entry_owner != owner);
@@ -165,5 +211,19 @@ mod tests {
 
         reg.teardown_connection(10);
         assert!(reg.try_mark_usn_journal_opened(20, v2));
+    }
+
+    #[test]
+    fn e4_finished_scan_gives_the_volume_up_but_not_to_its_own_successor() {
+        let reg = ConnectionRegistry::new();
+        let volume = VolumeId(3);
+        let first = reg.try_acquire_volume_scan_lease(10, volume).unwrap();
+        let restarted = reg.try_acquire_volume_scan_lease(10, volume).unwrap();
+        // The replaced worker ends late and must not free the running scan.
+        assert!(!reg.release_volume_scan_lease(10, volume, first));
+        assert!(reg.is_volume_scan_owned_by_other(20, volume));
+        assert!(reg.release_volume_scan_lease(10, volume, restarted));
+        assert!(!reg.is_volume_scan_owned_by_other(20, volume));
+        assert!(reg.try_mark_volume_scan_started(20, volume));
     }
 }

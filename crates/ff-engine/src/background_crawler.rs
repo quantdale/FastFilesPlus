@@ -11,20 +11,20 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use ff_indexstore::identity::VolumeRowId;
+use ff_indexstore::identity::{FileId, VolumeKey, VolumeRowId};
 use ff_protocol::records::{MftRecordFixedV2, MftRecordV2};
 use ff_protocol::settings::{VolumeSetting, is_path_included, load_settings};
 use parking_lot::{Condvar, Mutex};
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, ERROR_PATH_NOT_FOUND, FILETIME,
-    GetLastError, INVALID_HANDLE_VALUE, MAX_PATH,
+    GetLastError, HANDLE, INVALID_HANDLE_VALUE, MAX_PATH,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL,
-    FILE_ID_EXTD_DIR_INFO, FILE_LIST_DIRECTORY, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FileIdExtdDirectoryInfo, GetDriveTypeW, GetFileInformationByHandle,
-    GetFileInformationByHandleEx, GetLogicalDrives, OPEN_EXISTING,
+    FILE_ID_EXTD_DIR_INFO, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FileIdExtdDirectoryInfo, FileIdInfo, GetDriveTypeW,
+    GetFileInformationByHandle, GetFileInformationByHandleEx, GetLogicalDrives, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Environment::GetEnvironmentVariableW;
 use windows_sys::Win32::System::Threading::{
@@ -35,6 +35,10 @@ use crate::index_pipeline::IndexPipeline;
 use crate::volume_identity::resolve_volume_key_for_drive_letter;
 use crate::volume_session_manager::VolumeSessionManager;
 use crate::win32_util::{RawHandleGuard, extended_api_path_u16, to_wide_nul, wide_to_string};
+
+mod folder_sync;
+
+use folder_sync::{ChangedFolders, FileLocation};
 
 const DRIVE_FIXED: u32 = 3;
 const K_SHALLOW_PASS_MAX_DEPTH: usize = 3;
@@ -226,6 +230,40 @@ struct CrawledDirEntry {
     name_u16: Vec<u16>,
 }
 
+impl CrawledDirEntry {
+    fn to_record(&self, file_ref: u64, parent_ref: u64) -> MftRecordV2 {
+        MftRecordV2 {
+            fixed: MftRecordFixedV2 {
+                file_reference_number: file_ref,
+                parent_file_reference_number: parent_ref,
+                creation_time: self.creation_time,
+                last_modified_time: self.last_modified_time,
+                last_access_time: self.last_access_time,
+                size_bytes: self.size_bytes,
+                allocated_size_bytes: self.allocated_size_bytes,
+                file_attributes: self.attributes,
+                file_name_length_chars: u16::try_from(self.name_u16.len()).unwrap_or(u16::MAX),
+            },
+            file_name: self.name_u16.clone(),
+        }
+    }
+}
+
+fn join_path(dir: &[u16], name: &[u16]) -> Vec<u16> {
+    let mut path = Vec::with_capacity(dir.len() + 1 + name.len());
+    path.extend_from_slice(dir);
+    if !path.ends_with(&[b'\\' as u16]) {
+        path.push(b'\\' as u16);
+    }
+    path.extend_from_slice(name);
+    path
+}
+
+fn split_file_id(id: [u8; 16]) -> (u64, u64) {
+    let id = u128::from_le_bytes(id);
+    (id as u64, (id >> 64) as u64)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DirOpenError {
     AccessDenied,
@@ -244,10 +282,16 @@ trait DirPageStream {
     fn next_page(&mut self) -> DirPageRead;
 }
 
+type OpenedDir = (Option<[u8; 16]>, Box<dyn DirPageStream>);
+
 trait CrawlDirSource: Send + Sync {
-    fn open_dir(&self, path: &[u16])
-    -> Result<(Option<u64>, Box<dyn DirPageStream>), DirOpenError>;
-    fn query_dir_id(&self, path: &[u16]) -> Option<u64>;
+    /// Opens a directory for listing, with the 128-bit identity of what was opened.
+    fn open_dir(&self, path: &[u16]) -> Result<OpenedDir, DirOpenError>;
+    fn query_dir_id(&self, path: &[u16]) -> Option<[u8; 16]>;
+    /// Whether `drive_letter` still leads to the readable volume identified by `key`.
+    fn volume_present(&self, drive_letter: u16, key: &VolumeKey) -> bool;
+    /// Finds where file `id`, no longer listed in its folder, is now.
+    fn locate_file(&self, drive_letter: u16, id: [u8; 16]) -> FileLocation;
 }
 
 struct Win32DirPageStream {
@@ -363,10 +407,7 @@ impl DirPageStream for Win32DirPageStream {
 struct Win32CrawlDirSource;
 
 impl CrawlDirSource for Win32CrawlDirSource {
-    fn open_dir(
-        &self,
-        path: &[u16],
-    ) -> Result<(Option<u64>, Box<dyn DirPageStream>), DirOpenError> {
+    fn open_dir(&self, path: &[u16]) -> Result<OpenedDir, DirOpenError> {
         let mut ext_path = extended_api_path_u16(path);
         ext_path.push(0);
         // SAFETY: `ext_path` is NUL-terminated; opens directory metadata-only with no recall.
@@ -393,7 +434,7 @@ impl CrawlDirSource for Win32CrawlDirSource {
         let Some(handle) = RawHandleGuard::from_raw(raw_handle) else {
             return Err(DirOpenError::Other(0));
         };
-        let handle_id = query_handle_file_id_u64(handle.as_raw());
+        let handle_id = query_handle_file_id(handle.as_raw());
         let dir_buffer = Box::new(AlignedDirBuffer {
             bytes: [0u8; K_DIR_INFO_BUFFER_BYTES],
         });
@@ -403,8 +444,16 @@ impl CrawlDirSource for Win32CrawlDirSource {
         ))
     }
 
-    fn query_dir_id(&self, path: &[u16]) -> Option<u64> {
-        query_directory_file_id_u64(path)
+    fn query_dir_id(&self, path: &[u16]) -> Option<[u8; 16]> {
+        query_directory_file_id(path)
+    }
+
+    fn volume_present(&self, drive_letter: u16, key: &VolumeKey) -> bool {
+        resolve_volume_key_for_drive_letter(drive_letter).as_ref() == Some(key)
+    }
+
+    fn locate_file(&self, drive_letter: u16, id: [u8; 16]) -> FileLocation {
+        folder_sync::locate_file(drive_letter, id)
     }
 }
 
@@ -425,11 +474,15 @@ struct CrawlerState {
     settings_generation: u64,
     drive_schedules: HashMap<u16, DriveScheduleState>,
     fallback_ids: HashMap<VolumeRowId, FallbackIdTable>,
+    /// Drives the crawler indexes, by letter, with the settings generation they were found under.
+    known_drives: HashMap<u16, (u64, DriveWork)>,
     last_publish: Option<Instant>,
 }
 
+#[derive(Clone)]
 struct DriveWork {
     drive_letter: u16,
+    volume_key: VolumeKey,
     volume_row_id: VolumeRowId,
     root_frn: u64,
     setting: VolumeSetting,
@@ -448,6 +501,10 @@ pub struct BackgroundVolumeCrawler {
     paused_drives_mask: AtomicU32,
     stopping: AtomicBool,
     worker_thread: Mutex<Option<JoinHandle<()>>>,
+    /// Folders whose watcher reported a change, read one at a time by `folder_sync_thread`.
+    changed_folders: Mutex<ChangedFolders>,
+    changed_cv: Condvar,
+    folder_sync_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Drop for BackgroundVolumeCrawler {
@@ -479,6 +536,9 @@ impl BackgroundVolumeCrawler {
             paused_drives_mask: AtomicU32::new(0),
             stopping: AtomicBool::new(false),
             worker_thread: Mutex::new(None),
+            changed_folders: Mutex::new(ChangedFolders::default()),
+            changed_cv: Condvar::new(),
+            folder_sync_thread: Mutex::new(None),
         }
     }
 
@@ -503,6 +563,11 @@ impl BackgroundVolumeCrawler {
             .spawn(move || crawler.coordinator_loop())
             .ok();
         *self.worker_thread.lock() = handle;
+        let crawler = Arc::clone(self);
+        *self.folder_sync_thread.lock() = thread::Builder::new()
+            .name("ff-folder-sync".to_owned())
+            .spawn(move || crawler.folder_sync_loop())
+            .ok();
     }
 
     pub fn stop(&self) {
@@ -514,8 +579,16 @@ impl BackgroundVolumeCrawler {
             }
             self.wake_cv.notify_all();
         }
-        if let Some(handle) = self.worker_thread.lock().take() {
-            let _ = handle.join();
+        {
+            // Held so that the thread is either waiting, or yet to see that it must stop.
+            let _guard = self.changed_folders.lock();
+            self.changed_cv.notify_all();
+        }
+        for thread in [&self.worker_thread, &self.folder_sync_thread] {
+            let handle = thread.lock().take();
+            if let Some(handle) = handle {
+                let _ = handle.join();
+            }
         }
     }
 
@@ -524,6 +597,7 @@ impl BackgroundVolumeCrawler {
             let mut guard = self.state.lock();
             guard.settings_generation = guard.settings_generation.wrapping_add(1);
             guard.drive_schedules.clear();
+            guard.known_drives.clear();
             self.settings_generation_atomic
                 .store(guard.settings_generation, Ordering::Release);
         }
@@ -627,6 +701,7 @@ impl BackgroundVolumeCrawler {
                 }
             };
             let drives = self.discover_eligible_drives(indexing_settings);
+            self.remember_drives(&drives, settings_gen);
 
             if drives.is_empty() {
                 last_idle_signature = Some(idle_sig);
@@ -656,6 +731,9 @@ impl BackgroundVolumeCrawler {
                     && !self.should_yield(work.drive_letter, settings_gen)
                     && let Some((seed_records, target_frn)) = build_root_and_ancestor_chain(
                         self.dir_source.as_ref(),
+                        &|id, parent, name| {
+                            self.resolve_entry_file_ref(work.volume_row_id, id, parent, name)
+                        },
                         work.drive_letter,
                         work.root_frn,
                         &user_profile,
@@ -679,6 +757,7 @@ impl BackgroundVolumeCrawler {
                             settings_gen,
                             &confirmed_shallow,
                             false,
+                            &mut Vec::new(),
                         );
                     }
                 }
@@ -712,6 +791,7 @@ impl BackgroundVolumeCrawler {
                     settings_gen,
                     &confirmed_shallow,
                     false,
+                    &mut Vec::new(),
                 );
             }
 
@@ -727,12 +807,7 @@ impl BackgroundVolumeCrawler {
                     }
                     let crawler = Arc::clone(self);
                     let confirmed_ref = Arc::clone(&confirmed_shallow);
-                    let w = DriveWork {
-                        drive_letter: work.drive_letter,
-                        volume_row_id: work.volume_row_id,
-                        root_frn: work.root_frn,
-                        setting: work.setting.clone(),
-                    };
+                    let w = work.clone();
                     handles.push(
                         thread::Builder::new()
                             .name(format!(
@@ -801,6 +876,7 @@ impl BackgroundVolumeCrawler {
         let root = vec![work.drive_letter, b':' as u16, b'\\' as u16];
         let mut queue = VecDeque::new();
         queue.push_back((root, 0usize, work.root_frn));
+        let mut unread_dirs = Vec::new();
         let outcome = self.crawl_bfs(
             work,
             queue,
@@ -809,66 +885,96 @@ impl BackgroundVolumeCrawler {
             settings_gen,
             confirmed_shallow,
             true,
+            &mut unread_dirs,
         );
-        self.finalize_drive_pass(work, outcome, settings_gen, pass_id, now)
+        self.finalize_drive_pass(work, outcome, &unread_dirs, settings_gen, pass_id, now)
     }
 
     fn finalize_drive_pass(
         &self,
         work: &DriveWork,
         outcome: CrawlOutcome,
+        unread_dirs: &[u64],
         settings_gen: u64,
         pass_id: u64,
         now: Instant,
     ) -> CrawlOutcome {
         let final_outcome = match outcome {
-            CrawlOutcome::Complete => {
-                if self.should_yield(work.drive_letter, settings_gen) {
-                    self.pipeline
-                        .abort_crawl_reconciliation_pass(work.volume_row_id, pass_id);
-                    CrawlOutcome::Interrupted
-                } else {
-                    let recon = self
-                        .pipeline
-                        .finish_crawl_reconciliation_pass(work.volume_row_id, pass_id);
-                    let now_secs = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map_or(0, |d| d.as_secs());
-                    // The crawl covered the whole volume and swept absent rows, so it also settles a
-                    // recovery that a privileged scan left pending.
-                    if recon == crate::index_pipeline::ReconciliationPassOutcome::Completed
-                        && self.pipeline.complete_reconciliation_metadata(
-                            work.volume_row_id,
-                            now_secs,
-                            None,
-                        )
-                    {
-                        self.trigger_publish(true);
-                        CrawlOutcome::Complete
-                    } else {
-                        CrawlOutcome::Failed {
-                            root_failed: false,
-                            store_write_failed: true,
-                        }
-                    }
-                }
+            CrawlOutcome::Complete | CrawlOutcome::Partial { .. } => {
+                self.sweep_drive_pass(work, outcome, unread_dirs, settings_gen, pass_id)
             }
-            CrawlOutcome::Partial { .. } => {
-                // Retain committed rows and publish partial progress, but NEVER prune absences
-                // or claim `mark_scan_complete` when coverage was incomplete.
-                self.pipeline
-                    .abort_crawl_reconciliation_pass(work.volume_row_id, pass_id);
-                self.trigger_publish(true);
-                outcome
-            }
-            other => {
-                self.pipeline
-                    .abort_crawl_reconciliation_pass(work.volume_row_id, pass_id);
-                other
-            }
+            other => other,
         };
+        // A pass that was swept is already gone; every other ending discards its evidence here.
+        self.pipeline
+            .abort_crawl_reconciliation_pass(work.volume_row_id, pass_id);
+        if matches!(
+            final_outcome,
+            CrawlOutcome::Complete | CrawlOutcome::Partial { .. }
+        ) {
+            self.trigger_publish(true);
+        }
         self.record_drive_outcome(work.drive_letter, final_outcome, now);
         final_outcome
+    }
+
+    /// Removes the rows a finished crawl did not see, except those below `unread_dirs`: the crawl
+    /// learned nothing about what those directories hold. Nothing is removed when the volume is gone.
+    fn sweep_drive_pass(
+        &self,
+        work: &DriveWork,
+        outcome: CrawlOutcome,
+        unread_dirs: &[u64],
+        settings_gen: u64,
+        pass_id: u64,
+    ) -> CrawlOutcome {
+        let should_stop = || self.should_yield(work.drive_letter, settings_gen);
+        if should_stop() {
+            return CrawlOutcome::Interrupted;
+        }
+        if !self
+            .dir_source
+            .volume_present(work.drive_letter, &work.volume_key)
+        {
+            return CrawlOutcome::Failed {
+                root_failed: true,
+                store_write_failed: false,
+            };
+        }
+        let unread: Vec<FileId> = unread_dirs.iter().map(|&d| FileId::from_ntfs(d)).collect();
+        let swept = self.pipeline.retain_subtrees_in_crawl_pass(
+            work.volume_row_id,
+            pass_id,
+            &unread,
+            &should_stop,
+        ) && self
+            .pipeline
+            .finish_crawl_reconciliation_pass(work.volume_row_id, pass_id)
+            == crate::index_pipeline::ReconciliationPassOutcome::Completed;
+        if !swept && should_stop() {
+            return CrawlOutcome::Interrupted;
+        }
+        if outcome != CrawlOutcome::Complete {
+            // Incomplete coverage never claims a finished scan, swept or not.
+            return outcome;
+        }
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        // The crawl covered the whole volume and swept absent rows, so it also settles a recovery
+        // that a privileged scan left pending.
+        if swept
+            && self
+                .pipeline
+                .complete_reconciliation_metadata(work.volume_row_id, now_secs, None)
+        {
+            CrawlOutcome::Complete
+        } else {
+            CrawlOutcome::Failed {
+                root_failed: false,
+                store_write_failed: true,
+            }
+        }
     }
 
     fn record_drive_outcome(&self, drive_letter: u16, outcome: CrawlOutcome, now: Instant) {
@@ -911,6 +1017,17 @@ impl BackgroundVolumeCrawler {
             CrawlOutcome::Interrupted => {
                 // Do not mark complete or defer; eligible immediately once unpaused/resumed.
                 guard.drive_schedules.remove(&drive_letter);
+            }
+        }
+    }
+
+    fn remember_drives(&self, drives: &[DriveWork], settings_gen: u64) {
+        let mut guard = self.state.lock();
+        if guard.settings_generation == settings_gen {
+            for work in drives {
+                guard
+                    .known_drives
+                    .insert(work.drive_letter, (settings_gen, work.clone()));
             }
         }
     }
@@ -962,9 +1079,11 @@ impl BackgroundVolumeCrawler {
                 self.pipeline.set_volume_rules(row_id, setting);
                 continue;
             }
+            let root_path = [drive, b':' as u16, b'\\' as u16];
             let root_frn = self
                 .dir_source
-                .query_dir_id(&[drive, b':' as u16, b'\\' as u16])
+                .query_dir_id(&root_path)
+                .and_then(|id| self.resolve_entry_file_ref(row_id, id, &root_path, &[]))
                 .unwrap_or(K_NTFS_DEFAULT_ROOT_FRN);
 
             let now_ts = SystemTime::now()
@@ -976,6 +1095,7 @@ impl BackgroundVolumeCrawler {
 
             out.push(DriveWork {
                 drive_letter: drive,
+                volume_key: key,
                 volume_row_id: row_id,
                 root_frn,
                 setting: setting.without_system_folder_rules(),
@@ -991,20 +1111,7 @@ impl BackgroundVolumeCrawler {
         parent_path: &[u16],
         name_u16: &[u16],
     ) -> Option<u64> {
-        let id_low = u64::from_le_bytes([
-            file_id[0], file_id[1], file_id[2], file_id[3], file_id[4], file_id[5], file_id[6],
-            file_id[7],
-        ]);
-        let id_high = u64::from_le_bytes([
-            file_id[8],
-            file_id[9],
-            file_id[10],
-            file_id[11],
-            file_id[12],
-            file_id[13],
-            file_id[14],
-            file_id[15],
-        ]);
+        let (id_low, id_high) = split_file_id(file_id);
         if id_low != 0 && id_high == 0 && (id_low & K_SYNTHETIC_PARENT_BASE) == 0 {
             return Some(id_low);
         }
@@ -1031,6 +1138,7 @@ impl BackgroundVolumeCrawler {
         settings_gen: u64,
         confirmed_shallow: &Arc<Mutex<HashMap<VolumeRowId, HashSet<u64>>>>,
         is_deep_phase: bool,
+        unread_dirs: &mut Vec<u64>,
     ) -> CrawlOutcome {
         let mut visited_dirs = 0usize;
         let mut seen_in_pass: HashSet<u64> = HashSet::new();
@@ -1099,37 +1207,35 @@ impl BackgroundVolumeCrawler {
             }
 
             let is_root = depth == 0;
-            let (opened_handle_id, mut page_stream) = match self.dir_source.open_dir(&dir_path) {
+            let (_, mut page_stream) = match self.dir_source.open_dir(&dir_path) {
                 Ok(pair) => pair,
-                Err(DirOpenError::AccessDenied) => {
-                    if is_root {
+                Err(err) => {
+                    // Every path stops resolving when the drive goes away, which must not read as
+                    // "everything was deleted".
+                    if is_root
+                        || (err != DirOpenError::AccessDenied
+                            && !self
+                                .dir_source
+                                .volume_present(work.drive_letter, &work.volume_key))
+                    {
                         root_failed = true;
-                    } else {
-                        inaccessible_children += 1;
+                        break;
                     }
-                    continue;
-                }
-                Err(DirOpenError::NotFound) => {
-                    if is_root {
-                        root_failed = true;
+                    match err {
+                        DirOpenError::AccessDenied => inaccessible_children += 1,
+                        // Deleted or renamed since its parent was listed. A renamed one still has its
+                        // contents; a deleted one drops out of the next pass with its parent's entry.
+                        DirOpenError::NotFound => {}
+                        DirOpenError::Other(_) => read_errors += 1,
                     }
-                    continue;
-                }
-                Err(DirOpenError::Other(_)) => {
-                    if is_root {
-                        root_failed = true;
-                    } else {
-                        read_errors += 1;
-                    }
+                    unread_dirs.push(parent_ref);
                     continue;
                 }
             };
 
-            let dir_frn = if parent_ref != 0 && (parent_ref & K_SYNTHETIC_PARENT_BASE) == 0 {
-                parent_ref
-            } else {
-                opened_handle_id.unwrap_or(parent_ref)
-            };
+            // Children hang below the ID their directory's own row was stored under. ReFS directories
+            // have 128-bit IDs, so that is not the 64-bit index their handle reports.
+            let dir_frn = parent_ref;
             if !seen_in_pass.insert(dir_frn) {
                 continue;
             }
@@ -1184,22 +1290,7 @@ impl BackgroundVolumeCrawler {
                             let is_reparse = (entry.attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
 
                             if !skip_duplicate_files {
-                                let name_len =
-                                    u16::try_from(entry.name_u16.len()).unwrap_or(u16::MAX);
-                                batch.push(MftRecordV2 {
-                                    fixed: MftRecordFixedV2 {
-                                        file_reference_number: file_ref,
-                                        parent_file_reference_number: dir_frn,
-                                        creation_time: entry.creation_time,
-                                        last_modified_time: entry.last_modified_time,
-                                        last_access_time: entry.last_access_time,
-                                        size_bytes: entry.size_bytes,
-                                        allocated_size_bytes: entry.allocated_size_bytes,
-                                        file_attributes: entry.attributes,
-                                        file_name_length_chars: name_len,
-                                    },
-                                    file_name: entry.name_u16.clone(),
-                                });
+                                batch.push(entry.to_record(file_ref, dir_frn));
                             }
 
                             if is_dir
@@ -1207,13 +1298,7 @@ impl BackgroundVolumeCrawler {
                                 && depth < max_depth
                                 && !seen_in_pass.contains(&file_ref)
                             {
-                                let mut child_path =
-                                    Vec::with_capacity(dir_path.len() + 1 + entry.name_u16.len());
-                                child_path.extend_from_slice(&dir_path);
-                                if !child_path.ends_with(&[b'\\' as u16]) {
-                                    child_path.push(b'\\' as u16);
-                                }
-                                child_path.extend_from_slice(&entry.name_u16);
+                                let child_path = join_path(&dir_path, &entry.name_u16);
                                 queue.push_back((child_path, depth + 1, file_ref));
                             }
 
@@ -1232,6 +1317,9 @@ impl BackgroundVolumeCrawler {
                 }
             }
 
+            if !dir_read_ok || dir_unresolved {
+                unread_dirs.push(dir_frn);
+            }
             if !is_deep_phase && dir_read_ok && dir_write_ok && !dir_unresolved {
                 pending_confirmed_dirs.push(dir_frn);
             }
@@ -1300,6 +1388,7 @@ fn make_dir_record_v2(frn: u64, parent_frn: u64, name: &[u16]) -> MftRecordV2 {
 
 fn build_root_and_ancestor_chain(
     dir_source: &dyn CrawlDirSource,
+    resolve_id: &dyn Fn([u8; 16], &[u16], &[u16]) -> Option<u64>,
     drive_letter: u16,
     root_frn: u64,
     target_dir: &[u16],
@@ -1326,8 +1415,10 @@ fn build_root_and_ancestor_chain(
             continue;
         }
         current_path.push(b'\\' as u16);
+        let parent_len = current_path.len();
         current_path.extend_from_slice(seg);
-        let seg_frn = dir_source.query_dir_id(&current_path)?;
+        let seg_id = dir_source.query_dir_id(&current_path)?;
+        let seg_frn = resolve_id(seg_id, &current_path[..parent_len], seg)?;
         records.push(make_dir_record_v2(seg_frn, current_parent_frn, seg));
         current_parent_frn = seg_frn;
     }
@@ -1335,7 +1426,7 @@ fn build_root_and_ancestor_chain(
     Some((records, current_parent_frn))
 }
 
-fn query_directory_file_id_u64(dir_path: &[u16]) -> Option<u64> {
+fn query_directory_file_id(dir_path: &[u16]) -> Option<[u8; 16]> {
     let mut ext = extended_api_path_u16(dir_path);
     ext.push(0);
     // SAFETY: `ext` is NUL-terminated; opens metadata-only directory handle with `OPEN_EXISTING`.
@@ -1351,10 +1442,25 @@ fn query_directory_file_id_u64(dir_path: &[u16]) -> Option<u64> {
         )
     };
     let guard = RawHandleGuard::from_raw(raw)?;
-    query_handle_file_id_u64(guard.as_raw())
+    query_handle_file_id(guard.as_raw())
 }
 
-fn query_handle_file_id_u64(handle: windows_sys::Win32::Foundation::HANDLE) -> Option<u64> {
+/// The identity a directory listing reports for the same file.
+fn query_handle_file_id(handle: HANDLE) -> Option<[u8; 16]> {
+    let mut wide = FILE_ID_INFO::default();
+    // SAFETY: `handle` is open and `wide` is a writable `FILE_ID_INFO` of the size passed.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileIdInfo,
+            (&raw mut wide).cast::<c_void>(),
+            size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    if ok != 0 {
+        let id = wide.FileId.Identifier;
+        return (id != [0u8; 16]).then_some(id);
+    }
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: `handle` is an open file/directory handle and `info` is stack-allocated.
     let ok = unsafe { GetFileInformationByHandle(handle, &raw mut info) };
@@ -1362,7 +1468,12 @@ fn query_handle_file_id_u64(handle: windows_sys::Win32::Foundation::HANDLE) -> O
         return None;
     }
     let id = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
-    if id == 0 { None } else { Some(id) }
+    if id == 0 {
+        return None;
+    }
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&id.to_le_bytes());
+    Some(bytes)
 }
 
 fn filetime_to_u64(ft: FILETIME) -> u64 {
@@ -1409,10 +1520,9 @@ mod tests {
     use super::*;
     use crate::index_pipeline::VolumeWriteFaultBoundary;
     use crate::privileged_connection::PrivilegedConnection;
-    use ff_indexstore::identity::VolumeKey;
 
     struct SyntheticDirSpec {
-        handle_id: Option<u64>,
+        handle_id: Option<[u8; 16]>,
         open_error: Option<DirOpenError>,
         pages: Vec<DirPageRead>,
     }
@@ -1434,6 +1544,8 @@ mod tests {
     struct SyntheticCrawlDirSource {
         dirs: Mutex<HashMap<String, SyntheticDirSpec>>,
         on_open: Option<DirOpenHook>,
+        /// The drive's mount state; the whole tree stops resolving once it is cleared.
+        mounted: Arc<AtomicBool>,
     }
 
     impl SyntheticCrawlDirSource {
@@ -1441,6 +1553,7 @@ mod tests {
             Self {
                 dirs: Mutex::new(HashMap::new()),
                 on_open: None,
+                mounted: Arc::new(AtomicBool::new(true)),
             }
         }
 
@@ -1457,7 +1570,7 @@ mod tests {
             self.dirs.lock().insert(
                 key,
                 SyntheticDirSpec {
-                    handle_id,
+                    handle_id: handle_id.map(native_id),
                     open_error: None,
                     pages,
                 },
@@ -1478,13 +1591,13 @@ mod tests {
     }
 
     impl CrawlDirSource for SyntheticCrawlDirSource {
-        fn open_dir(
-            &self,
-            path: &[u16],
-        ) -> Result<(Option<u64>, Box<dyn DirPageStream>), DirOpenError> {
+        fn open_dir(&self, path: &[u16]) -> Result<OpenedDir, DirOpenError> {
             let k = Self::key(path);
             if let Some(ref hook) = self.on_open {
                 hook(&k);
+            }
+            if !self.mounted.load(Ordering::Acquire) {
+                return Err(DirOpenError::NotFound);
             }
             let guard = self.dirs.lock();
             let Some(spec) = guard.get(&k) else {
@@ -1506,9 +1619,17 @@ mod tests {
             Ok((spec.handle_id, Box::new(SyntheticPageStream { pages })))
         }
 
-        fn query_dir_id(&self, path: &[u16]) -> Option<u64> {
+        fn query_dir_id(&self, path: &[u16]) -> Option<[u8; 16]> {
             let k = Self::key(path);
             self.dirs.lock().get(&k).and_then(|s| s.handle_id)
+        }
+
+        fn volume_present(&self, _drive_letter: u16, _key: &VolumeKey) -> bool {
+            self.mounted.load(Ordering::Acquire)
+        }
+
+        fn locate_file(&self, _drive_letter: u16, _id: [u8; 16]) -> FileLocation {
+            FileLocation::Unknown
         }
     }
 
@@ -1560,7 +1681,11 @@ mod tests {
         let drive = ascii_upper_u16(base_u16[0]);
         let key = VolumeKey::new([0x44u8; 16], 0x1122_3344);
         let vol_id = pipeline.resolve_volume(&key);
-        let root_frn = query_directory_file_id_u64(&[drive, b':' as u16, b'\\' as u16])
+        let native = |id: [u8; 16], _: &[u16], _: &[u16]| {
+            Some(u64::from_le_bytes(id[..8].try_into().unwrap()))
+        };
+        let root_frn = query_directory_file_id(&[drive, b':' as u16, b'\\' as u16])
+            .and_then(|id| native(id, &[], &[]))
             .unwrap_or(K_NTFS_DEFAULT_ROOT_FRN);
 
         let prefix = format!("{}:", char::from_u32(u32::from(drive)).unwrap_or('C'));
@@ -1572,9 +1697,14 @@ mod tests {
                 rules: Vec::new(),
             },
         );
-        let (seed_records, seed_frn) =
-            build_root_and_ancestor_chain(&Win32CrawlDirSource, drive, root_frn, &base_u16)
-                .unwrap();
+        let (seed_records, seed_frn) = build_root_and_ancestor_chain(
+            &Win32CrawlDirSource,
+            &native,
+            drive,
+            root_frn,
+            &base_u16,
+        )
+        .unwrap();
         assert!(pipeline.apply_mft_batch_v2(vol_id, &seed_records));
 
         let conn = Arc::new(PrivilegedConnection::new());
@@ -1584,6 +1714,7 @@ mod tests {
 
         let work = DriveWork {
             drive_letter: drive,
+            volume_key: pipeline.get_volume_metadata(vol_id).unwrap().key,
             volume_row_id: vol_id,
             root_frn,
             setting: VolumeSetting {
@@ -1607,6 +1738,7 @@ mod tests {
                 0,
                 &confirmed_shallow,
                 false,
+                &mut Vec::new(),
             ),
             CrawlOutcome::Complete
         );
@@ -1635,6 +1767,7 @@ mod tests {
                 0,
                 &confirmed_shallow,
                 true,
+                &mut Vec::new(),
             ),
             CrawlOutcome::Complete
         );
@@ -1692,6 +1825,7 @@ mod tests {
 
         let work = DriveWork {
             drive_letter: b'Z' as u16,
+            volume_key: pipeline.get_volume_metadata(vol_id).unwrap().key,
             volume_row_id: vol_id,
             root_frn: 5,
             setting: VolumeSetting {
@@ -1722,6 +1856,7 @@ mod tests {
             0,
             &confirmed_shallow,
             false,
+            &mut Vec::new(),
         );
         assert_eq!(
             shallow_res,
@@ -1830,6 +1965,7 @@ mod tests {
         let vm = Arc::new(VolumeSessionManager::new(conn, Arc::clone(&pipeline)));
         let work = DriveWork {
             drive_letter: b'Y' as u16,
+            volume_key: pipeline.get_volume_metadata(vol_id).unwrap().key,
             volume_row_id: vol_id,
             root_frn: 5,
             setting,
@@ -1929,6 +2065,7 @@ mod tests {
         let pt_hook = Arc::clone(&pause_trigger);
         let pause_src_inner = SyntheticCrawlDirSource {
             dirs: Mutex::new(HashMap::new()),
+            mounted: Arc::new(AtomicBool::new(true)),
             on_open: Some(Arc::new(move |dir_key| {
                 if dir_key.ends_with(r"\SUBA") {
                     pt_hook.store(true, Ordering::Release);
@@ -2029,6 +2166,7 @@ mod tests {
 
         let work = DriveWork {
             drive_letter: b'X' as u16,
+            volume_key: pipeline.get_volume_metadata(vol_id).unwrap().key,
             volume_row_id: vol_id,
             root_frn: 5,
             setting: VolumeSetting {
@@ -2134,6 +2272,7 @@ mod tests {
 
         let work = DriveWork {
             drive_letter: b'W' as u16,
+            volume_key: pipeline.get_volume_metadata(vol_id).unwrap().key,
             volume_row_id: vol_id,
             root_frn: 5,
             setting,
@@ -2279,6 +2418,7 @@ mod tests {
                 0,
                 &confirmed3,
                 false,
+                &mut Vec::new(),
             );
         }
         // Start pass, inject a concurrent live insert mid-pass, then finish deep pass.
@@ -2308,10 +2448,18 @@ mod tests {
         ));
         let mut q_deep = VecDeque::new();
         q_deep.push_back((r"W:\".encode_utf16().collect(), 0, 5));
-        let deep_res =
-            crawler3.crawl_bfs(&work, q_deep, usize::MAX, usize::MAX, 0, &confirmed3, true);
+        let deep_res = crawler3.crawl_bfs(
+            &work,
+            q_deep,
+            usize::MAX,
+            usize::MAX,
+            0,
+            &confirmed3,
+            true,
+            &mut Vec::new(),
+        );
         assert_eq!(
-            crawler3.finalize_drive_pass(&work, deep_res, 0, pass_id, Instant::now()),
+            crawler3.finalize_drive_pass(&work, deep_res, &[], 0, pass_id, Instant::now()),
             CrawlOutcome::Complete
         );
         assert!(pipeline.compact_refresh_due(1));
@@ -2327,7 +2475,8 @@ mod tests {
             ]
         );
 
-        // --- Walk 4: Unreadable child (`AccessDenied`) MUST NOT prune missing entries! ---
+        // --- Walk 4: rows below an unreadable child (`AccessDenied`) MUST survive, while a file that is
+        //     gone from the readable ShallowDir must not. ---
         let src4 = Arc::new(SyntheticCrawlDirSource::new());
         src4.insert_dir(
             r"W:\",
@@ -2351,14 +2500,9 @@ mod tests {
                 ..
             }
         ));
-        // Because coverage was incomplete, ALL previously indexed entries survive!
         assert_eq!(
             search_names(&pipeline, ".txt"),
-            vec![
-                "late_concurrent.txt",
-                "move_across_phases.txt",
-                "stay_unchanged.txt"
-            ]
+            vec!["late_concurrent.txt", "move_across_phases.txt"]
         );
 
         // --- Restart equality check: deleted entry stays gone across DB close/reopen ---
@@ -2369,11 +2513,7 @@ mod tests {
         reopened.rebuild_all(|_| {});
         assert_eq!(
             search_names(&reopened, ".txt"),
-            vec![
-                "late_concurrent.txt",
-                "move_across_phases.txt",
-                "stay_unchanged.txt"
-            ]
+            vec!["late_concurrent.txt", "move_across_phases.txt"]
         );
         reopened.close();
     }
@@ -2400,6 +2540,7 @@ mod tests {
         ));
         let work = DriveWork {
             drive_letter: b'V' as u16,
+            volume_key: pipeline.get_volume_metadata(vol_id).unwrap().key,
             volume_row_id: vol_id,
             root_frn: 5,
             setting,
@@ -2526,5 +2667,274 @@ mod tests {
             403
         );
         pipeline.close();
+    }
+
+    /// Index of `X:\\` with `Keep\\Sub\\deep.txt`, `Open\\gone.txt` and `Open\\stay.txt`, crawled once.
+    struct SweepFixture {
+        _tmp: tempfile::TempDir,
+        pipeline: Arc<IndexPipeline>,
+        vm: Arc<VolumeSessionManager>,
+        work: DriveWork,
+    }
+
+    impl SweepFixture {
+        fn new() -> Self {
+            let tmp = tempfile::TempDir::new().expect("tempdir");
+            let pipeline = Arc::new(IndexPipeline::new());
+            assert!(pipeline.open(&tmp.path().join("sweep.db").to_string_lossy(), None));
+            let volume_key = VolumeKey::new([0xE1; 16], 0xE2);
+            let vol_id = pipeline.resolve_volume(&volume_key);
+            assert!(pipeline.set_volume_available(vol_id, true, 1));
+            let setting = VolumeSetting {
+                key: "X:".to_owned(),
+                enabled: true,
+                rules: Vec::new(),
+            };
+            pipeline.set_volume_rules(vol_id, setting.clone());
+            let vm = Arc::new(VolumeSessionManager::new(
+                Arc::new(PrivilegedConnection::new()),
+                Arc::clone(&pipeline),
+            ));
+            let fixture = Self {
+                _tmp: tmp,
+                pipeline,
+                vm,
+                work: DriveWork {
+                    drive_letter: b'X' as u16,
+                    volume_key,
+                    volume_row_id: vol_id,
+                    root_frn: 5,
+                    setting,
+                },
+            };
+            let source = Self::source(true);
+            assert_eq!(fixture.crawl(source), CrawlOutcome::Complete);
+            assert_eq!(
+                fixture.indexed_files(),
+                ["deep.txt", "gone.txt", "stay.txt"]
+            );
+            fixture
+        }
+
+        fn source(with_gone: bool) -> SyntheticCrawlDirSource {
+            let entry = |name: &str, frn, dir| make_entry_with_id(name, native_id(frn), dir);
+            let source = SyntheticCrawlDirSource::new();
+            let page = |entries| vec![DirPageRead::Entries(entries)];
+            source.insert_dir(
+                r"X:\",
+                Some(5),
+                page(vec![entry("Keep", 10, true), entry("Open", 20, true)]),
+            );
+            source.insert_dir(r"X:\Keep", Some(10), page(vec![entry("Sub", 11, true)]));
+            source.insert_dir(
+                r"X:\Keep\Sub",
+                Some(11),
+                page(vec![entry("deep.txt", 100, false)]),
+            );
+            let mut open = vec![entry("stay.txt", 200, false)];
+            if with_gone {
+                open.push(entry("gone.txt", 201, false));
+            }
+            source.insert_dir(r"X:\Open", Some(20), page(open));
+            source
+        }
+
+        fn crawl(&self, source: SyntheticCrawlDirSource) -> CrawlOutcome {
+            let crawler = BackgroundVolumeCrawler::with_dir_source(
+                Arc::clone(&self.pipeline),
+                Arc::clone(&self.vm),
+                Arc::new(source),
+            );
+            crawler.running_atomic.store(true, Ordering::Release);
+            crawler.run_deep_drive_pass(
+                &self.work,
+                0,
+                &Arc::new(Mutex::new(HashMap::new())),
+                Instant::now(),
+            )
+        }
+
+        fn folder_of(&self, name: &str) -> String {
+            let request = IndexedSearchRequest {
+                request_id: 1,
+                query: name.encode_utf16().collect(),
+                scope_path: Vec::new(),
+                scope: 3,
+                sort_field: 0,
+                descending: false,
+                max_results: 8,
+            };
+            let found = self.pipeline.search_indexed(&request, None, None);
+            assert_eq!(found.candidates.len(), 1, "{name}");
+            wide_to_string(&found.candidates[0].folder)
+        }
+
+        fn indexed_files(&self) -> Vec<String> {
+            let request = IndexedSearchRequest {
+                request_id: 1,
+                query: ".txt".encode_utf16().collect(),
+                scope_path: Vec::new(),
+                scope: 3,
+                sort_field: 0,
+                descending: false,
+                max_results: 64,
+            };
+            let mut names: Vec<String> = self
+                .pipeline
+                .search_indexed(&request, None, None)
+                .candidates
+                .iter()
+                .map(|c| wide_to_string(&c.name))
+                .collect();
+            names.sort();
+            names
+        }
+    }
+
+    #[test]
+    fn e1_unreadable_directory_keeps_its_rows_and_deletions_elsewhere_are_swept() {
+        for error in [DirOpenError::AccessDenied, DirOpenError::Other(32)] {
+            let fixture = SweepFixture::new();
+            let source = SweepFixture::source(false);
+            source.insert_error(r"X:\Keep", error);
+            assert!(matches!(
+                fixture.crawl(source),
+                CrawlOutcome::Partial { .. }
+            ));
+            assert_eq!(fixture.indexed_files(), ["deep.txt", "stay.txt"]);
+        }
+    }
+
+    #[test]
+    fn e1_directory_that_fails_while_being_listed_keeps_its_rows() {
+        let fixture = SweepFixture::new();
+        let source = SweepFixture::source(false);
+        source.insert_dir(r"X:\Keep", Some(10), vec![DirPageRead::ReadError]);
+        assert!(matches!(
+            fixture.crawl(source),
+            CrawlOutcome::Partial { .. }
+        ));
+        assert_eq!(fixture.indexed_files(), ["deep.txt", "stay.txt"]);
+    }
+
+    #[test]
+    fn e2_directory_renamed_during_the_crawl_keeps_its_rows() {
+        let fixture = SweepFixture::new();
+        let source = SweepFixture::source(false);
+        // The root was listed with the old name; the path no longer resolves when its turn comes.
+        source.insert_error(r"X:\Keep", DirOpenError::NotFound);
+        assert_eq!(fixture.crawl(source), CrawlOutcome::Complete);
+        assert_eq!(fixture.indexed_files(), ["deep.txt", "stay.txt"]);
+    }
+
+    #[test]
+    fn e2_drive_that_vanishes_during_the_crawl_keeps_every_row() {
+        for vanish_at in [r"X:\OPEN", r"X:\KEEP\SUB"] {
+            let fixture = SweepFixture::new();
+            let mounted = Arc::new(AtomicBool::new(true));
+            let mut source = SweepFixture::source(false);
+            source.mounted = Arc::clone(&mounted);
+            source.on_open = Some(Arc::new(move |path| {
+                if path == vanish_at {
+                    mounted.store(false, Ordering::Release);
+                }
+            }));
+            assert_eq!(
+                fixture.crawl(source),
+                CrawlOutcome::Failed {
+                    root_failed: true,
+                    store_write_failed: false,
+                }
+            );
+            assert_eq!(
+                fixture.indexed_files(),
+                ["deep.txt", "gone.txt", "stay.txt"]
+            );
+        }
+    }
+
+    #[test]
+    fn e2_drive_that_vanished_after_the_last_directory_is_not_swept() {
+        let fixture = SweepFixture::new();
+        let source = SyntheticCrawlDirSource::new();
+        source.mounted.store(false, Ordering::Release);
+        let crawler = BackgroundVolumeCrawler::with_dir_source(
+            Arc::clone(&fixture.pipeline),
+            Arc::clone(&fixture.vm),
+            Arc::new(source),
+        );
+        crawler.running_atomic.store(true, Ordering::Release);
+        let work = &fixture.work;
+        let pass_id = fixture
+            .pipeline
+            .begin_crawl_reconciliation_pass(work.volume_row_id);
+        assert!(matches!(
+            crawler.finalize_drive_pass(
+                work,
+                CrawlOutcome::Complete,
+                &[],
+                0,
+                pass_id,
+                Instant::now()
+            ),
+            CrawlOutcome::Failed { .. }
+        ));
+        assert_eq!(
+            fixture.indexed_files(),
+            ["deep.txt", "gone.txt", "stay.txt"]
+        );
+    }
+
+    /// On ReFS a listing gives each entry a 128-bit ID, while the 64-bit index of an opened directory
+    /// is a different number.
+    #[test]
+    fn e8_refs_directories_hold_their_children() {
+        let fixture = SweepFixture::new();
+        let source = SyntheticCrawlDirSource::new();
+        source.insert_dir(
+            r"X:\",
+            Some(5),
+            vec![DirPageRead::Entries(vec![make_entry_with_id(
+                "Refs",
+                wide_id(0, 0x701),
+                true,
+            )])],
+        );
+        source.insert_dir(
+            r"X:\Refs",
+            Some(0x701_0000),
+            vec![DirPageRead::Entries(vec![make_entry_with_id(
+                "leaf.txt",
+                wide_id(3, 0x701),
+                false,
+            )])],
+        );
+        assert_eq!(fixture.crawl(source), CrawlOutcome::Complete);
+        assert_eq!(fixture.folder_of("leaf.txt"), r"X:\Refs");
+    }
+
+    #[test]
+    fn e8_profile_chain_uses_the_ids_that_listings_give() {
+        let fixture = SweepFixture::new();
+        let source = SyntheticCrawlDirSource::new();
+        let dir_id = wide_id(0, 0x702);
+        source.insert_dir(r"X:\Users", None, Vec::new());
+        source.dirs.lock().get_mut(r"X:\USERS").unwrap().handle_id = Some(dir_id);
+        let crawler =
+            BackgroundVolumeCrawler::new(Arc::clone(&fixture.pipeline), Arc::clone(&fixture.vm));
+        let row_id = fixture.work.volume_row_id;
+        let wide = |text: &str| text.encode_utf16().collect::<Vec<u16>>();
+        let (_, chain_id) = build_root_and_ancestor_chain(
+            &source,
+            &|id, parent, name| crawler.resolve_entry_file_ref(row_id, id, parent, name),
+            b'X' as u16,
+            5,
+            &wide(r"X:\Users"),
+        )
+        .unwrap();
+        assert_eq!(
+            Some(chain_id),
+            crawler.resolve_entry_file_ref(row_id, dir_id, &wide(r"X:\"), &wide("Users"))
+        );
     }
 }
