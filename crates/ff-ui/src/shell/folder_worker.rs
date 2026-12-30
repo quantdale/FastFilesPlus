@@ -8,14 +8,14 @@ use std::time::Instant;
 use ff_protocol::snapshot_format::{DirectoryEnumerationStatus, SnapshotDirectory};
 use ff_search::needle::is_ascii_u16;
 use ff_search::query::{Candidate, CandidateView, FilterRegistry, parse_query};
-use ff_ui_core::explorer_types::{ExplorerFileItem, SearchMatchTier};
+use ff_ui_core::explorer_types::ExplorerFileItem;
 use ff_ui_win32::util::from_wide;
 use parking_lot::Mutex;
 use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN;
 
 use super::engine_client::{EngineClient, SnapshotReadResult};
 use super::file_list_view::ListSortOrder;
-use super::helpers::{normalize_folder_path, snapshot_entry_to_explorer_item};
+use super::helpers::{normalize_folder_path, search_match_tier, snapshot_entry_to_explorer_item};
 use crate::worker_lane::{
     K_WORKER_ADMISSION_TIMEOUT, LaneFailure, LaneHooks, WorkerLane, WorkerLifetimeConfig,
 };
@@ -163,14 +163,12 @@ pub fn filter_directory_borrowed(
     dir: &SnapshotDirectory,
     folder_path: &str,
     effective_query: &str,
-    trimmed_query: &str,
     show_ext: bool,
     show_hidden: bool,
     order: ListSortOrder,
     is_cancelled: &dyn Fn() -> bool,
 ) -> Option<(Vec<ExplorerFileItem>, FolderFilterStats)> {
     let parsed = parse_query(effective_query, FilterRegistry::with_defaults());
-    let q_lower = trimmed_query.to_lowercase();
     let mut matched_items = Vec::new();
     let mut stats = FolderFilterStats::default();
 
@@ -229,14 +227,7 @@ pub fn filter_directory_borrowed(
 
         if is_match {
             let mut item = snapshot_entry_to_explorer_item(folder_path, entry, show_ext);
-            let name_lower = item.name.to_lowercase();
-            item.match_tier = if name_lower == q_lower {
-                SearchMatchTier::Exact
-            } else if name_lower.starts_with(&q_lower) {
-                SearchMatchTier::Prefix
-            } else {
-                SearchMatchTier::Substring
-            };
+            item.match_tier = search_match_tier(&entry.name, &parsed);
             stats.materialized_rows += 1;
             matched_items.push(item);
         }
@@ -656,7 +647,6 @@ fn prepare_filter(
             dir,
             &req.path,
             &req.effective_query,
-            &req.trimmed_query,
             req.show_ext,
             req.show_hidden,
             req.order,
@@ -725,7 +715,6 @@ mod tests {
         let (items, stats) = filter_directory_borrowed(
             &dir,
             r"C:\Big",
-            "needle_report",
             "needle_report",
             true,
             true,

@@ -15,7 +15,7 @@ use ff_protocol::snapshot_format::{
 };
 use ff_search::needle::is_ascii_u16;
 use ff_search::query::{Candidate, CandidateView, FilterRegistry, Query, parse_query};
-use ff_ui_core::explorer_types::{ExplorerFileItem, ExplorerSortField, SearchMatchTier};
+use ff_ui_core::explorer_types::{ExplorerFileItem, ExplorerSortField};
 use ff_ui_win32::util::from_wide;
 use parking_lot::Mutex;
 use windows::Win32::Storage::FileSystem::{
@@ -27,7 +27,7 @@ use super::file_list_view::{ListSortOrder, SortRowRef};
 use super::folder_worker::DirectoryEnumeratorFn;
 use super::helpers::{
     describe_type_label, extract_extension_lower, is_directory_on_disk, join_path,
-    normalize_folder_path, snapshot_entry_to_explorer_item,
+    normalize_folder_path, search_match_tier, snapshot_entry_to_explorer_item,
 };
 use crate::worker_lane::{
     K_WORKER_ADMISSION_TIMEOUT, LaneFailure, LaneHooks, WorkerLane, WorkerLifetimeConfig,
@@ -111,7 +111,6 @@ pub struct LocalSearchRequest {
     pub pane_idx: usize,
     pub pane_epoch: u64,
     pub effective_query: String,
-    pub trimmed_query: String,
     pub scope_path: String,
     pub everywhere: bool,
     /// `false` restricts a scoped search to the folder itself (Q7).
@@ -640,7 +639,6 @@ struct FallbackSearch<'a> {
     worker: &'a SearchWorker,
     is_cancelled: &'a dyn Fn() -> bool,
     parsed: Query,
-    query_lower: String,
     top_k: TopKMatches,
     started: Instant,
     last_post: Instant,
@@ -669,7 +667,6 @@ fn execute_local_search_job(
         worker,
         is_cancelled,
         parsed: parse_query(&req.effective_query, FilterRegistry::with_defaults()),
-        query_lower: req.trimmed_query.to_lowercase(),
         top_k: TopKMatches::new(
             limit,
             ListSortOrder {
@@ -962,14 +959,7 @@ impl FallbackSearch<'_> {
             return;
         }
         let name = from_wide(&entry.name);
-        let name_lower = name.to_lowercase();
-        let match_tier = if name_lower == self.query_lower {
-            SearchMatchTier::Exact
-        } else if name_lower.starts_with(&self.query_lower) {
-            SearchMatchTier::Prefix
-        } else {
-            SearchMatchTier::Substring
-        };
+        let match_tier = search_match_tier(&entry.name, &self.parsed);
         // Only the text the requested order compares is built for a row that may lose.
         let full_path = if self.req.sort_field == ExplorerSortField::Path {
             join_path(dir_path, &name)
@@ -1203,7 +1193,6 @@ mod tests {
             pane_idx: 0,
             pane_epoch: 1,
             effective_query: "match".to_owned(),
-            trimmed_query: "match".to_owned(),
             scope_path: r"C:\PaneA".to_owned(),
             everywhere: false,
             recursive: true,
@@ -1220,7 +1209,6 @@ mod tests {
             pane_idx: 1,
             pane_epoch: 1,
             effective_query: "beta_match".to_owned(),
-            trimmed_query: "beta_match".to_owned(),
             scope_path: r"D:\PaneB".to_owned(),
             everywhere: false,
             recursive: true,
@@ -1272,7 +1260,6 @@ mod tests {
             pane_idx: 0,
             pane_epoch: 1,
             effective_query: "x".to_owned(),
-            trimmed_query: "x".to_owned(),
             scope_path: r"C:\PaneA".to_owned(),
             everywhere: false,
             recursive: true,
@@ -1353,7 +1340,6 @@ mod tests {
                 pane_idx: 0,
                 pane_epoch: 1,
                 effective_query: q.to_owned(),
-                trimmed_query: q.to_owned(),
                 scope_path: r"C:\WideRoot".to_owned(),
                 everywhere: false,
                 recursive: true,
@@ -1437,7 +1423,6 @@ mod tests {
             pane_idx,
             pane_epoch: 1,
             effective_query: query.to_owned(),
-            trimmed_query: query.to_owned(),
             scope_path: scope_path.to_owned(),
             everywhere: false,
             recursive: true,
@@ -1583,6 +1568,7 @@ mod tests {
     /// Exhaustive reference: every eligible row in discovery order, stably sorted by the
     /// list's own comparator, then capped.
     fn exhaustive_page(tree: &VirtualTree, req: &LocalSearchRequest) -> (Vec<String>, bool) {
+        let parsed = parse_query(&req.effective_query, FilterRegistry::with_defaults());
         let mut pending = VecDeque::from([req.scope_path.clone()]);
         let mut rows = Vec::new();
         while let Some(dir) = pending.pop_front() {
@@ -1599,16 +1585,10 @@ mod tests {
                 if e.is_directory && req.recursive {
                     pending.push_back(row.full_path.clone());
                 }
-                if !lower.contains(&req.trimmed_query) {
+                if !lower.contains(&req.effective_query) {
                     continue;
                 }
-                row.match_tier = if lower == req.trimmed_query {
-                    SearchMatchTier::Exact
-                } else if lower.starts_with(&req.trimmed_query) {
-                    SearchMatchTier::Prefix
-                } else {
-                    SearchMatchTier::Substring
-                };
+                row.match_tier = search_match_tier(&e.name, &parsed);
                 rows.push(row);
             }
         }

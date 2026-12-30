@@ -38,14 +38,14 @@ use ff_protocol::ui_protocol::{
     DirectoryErrorReason, FolderAggregateStatus, IndexedSearchResponse, IndexedSearchStatus,
 };
 use ff_protocol::windows_path::windows_path_equal;
-use ff_search::query::{FilterRegistry, parse_query};
+use ff_search::query::{FilterRegistry, append_required_clauses, parse_query};
 use ff_ui_core::commands::{
     CommandRegistry, KeyChord, KeyModifiers, ShortcutMap, noop_handler, register_baseline_commands,
 };
 use ff_ui_core::explorer_types::{
     EngineConnectionState, ExplorerFileItem, ExplorerSearchState, ExplorerShellRects,
     ExplorerSortField, ExplorerStatusInfo, ExplorerTabInfo, ExplorerViewKind, FileDisplayMode,
-    InspectorPaneMode, SearchMatchTier,
+    InspectorPaneMode,
 };
 use ff_ui_core::navigation::{
     NavigationLocation, NavigationWorkspace, location_of, parent_navigation_path,
@@ -173,7 +173,7 @@ use super::helpers::{
     UIA_CONTROL_BUTTON, UIA_CONTROL_LIST_ITEM, UiaSurfaceNodeDesc, default_system_drive_root,
     describe_type_label, expand_environment_variables, extract_extension_lower, file_name_of,
     format_display_name, is_directory_on_disk, join_path, normalize_folder_path,
-    parent_directory_of, path_exists_on_disk, resolve_effective_theme,
+    parent_directory_of, path_exists_on_disk, resolve_effective_theme, search_match_tier,
     snapshot_entry_to_explorer_item, system_prefers_dark_mode,
 };
 use super::icon_cache::IconCache;
@@ -439,7 +439,6 @@ struct ActiveSearchContext {
     pane_epoch: u64,
     engine_request_id: u64,
     local_gen: u64,
-    trimmed_query: String,
     effective_query: String,
     scope_code: u8,
     scope_path: String,
@@ -3567,7 +3566,7 @@ impl WindowShell {
             .set_empty_state(&headline, action);
         self.panes[pane_idx].file_list.set_loading(true);
 
-        let mut effective_query = trimmed.clone();
+        let mut chip_clauses = Vec::new();
         let ss = &self.panes[pane_idx].search_state;
         if !ss.type_chip.is_empty() {
             let filter_tok = match ss.type_chip.as_str() {
@@ -3579,17 +3578,17 @@ impl WindowShell {
                 "archives" => "kind:archive",
                 other => other,
             };
-            effective_query.push(' ');
-            effective_query.push_str(filter_tok);
+            chip_clauses.push(filter_tok.to_owned());
         }
         if !ss.size_chip.is_empty() {
-            effective_query.push_str(" size:");
-            effective_query.push_str(&ss.size_chip);
+            chip_clauses.push(format!("size:{}", ss.size_chip));
         }
         if !ss.date_chip.is_empty() {
-            effective_query.push_str(" modified:");
-            effective_query.push_str(&ss.date_chip);
+            chip_clauses.push(format!("modified:{}", ss.date_chip));
         }
+        let chip_clauses: Vec<&str> = chip_clauses.iter().map(String::as_str).collect();
+        let effective_query =
+            append_required_clauses(&trimmed, &chip_clauses, FilterRegistry::with_defaults());
 
         // Cancel ONLY this pane's prior engine and local search work (Q1).
         self.cancel_pane_search_work(pane_idx);
@@ -3603,7 +3602,11 @@ impl WindowShell {
             map_explorer_sort_to_wire(sort_field, sort_asc);
         let used_hidden_filter_clause = !show_hidden;
         let engine_query = if used_hidden_filter_clause {
-            format!("{effective_query} -is:hidden")
+            append_required_clauses(
+                &effective_query,
+                &["-is:hidden"],
+                FilterRegistry::with_defaults(),
+            )
         } else {
             effective_query.clone()
         };
@@ -3627,7 +3630,6 @@ impl WindowShell {
                             dir,
                             &norm,
                             &effective_query,
-                            &trimmed,
                             true,
                             show_hidden,
                             self.pane_sort_order(pane_idx),
@@ -3715,7 +3717,6 @@ impl WindowShell {
             pane_epoch,
             engine_request_id: req_id,
             local_gen: 0,
-            trimmed_query: trimmed,
             effective_query,
             scope_code,
             scope_path,
@@ -3742,7 +3743,6 @@ impl WindowShell {
             pane_idx: idx,
             pane_epoch: ctx.pane_epoch,
             effective_query: ctx.effective_query.clone(),
-            trimmed_query: ctx.trimmed_query.clone(),
             scope_path: ctx.scope_path.clone(),
             everywhere: ctx.everywhere,
             recursive: ctx.scope_code != K_SCOPE_CURRENT_DIRECTORY,
@@ -6478,11 +6478,14 @@ impl WindowShell {
             |shell, id| match id {
                 1 => {
                     if shell.workspace.duplicate_tab(idx) {
+                        shell.clear_all_searches();
                         shell.sync_ui_to_active_context(true);
                     }
                 }
                 2 => shell.execute_action(ShellAction::CloseTab(idx)),
                 3 if shell.workspace.close_other_tabs(idx) => {
+                    shell.clear_all_searches();
+                    shell.invalidate_all_pane_async_work();
                     shell.sync_ui_to_active_context(true);
                 }
                 _ => {}
@@ -7704,7 +7707,8 @@ impl WindowShell {
                         }
 
                         let persistent = resp.status == IndexedSearchStatus::Completed;
-                        let q_lower = ctx.trimmed_query.to_lowercase();
+                        let parsed =
+                            parse_query(&ctx.effective_query, FilterRegistry::with_defaults());
                         let mut items = Vec::with_capacity(resp.candidates.len());
                         for m in resp.candidates {
                             let name = ff_ui_win32::util::from_wide(&m.name);
@@ -7715,14 +7719,7 @@ impl WindowShell {
                             } else {
                                 extract_extension_lower(&name)
                             };
-                            let name_lower = name.to_lowercase();
-                            let match_tier = if name_lower == q_lower {
-                                SearchMatchTier::Exact
-                            } else if name_lower.starts_with(&q_lower) {
-                                SearchMatchTier::Prefix
-                            } else {
-                                SearchMatchTier::Substring
-                            };
+                            let match_tier = search_match_tier(&m.name, &parsed);
                             items.push(ExplorerFileItem {
                                 name: format_display_name(&name, m.is_directory, &ext, true),
                                 full_path,
@@ -9108,7 +9105,6 @@ mod tests {
             pane_epoch: 1,
             engine_request_id: 1,
             local_gen: 0,
-            trimmed_query: "foo".to_owned(),
             effective_query: "foo".to_owned(),
             scope_code,
             scope_path: r"C:\Work".to_owned(),
@@ -9924,7 +9920,6 @@ mod tests {
             pane_epoch: 0,
             engine_request_id,
             local_gen: 0,
-            trimmed_query: "hit".to_owned(),
             effective_query: "hit".to_owned(),
             scope_code,
             scope_path: r"C:\Root".to_owned(),

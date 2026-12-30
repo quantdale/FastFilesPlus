@@ -254,6 +254,8 @@ pub struct QueryBranch {
     pub view_predicates_without_folder: Vec<ViewPredicate>,
     pub view_predicate_kinds: Vec<PredicateKind>,
     pub view_predicate_without_folder_kinds: Vec<PredicateKind>,
+    /// Some term says what to find, and not only what to leave out.
+    has_positive_term: bool,
 }
 
 #[derive(Clone)]
@@ -3156,6 +3158,8 @@ fn add_query_predicate(
         if let Some(orig_view) = view_predicate {
             view_predicate = Some(Arc::new(move |c| !orig_view(c)));
         }
+    } else {
+        target.branch.has_positive_term = true;
     }
     if meta.requires_folder {
         target.query.requires_folder = true;
@@ -3201,6 +3205,75 @@ fn add_query_predicate(
     }
 }
 
+/// Whether `term` is a filter or a drive path, such as `ext:pdf` or `C:\\Data`.
+fn is_filter_term(term: &str, registry: &FilterRegistry) -> bool {
+    term.find(':').is_some_and(|idx| {
+        registry.find(&term[..idx]).is_some()
+            || is_bare_drive_token(term)
+            || is_drive_prefixed_token(term)
+    })
+}
+
+/// Writes `token` so that [`tokenize_query`] reads the same word again.
+fn push_query_word(out: &mut String, token: &RawToken) {
+    let first_len = token.text.chars().next().map_or(0, char::len_utf8);
+    let unquoted_len = match (token.quoted, token.starts_quoted) {
+        (false, _) => token.text.len(),
+        (true, true) => 0,
+        (true, false) => first_len,
+    };
+    let (unquoted, quoted) = token.text.split_at(unquoted_len);
+    out.push_str(unquoted);
+    if token.quoted {
+        out.push('"');
+        out.push_str(quoted);
+        out.push('"');
+    }
+}
+
+/// Adds `clauses` to every alternative of the query a person typed. What was typed keeps the
+/// meaning it has alone: an open quote is closed first, and a single `-word` stays text.
+#[must_use]
+pub fn append_required_clauses(text: &str, clauses: &[&str], registry: &FilterRegistry) -> String {
+    if clauses.is_empty() {
+        return text.to_owned();
+    }
+    let mut branches: Vec<Vec<RawToken>> = vec![Vec::new()];
+    for token in tokenize_query(text) {
+        if !token.quoted && (token.text == "|" || token.text == "OR") {
+            branches.push(Vec::new());
+        } else if let Some(branch) = branches.last_mut() {
+            branch.push(token);
+        }
+    }
+    branches.retain(|branch| !branch.is_empty());
+    if branches.is_empty() {
+        return clauses.join(" ");
+    }
+
+    let mut out = String::with_capacity(text.len() + 32);
+    for (at, branch) in branches.iter_mut().enumerate() {
+        if at > 0 {
+            out.push_str(" OR ");
+        }
+        if let [only] = branch.as_mut_slice()
+            && !only.starts_quoted
+            && only.text.len() >= 2
+            && only.text.starts_with('-')
+            && !is_filter_term(&only.text[1..], registry)
+        {
+            only.quoted = true;
+            only.starts_quoted = true;
+        }
+        for token in branch.iter() {
+            push_query_word(&mut out, token);
+            out.push(' ');
+        }
+        out.push_str(&clauses.join(" "));
+    }
+    out
+}
+
 /// Parses a search query string into a compiled [`Query`] with owned and view predicates.
 #[must_use]
 pub fn parse_query(text: &str, registry: &FilterRegistry) -> Query {
@@ -3236,19 +3309,12 @@ pub fn parse_query(text: &str, registry: &FilterRegistry) -> Query {
             let mut negated = false;
             if !raw_tok.starts_quoted
                 && token.len() >= 2
-                && (token.starts_with('!') || token.starts_with('-'))
+                && (token.starts_with('!')
+                    || (token.starts_with('-')
+                        && (branch_len > 1 || is_filter_term(&token[1..], registry))))
             {
-                let explicit_bang = token.starts_with('!');
-                let rest = &token[1..];
-                let is_negated_filter = rest.find(':').is_some_and(|idx| {
-                    registry.find(&rest[..idx]).is_some()
-                        || is_bare_drive_token(rest)
-                        || is_drive_prefixed_token(rest)
-                });
-                if explicit_bang || branch_len > 1 || is_negated_filter {
-                    negated = true;
-                    token.remove(0);
-                }
+                negated = true;
+                token.remove(0);
             }
 
             if !raw_tok.quoted && is_bare_drive_token(&token) {
@@ -3562,13 +3628,8 @@ pub fn parse_query(text: &str, registry: &FilterRegistry) -> Query {
         }
 
         // Prevent incomplete/invalid filters (e.g., "ext:", "size:>", "dm:", "kind:")
-        // from producing an empty predicate list that matches 100% of the index.
-        let branch_empty = if has_or {
-            branch.predicates.is_empty()
-        } else {
-            query.predicates.is_empty()
-        };
-        if branch_empty && branch_had_invalid_filter {
+        // from matching 100% of the index, or all of it but what a negated term leaves out.
+        if branch_had_invalid_filter && !branch.has_positive_term {
             let mut target = PredicateTarget {
                 query: &mut query,
                 branch: &mut branch,
@@ -3635,6 +3696,93 @@ mod tests {
             allocated_size_known: allocated_known,
             is_hidden: false,
         }
+    }
+
+    #[test]
+    fn appended_clauses_apply_to_every_alternative_and_keep_the_typed_meaning() {
+        let registry = FilterRegistry::with_defaults();
+        let mut corpus = Vec::new();
+        for (at, name) in [
+            "report.pdf",
+            "invoice.txt",
+            "annual report.txt",
+            "a -draft b.txt",
+            "draft.pdf",
+            "OR.txt",
+            "a|b.txt",
+            "\u{e9}t\u{e9} -is.txt",
+            "other.bin",
+        ]
+        .iter()
+        .enumerate()
+        {
+            for hidden in [false, true] {
+                let id = at as u64 * 2 + u64::from(hidden);
+                let mut c = make_cand(name, "C:\\Data", 10, 10, true, false, id);
+                c.is_hidden = hidden;
+                corpus.push(c);
+            }
+        }
+        for typed in [
+            "report",
+            "report | invoice",
+            "report OR invoice",
+            "report |",
+            "| report",
+            "report | | invoice",
+            "report \"OR\"",
+            "\"OR\"",
+            "\"a|b\"",
+            "\"annual report",
+            "report | \"annual rep",
+            "-draft",
+            "!draft",
+            "-draft | invoice",
+            "report -annual",
+            "-\"annual report\" report",
+            "-ext:pdf",
+            "-foo:bar",
+            "-c:",
+            "-",
+            "name:\"annual report\"",
+            "ext:",
+            "size:>",
+            "report | ext:",
+            "ext: -draft",
+            "regex:^a|r",
+            "regex:^report|",
+            "regex:^a|ext:pdf",
+            "regex:^r | invoice",
+            "\u{e9}t\u{e9}\" -is\"",
+            "C:\\Data\\report",
+        ] {
+            let alone = parse_query(typed, registry);
+            for (clauses, hidden_too) in [(&["-is:hidden"][..], false), (&[][..], true)] {
+                let text = append_required_clauses(typed, clauses, registry);
+                let combined = parse_query(&text, registry);
+                let found: Vec<u64> = corpus
+                    .iter()
+                    .filter(|c| combined.matches(c))
+                    .map(|c| c.id)
+                    .collect();
+                let expected: Vec<u64> = corpus
+                    .iter()
+                    .filter(|c| (hidden_too || !c.is_hidden) && alone.matches(c))
+                    .map(|c| c.id)
+                    .collect();
+                assert_eq!(found, expected, "typed {typed:?}, sent {text:?}");
+            }
+        }
+        let chips = append_required_clauses("report | invoice", &["ext:pdf"], registry);
+        let chips = append_required_clauses(&chips, &["-is:hidden"], registry);
+        assert_eq!(
+            chips,
+            "report ext:pdf -is:hidden OR invoice ext:pdf -is:hidden"
+        );
+        assert_eq!(
+            append_required_clauses("|", &["-is:hidden"], registry),
+            "-is:hidden"
+        );
     }
 
     fn check_parity(corpus: &[Candidate], query_text: &str, expected_ids: &[u64]) {
