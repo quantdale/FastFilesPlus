@@ -28,7 +28,7 @@ use ff_search::query::{
     Candidate, CandidateView, CompiledRegexFilter, DateFilter, FilterRegistry, Query, SizeFilter,
     eval_date_filter, eval_size_filter, fuzzy_subsequence_matches_bytes, kind_extensions_for,
     normalize_kind_name, parse_date_filter_value, parse_query, parse_size_filter_value,
-    split_extensions,
+    split_extensions, tokenize_query,
 };
 use ff_search::search::{
     MatchTier, SearchScope, SortField, classify_match_view, folder_noise_penalty,
@@ -688,68 +688,6 @@ struct CompactQueryPlan {
     metadata_only: bool,
     /// True when the single positive literal needle is the sole predicate (fastest path).
     single_ascii_literal: Option<Vec<u8>>,
-}
-
-struct RawToken {
-    text: String,
-    quoted: bool,
-    starts_quoted: bool,
-}
-
-fn tokenize_query(text: &str) -> Vec<RawToken> {
-    let mut tokens = Vec::with_capacity(8);
-    let mut current = String::with_capacity(text.len());
-    let mut quoted = false;
-    let mut token_had_quotes = false;
-    let mut token_starts_quoted = false;
-    for ch in text.chars() {
-        if ch == '"' {
-            if !quoted && current.is_empty() && !token_had_quotes {
-                token_starts_quoted = true;
-            }
-            quoted = !quoted;
-            token_had_quotes = true;
-            continue;
-        }
-        if !quoted && ch.is_whitespace() {
-            if !current.is_empty() {
-                tokens.push(RawToken {
-                    text: std::mem::take(&mut current),
-                    quoted: token_had_quotes,
-                    starts_quoted: token_starts_quoted,
-                });
-                token_had_quotes = false;
-                token_starts_quoted = false;
-            }
-            continue;
-        }
-        if !quoted && ch == '|' {
-            if !current.is_empty() {
-                tokens.push(RawToken {
-                    text: std::mem::take(&mut current),
-                    quoted: token_had_quotes,
-                    starts_quoted: token_starts_quoted,
-                });
-                token_had_quotes = false;
-                token_starts_quoted = false;
-            }
-            tokens.push(RawToken {
-                text: "|".to_string(),
-                quoted: false,
-                starts_quoted: false,
-            });
-            continue;
-        }
-        current.push(ch);
-    }
-    if !current.is_empty() {
-        tokens.push(RawToken {
-            text: current,
-            quoted: token_had_quotes,
-            starts_quoted: token_starts_quoted,
-        });
-    }
-    tokens
 }
 
 fn is_drive_prefixed_token(token: &str) -> bool {

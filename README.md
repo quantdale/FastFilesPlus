@@ -60,7 +60,7 @@ Search takes words and these filters. Put `-` before a term to exclude it.
 | `dm:` `created:` | Date modified or created |
 | `dir:photos` | Folders with that text in the name |
 | `is:` | `folder`, `file`, `empty` or `hidden` |
-| `regex:` `fuzzy:` | A regular expression, or a name with typos |
+| `regex:` `fuzzy:` | A regular expression, or letters in order with others between them (`fuzzy:rpt` finds `report`) |
 
 ## Your Data
 

@@ -473,19 +473,37 @@ fn evaluate_simple_literal(
     matched
 }
 
-struct RawToken {
-    text: String,
-    quoted: bool,
-    starts_quoted: bool,
+/// One word of a query, without its quotes.
+pub struct RawToken {
+    pub text: String,
+    /// Some part of the word was in quotes.
+    pub quoted: bool,
+    /// The word began with a quote.
+    pub starts_quoted: bool,
 }
 
-fn tokenize_rich(text: &str) -> Vec<RawToken> {
+/// Whether the `|` after `token` belongs to a regular expression. It separates two terms when a
+/// filter follows, as in `regex:^a|ext:txt`.
+fn continues_regex(token: &str, rest: &str) -> bool {
+    let filter = token.strip_prefix(['-', '!']).unwrap_or(token);
+    let is_regex = filter
+        .get(..6)
+        .is_some_and(|key| key.eq_ignore_ascii_case("regex:"));
+    let next = rest.trim_start_matches(['-', '!']);
+    let key_len = next.bytes().take_while(u8::is_ascii_alphabetic).count();
+    let filter_follows = key_len > 0 && next[key_len..].starts_with(':');
+    is_regex && !filter_follows
+}
+
+/// Splits a query into words. An unquoted `|` is a word of its own.
+#[must_use]
+pub fn tokenize_query(text: &str) -> Vec<RawToken> {
     let mut tokens = Vec::with_capacity(8);
     let mut current = String::with_capacity(text.len());
     let mut quoted = false;
     let mut token_had_quotes = false;
     let mut token_starts_quoted = false;
-    for ch in text.chars() {
+    for (at, ch) in text.char_indices() {
         if ch == '"' {
             if !quoted && current.is_empty() && !token_had_quotes {
                 token_starts_quoted = true;
@@ -501,21 +519,21 @@ fn tokenize_rich(text: &str) -> Vec<RawToken> {
                     quoted: token_had_quotes,
                     starts_quoted: token_starts_quoted,
                 });
-                token_had_quotes = false;
-                token_starts_quoted = false;
             }
+            token_had_quotes = false;
+            token_starts_quoted = false;
             continue;
         }
-        if !quoted && ch == '|' {
+        if !quoted && ch == '|' && !continues_regex(&current, &text[at + 1..]) {
             if !current.is_empty() {
                 tokens.push(RawToken {
                     text: std::mem::take(&mut current),
                     quoted: token_had_quotes,
                     starts_quoted: token_starts_quoted,
                 });
-                token_had_quotes = false;
-                token_starts_quoted = false;
             }
+            token_had_quotes = false;
+            token_starts_quoted = false;
             tokens.push(RawToken {
                 text: "|".to_string(),
                 quoted: false,
@@ -1585,6 +1603,32 @@ fn skip_optional_quantifier(chars: &[char], mut idx: usize) -> usize {
     idx
 }
 
+/// Whether a quantifier applies to another one, as in `ab+*`, which makes the `b` optional.
+fn has_stacked_quantifiers(chars: &[char]) -> bool {
+    let mut i = 0usize;
+    let mut in_class = false;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => i += 1,
+            '[' => in_class = true,
+            ']' => in_class = false,
+            _ if !in_class => {
+                let after = skip_optional_quantifier(chars, i);
+                if after > i {
+                    if skip_optional_quantifier(chars, after) > after {
+                        return true;
+                    }
+                    i = after;
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Extracts a structured [`RegexPrefilter`] (anchored prefix/suffix + required folded ASCII
 /// literals) from a top-level non-alternating regex pattern. Zero false negatives.
 #[must_use]
@@ -1630,6 +1674,9 @@ pub fn extract_regex_prefilter_detailed(pattern: &str) -> RegexPrefilter {
     };
 
     let mut i = 0usize;
+    if has_stacked_quantifiers(&chars) {
+        return prefilter;
+    }
     while i < n {
         let ch = chars[i];
         if ch == '|' {
@@ -3158,7 +3205,7 @@ fn add_query_predicate(
 #[must_use]
 pub fn parse_query(text: &str, registry: &FilterRegistry) -> Query {
     let mut query = Query::default();
-    let raw_tokens = tokenize_rich(text);
+    let raw_tokens = tokenize_query(text);
 
     let mut branches: Vec<Vec<RawToken>> = vec![Vec::new()];
     for rt in raw_tokens {
@@ -3891,6 +3938,45 @@ mod tests {
         check_parity(&corpus, r"regex:^file_[0-9]+\.rs$", &[1, 2]);
         check_parity(&corpus, r"regex:^foo[0-9]{2,4}bar$", &[5]);
         check_parity(&corpus, r"regex:file_42|foo123", &[1, 5]);
+    }
+
+    #[test]
+    fn a_regex_keeps_its_alternatives_and_quotes_stay_with_their_word() {
+        let words = |query: &str| -> Vec<(String, bool)> {
+            tokenize_query(query)
+                .into_iter()
+                .map(|t| (t.text, t.quoted))
+                .collect()
+        };
+        let word = |text: &str| (text.to_owned(), false);
+        for whole in ["regex:^(a|b)$", "-REGEX:x|y", "regex:a||b"] {
+            assert_eq!(words(whole), [word(whole)]);
+        }
+        assert_eq!(
+            words("regex:^a|-ext:txt b|c"),
+            ["regex:^a", "|", "-ext:txt", "b", "|", "c"].map(word)
+        );
+        assert_eq!(words("regex:a | b"), ["regex:a", "|", "b"].map(word));
+        assert_eq!(
+            words(r#""" a"|b" c"#),
+            [("a|b".to_owned(), true), word("c")]
+        );
+
+        let matches = |query: &str, name: &str| {
+            parse_query(query, FilterRegistry::with_defaults()).matches(&Candidate {
+                name: name.to_owned(),
+                ..Default::default()
+            })
+        };
+        assert!(matches("regex:^(cat|dog)$", "dog"));
+        assert!(!matches("regex:^(cat|dog)$", "hotdog"));
+        for (pattern, name) in [("^ab+*c$", "ac"), ("ab{2}?*c", "xac"), ("a[+*]+b", "a+*b")] {
+            let prefilter = extract_regex_prefilter_detailed(pattern);
+            assert!(
+                matches(&format!("regex:{pattern}"), name),
+                "{pattern}: {prefilter:?}"
+            );
+        }
     }
 
     #[test]
