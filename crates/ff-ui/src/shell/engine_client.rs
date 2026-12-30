@@ -2909,16 +2909,13 @@ impl EngineClient {
             if ok.is_err() {
                 // SAFETY: Reads Win32 error from `GetFileInformationByHandleEx`.
                 let err = unsafe { GetLastError() };
-                if err == ERROR_NO_MORE_FILES {
-                    return Some(DirectoryEnumerationStatus::Success);
-                }
                 // Switching APIs restarts the listing, so it is only safe before the
                 // first batch has been handed out.
                 if !delivered && is_local_fallback_dir_info_error(err) {
                     drop(dir_handle);
                     return Some(enumerate_local_fallback_find_first(&entry_prefix, sink));
                 }
-                return Some(classify_local_fallback_error(err));
+                return Some(classify_enumeration_error(err));
             }
 
             let mut offset = 0usize;
@@ -3263,6 +3260,18 @@ fn classify_local_fallback_error(
     }
 }
 
+/// Status for an error of the listing itself, as opposed to one of opening the folder: an
+/// existing folder without any entry, such as an empty drive, reports "file not found".
+fn classify_enumeration_error(
+    err: windows::Win32::Foundation::WIN32_ERROR,
+) -> DirectoryEnumerationStatus {
+    if err == ERROR_NO_MORE_FILES || err == ERROR_FILE_NOT_FOUND {
+        DirectoryEnumerationStatus::Success
+    } else {
+        classify_local_fallback_error(err)
+    }
+}
+
 fn enumerate_local_fallback_find_first(
     entry_prefix: &str,
     sink: &mut dyn FnMut(&mut Vec<SnapshotDirectoryEntry>) -> ControlFlow<()>,
@@ -3285,7 +3294,7 @@ fn enumerate_local_fallback_find_first(
     }) else {
         // SAFETY: Reads Win32 error from `FindFirstFileExW`.
         let err = unsafe { GetLastError() };
-        return classify_local_fallback_error(err);
+        return classify_enumeration_error(err);
     };
 
     loop {
@@ -3343,11 +3352,7 @@ fn enumerate_local_fallback_find_first(
     if !batch.is_empty() && sink(&mut batch).is_break() {
         return DirectoryEnumerationStatus::Success;
     }
-    if final_err == ERROR_NO_MORE_FILES {
-        DirectoryEnumerationStatus::Success
-    } else {
-        classify_local_fallback_error(final_err)
-    }
+    classify_enumeration_error(final_err)
 }
 
 #[cfg(test)]
@@ -4620,6 +4625,34 @@ mod tests {
             .expect("start listener");
         wait_for(EngineConnectionState::Connected);
         client.stop();
+    }
+
+    /// Windows reports "file not found" when a listing matches nothing at all, as on an empty
+    /// drive, whose root has no `.` entry. A name pattern without a match gives the same error.
+    #[test]
+    fn a_listing_without_any_entry_is_an_empty_folder() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let list = |prefix: std::path::PathBuf| {
+            enumerate_local_fallback_find_first(prefix.to_str().unwrap(), &mut |_| {
+                ControlFlow::Continue(())
+            })
+        };
+        assert_eq!(
+            list(tmp.path().join("no-such-name")),
+            DirectoryEnumerationStatus::Success
+        );
+        assert_eq!(
+            list(tmp.path().join("missing").join("")),
+            DirectoryEnumerationStatus::NotFound
+        );
+        assert_eq!(
+            classify_enumeration_error(ERROR_FILE_NOT_FOUND),
+            DirectoryEnumerationStatus::Success
+        );
+        assert_eq!(
+            classify_enumeration_error(ERROR_PATH_NOT_FOUND),
+            DirectoryEnumerationStatus::NotFound
+        );
     }
 
     #[test]
