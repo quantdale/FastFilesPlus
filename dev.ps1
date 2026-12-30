@@ -439,6 +439,7 @@ function Invoke-UninstallLocalService {
     Write-Host 'PASS: FastFilesIndexSvc uninstalled.' -ForegroundColor Green
 }
 
+$callerDir = (Get-Location -PSProvider FileSystem).ProviderPath
 Push-Location $repoRoot
 try {
     switch ($Command) {
@@ -519,7 +520,7 @@ try {
             $destDir = if ([string]::IsNullOrWhiteSpace($Destination)) {
                 Join-Path ([Environment]::GetFolderPath('Desktop')) 'FastFilesPlus'
             } else {
-                [IO.Path]::GetFullPath($Destination)
+                [IO.Path]::GetFullPath($Destination, $callerDir)
             }
             if (-not $SkipBuild) {
                 Invoke-Step 'cargo build --bins --profile release-test --features ff-setup/release-test' {
