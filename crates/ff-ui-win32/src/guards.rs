@@ -16,7 +16,9 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetActiveWindow, SetFocus};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, GetActiveWindow, GetFocus, SetFocus,
+};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     DestroyIcon, DestroyMenu, DestroyWindow, HICON, HMENU, IsWindow, SetForegroundWindow,
@@ -70,16 +72,20 @@ impl Drop for OwnedHandle {
 #[derive(Debug)]
 pub struct ModalOwnerGuard {
     owner: HWND,
-    /// The dialog that had disabled the owner before.
-    outer_dialog: Option<HWND>,
+    /// The dialog that had disabled the owner before, and its focused control.
+    outer_dialog: Option<(HWND, HWND)>,
 }
 
 impl ModalOwnerGuard {
     #[must_use]
     pub fn new(owner: HWND) -> Self {
-        // SAFETY: Both calls accept any handle and only affect windows of this thread.
-        let (active, was_disabled) =
-            unsafe { (GetActiveWindow(), EnableWindow(owner, false).as_bool()) };
+        // SAFETY: These calls accept any handle and only affect windows of this thread.
+        let (active, was_disabled) = unsafe {
+            (
+                (GetActiveWindow(), GetFocus()),
+                EnableWindow(owner, false).as_bool(),
+            )
+        };
         Self {
             owner,
             outer_dialog: was_disabled.then_some(active),
@@ -91,8 +97,11 @@ impl Drop for ModalOwnerGuard {
     fn drop(&mut self) {
         // SAFETY: These calls fail harmlessly for a window that no longer exists.
         unsafe {
-            if let Some(dialog) = self.outer_dialog {
+            if let Some((dialog, focused)) = self.outer_dialog {
                 let _ = SetForegroundWindow(dialog);
+                if IsWindow(Some(focused)).as_bool() {
+                    let _ = SetFocus(Some(focused));
+                }
             } else {
                 let _ = EnableWindow(self.owner, true);
                 let _ = SetForegroundWindow(self.owner);

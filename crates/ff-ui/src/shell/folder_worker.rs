@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use ff_protocol::snapshot_format::{DirectoryEnumerationStatus, SnapshotDirectory};
-use ff_search::needle::is_ascii_u16;
+use ff_search::needle::{AsciiFoldNeedle, is_ascii_u16};
 use ff_search::query::{Candidate, CandidateView, FilterRegistry, parse_query};
 use ff_ui_core::explorer_types::ExplorerFileItem;
 use ff_ui_win32::util::from_wide;
@@ -169,6 +169,7 @@ pub fn filter_directory_borrowed(
     is_cancelled: &dyn Fn() -> bool,
 ) -> Option<(Vec<ExplorerFileItem>, FolderFilterStats)> {
     let parsed = parse_query(effective_query, FilterRegistry::with_defaults());
+    let primary = AsciiFoldNeedle::new(&parsed.primary_term);
     let mut matched_items = Vec::new();
     let mut stats = FolderFilterStats::default();
 
@@ -227,7 +228,7 @@ pub fn filter_directory_borrowed(
 
         if is_match {
             let mut item = snapshot_entry_to_explorer_item(folder_path, entry, show_ext);
-            item.match_tier = search_match_tier(&entry.name, &parsed);
+            item.match_tier = search_match_tier(&entry.name, &primary);
             stats.materialized_rows += 1;
             matched_items.push(item);
         }

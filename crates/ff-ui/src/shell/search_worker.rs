@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use ff_protocol::snapshot_format::{
     DirectoryEnumerationStatus, SnapshotDirectory, SnapshotDirectoryEntry,
 };
-use ff_search::needle::is_ascii_u16;
+use ff_search::needle::{AsciiFoldNeedle, is_ascii_u16};
 use ff_search::query::{Candidate, CandidateView, FilterRegistry, Query, parse_query};
 use ff_ui_core::explorer_types::{ExplorerFileItem, ExplorerSortField};
 use ff_ui_win32::util::from_wide;
@@ -639,6 +639,7 @@ struct FallbackSearch<'a> {
     worker: &'a SearchWorker,
     is_cancelled: &'a dyn Fn() -> bool,
     parsed: Query,
+    primary: AsciiFoldNeedle,
     top_k: TopKMatches,
     started: Instant,
     last_post: Instant,
@@ -661,12 +662,14 @@ fn execute_local_search_job(
     } else {
         req.max_results
     };
+    let parsed = parse_query(&req.effective_query, FilterRegistry::with_defaults());
     let mut search = FallbackSearch {
         req,
         generation,
         worker,
         is_cancelled,
-        parsed: parse_query(&req.effective_query, FilterRegistry::with_defaults()),
+        primary: AsciiFoldNeedle::new(&parsed.primary_term),
+        parsed,
         top_k: TopKMatches::new(
             limit,
             ListSortOrder {
@@ -959,7 +962,7 @@ impl FallbackSearch<'_> {
             return;
         }
         let name = from_wide(&entry.name);
-        let match_tier = search_match_tier(&entry.name, &self.parsed);
+        let match_tier = search_match_tier(&entry.name, &self.primary);
         // Only the text the requested order compares is built for a row that may lose.
         let full_path = if self.req.sort_field == ExplorerSortField::Path {
             join_path(dir_path, &name)
@@ -1588,7 +1591,8 @@ mod tests {
                 if !lower.contains(&req.effective_query) {
                     continue;
                 }
-                row.match_tier = search_match_tier(&e.name, &parsed);
+                row.match_tier =
+                    search_match_tier(&e.name, &AsciiFoldNeedle::new(&parsed.primary_term));
                 rows.push(row);
             }
         }

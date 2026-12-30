@@ -57,7 +57,7 @@ pub fn select_all_items(
 }
 
 /// The row that a move of `delta_rows` leads to. Without a focused row, the first step goes to
-/// the first or the last row. A move by the whole list (Home and End) always reaches its end.
+/// the first or the last row.
 #[must_use]
 pub fn list_focus_target(
     current_focus: Option<usize>,
@@ -70,7 +70,6 @@ pub fn list_focus_target(
     let last = (item_count - 1) as isize;
     let base = match current_focus {
         Some(f) if f < item_count => f as isize,
-        _ if delta_rows.unsigned_abs() >= item_count => 0,
         _ if delta_rows >= 0 => return Some(0),
         _ => return Some(item_count - 1),
     };
@@ -115,8 +114,12 @@ mod tests {
         assert_eq!(list_focus_target(None, 20, 5), Some(0));
         assert_eq!(list_focus_target(None, 20, -1), Some(19));
         assert_eq!(list_focus_target(Some(99), 20, 1), Some(0));
-        assert_eq!(list_focus_target(None, 20, 20), Some(19), "End");
-        assert_eq!(list_focus_target(None, 20, -20), Some(0), "Home");
+        assert_eq!(
+            list_focus_target(None, 3, 5),
+            Some(0),
+            "less than one grid row"
+        );
+        assert_eq!(list_focus_target(None, 3, -5), Some(2));
         assert_eq!(list_focus_target(Some(0), 20, 1), Some(1));
         assert_eq!(list_focus_target(None, 0, 1), None);
     }

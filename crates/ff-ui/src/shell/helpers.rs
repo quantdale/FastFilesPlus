@@ -1,7 +1,7 @@
 //! Shared Win32 path, formatting, and known-folder helpers for `ff_ui::shell`.
 
-use ff_search::query::Query;
-use ff_search::search::{MatchTier, classify_match_view};
+use ff_search::needle::AsciiFoldNeedle;
+use ff_search::search::{MatchTier, classify_match_view_with_needle};
 use ff_ui_core::explorer_types::{ExplorerFileItem, SearchMatchTier};
 use ff_ui_core::seams::display_path::strip_display_path_prefix;
 use ff_ui_core::ui_theme::RectF;
@@ -514,10 +514,10 @@ pub fn default_system_drive_root() -> String {
     r"C:\".to_owned()
 }
 
-/// How well `name` matches the main term of `query`, by the engine's rules.
+/// How well `name` matches `primary`, the main term of the query, by the engine's rules.
 #[must_use]
-pub fn search_match_tier(name: &[u16], query: &Query) -> SearchMatchTier {
-    match classify_match_view(name, &query.primary_term) {
+pub fn search_match_tier(name: &[u16], primary: &AsciiFoldNeedle) -> SearchMatchTier {
+    match classify_match_view_with_needle(name, primary) {
         MatchTier::Exact => SearchMatchTier::Exact,
         MatchTier::Prefix => SearchMatchTier::Prefix,
         MatchTier::WordBoundary => SearchMatchTier::WordPrefix,

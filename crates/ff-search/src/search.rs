@@ -351,7 +351,9 @@ pub fn classify_match_view(name: &[u16], term: &str) -> MatchTier {
     classify_match_view_with_needle(name, &needle)
 }
 
-fn classify_match_view_with_needle(name: &[u16], needle: &AsciiFoldNeedle) -> MatchTier {
+/// [`classify_match_view`] for a caller that classifies many names against one term.
+#[must_use]
+pub fn classify_match_view_with_needle(name: &[u16], needle: &AsciiFoldNeedle) -> MatchTier {
     let term_u16 = &needle.value_u16;
     if term_u16.is_empty() {
         return MatchTier::Substring;

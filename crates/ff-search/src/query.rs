@@ -270,6 +270,8 @@ pub struct Query {
     pub highlight_terms: Vec<String>,
     pub unrecognized_keys: Vec<String>,
     pub invalid_filters: Vec<String>,
+    /// Every alternative consists of unfinished filters, so nothing can match.
+    pub matches_nothing: bool,
     pub primary_term: String,
     pub simple_literal_term: String,
     pub simple_literal_needle: Option<AsciiFoldNeedle>,
@@ -292,6 +294,7 @@ impl Default for Query {
             highlight_terms: Vec::new(),
             unrecognized_keys: Vec::new(),
             invalid_filters: Vec::new(),
+            matches_nothing: false,
             primary_term: String::new(),
             simple_literal_term: String::new(),
             simple_literal_needle: None,
@@ -3232,7 +3235,8 @@ fn push_query_word(out: &mut String, token: &RawToken) {
 }
 
 /// Adds `clauses` to every alternative of the query a person typed. What was typed keeps the
-/// meaning it has alone: an open quote is closed first, and a single `-word` stays text.
+/// meaning it has alone: an open quote is closed first, a single `-word` stays text, and an
+/// alternative with only an unfinished filter still matches nothing.
 #[must_use]
 pub fn append_required_clauses(text: &str, clauses: &[&str], registry: &FilterRegistry) -> String {
     if clauses.is_empty() {
@@ -3252,8 +3256,16 @@ pub fn append_required_clauses(text: &str, clauses: &[&str], registry: &FilterRe
     }
 
     let mut out = String::with_capacity(text.len() + 32);
-    for (at, branch) in branches.iter_mut().enumerate() {
-        if at > 0 {
+    for branch in &mut branches {
+        let mut typed = String::new();
+        for token in branch.iter() {
+            push_query_word(&mut typed, token);
+            typed.push(' ');
+        }
+        if parse_query(&typed, registry).matches_nothing {
+            continue;
+        }
+        if !out.is_empty() {
             out.push_str(" OR ");
         }
         if let [only] = branch.as_mut_slice()
@@ -3270,6 +3282,9 @@ pub fn append_required_clauses(text: &str, clauses: &[&str], registry: &FilterRe
             out.push(' ');
         }
         out.push_str(&clauses.join(" "));
+    }
+    if out.is_empty() {
+        return text.to_owned();
     }
     out
 }
@@ -3296,6 +3311,8 @@ pub fn parse_query(text: &str, registry: &FilterRegistry) -> Query {
         branches.pop();
     }
     let has_or = branches.len() > 1;
+    let branch_count = branches.len();
+    let mut unfinished_branches = 0usize;
     let mut simple_literal_term = String::new();
     let mut has_negation = false;
 
@@ -3630,6 +3647,7 @@ pub fn parse_query(text: &str, registry: &FilterRegistry) -> Query {
         // Prevent incomplete/invalid filters (e.g., "ext:", "size:>", "dm:", "kind:")
         // from matching 100% of the index, or all of it but what a negated term leaves out.
         if branch_had_invalid_filter && !branch.has_positive_term {
+            unfinished_branches += 1;
             let mut target = PredicateTarget {
                 query: &mut query,
                 branch: &mut branch,
@@ -3651,6 +3669,8 @@ pub fn parse_query(text: &str, registry: &FilterRegistry) -> Query {
             query.or_branches.push(branch);
         }
     }
+
+    query.matches_nothing = unfinished_branches == branch_count;
 
     if !has_or
         && !has_negation
@@ -3748,6 +3768,8 @@ mod tests {
             "ext:",
             "size:>",
             "report | ext:",
+            "ext: | report",
+            "size:> OR ext:",
             "ext: -draft",
             "regex:^a|r",
             "regex:^report|",
@@ -3757,7 +3779,16 @@ mod tests {
             "C:\\Data\\report",
         ] {
             let alone = parse_query(typed, registry);
-            for (clauses, hidden_too) in [(&["-is:hidden"][..], false), (&[][..], true)] {
+            let visible = |c: &Candidate| !c.is_hidden;
+            let any = |_: &Candidate| true;
+            let pdf = |c: &Candidate| c.name.ends_with(".pdf");
+            type Case<'a> = (&'a [&'a str], &'a dyn Fn(&Candidate) -> bool);
+            let cases: [Case<'_>; 3] = [
+                (&["-is:hidden"], &visible),
+                (&[], &any),
+                (&["ext:pdf"], &pdf),
+            ];
+            for (clauses, allowed) in cases {
                 let text = append_required_clauses(typed, clauses, registry);
                 let combined = parse_query(&text, registry);
                 let found: Vec<u64> = corpus
@@ -3767,7 +3798,7 @@ mod tests {
                     .collect();
                 let expected: Vec<u64> = corpus
                     .iter()
-                    .filter(|c| (hidden_too || !c.is_hidden) && alone.matches(c))
+                    .filter(|c| allowed(c) && alone.matches(c))
                     .map(|c| c.id)
                     .collect();
                 assert_eq!(found, expected, "typed {typed:?}, sent {text:?}");

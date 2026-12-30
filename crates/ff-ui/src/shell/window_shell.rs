@@ -38,6 +38,7 @@ use ff_protocol::ui_protocol::{
     DirectoryErrorReason, FolderAggregateStatus, IndexedSearchResponse, IndexedSearchStatus,
 };
 use ff_protocol::windows_path::windows_path_equal;
+use ff_search::needle::AsciiFoldNeedle;
 use ff_search::query::{FilterRegistry, append_required_clauses, parse_query};
 use ff_ui_core::commands::{
     CommandRegistry, KeyChord, KeyModifiers, ShortcutMap, noop_handler, register_baseline_commands,
@@ -7709,6 +7710,7 @@ impl WindowShell {
                         let persistent = resp.status == IndexedSearchStatus::Completed;
                         let parsed =
                             parse_query(&ctx.effective_query, FilterRegistry::with_defaults());
+                        let primary = AsciiFoldNeedle::new(&parsed.primary_term);
                         let mut items = Vec::with_capacity(resp.candidates.len());
                         for m in resp.candidates {
                             let name = ff_ui_win32::util::from_wide(&m.name);
@@ -7719,7 +7721,7 @@ impl WindowShell {
                             } else {
                                 extract_extension_lower(&name)
                             };
-                            let match_tier = search_match_tier(&m.name, &parsed);
+                            let match_tier = search_match_tier(&m.name, &primary);
                             items.push(ExplorerFileItem {
                                 name: format_display_name(&name, m.is_directory, &ext, true),
                                 full_path,

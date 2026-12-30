@@ -2353,15 +2353,19 @@ impl FileListView {
         } else if vk == VK_NEXT.0 {
             Some(page_rows)
         } else if vk == VK_HOME.0 {
-            Some(-(self.items.len() as isize))
+            Some(isize::MIN)
         } else if vk == VK_END.0 {
-            Some(self.items.len() as isize)
+            Some(isize::MAX)
         } else {
             None
         };
 
         if let Some(d) = delta {
-            let target = list_focus_target(self.focused_index, self.items.len(), d);
+            let target = match d {
+                isize::MIN => (!self.items.is_empty()).then_some(0),
+                isize::MAX => self.items.len().checked_sub(1),
+                _ => list_focus_target(self.focused_index, self.items.len(), d),
+            };
             apply_keyboard_focus_move(
                 &mut self.selected,
                 &mut self.anchor_index,
