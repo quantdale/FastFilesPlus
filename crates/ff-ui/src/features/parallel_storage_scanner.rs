@@ -1207,10 +1207,20 @@ fn ensure_volume_identity(session: &Session, h_dir: HANDLE) -> (u64, bool) {
     (vol_id, hl_support != 1)
 }
 
+/// Junctions and symbolic links to folders are not scanned: their contents are somewhere else.
+/// Folders of a cloud sync engine are reparse points too, but their contents are right there.
+fn is_link_to_folder(attrs: u32, reparse_tag: u32) -> bool {
+    const FOLDER_REPARSE_POINT: u32 = FILE_ATTRIBUTE_DIRECTORY.0 | FILE_ATTRIBUTE_REPARSE_POINT.0;
+    attrs & FOLDER_REPARSE_POINT == FOLDER_REPARSE_POINT
+        && !ff_ui_core::preview_model::is_cloud_folder_tag(reparse_tag)
+}
+
 #[derive(Debug, Clone)]
 struct FallbackRawEntry {
     name_w: Vec<u16>,
     attrs: u32,
+    /// Only meaningful for a reparse point.
+    reparse_tag: u32,
     logical_bytes: u64,
     modified_time: u64,
 }
@@ -1235,8 +1245,7 @@ fn process_fallback_stream<F>(
                     continue;
                 }
                 let is_dir = (raw.attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
-                let is_reparse = (raw.attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
-                if is_dir && is_reparse {
+                if is_link_to_folder(raw.attrs, raw.reparse_tag) {
                     continue;
                 }
                 if local_entries.is_empty() {
@@ -1337,6 +1346,7 @@ fn scan_directory_fallback(
         Ok(Some(FallbackRawEntry {
             name_w: ffd.cFileName[..nul_pos].to_vec(),
             attrs: ffd.dwFileAttributes,
+            reparse_tag: ffd.dwReserved0,
             logical_bytes: logical,
             modified_time: mod_time,
         }))
@@ -1352,6 +1362,7 @@ fn scan_directory_fallback(
 fn push_scanned_dir_entry(
     name_slice: &[u16],
     attrs: u32,
+    reparse_tag: u32,
     logical: u64,
     allocated: u64,
     modified_time: u64,
@@ -1366,8 +1377,7 @@ fn push_scanned_dir_entry(
         return;
     }
     let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0;
-    let is_reparse = (attrs & FILE_ATTRIBUTE_REPARSE_POINT.0) != 0;
-    if is_dir && is_reparse {
+    if is_link_to_folder(attrs, reparse_tag) {
         return;
     }
     if local_entries.is_empty() {
@@ -1586,6 +1596,7 @@ fn scan_single_directory(
                     push_scanned_dir_entry(
                         name_slice,
                         info.FileAttributes,
+                        info.ReparsePointTag,
                         info.EndOfFile.max(0) as u64,
                         info.AllocationSize.max(0) as u64,
                         info.LastWriteTime as u64,
@@ -1630,6 +1641,7 @@ fn scan_single_directory(
                     push_scanned_dir_entry(
                         name_slice,
                         info.FileAttributes,
+                        info.EaSize, // Holds the tag of a reparse point.
                         info.EndOfFile.max(0) as u64,
                         info.AllocationSize.max(0) as u64,
                         info.LastWriteTime as u64,
@@ -1672,6 +1684,7 @@ fn scan_single_directory(
                     push_scanned_dir_entry(
                         name_slice,
                         info.FileAttributes,
+                        info.EaSize, // Holds the tag of a reparse point.
                         info.EndOfFile.max(0) as u64,
                         info.AllocationSize.max(0) as u64,
                         info.LastWriteTime as u64,
@@ -3608,6 +3621,7 @@ mod tests {
         let make_raw = |name: &str, size: u64| FallbackRawEntry {
             name_w: name.encode_utf16().collect(),
             attrs: 0x80, // FILE_ATTRIBUTE_NORMAL
+            reparse_tag: 0,
             logical_bytes: size,
             modified_time: 100,
         };
@@ -4271,5 +4285,48 @@ mod tests {
         ));
         drop(scanner);
         pool.shutdown_and_join();
+    }
+
+    #[test]
+    fn cloud_folders_are_scanned_and_links_are_not() {
+        let listed = |attrs: u32, tag: u32| {
+            let (mut names, mut entries) = (Vec::new(), Vec::new());
+            let name: Vec<u16> = "Folder".encode_utf16().collect();
+            push_scanned_dir_entry(
+                &name,
+                attrs,
+                tag,
+                0,
+                0,
+                1,
+                1,
+                1,
+                0,
+                false,
+                &mut names,
+                &mut entries,
+            );
+            let mut raw = Some(FallbackRawEntry {
+                name_w: name,
+                attrs,
+                reparse_tag: tag,
+                logical_bytes: 0,
+                modified_time: 1,
+            });
+            process_fallback_stream(
+                &AtomicBool::new(false),
+                &mut names,
+                &mut entries,
+                &mut false,
+                || Ok(raw.take()),
+            );
+            entries.len()
+        };
+        let folder = FILE_ATTRIBUTE_DIRECTORY.0;
+        let reparse = folder | FILE_ATTRIBUTE_REPARSE_POINT.0;
+        assert_eq!(listed(folder, 0), 2);
+        assert_eq!(listed(reparse, 0x9000_601A), 2, "OneDrive folder");
+        assert_eq!(listed(reparse, 0xA000_0003), 0, "junction");
+        assert_eq!(listed(reparse, 0xA000_000C), 0, "symbolic link");
     }
 }

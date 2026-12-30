@@ -396,6 +396,14 @@ pub fn sniff_text_content(sample: &[u8]) -> bool {
     suspicious * 20 <= slice.len()
 }
 
+/// Whether a reparse tag marks a folder kept by a cloud sync engine such as OneDrive
+/// (`IO_REPARSE_TAG_CLOUD` and `IO_REPARSE_TAG_CLOUD_1` to `_F`). Unlike a junction or a
+/// symbolic link it is a real folder at that place.
+#[must_use]
+pub const fn is_cloud_folder_tag(reparse_tag: u32) -> bool {
+    reparse_tag & 0xFFFF_0FFF == 0x9000_001A
+}
+
 /// The part of a line that is worth laying out. Previews neither wrap nor scroll sideways, and
 /// this many characters are wider than any window; a file written as one line can have millions.
 #[must_use]
@@ -808,5 +816,16 @@ mod tests {
         let part = drawable_line_part(&long);
         assert_eq!(part.chars().count(), 4096);
         assert!(long.starts_with(part));
+    }
+
+    #[test]
+    fn cloud_folders_are_told_from_links() {
+        for tag in [0x9000_001A, 0x9000_101A, 0x9000_601A, 0x9000_F01A] {
+            assert!(is_cloud_folder_tag(tag), "{tag:08X}");
+        }
+        // No tag, junction, symbolic link, WSL link.
+        for tag in [0, 0xA000_0003, 0xA000_000C, 0xA000_001D] {
+            assert!(!is_cloud_folder_tag(tag), "{tag:08X}");
+        }
     }
 }
