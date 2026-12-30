@@ -1725,6 +1725,13 @@ impl DiskMapView {
             });
     }
 
+    #[cfg(test)]
+    pub(crate) fn select_path_for_test(&mut self, path: &str) {
+        let tree = self.tree.clone().expect("tree");
+        let node_idx = find_node_by_path(&tree, path, None).expect("path in tree");
+        self.select_node(node_idx, false, false);
+    }
+
     fn select_node(&mut self, node_idx: u32, expand_and_scroll: bool, notify: bool) {
         self.selected_node_idx = node_idx;
         self.refresh_selected_tile_rect();
@@ -1737,6 +1744,16 @@ impl DiskMapView {
             (cb.on_selection_changed)(item.as_ref());
         }
         self.notify_repaint();
+    }
+
+    /// Selects the clicked tile. "Other small items" stands for many items and names none,
+    /// though its tile carries the index of the folder that holds them.
+    fn select_treemap_hit(&mut self, hit: TreemapHitResult) {
+        if hit.is_aggregated {
+            self.select_node(u32::MAX, false, true);
+        } else {
+            self.select_node(hit.node_idx, true, true);
+        }
     }
 
     fn expand_ancestors_and_scroll_to(&mut self, node_idx: u32) {
@@ -2985,7 +3002,7 @@ impl DiskMapHost for DiskMapView {
         if let Some(hit) = self.hit_test_treemap_dip(x_dip, y_dip)
             && hit.hit
         {
-            self.select_node(hit.node_idx, true, true);
+            self.select_treemap_hit(hit);
             return true;
         }
         false
@@ -3042,7 +3059,7 @@ impl DiskMapHost for DiskMapView {
         if let Some(hit) = self.hit_test_treemap_dip(x_dip, y_dip)
             && hit.hit
         {
-            self.select_node(hit.node_idx, true, true);
+            self.select_treemap_hit(hit);
             return true;
         }
         false
@@ -3688,6 +3705,86 @@ mod tests {
         view.set_tree(Some(rev4));
         assert_eq!(view.zoom_root_path(), r"D:\Other");
         assert_eq!(view.selected_path(), r"D:\Other");
+    }
+
+    #[test]
+    fn other_small_items_tile_selects_nothing() {
+        const FILES: u32 = 4_000;
+        let mut tree = StorageTree::new();
+        tree.root_path = r"C:\Many".to_owned();
+        for idx in 0..=FILES {
+            let is_root = idx == 0;
+            let (name_offset, name_len) = tree.append_name(&format!("item_{idx}"));
+            let bytes = match idx {
+                0 => 0,
+                1 => 50_000_000,
+                _ => 10,
+            };
+            tree.nodes.push(StorageNode {
+                parent_idx: if is_root { u32::MAX } else { 0 },
+                first_child_idx: u32::from(is_root),
+                child_count: if is_root { FILES } else { 0 },
+                name_offset,
+                name_len,
+                logical_bytes: bytes,
+                allocated_bytes: bytes,
+                flags: K_STORAGE_FLAG_ALLOCATED_KNOWN
+                    | if is_root { K_STORAGE_FLAG_DIR } else { 0 },
+                ..Default::default()
+            });
+        }
+        tree.finalize_rollups_at(false, 1);
+        let tree = Arc::new(tree);
+
+        let mut view = DiskMapView::new();
+        view.set_bounds(BridgeRectF {
+            left: 0.0,
+            top: 0.0,
+            right: 800.0,
+            bottom: 600.0,
+        });
+        view.set_tree(Some(Arc::clone(&tree)));
+        let options = TreemapLayoutOptions {
+            width: view.treemap_rect.width(),
+            height: view.treemap_rect.height(),
+            root_node_idx: 0,
+            ..Default::default()
+        };
+        view.treemap.build_layout(&tree, &options);
+        view.baked_key = view.desired_bake_key(
+            view.treemap_rect.width() as u32,
+            view.treemap_rect.height() as u32,
+            true,
+        );
+        // Give the aggregate a clickable size; its place in the layout does not matter here.
+        let center_of = |view: &DiskMapView, aggregated: bool| {
+            let tile = view
+                .treemap
+                .leaf_tiles()
+                .iter()
+                .find(|t| t.is_aggregated == aggregated)
+                .expect("tile");
+            let rect = view.map_treemap_rect_to_dip(tile.rect);
+            (
+                0.5 * (rect.left + rect.right),
+                0.5 * (rect.top + rect.bottom),
+            )
+        };
+        let (file_x, file_y) = center_of(&view, false);
+        let (other_x, other_y) = center_of(&view, true);
+        for right_button in [false, true] {
+            assert!(view.on_lbutton_down(file_x, file_y));
+            assert_eq!(view.selected_path(), r"C:\Many\item_1");
+            let hit = view.hit_test_treemap_dip(other_x, other_y).expect("hit");
+            assert!(hit.hit && hit.is_aggregated);
+            if right_button {
+                view.on_rbutton_down(other_x, other_y);
+            } else {
+                view.on_lbutton_down(other_x, other_y);
+            }
+            assert_eq!(view.selected_path(), "");
+            assert!(view.selected_item().is_none());
+        }
     }
 
     #[test]

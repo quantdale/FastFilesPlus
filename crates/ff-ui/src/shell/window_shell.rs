@@ -148,10 +148,11 @@ use crate::features::{
     create_settings_dialog_host,
 };
 use crate::shell_bridge::{
-    BridgeCommandContext, BridgeDriveMetadata, BridgeFileOpEventKind, BridgeFileOpKind,
-    BridgeFileOpRequest, BridgeHwnd, BridgePoint, BridgePreMutationHook, BridgePreviewDescriptor,
-    BridgeRectF, CommandPaletteHost, DiskMapCallbacks, DiskMapHost, EngineControlBridge,
-    FileOpsHost, PreviewHost, SettingsDialogHost, StorageAnalysisCallbacks, StorageAnalysisHost,
+    BridgeCommandContext, BridgeDriveMetadata, BridgeFileItem, BridgeFileOpEventKind,
+    BridgeFileOpKind, BridgeFileOpRequest, BridgeHwnd, BridgePoint, BridgePreMutationHook,
+    BridgePreviewDescriptor, BridgeRectF, CommandPaletteHost, DiskMapCallbacks, DiskMapHost,
+    EngineControlBridge, FileOpsHost, PreviewHost, SettingsDialogHost, StorageAnalysisCallbacks,
+    StorageAnalysisHost,
 };
 
 use super::engine_client::{EngineClient, FolderAggregateDelivery, ScopeCoverage};
@@ -2810,6 +2811,9 @@ impl WindowShell {
             };
             let loc = location_of(&ctx);
             let vk = location_to_view_kind(&loc);
+            if vk != ExplorerViewKind::Folder && !self.panes[pane_idx].search_state.active {
+                self.empty_hidden_file_list(pane_idx, vk);
+            }
             match vk {
                 ExplorerViewKind::Folder => {
                     if load_directory {
@@ -2852,6 +2856,23 @@ impl WindowShell {
         self.mark_or_refresh_uia_structure(true);
         self.notify_uia_event(UiaEventKind::StructureChanged);
         self.request_repaint();
+    }
+
+    /// Drops the rows of a pane that shows something else, so nothing can act on them.
+    fn empty_hidden_file_list(&mut self, pane_idx: usize, view: ExplorerViewKind) {
+        let (title, _) = folder_summary_of(view, "", false);
+        let pane = &mut self.panes[pane_idx];
+        pane.current_loaded_path.clear();
+        pane.current_dir_identity = None;
+        pane.current_dir_from_snapshot = false;
+        pane.last_dir_signature = None;
+        pane.cached_listing = None;
+        pane.directory_status = DirectoryEnumerationStatus::Success;
+        pane.is_partial_fallback = false;
+        pane.file_list.set_loading(false);
+        pane.file_list.set_empty_state(&title, "");
+        pane.file_list
+            .replace_items(Vec::new(), ListReplaceMode::Navigation);
     }
 
     fn effective_active_view_kind(&self) -> ExplorerViewKind {
@@ -3836,7 +3857,9 @@ impl WindowShell {
                 }
             }
             "edit.select_all" | "selection.select-all" => {
-                let pane_idx = self.workspace.active_pane_index().min(1);
+                let Some(pane_idx) = self.visible_list_pane() else {
+                    return;
+                };
                 self.panes[pane_idx].file_list.select_all();
                 self.update_inspector_selection();
                 self.request_repaint();
@@ -3883,7 +3906,15 @@ impl WindowShell {
                 }
             }
             "item.open" => {
-                let pane_idx = self.workspace.active_pane_index().min(1);
+                let Some(pane_idx) = self.visible_list_pane() else {
+                    if let Some(item) = self.selected_item_outside_list() {
+                        self.execute_action(ShellAction::OpenPath(
+                            item.full_path,
+                            item.is_directory,
+                        ));
+                    }
+                    return;
+                };
                 if let Some(first) = self.panes[pane_idx]
                     .file_list
                     .selected_items()
@@ -4390,7 +4421,10 @@ impl WindowShell {
     }
 
     fn begin_rename_or_batch(&mut self) {
-        let pane_idx = self.workspace.active_pane_index().min(1);
+        // The other views have no place to type a new name.
+        let Some(pane_idx) = self.visible_list_pane() else {
+            return;
+        };
         let paths = self.panes[pane_idx].file_list.selected_paths();
         if paths.len() > 1 {
             let pairs = BatchRenameDialog::show(self.hwnd, &paths, self.dark_theme);
@@ -4436,22 +4470,27 @@ impl WindowShell {
     }
 
     fn open_quick_look_for_path(&mut self, override_path: Option<&str>) {
-        let pane_idx = self.workspace.active_pane_index().min(1);
         let target = match override_path {
             Some(p) => p.to_owned(),
-            None => self.panes[pane_idx]
-                .file_list
-                .single_selected_item()
-                .map(|i| i.full_path.clone())
-                .or_else(|| self.active_selected_paths().into_iter().next())
+            None => self
+                .active_selected_paths()
+                .into_iter()
+                .next()
                 .unwrap_or_default(),
         };
         if target.is_empty() {
             return;
         }
         let limit = self.settings.max_auto_preview_bytes.max(1024 * 1024);
+        let visible_list = self.visible_list_pane();
+        let pane_idx = visible_list.unwrap_or(0);
         let file_list = &self.panes[pane_idx].file_list;
-        match resolve_quick_look_target(file_list.items(), &target) {
+        let siblings: &[ExplorerFileItem] = if visible_list.is_some() {
+            file_list.items()
+        } else {
+            &[]
+        };
+        match resolve_quick_look_target(siblings, &target) {
             QuickLookTargetResolution::Empty => {}
             QuickLookTargetResolution::ExplicitStandalone(entry) => {
                 // Explicit target is absent from non-directory siblings: never substitute index 0 (H5).
@@ -4500,29 +4539,21 @@ impl WindowShell {
 
     fn update_inspector_selection(&mut self) {
         let loc = location_of(self.workspace.active_context());
-        let vk = location_to_view_kind(&loc);
+        let vk = self.effective_active_view_kind();
         let pane_idx = self.workspace.active_pane_index().min(1);
         let mut single_selected: Option<ExplorerFileItem> = None;
         let mut multi_selected: Option<InspectorMultiSelectionSummary> = None;
         let mut preview_candidate: Option<ExplorerFileItem> = None;
 
         match vk {
-            ExplorerViewKind::Home => {
-                if let Some(item) = self.home_view.selected_item() {
-                    preview_candidate = Some(item.clone());
-                    single_selected = Some(item);
-                }
+            ExplorerViewKind::Home | ExplorerViewKind::Gallery => {
+                single_selected = self.selected_item_outside_list();
+                preview_candidate.clone_from(&single_selected);
             }
-            ExplorerViewKind::ThisPc => {
-                if let Some(item) = self.this_pc_view.selected_item() {
-                    single_selected = Some(item);
-                }
-            }
-            ExplorerViewKind::Gallery => {
-                if let Some(item) = self.gallery_view.selected_item() {
-                    preview_candidate = Some(item.clone());
-                    single_selected = Some(item);
-                }
+            ExplorerViewKind::ThisPc
+            | ExplorerViewKind::DiskMap
+            | ExplorerViewKind::StorageAnalysis => {
+                single_selected = self.selected_item_outside_list();
             }
             ExplorerViewKind::Folder | ExplorerViewKind::Search => {
                 let summary = self.panes[pane_idx].file_list.summary();
@@ -4541,10 +4572,13 @@ impl WindowShell {
                     });
                 }
             }
-            ExplorerViewKind::DiskMap | ExplorerViewKind::StorageAnalysis => {}
         }
 
-        let summary = self.panes[pane_idx].file_list.summary();
+        // The other views sum up nothing; the list behind them is not what the user sees.
+        let summary = self
+            .visible_list_pane()
+            .map(|idx| self.panes[idx].file_list.summary())
+            .unwrap_or_default();
         let total_items = summary.total_items;
         let total_bytes = summary
             .total_file_bytes
@@ -4667,38 +4701,52 @@ impl WindowShell {
         }
     }
 
+    /// The active pane, if its file list is what the user sees there.
+    fn visible_list_pane(&self) -> Option<usize> {
+        matches!(
+            self.effective_active_view_kind(),
+            ExplorerViewKind::Folder | ExplorerViewKind::Search
+        )
+        .then(|| self.workspace.active_pane_index().min(1))
+    }
+
+    /// The selected item of the view on screen, when that view is not a file list.
+    fn selected_item_outside_list(&self) -> Option<ExplorerFileItem> {
+        let item = match self.effective_active_view_kind() {
+            ExplorerViewKind::Home => self.home_view.selected_item(),
+            ExplorerViewKind::ThisPc => self.this_pc_view.selected_item(),
+            ExplorerViewKind::Gallery => self.gallery_view.selected_item(),
+            // The map marks the scanned folder itself until something is picked in it.
+            ExplorerViewKind::DiskMap => self
+                .disk_map
+                .selected_item()
+                .filter(|item| !windows_path_equal(&item.full_path, self.disk_map.scope_path()))
+                .map(explorer_item_from_storage),
+            ExplorerViewKind::StorageAnalysis => self
+                .storage_analysis
+                .selected_item()
+                .map(explorer_item_from_storage),
+            ExplorerViewKind::Folder | ExplorerViewKind::Search => None,
+        };
+        item.filter(|item| !item.full_path.is_empty())
+    }
+
     fn has_active_selection(&self) -> bool {
-        let loc = location_of(self.workspace.active_context());
-        match location_to_view_kind(&loc) {
-            ExplorerViewKind::Home => !self.home_view.selected_path().is_empty(),
-            ExplorerViewKind::ThisPc => !self.this_pc_view.selected_path().is_empty(),
-            ExplorerViewKind::Gallery => !self.gallery_view.selected_path().is_empty(),
-            _ => {
-                let pane_idx = self.workspace.active_pane_index().min(1);
-                self.panes[pane_idx].file_list.selected_count() > 0
-            }
+        match self.visible_list_pane() {
+            Some(pane_idx) => self.panes[pane_idx].file_list.selected_count() > 0,
+            None => self.selected_item_outside_list().is_some(),
         }
     }
 
+    /// Paths selected in the view on screen, never those of a list hidden behind it.
     fn active_selected_paths(&self) -> Vec<String> {
-        let loc = location_of(self.workspace.active_context());
-        match location_to_view_kind(&loc) {
-            ExplorerViewKind::Home => {
-                let p = self.home_view.selected_path();
-                if p.is_empty() { Vec::new() } else { vec![p] }
-            }
-            ExplorerViewKind::ThisPc => {
-                let p = self.this_pc_view.selected_path();
-                if p.is_empty() { Vec::new() } else { vec![p] }
-            }
-            ExplorerViewKind::Gallery => {
-                let p = self.gallery_view.selected_path();
-                if p.is_empty() { Vec::new() } else { vec![p] }
-            }
-            _ => {
-                let pane_idx = self.workspace.active_pane_index().min(1);
-                self.panes[pane_idx].file_list.selected_paths()
-            }
+        match self.visible_list_pane() {
+            Some(pane_idx) => self.panes[pane_idx].file_list.selected_paths(),
+            None => self
+                .selected_item_outside_list()
+                .map(|item| item.full_path)
+                .into_iter()
+                .collect(),
         }
     }
 
@@ -4720,16 +4768,24 @@ impl WindowShell {
 
     fn build_command_context(&self) -> BridgeCommandContext {
         let pane_idx = self.workspace.active_pane_index().min(1);
-        let summary = self.panes[pane_idx].file_list.summary();
-        let is_directory = self.panes[pane_idx]
-            .file_list
-            .single_selected_item()
-            .is_some_and(|item| item.is_directory);
+        let (selection_count, is_directory) = match self.visible_list_pane() {
+            Some(idx) => {
+                let list = &self.panes[idx].file_list;
+                let single = list.single_selected_item();
+                (
+                    list.selected_count(),
+                    single.is_some_and(|item| item.is_directory),
+                )
+            }
+            None => self
+                .selected_item_outside_list()
+                .map_or((0, false), |item| (1, item.is_directory)),
+        };
         let loc = location_of(self.workspace.active_context());
         let vk = location_to_view_kind(&loc);
         BridgeCommandContext {
-            has_selection: summary.selected_count > 0,
-            selection_count: summary.selected_count,
+            has_selection: selection_count > 0,
+            selection_count,
             is_directory,
             in_folder_view: vk == ExplorerViewKind::Folder,
             in_search_view: self.panes[pane_idx].search_state.active,
@@ -7233,6 +7289,7 @@ impl WindowShell {
             }
             WM_APP_GALLERY_ITEMS_READY => {
                 if self.gallery_view.consume_pending_results() {
+                    self.update_inspector_selection();
                     self.request_repaint();
                 }
                 LRESULT(0)
@@ -8076,6 +8133,30 @@ fn location_to_view_kind(loc: &NavigationLocation) -> ExplorerViewKind {
     }
 }
 
+fn explorer_item_from_storage(item: BridgeFileItem) -> ExplorerFileItem {
+    ExplorerFileItem {
+        name: item.name,
+        full_path: item.full_path,
+        parent_path: item.parent_path,
+        extension: item.extension,
+        type_label: item.type_label,
+        size_bytes: item.size_bytes,
+        allocated_size_bytes: item.allocated_size_bytes,
+        allocated_size_known: item.allocated_size_known,
+        modified_time: item.modified_time,
+        created_time: item.created_time,
+        attributes: item.attributes,
+        is_directory: item.is_directory,
+        is_cloud_placeholder: item.is_cloud_placeholder,
+        is_hidden: item.is_hidden,
+        persistent_indexed: item.persistent_indexed,
+        volume_row_id: item.volume_row_id,
+        frn: item.frn,
+        parent_frn: item.parent_frn,
+        ..Default::default()
+    }
+}
+
 fn display_path_for_location(loc: &NavigationLocation) -> String {
     if loc.is_home() {
         return String::new();
@@ -8207,6 +8288,7 @@ mod tests {
     use tempfile::TempDir;
     use windows::Win32::UI::WindowsAndMessaging::MSG;
 
+    mod selection_tests;
     mod storage_refresh_tests;
 
     #[test]

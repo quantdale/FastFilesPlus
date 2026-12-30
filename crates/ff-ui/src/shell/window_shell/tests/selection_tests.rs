@@ -1,0 +1,187 @@
+//! Commands act on the selection of the view on screen, never on a list hidden behind it (S1).
+
+use ff_ui_core::storage::{
+    K_STORAGE_FLAG_ALLOCATED_KNOWN, K_STORAGE_FLAG_DIR, StorageNode, StorageTree,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_HOME};
+
+use super::*;
+
+const HIDDEN: [&str; 2] = [r"C:\Work\hidden_a.txt", r"C:\Work\hidden_b.txt"];
+
+fn file(path: &str, frn: u64) -> ExplorerFileItem {
+    ExplorerFileItem {
+        name: file_name_of(path),
+        full_path: path.to_owned(),
+        volume_row_id: 1,
+        frn,
+        ..Default::default()
+    }
+}
+
+/// Fills the list of a pane and selects every row, as a user who then opens another view.
+fn select_rows(shell: &mut WindowShell, pane_idx: usize) {
+    let rows = HIDDEN
+        .iter()
+        .zip(1..)
+        .map(|(p, frn)| file(p, frn))
+        .collect();
+    shell.panes[pane_idx].file_list.set_items(rows, false);
+    shell.panes[pane_idx].file_list.select_all();
+    assert_eq!(shell.panes[pane_idx].file_list.selected_count(), 2);
+}
+
+fn special_locations() -> [String; 5] {
+    [
+        "Home".to_owned(),
+        "This PC".to_owned(),
+        "Gallery".to_owned(),
+        format!(r"{K_SPECIAL_DISK_MAP_PREFIX}C:\Scan"),
+        format!(r"{K_SPECIAL_STORAGE_ANALYSIS_PREFIX}C:\Scan"),
+    ]
+}
+
+fn show(shell: &mut WindowShell, location: &str) {
+    if location == "Home" {
+        shell.workspace.navigate(NavigationLocation::home());
+    } else {
+        shell.workspace.navigate_path(location);
+    }
+}
+
+/// `C:\Scan` with the folder `sub` holding `big.bin`.
+fn scanned_tree() -> Arc<StorageTree> {
+    let mut tree = StorageTree::new();
+    tree.root_path = r"C:\Scan".to_owned();
+    for (idx, name) in ["Scan", "sub", "big.bin"].into_iter().enumerate() {
+        let (name_offset, name_len) = tree.append_name(name);
+        let is_dir = idx < 2;
+        let bytes = if is_dir { 0 } else { 5_000 };
+        tree.nodes.push(StorageNode {
+            parent_idx: if idx == 0 { u32::MAX } else { idx as u32 - 1 },
+            first_child_idx: if is_dir { idx as u32 + 1 } else { 0 },
+            child_count: u32::from(is_dir),
+            name_offset,
+            name_len,
+            logical_bytes: bytes,
+            allocated_bytes: bytes,
+            flags: K_STORAGE_FLAG_ALLOCATED_KNOWN | if is_dir { K_STORAGE_FLAG_DIR } else { 0 },
+            ..Default::default()
+        });
+    }
+    tree.finalize_rollups_at(false, 1);
+    Arc::new(tree)
+}
+
+#[test]
+fn commands_ignore_a_selection_hidden_behind_another_view() {
+    for location in special_locations() {
+        for pane_idx in [0usize, 1] {
+            let mut shell = new_headless_shell_for_uia_test();
+            if pane_idx == 1 {
+                shell.workspace.enable_dual_pane();
+                shell.workspace.activate_pane(1);
+            }
+            select_rows(&mut shell, pane_idx);
+            show(&mut shell, &location);
+            let shown = location_of(shell.workspace.active_context());
+
+            assert!(shell.active_selected_paths().is_empty(), "{location}");
+            assert!(!shell.has_active_selection(), "{location}");
+            let ctx = shell.build_command_context();
+            assert_eq!((ctx.has_selection, ctx.selection_count), (false, 0));
+
+            for command in [
+                "file.delete",
+                "file.delete-permanently",
+                "file.duplicate",
+                "file.compress-zip",
+                "file.rename",
+                "item.open",
+                "view.quick-look",
+            ] {
+                shell.execute_command_id(command);
+                assert!(
+                    !shell.file_ops.has_outstanding_work(),
+                    "{command} acted on a hidden selection in {location}"
+                );
+            }
+            assert_eq!(location_of(shell.workspace.active_context()), shown);
+            shell.execute_action(ShellAction::InspectorDelete(Vec::new()));
+            assert!(!shell.file_ops.has_outstanding_work(), "{location}");
+
+            shell.inspector_mode = InspectorPaneMode::Details;
+            shell.update_inspector_selection();
+            assert_eq!(shell.inspector.retained_item_count(), 0, "{location}");
+            assert!(shell.inspector.multi_selection_summary().is_none());
+        }
+    }
+}
+
+#[test]
+fn select_all_leaves_a_hidden_list_alone() {
+    for location in special_locations() {
+        let mut shell = new_headless_shell_for_uia_test();
+        select_rows(&mut shell, 0);
+        shell.panes[0].file_list.clear_selection();
+        show(&mut shell, &location);
+        shell.execute_command_id("selection.select-all");
+        assert_eq!(shell.panes[0].file_list.selected_count(), 0, "{location}");
+    }
+}
+
+#[test]
+fn leaving_a_folder_drops_its_rows() {
+    let mut shell = new_headless_shell_for_uia_test();
+    select_rows(&mut shell, 0);
+    shell.navigate_to_input("This PC");
+    assert!(shell.panes[0].file_list.items().is_empty());
+    assert!(shell.panes[0].current_loaded_path.is_empty());
+}
+
+#[test]
+fn commands_act_on_the_selection_of_the_special_view_itself() {
+    let mut shell = new_headless_shell_for_uia_test();
+    select_rows(&mut shell, 0);
+    show(&mut shell, "This PC");
+    shell.this_pc_view.set_folders(Vec::new());
+    shell.this_pc_view.set_drives(vec![DriveMetadata {
+        root_path: r"Q:\".to_owned(),
+        ..Default::default()
+    }]);
+    assert!(shell.this_pc_view.on_key_down(VK_HOME.0));
+    assert_eq!(shell.active_selected_paths(), [r"Q:\"]);
+
+    show(&mut shell, &special_locations()[3]);
+    shell.disk_map.set_scope_path(r"C:\Scan");
+    shell.disk_map.set_tree(Some(scanned_tree()));
+    // The scanned folder is marked from the start; the user has not picked it.
+    assert_eq!(shell.disk_map.selected_path(), r"C:\Scan");
+    assert!(shell.active_selected_paths().is_empty());
+    shell.disk_map.select_path_for_test(r"C:\Scan\sub\big.bin");
+    assert_eq!(shell.active_selected_paths(), [r"C:\Scan\sub\big.bin"]);
+    shell.update_inspector_selection();
+    assert_eq!(shell.inspector.retained_item_count(), 1);
+    shell.execute_command_id("file.delete-permanently");
+    assert!(shell.file_ops.has_outstanding_work());
+}
+
+#[test]
+fn search_opened_from_home_acts_on_the_results() {
+    let mut shell = new_headless_shell_for_uia_test();
+    show(&mut shell, "Home");
+    shell.home_view.populate_defaults(&[], &[], &[]);
+    shell.home_view.on_key_down(VK_DOWN.0);
+    select_rows(&mut shell, 0);
+    shell.panes[0].search_state.active = true;
+    assert_eq!(shell.active_selected_paths(), HIDDEN);
+    assert!(shell.has_active_selection());
+    shell.update_inspector_selection();
+    assert_eq!(
+        shell
+            .inspector
+            .multi_selection_summary()
+            .map(|summary| summary.total_count),
+        Some(2)
+    );
+}
