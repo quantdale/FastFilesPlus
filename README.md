@@ -62,6 +62,10 @@ Search takes words and these filters. Put `-` before a term to exclude it.
 | `is:` | `folder`, `file`, `empty` or `hidden` |
 | `regex:` `fuzzy:` | A regular expression, or letters in order with others between them (`fuzzy:rpt` finds `report`) |
 
+`|` means "or", as in `ext:pdf | ext:docx`. Inside `regex:` it belongs to the expression.
+
+Folders and drives that you leave out under Settings > Indexing do not appear in searches. You can still open them. Storage analysis leaves such folders out of its totals.
+
 ## Your Data
 
 Everything is in `%LOCALAPPDATA%\FastFiles`. Nothing is sent over the network.

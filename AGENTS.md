@@ -61,6 +61,8 @@ The app must stay fully usable without the service. In that mode `background_cra
 
 `search_indexed` tries `CompactSearchIndex` first (immutable, lock-free, cached on disk as `fastfiles.ffidx`). It is used only while proven fresh. After a commit, `compact_overlay.rs` hides the changed entries' indexed versions and adds their current ones, if the write described its changes through `note_compact_entry_changes_locked`; otherwise queries take the live projection/SQLite path until the rebuild finishes. All paths must return the same ordered IDs and truncation (`tests/compact_overlay_parity.rs`). A new write path must therefore advance the mutation and generation counters, or searches will go stale.
 
+Indexing rules act twice. Rows that a user's rule leaves out are not stored, so the index cannot answer for a folder with such a rule below it: `IndexPipeline::index_may_omit_entries` makes the listing come from the disk, and its folder size is reported as incomplete. The default rules for system folders keep the rows, and `compact_exclusions.rs` hides them from searches only.
+
 Query parsing, matching and ranking are in `ff-search`, which the engine and the UI fallback share.
 
 ### UI layering
