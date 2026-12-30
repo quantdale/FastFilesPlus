@@ -1098,8 +1098,10 @@ impl Random {
 /// Answers with damaged records, so that lists and extension records are followed.
 struct DamagedSource<'a> {
     records: &'a [Vec<u8>],
+    list: &'a [u8],
     random: &'a mut Random,
     asked: usize,
+    lists_read: usize,
 }
 
 impl MftSource for DamagedSource<'_> {
@@ -1113,7 +1115,11 @@ impl MftSource for DamagedSource<'_> {
     fn clusters(&mut self, _extents: &[MftExtent], length: usize) -> Option<Vec<u8>> {
         self.asked += 1;
         assert!(length <= 16 * 1024 * 1024, "asked for {length} bytes");
-        Some((0..length).map(|_| self.random.below(256) as u8).collect())
+        self.lists_read += 1;
+        let mut bytes = self.list.to_vec();
+        self.random.damage(&mut bytes);
+        bytes.resize(length, 0);
+        Some(bytes)
     }
 }
 
@@ -1156,13 +1162,32 @@ fn damaged_records_never_panic_or_run_on() {
         64,
     );
     extension.finalize(7, true);
-    let mut records = vec![plain.buf, listed.buf, extension.buf];
+    let runs = [0x21, 0x10, 0x00, 0x01, 0x11, 0x08, 0x20, 0x00];
+    let mut spread = SyntheticMftBuilder::new(1024, FILE_RECORD_IN_USE_FLAG);
+    spread.add_file_name(5, 4096, 1234, 1, &name);
+    spread.add_non_resident_data_with_runs(&runs, 24 * 4096, 90_000, 90_000, 0, 0, 64);
+    spread.finalize(7, true);
+    // The same attribute list as above, stored outside the record.
+    let mut far_list = SyntheticMftBuilder::new(1024, FILE_RECORD_IN_USE_FLAG);
+    far_list.add_standard_info(1, 2, 3, 0x20);
+    let far_list_at = far_list.write_pos;
+    let size = list.len() as u64;
+    far_list.add_non_resident_data_with_runs(&[0x11, 0x01, 0x20, 0x00], 4096, size, size, 0, 0, 64);
+    write_u32_le(&mut far_list.buf, far_list_at, 0x20);
+    far_list.finalize(7, true);
+    let mut records = vec![
+        plain.buf,
+        listed.buf,
+        extension.buf,
+        spread.buf,
+        far_list.buf,
+    ];
     for record in &mut records {
         assert_eq!(apply_fixup_and_validate(record, 512), FixupResult::Ok);
     }
 
     let mut random = Random(0x9E37_79B9_7F4A_7C15);
-    let (mut parsed, mut asked) = (0, 0);
+    let (mut parsed, mut asked, mut lists_read, mut runs_read) = (0, 0, 0, 0);
     for round in 0..60_000 {
         let mut record = records[round % records.len()].clone();
         random.damage(&mut record);
@@ -1170,20 +1195,25 @@ fn damaged_records_never_panic_or_run_on() {
         let _ = parse_mft_attributes(&record);
         if let Some(runs) = parse_mft_data_runs(&record, 1 << 20) {
             assert!(runs.extents.len() <= MAX_MFT_DATA_RUN_EXTENTS);
+            runs_read += 1;
         }
         let mut source = DamagedSource {
             records: &records,
+            list: &list,
             random: &mut random,
             asked: 0,
+            lists_read: 0,
         };
         let found = parse_mft_file(&record, 8, 1 << 20, &mut source);
         parsed += usize::from(found.is_some());
         asked += source.asked;
+        lists_read += source.lists_read;
         assert!(source.asked <= 4096, "asked {} times", source.asked);
     }
+    // Without these the test could pass while every record is refused at once.
     assert!(
-        parsed > 1000 && asked > 1000,
-        "parsed {parsed}, asked {asked}"
+        parsed.min(asked).min(lists_read).min(runs_read) > 1000,
+        "parsed {parsed}, asked {asked}, lists {lists_read}, runs {runs_read}"
     );
 
     let mut journal = 77u64.to_le_bytes().to_vec();
@@ -1192,13 +1222,15 @@ fn damaged_records_never_panic_or_run_on() {
         9, 0, 5, 0, 90, 1, 0x200, 0x20, &name, true,
     ));
     assert_eq!(decode_usn_buffer(&journal).unwrap().records.len(), 2);
+    let mut single = 0;
     for _ in 0..60_000 {
         let mut bytes = journal.clone();
         random.damage(&mut bytes);
         bytes.truncate(1 + random.below(2 * bytes.len()));
-        let _ = decode_usn_record(&bytes);
+        single += usize::from(bytes.get(8..).and_then(decode_usn_record).is_some());
         if let Some(buffer) = decode_usn_buffer(&bytes) {
             assert!(buffer.records.len() <= bytes.len() / USN_RECORD_V2_MIN_SIZE);
         }
     }
+    assert!(single > 1000, "decoded {single} single records");
 }

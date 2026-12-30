@@ -2503,6 +2503,7 @@ impl WindowShell {
     }
 
     fn clear_active_search(&mut self) {
+        self.drop_path_lookup();
         if self.clear_pane_search(self.workspace.active_pane_index().min(1)) {
             self.chrome.set_search_text("", false);
             self.recompute_layout();
@@ -2511,6 +2512,7 @@ impl WindowShell {
 
     /// Ends the searches of both panes, which all tabs share.
     fn clear_all_searches(&mut self) {
+        self.drop_path_lookup();
         self.clear_pane_search(0);
         self.clear_pane_search(1);
         self.show_active_pane_search();
@@ -2596,7 +2598,7 @@ impl WindowShell {
     /// Leaves a search on screen unless there is somewhere to go: its rows belong to it. With
     /// `may_finish_later`, a network path is looked up without holding up the window.
     fn navigate_to_input(&mut self, raw: &str, may_finish_later: bool) {
-        self.path_lookup = None;
+        self.drop_path_lookup();
         let trimmed = raw.trim();
         if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("home") {
             self.clear_active_search();
@@ -2691,7 +2693,13 @@ impl WindowShell {
             }
         });
         if started {
-            // Stays until the answer is there, so without the timer of other notices.
+            // Stays until the answer is there, so without the timer of an earlier notice.
+            if !self.hwnd.0.is_null() {
+                // SAFETY: Stopping a timer of the live window.
+                unsafe {
+                    let _ = KillTimer(Some(self.hwnd), K_TIMER_NOTICE_CLEAR);
+                }
+            }
             self.transient_status = lookup.status();
             self.path_lookup = Some(lookup);
             self.request_repaint();
@@ -2700,17 +2708,22 @@ impl WindowShell {
         }
     }
 
-    /// Opens what was found, unless the user has gone elsewhere since.
-    fn finish_path_lookup(&mut self, lookup: &PathLookup, found: FoundPath) {
-        let is_awaited = self.path_lookup.as_ref() == Some(lookup);
-        if self.transient_status == lookup.status() {
+    /// Forgets the path being looked up: the user has gone elsewhere, to another tab or search.
+    fn drop_path_lookup(&mut self) {
+        if let Some(lookup) = self.path_lookup.take()
+            && self.transient_status == lookup.status()
+        {
             self.transient_status.clear();
             self.request_repaint();
         }
-        if !is_awaited {
+    }
+
+    /// Opens what was found, unless the user has gone elsewhere since.
+    fn finish_path_lookup(&mut self, lookup: &PathLookup, found: FoundPath) {
+        if self.path_lookup.as_ref() != Some(lookup) {
             return;
         }
-        self.path_lookup = None;
+        self.drop_path_lookup();
         if self.workspace.active_pane_index().min(1) == lookup.pane_idx
             && location_of(self.workspace.active_context()) == lookup.from
         {
@@ -3773,6 +3786,9 @@ impl WindowShell {
     }
 
     fn on_search_query_changed(&mut self, query: &str) {
+        if !query.trim().is_empty() {
+            self.drop_path_lookup();
+        }
         let pane_idx = self.workspace.active_pane_index().min(1);
         self.execute_pane_search(pane_idx, query);
     }
@@ -7663,6 +7679,8 @@ impl WindowShell {
                 if let Some(action) = self.keyboard_menu_action() {
                     self.execute_action(action);
                 }
+                // The menu can swallow the message that announces an action queued meanwhile.
+                self.drain_actions();
                 LRESULT(0)
             }
             WM_MOUSEWHEEL => {
@@ -9781,9 +9799,12 @@ mod tests {
             for _ in 0..500 {
                 let action = shell.actions.lock().unwrap().pop_front();
                 if let Some(action) = action {
-                    assert!(matches!(action, ShellAction::PathLookedUp(..)));
+                    let is_answer = matches!(action, ShellAction::PathLookedUp(..));
                     shell.execute_action(action);
-                    return;
+                    if is_answer {
+                        return;
+                    }
+                    continue;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
@@ -9809,10 +9830,30 @@ mod tests {
         // Whoever has gone elsewhere stays there.
         shell.start_path_lookup(r"\\server\late".to_owned(), |_| FoundPath::Folder);
         shell.navigate_to_input("This PC", true);
+        assert_eq!(shell.transient_status, "");
         let elsewhere = location_of(shell.workspace.active_context());
         answer(&mut shell);
         assert_eq!(location_of(shell.workspace.active_context()), elsewhere);
-        assert_eq!(shell.transient_status, "");
+
+        // Nor does it open in another tab that shows the same place, or over a search.
+        shell.start_path_lookup(r"\\server\tab".to_owned(), |_| FoundPath::Folder);
+        shell.execute_action(ShellAction::NewTab(None));
+        shell.workspace.navigate(elsewhere.clone());
+        answer(&mut shell);
+        assert_eq!(location_of(shell.workspace.active_context()), elsewhere);
+
+        shell.start_path_lookup(r"\\server\search".to_owned(), |_| FoundPath::Folder);
+        shell.on_search_query_changed("report");
+        answer(&mut shell);
+        assert_eq!(location_of(shell.workspace.active_context()), elsewhere);
+        assert_eq!(shell.panes[0].search_state.query, "report");
+
+        // A search that is only repeated, as after a change on the disk, is not in its way.
+        shell.start_path_lookup(r"\\server\share".to_owned(), |_| FoundPath::Folder);
+        shell.execute_pane_search(0, "report");
+        answer(&mut shell);
+        let opened = location_of(shell.workspace.active_context());
+        assert_eq!(opened.path(), r"\\server\share");
     }
 
     #[test]

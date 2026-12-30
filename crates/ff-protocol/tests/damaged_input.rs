@@ -113,7 +113,49 @@ fn damaged_messages_never_panic() {
         scope_path: utf16(r"D:\Src"),
     })
     .unwrap();
-    let mut seeds = vec![request];
+    let response = IndexedSearchResponse {
+        request_id: 9,
+        status: IndexedSearchStatus::Completed,
+        truncated: false,
+        candidates: ["a.txt", "folder"]
+            .map(|name| IndexedSearchCandidate {
+                name: utf16(name),
+                folder: utf16(r"C:\One"),
+                ..Default::default()
+            })
+            .to_vec(),
+    };
+    macro_rules! batch {
+        ($serialize:ident, $record:ident, $fixed:ident) => {{
+            let record = $record {
+                fixed: $fixed {
+                    file_name_length_chars: 5,
+                    ..Default::default()
+                },
+                file_name: utf16("a.txt"),
+            };
+            let (bytes, count) = $serialize(&[record.clone(), record]);
+            assert_eq!(count, 2);
+            bytes
+        }};
+    }
+    let mut seeds = vec![
+        request,
+        serialize_indexed_search_response(&response).unwrap().0,
+        serialize_indexed_search_response_v2(&response).unwrap().0,
+        serialize_storage_snapshot_ready(&StorageSnapshotReady {
+            request_id: 9,
+            status: StorageSnapshotStatus::Ready,
+            payload_bytes: 4096,
+            section_name: utf16(r"Local\Section"),
+        })
+        .unwrap(),
+        batch!(serialize_mft_batch, MftRecordV1, MftRecordFixedV1),
+        batch!(serialize_mft_batch_v2, MftRecordV2, MftRecordFixedV2),
+        batch!(serialize_usn_delta_batch, UsnDeltaV1, UsnDeltaFixedV1),
+        batch!(serialize_usn_delta_v2_batch, UsnDeltaV2, UsnDeltaFixedV2),
+        batch!(serialize_usn_delta_v3_batch, UsnDeltaV3, UsnDeltaFixedV3),
+    ];
     for length in [1, 2, 4, 8, 12, 16, 20, 24, 32, 40, 48, 64, 96, 200] {
         seeds.push(vec![0; length]);
         seeds.push(vec![1; length]);
@@ -124,6 +166,8 @@ fn damaged_messages_never_panic() {
     macro_rules! decode_all {
         ($bytes:expr, $($message:ident),+ $(,)?) => { $( let _ = $message::decode($bytes); )+ };
     }
+    // How often the decoders with lists in them have accepted their input.
+    let mut accepted = [0usize; 8];
     for round in 0..120_000 {
         let bytes = random.damaged(&seeds[round % seeds.len()]);
         decode_all!(
@@ -159,17 +203,26 @@ fn damaged_messages_never_panic() {
         let _ = decode_unavailable_volumes(&bytes);
         let _ = decode_volume_status(&bytes);
         let _ = parse_indexed_search_request(&bytes);
-        let _ = parse_indexed_search_response(&bytes);
-        let _ = parse_indexed_search_response_v2(&bytes);
+        let found = parse_indexed_search_response(&bytes);
+        accepted[0] += usize::from(found.is_some_and(|r| !r.candidates.is_empty()));
+        let found = parse_indexed_search_response_v2(&bytes);
+        accepted[1] += usize::from(found.is_some_and(|r| !r.candidates.is_empty()));
         let _ = parse_release_directory_watches_request(&bytes);
         let _ = parse_request_storage_snapshot(&bytes);
-        let _ = parse_storage_snapshot_ready(&bytes);
+        let found = parse_storage_snapshot_ready(&bytes);
+        accepted[2] += usize::from(found.is_some_and(|r| !r.section_name.is_empty()));
         for count in [0, 1, 2, u32::MAX] {
-            let _ = parse_mft_batch(&bytes, count);
-            let _ = parse_mft_batch_v2(&bytes, count);
-            let _ = parse_usn_delta_batch(&bytes, count);
-            let _ = parse_usn_delta_v2_batch(&bytes, count);
-            let _ = parse_usn_delta_v3_batch(&bytes, count);
+            let found = parse_mft_batch(&bytes, count);
+            accepted[3] += usize::from(count == 2 && found.is_some());
+            let found = parse_mft_batch_v2(&bytes, count);
+            accepted[4] += usize::from(count == 2 && found.is_some());
+            let found = parse_usn_delta_batch(&bytes, count);
+            accepted[5] += usize::from(count == 2 && found.is_some());
+            let found = parse_usn_delta_v2_batch(&bytes, count);
+            accepted[6] += usize::from(count == 2 && found.is_some());
+            let found = parse_usn_delta_v3_batch(&bytes, count);
+            accepted[7] += usize::from(count == 2 && found.is_some());
         }
     }
+    assert!(accepted.iter().all(|&n| n > 500), "accepted {accepted:?}");
 }
