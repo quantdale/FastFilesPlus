@@ -94,6 +94,8 @@ const K_MAX_GENERATION_RESTARTS: usize = 3;
 const K_MAX_DURABLE_FALLBACK_CONFIGURATION_RETRIES: usize = 2;
 const K_MAXIMUM_FILENAME_INDEX_CANDIDATES: usize = 16 * 1024;
 const K_ANALYZE_RECORD_THRESHOLD: u64 = 10_000;
+/// Folders remembered as left out by a rule; when there are more, the earlier ones are forgotten.
+const K_MAX_LEFT_OUT_FOLDERS: usize = 4_096;
 const K_RECONCILIATION_ENUM_PAGE_ROWS: usize = 4_096;
 const K_RECONCILIATION_REMOVAL_CHUNK_ROWS: usize = 5_000;
 
@@ -1096,6 +1098,9 @@ struct PipelineState {
     read_session_fault_injector: Option<ReadSessionFaultCallback>,
     /// Volumes with a folder whose contents a rule kept out until it was moved.
     rescan_requests: HashSet<VolumeRowId>,
+    /// Folders that journal records told of and a rule left out, so that one that is kept open since
+    /// its creation can be told from a new one.
+    left_out_folders: HashSet<(VolumeRowId, FileId)>,
     secondary_pruning_fault_injector: Option<SecondaryPruningFaultInjector>,
     projection_alloc_fault_injector: Option<ProjectionAllocFaultInjector>,
     volume_write_fault_injector: Option<VolumeWriteFaultInjector>,
@@ -1208,6 +1213,7 @@ impl IndexPipeline {
                 compact_test_hooks: CompactTestHooks::default(),
                 read_session_fault_injector: None,
                 rescan_requests: HashSet::new(),
+                left_out_folders: HashSet::new(),
                 secondary_pruning_fault_injector: None,
                 projection_alloc_fault_injector: None,
                 volume_write_fault_injector: None,
@@ -3088,7 +3094,9 @@ impl IndexPipeline {
                 renamed_dirs
                     .iter()
                     .filter(|&(&dir, &created)| {
-                        (!created || s.store.find_entry(volume_id, dir).is_some())
+                        (!created
+                            || s.left_out_folders.contains(&(volume_id, dir))
+                            || s.store.find_entry(volume_id, dir).is_some())
                             && !is_stored_folder_included(s, volume_id, dir)
                     })
                     .map(|(&dir, _)| dir),
@@ -3174,6 +3182,7 @@ impl IndexPipeline {
                 ref projection,
                 ref mut reconciliation_seen,
                 ref mut compiled_volume_rules,
+                ref mut left_out_folders,
                 ..
             } = *s;
             let mut reconciling = reconciliation_seen.get_mut(&volume_id);
@@ -3190,7 +3199,9 @@ impl IndexPipeline {
                 let mut excluded_frns = HashSet::new();
                 let mut scratch = Vec::with_capacity(256);
                 for change in changes {
+                    let folder = (volume_id, change.record.id);
                     if change.kind != EntryChangeKind::Upsert {
+                        left_out_folders.remove(&folder);
                         continue;
                     }
                     let included = if !compiled.enabled {
@@ -3206,12 +3217,19 @@ impl IndexPipeline {
                         )
                     };
                     if included {
+                        left_out_folders.remove(&folder);
                         if let Some(rec) = reconciling.as_deref_mut()
                             && !rec.incomplete
                         {
                             rec.record_seen(change.record.id, evidence);
                         }
                     } else {
+                        if (change.record.attributes & K_FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                            if left_out_folders.len() >= K_MAX_LEFT_OUT_FOLDERS {
+                                left_out_folders.clear();
+                            }
+                            left_out_folders.insert(folder);
+                        }
                         let mut stack = Vec::new();
                         if excluded_frns.insert(change.record.id) {
                             rule_excluded.push(EntryChange::remove(change.record.id));

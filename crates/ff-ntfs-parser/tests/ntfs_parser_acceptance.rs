@@ -1107,7 +1107,9 @@ struct DamagedSource<'a> {
 impl MftSource for DamagedSource<'_> {
     fn record(&mut self, segment: u64) -> Option<Vec<u8>> {
         self.asked += 1;
-        let mut record = self.records[segment as usize % self.records.len()].clone();
+        // The attribute lists name record 11, which is the extension record.
+        let index = if segment == 11 { 2 } else { segment as usize };
+        let mut record = self.records[index % self.records.len()].clone();
         self.random.damage(&mut record);
         Some(record)
     }
@@ -1187,10 +1189,19 @@ fn damaged_records_never_panic_or_run_on() {
     }
 
     let mut random = Random(0x9E37_79B9_7F4A_7C15);
-    let (mut parsed, mut asked, mut lists_read, mut runs_read) = (0, 0, 0, 0);
+    let mut runs_at = Vec::new();
+    for record in &records {
+        runs_at.push(record.windows(runs.len()).position(|w| w == runs));
+    }
+    let (mut parsed, mut merged, mut lists_read, mut runs_read) = (0, 0, 0, 0);
     for round in 0..60_000 {
         let mut record = records[round % records.len()].clone();
         random.damage(&mut record);
+        if let Some(at) = runs_at[round % records.len()]
+            && random.below(2) == 0
+        {
+            random.damage(&mut record[at..at + runs.len()]);
+        }
         let _ = apply_fixup_and_validate(&mut record.clone(), 512);
         let _ = parse_mft_attributes(&record);
         if let Some(runs) = parse_mft_data_runs(&record, 1 << 20) {
@@ -1206,14 +1217,15 @@ fn damaged_records_never_panic_or_run_on() {
         };
         let found = parse_mft_file(&record, 8, 1 << 20, &mut source);
         parsed += usize::from(found.is_some());
-        asked += source.asked;
+        // The records with a list have their name in the extension record only.
+        merged += usize::from(found.is_some() && matches!(round % records.len(), 1 | 4));
         lists_read += source.lists_read;
         assert!(source.asked <= 4096, "asked {} times", source.asked);
     }
     // Without these the test could pass while every record is refused at once.
     assert!(
-        parsed.min(asked).min(lists_read).min(runs_read) > 1000,
-        "parsed {parsed}, asked {asked}, lists {lists_read}, runs {runs_read}"
+        parsed.min(merged).min(lists_read).min(runs_read) > 1000,
+        "parsed {parsed}, merged {merged}, lists {lists_read}, runs {runs_read}"
     );
 
     let mut journal = 77u64.to_le_bytes().to_vec();

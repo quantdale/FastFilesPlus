@@ -2769,6 +2769,12 @@ mod tests {
         assert!(!step(25, 20, "held", 0x100));
         assert!(step(25, 10, "held", 0x100 | RENAMED), "came out");
 
+        // The same for the excluded folder itself, of which no row remains.
+        assert!(!step(28, 5, "Secret", 0x100));
+        assert!(!step(29, 28, "in it.txt", 0x100));
+        assert!(step(28, 5, "Public", 0x100 | RENAMED), "came out");
+        assert!(!step(28, 5, "Public 2", 0x100 | RENAMED), "only once");
+
         // Moves within the excluded place, also between folders whose rows remain.
         assert!(!step(26, 20, "one", RENAMED));
         assert!(!step(27, 26, "two", RENAMED));
