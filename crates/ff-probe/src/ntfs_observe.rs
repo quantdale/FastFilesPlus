@@ -872,6 +872,7 @@ fn run_usn(drive_letter: char, start_usn: u64, args: &[String]) -> i32 {
     let mut read_failure = String::new();
     let mut read_buffer = vec![0u8; K_JOURNAL_BUFFER_SIZE];
 
+    let mut reached_end = false;
     for _ in 0..K_MAX_JOURNAL_BUFFERS {
         let read_req = READ_USN_JOURNAL_DATA_V0 {
             StartUsn: cursor as i64,
@@ -906,6 +907,7 @@ fn run_usn(drive_letter: char, start_usn: u64, args: &[String]) -> i32 {
             break;
         }
         if (read_bytes as usize) <= 8 {
+            reached_end = true;
             break;
         }
 
@@ -935,8 +937,13 @@ fn run_usn(drive_letter: char, start_usn: u64, args: &[String]) -> i32 {
         }
         cursor = next_usn;
         if cursor >= end_usn {
+            reached_end = true;
             break;
         }
+    }
+
+    if !reached_end && read_failure.is_empty() {
+        read_failure = "journal range is too long to read completely".to_owned();
     }
 
     let mut observed = Vec::with_capacity(wanted.len());

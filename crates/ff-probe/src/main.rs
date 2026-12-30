@@ -483,6 +483,7 @@ fn run_walk_probe(root_path: &str) -> i32 {
     let mut loop_guards = 0u64;
     let mut access_denied = 0u64;
     let mut max_depth_seen = 0u32;
+    let mut root_read = false;
     let mut listed: Vec<String> = Vec::new();
 
     let mut work = vec![WalkFrame {
@@ -516,11 +517,15 @@ fn run_walk_probe(root_path: &str) -> i32 {
         };
         if handle.is_null() || handle == INVALID_HANDLE_VALUE {
             // SAFETY: Thread-local `GetLastError` read.
-            if unsafe { GetLastError() } == ERROR_ACCESS_DENIED {
+            let error = unsafe { GetLastError() };
+            if error == ERROR_ACCESS_DENIED {
                 access_denied += 1;
             }
+            // Only the root of an empty drive has no entries at all.
+            root_read |= frame.depth == 0 && error == ERROR_FILE_NOT_FOUND;
             continue;
         }
+        root_read = true;
 
         loop {
             let name = wide_null_to_string(&find_data.cFileName);
@@ -620,7 +625,7 @@ fn run_walk_probe(root_path: &str) -> i32 {
     let out = serde_json::json!({
         "tool": "fftest",
         "probe": "walk",
-        "status": "PASS",
+        "status": if root_read { "PASS" } else { "FAIL" },
         "root": root_path,
         "entries": entries,
         "directories": directories,
@@ -631,7 +636,11 @@ fn run_walk_probe(root_path: &str) -> i32 {
         "list": listed,
     });
     println!("{out}");
-    K_PROBE_PASS
+    if root_read {
+        K_PROBE_PASS
+    } else {
+        K_PROBE_FAIL
+    }
 }
 
 fn run_streams_probe(file_path: &str) -> i32 {
@@ -791,7 +800,6 @@ fn print_usage() {
     eprintln!(
         "usage: fftest <privilege|token|acl <path>|mapping <name>|walk <root>|streams <file>|handshake-impostor <install-dir>|index-aggregate <db> <folder> <items> <bytes>|ntfs-observe <L> <semantics|find|usn> [...] >"
     );
-    let _ = ERROR_FILE_NOT_FOUND;
 }
 
 fn main() {

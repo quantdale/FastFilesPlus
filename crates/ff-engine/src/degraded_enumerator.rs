@@ -98,6 +98,15 @@ const fn classify_open_error(error: u32) -> EnumerationStatus {
     }
 }
 
+/// Classifies a failed listing call on a folder that is known to exist.
+const fn classify_listing_error(error: u32) -> EnumerationStatus {
+    match error {
+        // The root of an empty FAT drive has no entries at all, not even `.`.
+        ERROR_NO_MORE_FILES | ERROR_FILE_NOT_FOUND => EnumerationStatus::Success,
+        _ => classify_open_error(error),
+    }
+}
+
 fn is_dot_or_dotdot(name: &[u16]) -> bool {
     (name.len() == 1 && name[0] == b'.' as u16)
         || (name.len() == 2 && name[0] == b'.' as u16 && name[1] == b'.' as u16)
@@ -116,7 +125,7 @@ impl Drop for FindHandleGuard {
     }
 }
 
-fn enumerate_with_find_first(entry_prefix: &[u16]) -> EnumerationResult {
+fn enumerate_with_find_first(entry_prefix: &[u16], folder_exists: bool) -> EnumerationResult {
     let mut result = EnumerationResult::default();
     let mut search_path = Vec::with_capacity(entry_prefix.len() + 2);
     search_path.extend_from_slice(entry_prefix);
@@ -137,7 +146,12 @@ fn enumerate_with_find_first(entry_prefix: &[u16]) -> EnumerationResult {
     };
     if raw_handle == INVALID_HANDLE_VALUE {
         // SAFETY: `GetLastError` reads thread-local last error from `FindFirstFileExW`.
-        result.status = classify_open_error(unsafe { GetLastError() });
+        let error = unsafe { GetLastError() };
+        result.status = if folder_exists {
+            classify_listing_error(error)
+        } else {
+            classify_open_error(error)
+        };
         return result;
     }
     let find_guard = FindHandleGuard(raw_handle);
@@ -217,7 +231,7 @@ pub fn enumerate_directory_degraded(directory_path: &[u16]) -> EnumerationResult
         let open_error = unsafe { GetLastError() };
         if is_fallback_enumeration_error(open_error) {
             let entry_prefix = build_entry_prefix(&wide_dir[..wide_dir.len() - 1]);
-            return enumerate_with_find_first(&entry_prefix);
+            return enumerate_with_find_first(&entry_prefix, false);
         }
         result.status = classify_open_error(open_error);
         return result;
@@ -243,16 +257,14 @@ pub fn enumerate_directory_degraded(directory_path: &[u16]) -> EnumerationResult
             if ok == 0 {
                 // SAFETY: `GetLastError` reads thread-local last error from `GetFileInformationByHandleEx`.
                 let enum_error = unsafe { GetLastError() };
-                if enum_error == ERROR_NO_MORE_FILES {
-                    result.status = EnumerationStatus::Success;
-                    break;
-                }
                 if is_fallback_enumeration_error(enum_error) {
                     needs_fallback = true;
                     break;
                 }
-                result.entries.clear();
-                result.status = classify_open_error(enum_error);
+                result.status = classify_listing_error(enum_error);
+                if result.status != EnumerationStatus::Success {
+                    result.entries.clear();
+                }
                 break;
             }
 
@@ -348,7 +360,7 @@ pub fn enumerate_directory_degraded(directory_path: &[u16]) -> EnumerationResult
     if needs_fallback {
         drop(dir_handle);
         let entry_prefix = build_entry_prefix(&wide_dir[..wide_dir.len() - 1]);
-        return enumerate_with_find_first(&entry_prefix);
+        return enumerate_with_find_first(&entry_prefix, true);
     }
 
     result
@@ -366,6 +378,16 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::*;
+
+    #[test]
+    fn an_empty_drive_root_is_a_listing_without_entries() {
+        let empty = classify_listing_error(ERROR_FILE_NOT_FOUND);
+        assert_eq!(empty, EnumerationStatus::Success);
+        let unplugged = classify_listing_error(ERROR_DEVICE_NOT_CONNECTED);
+        assert_eq!(unplugged, EnumerationStatus::NotFound);
+        let missing = classify_open_error(ERROR_FILE_NOT_FOUND);
+        assert_eq!(missing, EnumerationStatus::NotFound);
+    }
 
     #[test]
     fn enumerates_temp_directory_files_and_dirs_and_reports_not_found() {

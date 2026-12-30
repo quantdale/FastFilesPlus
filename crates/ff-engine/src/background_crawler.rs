@@ -1138,6 +1138,8 @@ impl BackgroundVolumeCrawler {
                 let setting = find_setting(settings, back.letter);
                 let enabled = setting.enabled;
                 self.pipeline.set_volume_rules(volume.row_id, setting);
+                // Its rules may differ under the new letter, so it is crawled after the pause.
+                self.state.lock().drive_schedules.remove(&volume.row_id);
                 if enabled {
                     self.pipeline
                         .set_volume_available(volume.row_id, true, now_secs);
@@ -3222,7 +3224,12 @@ mod tests {
             guid: key.volume_guid,
             key: Some(key),
         }];
+        crawler.record_drive_outcome(row, CrawlOutcome::Complete, Instant::now());
         crawler.show_returned_volumes(&[], &moved, &|_| true);
+        assert!(
+            crawler.state.lock().drive_schedules.is_empty(),
+            "crawled under the rules of its new letter once the pause ends"
+        );
         assert_eq!(
             fixture.pipeline.volume_rule_drive_letter(row),
             Some(u16::from(b'S'))

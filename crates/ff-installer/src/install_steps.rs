@@ -1571,6 +1571,8 @@ pub fn run_install(client_user: Option<&str>) -> i32 {
             && restore_service_state(&install_dir, &scratch_dir, client_group_sid.as_psid())
         {
             // An upgrade that was cut off had replaced some of the files. Its backup is intact.
+            // The service was started again, and it refuses to stop before it is running.
+            let _ = wait_for_service_running(30_000);
             prior_manifest = read_valid_installation(&install_dir);
         }
         let Some(prior_manifest) = prior_manifest else {
