@@ -1080,6 +1080,11 @@ impl ExplorerChrome {
     }
 
     #[must_use]
+    pub const fn is_tab_pressed(&self) -> bool {
+        self.tab_drag_candidate
+    }
+
+    #[must_use]
     pub const fn is_dragging_tab(&self) -> bool {
         self.dragging_tab
     }

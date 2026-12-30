@@ -108,12 +108,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetForegroundWindow,
     SetTimer, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow, TPM_LEFTALIGN,
     TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenu, WINDOW_EX_STYLE, WINDOWPLACEMENT, WM_ACTIVATE,
-    WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED,
-    WM_ENDSESSION, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY,
-    WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_PAINT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE, WM_SYSKEYDOWN,
-    WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW, WPF_RESTORETOMAXIMIZED, WS_CLIPCHILDREN,
+    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY,
+    WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE,
+    WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE,
+    WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE,
+    WM_SYSKEYDOWN, WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW, WPF_RESTORETOMAXIMIZED, WS_CLIPCHILDREN,
     WS_OVERLAPPEDWINDOW,
 };
 use windows_core::{HRESULT, HSTRING, Interface, PCWSTR, w};
@@ -4730,6 +4730,36 @@ impl WindowShell {
         }
     }
 
+    fn stop_marquee_timer(&mut self) {
+        if self.marquee_timer_active {
+            // SAFETY: Stopping a timer of this live window.
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), K_TIMER_MARQUEE_SCROLL);
+            }
+            self.marquee_timer_active = false;
+        }
+    }
+
+    /// Ends every drag and press in progress as if it had not been finished.
+    fn cancel_pointer_gestures(&mut self) {
+        self.stop_marquee_timer();
+        self.splitter_dragging = None;
+        let _ = self.chrome.on_mouse_leave();
+        for pane in &mut self.panes {
+            pane.file_list.cancel_pointer_gesture();
+        }
+        // A release outside every control ends a drag without clicking anything.
+        let outside = -1.0e6;
+        let _ = self.sidebar.on_lbutton_up(outside, outside);
+        let _ = self.home_view.on_lbutton_up(outside, outside);
+        let _ = self.this_pc_view.on_lbutton_up(outside, outside);
+        let _ = self.gallery_view.on_lbutton_up(outside, outside);
+        let _ = self.disk_map.on_lbutton_up(outside, outside);
+        let _ = self.storage_analysis.on_lbutton_up(outside, outside);
+        let _ = self.inspector.on_lbutton_up(outside, outside);
+        self.request_repaint();
+    }
+
     fn active_pane_rect(&self, pane_idx: usize) -> RectF {
         if self.workspace.is_dual_pane() && pane_idx == 1 {
             self.right_pane_rect
@@ -6918,9 +6948,14 @@ impl WindowShell {
                     }
                 }
                 if self.splitter_dragging.is_some()
+                    || self.chrome.is_tab_pressed()
                     || self.sidebar.is_dragging_scrollbar()
-                    || self.panes[0].file_list.is_marquee_or_scrollbar_dragging()
-                    || self.panes[1].file_list.is_marquee_or_scrollbar_dragging()
+                    || self.disk_map.is_capturing_pointer()
+                    || self.storage_analysis.is_capturing_pointer()
+                    || self
+                        .panes
+                        .iter()
+                        .any(|p| p.file_list.is_capturing_pointer())
                     || self.inspector.is_dragging_scrollbar()
                 {
                     // SAFETY: Capturing pointer during active drag operation.
@@ -6943,18 +6978,15 @@ impl WindowShell {
                 }
                 LRESULT(0)
             }
+            WM_CAPTURECHANGED => {
+                // The button release goes to the window that took the mouse.
+                if lparam.0 != hwnd.0 as isize {
+                    self.cancel_pointer_gestures();
+                }
+                LRESULT(0)
+            }
             WM_LBUTTONUP => {
-                // SAFETY: Releasing pointer capture on mouse button release.
-                unsafe {
-                    let _ = ReleaseCapture();
-                }
-                if self.marquee_timer_active {
-                    // SAFETY: Stopping marquee auto-scroll timer on button release.
-                    unsafe {
-                        let _ = KillTimer(Some(hwnd), K_TIMER_MARQUEE_SCROLL);
-                    }
-                    self.marquee_timer_active = false;
-                }
+                self.stop_marquee_timer();
                 self.splitter_dragging = None;
                 let (x, y) = self.dip_from_lparam(lparam);
                 let ctrl = (wparam.0 & K_MK_CONTROL) != 0;
@@ -6976,6 +7008,11 @@ impl WindowShell {
                         .file_list
                         .on_lbutton_up(x, y, self.right_pane_rect, ctrl, shift);
                 repaint |= self.inspector.on_lbutton_up(x, y);
+                // Only now: losing the capture cancels whatever is still pressed.
+                // SAFETY: Releasing pointer capture on mouse button release.
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
                 self.drain_actions();
                 if repaint {
                     self.request_repaint();
@@ -8325,6 +8362,7 @@ mod tests {
     use windows::Win32::UI::WindowsAndMessaging::{MSG, SW_HIDE};
 
     mod navigation_tests;
+    mod pointer_tests;
     mod selection_tests;
     mod storage_refresh_tests;
 
@@ -9058,6 +9096,19 @@ mod tests {
         }
     }
 
+    /// Runs `check` on the shell of a hidden window, which has the real text boxes and timers.
+    fn with_window(check: impl FnOnce(&mut WindowShell)) {
+        let _handles = crate::shell::engine_client::PROCESS_HANDLES.lock();
+        let tmp = TempDir::new().expect("tempdir");
+        let hwnd = WindowShell::create(tmp.path().to_str(), SW_HIDE.0).expect("window");
+        // SAFETY: `hwnd` is a live shell window created on this thread.
+        let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowShell;
+        // SAFETY: The window owns the shell until it is destroyed below.
+        check(unsafe { &mut *ptr });
+        // SAFETY: Destroying the window created above on its own thread.
+        unsafe { DestroyWindow(hwnd) }.expect("destroy");
+    }
+
     /// Runs the shortcut code as if `keys` were held while `vk` is pressed.
     fn press(shell: &mut WindowShell, keys: &[VIRTUAL_KEY], vk: u16, in_edit: bool) -> bool {
         let mut state = [0u8; 256];
@@ -9115,6 +9166,7 @@ mod tests {
     /// that window, which must still find its data (S2).
     #[test]
     fn a_window_destroyed_inside_its_own_code_outlives_that_code() {
+        let _handles = crate::shell::engine_client::PROCESS_HANDLES.lock();
         let tmp = TempDir::new().expect("tempdir");
         let hwnd = WindowShell::create(tmp.path().to_str(), SW_HIDE.0).expect("window");
         // SAFETY: `hwnd` is a live shell window created on this thread.

@@ -1,20 +1,6 @@
 //! Searches, tabs, panes and settings as the user moves around (S5-S7, S10-S12, S15).
 
-use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
-
 use super::*;
-
-/// Runs `check` on the shell of a hidden window, which has the real text boxes and timers.
-fn with_window(check: impl FnOnce(&mut WindowShell)) {
-    let tmp = TempDir::new().expect("tempdir");
-    let hwnd = WindowShell::create(tmp.path().to_str(), SW_HIDE.0).expect("window");
-    // SAFETY: `hwnd` is a live shell window created on this thread.
-    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowShell;
-    // SAFETY: The window owns the shell until it is destroyed below.
-    check(unsafe { &mut *ptr });
-    // SAFETY: Destroying the window created above on its own thread.
-    unsafe { DestroyWindow(hwnd) }.expect("destroy");
-}
 
 fn search(shell: &mut WindowShell, query: &str) {
     shell.chrome.set_search_text(query, false);
