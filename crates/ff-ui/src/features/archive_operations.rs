@@ -1,6 +1,7 @@
 //! Pure-Rust archive creation & extraction (`zip`, `tar`, `flate2`) with strict
 //! Zip-Slip canonical traversal guard and cooperative cancellation (`ArchiveOperations.*`).
 
+use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::windows::fs::MetadataExt;
@@ -10,10 +11,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 
 use ff_protocol::windows_path::strip_windows_path_prefix;
+use ff_ui_core::file_ops::generate_keep_both_name;
+use ff_ui_win32::extended_path::{extended_length_path, strip_extended_length_prefix};
 use flate2::bufread::GzDecoder;
 use parking_lot::Mutex;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+use crate::features::file_operations::win32_form_names_another_object;
 
 const K_MAX_METADATA_LISTING_BYTES: usize = 32 * 1024 * 1024;
 const K_COPY_CHUNK_BYTES: usize = 64 * 1024;
@@ -130,8 +135,27 @@ pub fn is_supported_archive_path(path: &str) -> bool {
         .any(|ext| lower.ends_with(ext))
 }
 
+/// The form of `path` in which Windows changes no name: a trailing period or space stays
+/// part of it.
+fn exact_path(path: &str) -> PathBuf {
+    PathBuf::from(extended_length_path(path))
+}
+
+/// `path` as the user knows it, for messages and results.
+fn shown(path: &Path) -> String {
+    strip_extended_length_prefix(&path.to_string_lossy())
+}
+
+/// The name Windows gives to a file created as `name`: without trailing periods and spaces.
+/// `None` when nothing is left or the name belongs to a device such as `NUL`.
+fn windows_file_name(name: &str) -> Option<&str> {
+    let trimmed = name.trim_end_matches(['.', ' ']);
+    (!trimmed.is_empty() && !win32_form_names_another_object(&format!(r"C:\d\{trimmed}")))
+        .then_some(trimmed)
+}
+
 /// Validates an archive entry relative path against Zip-Slip traversal,
-/// NUL bytes, drive/UNC prefixes, absolute paths, and `..` components.
+/// NUL bytes, drive/UNC prefixes, absolute paths, `..` components and device names.
 pub fn validate_archive_entry_path(raw_entry_name: &str) -> Result<PathBuf, String> {
     if raw_entry_name.is_empty() || raw_entry_name.contains('\0') {
         return Err("Archive entry path is empty or contains NUL.".to_owned());
@@ -157,7 +181,12 @@ pub fn validate_archive_entry_path(raw_entry_name: &str) -> Result<PathBuf, Stri
         if segment.contains(':') {
             return Err(format!("Invalid colon in archive entry: {raw_entry_name}"));
         }
-        clean.push(segment);
+        let Some(name) = windows_file_name(segment) else {
+            return Err(format!(
+                "Archive entry has a name that Windows reserves: {raw_entry_name}"
+            ));
+        };
+        clean.push(name);
     }
     Ok(clean)
 }
@@ -222,7 +251,7 @@ impl ReservedFileGuard {
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(err) => Err(format!(
                 "Failed to remove partial archive {}: {err}",
-                self.path.display()
+                shown(&self.path)
             )),
         }
     }
@@ -262,7 +291,7 @@ impl ReservedDirGuard {
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(err) => Err(format!(
                 "Failed to remove partial extraction {}: {err}",
-                self.path.display()
+                shown(&self.path)
             )),
         }
     }
@@ -302,7 +331,7 @@ where
             Err(err) => {
                 return Err(format!(
                     "Failed to reserve output {}: {err}",
-                    candidate.display()
+                    shown(&candidate)
                 ));
             }
         }
@@ -373,7 +402,7 @@ fn validate_destination_outside_sources(
 ) -> Result<(), String> {
     let norm_dest = normalize_path_for_overlap(dest_dir);
     for src in source_paths {
-        let p = Path::new(src);
+        let p = &exact_path(src);
         let Ok(meta) = fs::symlink_metadata(p) else {
             continue;
         };
@@ -384,7 +413,7 @@ fn validate_destination_outside_sources(
         if path_is_same_or_descendant(&norm_src, &norm_dest) {
             return Err(format!(
                 "Cannot create archive inside selected folder: {}",
-                p.display()
+                shown(p)
             ));
         }
     }
@@ -413,7 +442,7 @@ fn ensure_extract_dir(root: &Path, dir: &Path) -> Result<(), String> {
                 if is_reparse_or_symlink(&meta) || !meta.is_dir() {
                     return Err(format!(
                         "Conflicting file blocks directory creation: {}",
-                        cur.display()
+                        shown(&cur)
                     ));
                 }
             }
@@ -424,7 +453,7 @@ fn ensure_extract_dir(root: &Path, dir: &Path) -> Result<(), String> {
                         if is_reparse_or_symlink(&meta) || !meta.is_dir() {
                             return Err(format!(
                                 "Conflicting file blocks directory creation: {}",
-                                cur.display()
+                                shown(&cur)
                             ));
                         }
                     } else {
@@ -447,7 +476,7 @@ fn create_exclusive_extract_file(target: &Path) -> Result<File, String> {
         {
             Err(format!(
                 "Duplicate or conflicting archive entry: {}",
-                target.display()
+                shown(target)
             ))
         }
         Err(err) => Err(err.to_string()),
@@ -568,7 +597,7 @@ fn compress_to_zip_with_limit(
         };
     }
 
-    let dest_dir = Path::new(destination_directory);
+    let dest_dir = &*exact_path(destination_directory);
     if !dest_dir.is_dir() {
         return ArchiveOperationResult {
             succeeded: false,
@@ -606,7 +635,7 @@ fn compress_to_zip_with_limit(
             };
         }
     };
-    let out_str = guard.path().to_string_lossy().into_owned();
+    let out_str = shown(guard.path());
     let out_name = guard
         .path()
         .file_name()
@@ -617,12 +646,20 @@ fn compress_to_zip_with_limit(
     let file = guard.take_file().expect("reserved file handle");
     let mut writer = ZipWriter::new(file);
     let mut counts = ZipCounts::default();
+    let mut used_names = HashSet::new();
     for src in source_paths {
-        let p = Path::new(src);
+        let p = &exact_path(src);
         let Some(leaf) = p.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        if let Err(err) = add_path_to_zip(&mut writer, p, leaf, cancelled, &mut counts) {
+        // Items from different folders can share a name; Windows ignores case.
+        let mut entry_name = leaf.to_owned();
+        if used_names.contains(&leaf.to_uppercase()) {
+            entry_name =
+                generate_keep_both_name("", leaf, |name| used_names.contains(&name.to_uppercase()));
+        }
+        used_names.insert(entry_name.to_uppercase());
+        if let Err(err) = add_path_to_zip(&mut writer, p, &entry_name, cancelled, &mut counts) {
             drop(writer);
             let summary = combine_error_and_cleanup(err, guard.cleanup());
             return ArchiveOperationResult {
@@ -824,8 +861,8 @@ fn extract_archive_with_limit(
         };
     }
 
-    let src = Path::new(archive_path);
-    let dest_dir = Path::new(destination_directory);
+    let src = &*exact_path(archive_path);
+    let dest_dir = &*exact_path(destination_directory);
     if !src.is_file() || !dest_dir.is_dir() {
         return ArchiveOperationResult {
             succeeded: false,
@@ -850,6 +887,8 @@ fn extract_archive_with_limit(
             .unwrap_or("Extracted")
             .to_owned()
     };
+
+    let base_stem = windows_file_name(&base_stem).unwrap_or("Extracted");
 
     if cancelled.load(Ordering::Relaxed) {
         return ArchiveOperationResult {
@@ -877,7 +916,7 @@ fn extract_archive_with_limit(
                     };
                 }
             };
-        let mut guard = match reserve_unique_dir(dest_dir, &base_stem, max_candidates) {
+        let mut guard = match reserve_unique_dir(dest_dir, base_stem, max_candidates) {
             Ok(g) => g,
             Err(err) => {
                 return ArchiveOperationResult {
@@ -895,7 +934,7 @@ fn extract_archive_with_limit(
             compressed_bytes,
         ) {
             Ok(count) => {
-                let out_path = guard.path().to_string_lossy().into_owned();
+                let out_path = shown(guard.path());
                 guard.commit();
                 ArchiveOperationResult {
                     succeeded: true,
@@ -929,7 +968,7 @@ fn extract_archive_with_limit(
         }
     };
 
-    let mut guard = match reserve_unique_dir(dest_dir, &base_stem, max_candidates) {
+    let mut guard = match reserve_unique_dir(dest_dir, base_stem, max_candidates) {
         Ok(g) => g,
         Err(err) => {
             return ArchiveOperationResult {
@@ -977,7 +1016,7 @@ fn extract_archive_with_limit(
 
     match res {
         Ok(count) => {
-            let out_path = guard.path().to_string_lossy().into_owned();
+            let out_path = shown(guard.path());
             guard.commit();
             ArchiveOperationResult {
                 succeeded: true,
@@ -1606,6 +1645,97 @@ mod tests {
             fs::read(gz_out.join("single.bin").join("keep.txt")).expect("gz sentinel"),
             b"GZ_KEEP"
         );
+    }
+
+    /// Files with the same name in different folders (search results) all go into the ZIP,
+    /// under names that differ for Windows, so that it can be extracted again.
+    #[test]
+    fn selected_items_with_the_same_name_are_all_compressed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cancel = AtomicBool::new(false);
+        let mut sources = Vec::new();
+        for (folder, leaf) in [
+            ("one", "note.txt"),
+            ("two", "NOTE.txt"),
+            ("three", "note.txt"),
+        ] {
+            let folder = dir.path().join(folder);
+            fs::create_dir(&folder).expect("folder");
+            fs::write(folder.join(leaf), folder.to_string_lossy().as_bytes()).expect("file");
+            sources.push(folder.join(leaf).to_string_lossy().into_owned());
+        }
+        let root = dir.path().to_string_lossy().into_owned();
+        let zip = compress_to_zip_sync(&sources, &root, &cancel);
+        assert!(zip.succeeded, "{}", zip.summary);
+        let out = extract_archive_sync(&zip.output_path, &root, &cancel);
+        assert!(out.succeeded, "{}", out.summary);
+        let mut contents: Vec<_> = fs::read_dir(&out.output_path)
+            .expect("extracted")
+            .map(|e| fs::read_to_string(e.expect("entry").path()).expect("text"))
+            .collect();
+        contents.sort();
+        let mut expected: Vec<_> = ["one", "two", "three"]
+            .map(|f| dir.path().join(f).to_string_lossy().into_owned())
+            .to_vec();
+        expected.sort();
+        assert_eq!(contents, expected);
+    }
+
+    /// Windows turns `NUL` into a device, where the data disappears, and drops a trailing
+    /// period or space, so `note.txt.` would be read from or written to `note.txt`.
+    #[test]
+    fn archive_names_windows_would_change_are_handled() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cancel = AtomicBool::new(false);
+        let root = dir.path().to_string_lossy().into_owned();
+        let extract = |name: &str, entries: &[&str]| {
+            let path = dir.path().join(name);
+            let mut writer = ZipWriter::new(File::create(&path).expect("zip"));
+            for entry in entries {
+                writer
+                    .start_file(*entry, SimpleFileOptions::default())
+                    .expect("entry");
+                writer.write_all(entry.as_bytes()).expect("data");
+            }
+            writer.finish().expect("zip end");
+            extract_archive_sync(&path.to_string_lossy(), &root, &cancel)
+        };
+
+        for reserved in ["NUL", "sub/nul", "nul ", "NUL/a.txt"] {
+            let refused = extract("reserved.zip", &["ok.txt", reserved]);
+            assert!(!refused.succeeded, "{reserved}: {}", refused.summary);
+            assert!(refused.summary.contains("reserves"), "{}", refused.summary);
+            assert!(!dir.path().join("reserved").exists());
+        }
+        assert!(validate_archive_entry_path("a/. . /b").is_err());
+
+        let done = extract("odd .zip", &["a.txt.", "folder /b.txt", "folder./c"]);
+        assert!(done.succeeded, "{}", done.summary);
+        assert_eq!(done.output_path, format!(r"{root}\odd"));
+        let out = PathBuf::from(&done.output_path);
+        assert_eq!(fs::read(out.join("a.txt")).expect("a"), b"a.txt.");
+        assert!(out.join("folder").join("b.txt").is_file());
+        assert!(out.join("folder").join("c").is_file());
+
+        // Compressing reads exactly the chosen entry, also inside an odd folder.
+        let exact = |path: String| PathBuf::from(extended_length_path(&path));
+        fs::write(exact(format!(r"{root}\note.txt")), b"neighbour").expect("neighbour");
+        fs::write(exact(format!(r"{root}\note.txt.")), b"chosen").expect("chosen");
+        let zip = compress_to_zip_sync(&[format!(r"{root}\note.txt.")], &root, &cancel);
+        assert!(zip.succeeded, "{}", zip.summary);
+        assert!(!zip.output_path.starts_with(r"\\?\"), "{}", zip.output_path);
+        let mut archive =
+            ZipArchive::new(BufReader::new(File::open(&zip.output_path).expect("zip")))
+                .expect("readable");
+        let mut data = Vec::new();
+        archive
+            .by_index(0)
+            .expect("entry")
+            .read_to_end(&mut data)
+            .expect("data");
+        assert_eq!(data, b"chosen");
+        drop(archive);
+        fs::remove_file(exact(format!(r"{root}\note.txt."))).expect("clean up");
     }
 
     /// Compresses a file just over 4 GiB, which it needs as free space. Slow: run it with
