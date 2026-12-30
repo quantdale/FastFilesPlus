@@ -51,4 +51,22 @@ mod tests {
         let stripped_unc = strip_extended_length_prefix_wide(r"\\?\UNC\server\share\dir");
         assert_eq!(from_wide_null(&stripped_unc), r"\\server\share\dir");
     }
+
+    /// The prefix checks compare the first 4 or 8 characters; a path whose own
+    /// character spans that byte offset must not be cut inside it.
+    #[test]
+    fn non_ascii_paths_are_extended_and_stripped() {
+        for path in [
+            r"D:\写真",
+            r"D:\Документы\отчёт.txt",
+            r"C:\ü",
+            r"\\é",
+            "日本語",
+            "é",
+        ] {
+            assert_eq!(strip_extended_length_prefix(path), path);
+            let ext = extended_length_path(path);
+            assert_eq!(strip_extended_length_prefix(&ext), path, "{ext}");
+        }
+    }
 }

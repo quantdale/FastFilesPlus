@@ -2,6 +2,7 @@
 //! and engine status presentation (`ExplorerTypes.h`, `ExtendedPath.h`, `EngineStatusPolicy.h`).
 
 use crate::ui_theme::RectF;
+use ff_protocol::windows_path::strip_windows_path_prefix;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ExplorerViewKind {
@@ -241,8 +242,8 @@ pub fn extended_length_path(path: &str) -> String {
 #[must_use]
 pub fn strip_extended_length_prefix(path: &str) -> String {
     let normalized = path.replace('/', "\\");
-    if normalized.len() >= 8 && normalized[..8].eq_ignore_ascii_case("\\\\?\\UNC\\") {
-        return format!("\\\\{}", &normalized[8..]);
+    if let Some(rest) = strip_windows_path_prefix(&normalized, "\\\\?\\UNC\\") {
+        return format!("\\\\{rest}");
     }
     if let Some(rest) = normalized.strip_prefix("\\\\?\\") {
         return rest.to_owned();

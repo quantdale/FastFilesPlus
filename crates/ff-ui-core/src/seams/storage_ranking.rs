@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
 
 use ff_protocol::snapshot_format::{DirectoryEnumerationStatus, SnapshotDirectory};
-use ff_protocol::windows_path::windows_path_equal;
+use ff_protocol::windows_path::{strip_windows_path_prefix, windows_path_equal};
 
 pub const K_STORAGE_RANKING_LIMIT: usize = 100;
 
@@ -40,8 +40,8 @@ pub struct StorageRankingScope {
 #[must_use]
 pub fn normalize_storage_ranking_scope(path: &str) -> Option<StorageRankingScope> {
     let mut normalized = path.replace('/', "\\");
-    if normalized.len() >= 8 && normalized[..8].eq_ignore_ascii_case("\\\\?\\UNC\\") {
-        normalized = format!("\\\\{}", &normalized[8..]);
+    if let Some(rest) = strip_windows_path_prefix(&normalized, "\\\\?\\UNC\\") {
+        normalized = format!("\\\\{rest}");
     } else if let Some(rest) = normalized.strip_prefix("\\\\?\\") {
         normalized = rest.to_owned();
     }
@@ -121,15 +121,6 @@ pub const fn storage_ranking_refreshing_status_text(indexed: bool) -> &'static s
     }
 }
 
-#[inline]
-fn windows_path_equal_fast(left: &str, right: &str) -> bool {
-    if left.is_ascii() && right.is_ascii() {
-        left.eq_ignore_ascii_case(right)
-    } else {
-        windows_path_equal(left, right)
-    }
-}
-
 #[must_use]
 pub fn storage_ranking_contains(scope: &StorageRankingScope, folder: &str) -> bool {
     if scope.match_path.is_empty() {
@@ -138,16 +129,9 @@ pub fn storage_ranking_contains(scope: &StorageRankingScope, folder: &str) -> bo
     let Some(normalized) = normalize_storage_ranking_scope(folder) else {
         return false;
     };
-    if normalized.match_path.len() < scope.match_path.len() {
-        return false;
-    }
-    let prefix = &normalized.match_path[..scope.match_path.len()];
-    if !windows_path_equal_fast(&scope.match_path, prefix) {
-        return false;
-    }
-    normalized.match_path.len() == scope.match_path.len()
-        || scope.match_path.ends_with('\\')
-        || normalized.match_path.as_bytes()[scope.match_path.len()] == b'\\'
+    strip_windows_path_prefix(&normalized.match_path, &scope.match_path).is_some_and(|rest| {
+        rest.is_empty() || scope.match_path.ends_with('\\') || rest.starts_with('\\')
+    })
 }
 
 #[must_use]
@@ -161,11 +145,11 @@ pub fn storage_ranking_location_text(scope_folder: &str, folder: &str) -> String
     if !storage_ranking_contains(&scope, folder) {
         return folder.to_owned();
     }
-    if scope.match_path.len() == normalized.match_path.len() {
-        return "This folder".to_owned();
+    match strip_windows_path_prefix(&normalized.match_path, &scope.match_path) {
+        Some("") => "This folder".to_owned(),
+        Some(rest) => rest.strip_prefix('\\').unwrap_or(rest).to_owned(),
+        None => folder.to_owned(),
     }
-    let offset = scope.match_path.len() + usize::from(!scope.match_path.ends_with('\\'));
-    normalized.match_path[offset..].to_owned()
 }
 
 #[must_use]

@@ -3077,3 +3077,93 @@ fn shell_image_caches_bounded_churn_dedup_coalesce_replacement_and_placeholder_h
         assert_eq!(got.result.text, "FRESH_V2_CONTENT");
     }
 }
+
+fn simple_request(
+    kind: BridgeFileOpKind,
+    source: &Path,
+    destination: &Path,
+    new_name: &str,
+) -> BridgeFileOpRequest {
+    BridgeFileOpRequest {
+        kind,
+        sources: vec![source.to_string_lossy().into_owned()],
+        destination: destination.to_string_lossy().into_owned(),
+        new_name: new_name.to_owned(),
+        recycle: false,
+        record_history: true,
+        clears_cut_clipboard: false,
+        cut_clipboard_sequence: 0,
+        undo_token: 0,
+        batch_rename_pairs: Vec::new(),
+    }
+}
+
+/// Folder names whose characters take 2, 3 or 4 bytes shift every later byte offset, so
+/// a prefix check that cuts at another path's length can land inside a character.
+#[test]
+fn folders_move_next_to_non_ascii_siblings() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let host = TestHostWindow::new(ConflictChoice::Cancel);
+    let ops = FileOperations::new();
+    assert!(ops.start(host.bridge_hwnd()));
+    for (source_name, dest_name) in [
+        ("abc", "日本語"),
+        ("abcd", "写真"),
+        ("ab", "éé"),
+        ("отчёты", "Документы"),
+        ("x", "📁📁"),
+    ] {
+        let source = dir.path().join(source_name);
+        let dest = dir.path().join(dest_name);
+        fs::create_dir(&source).expect("source folder");
+        fs::write(source.join("payload.txt"), source_name).expect("payload");
+        fs::create_dir(&dest).expect("destination folder");
+        ops.enqueue(simple_request(BridgeFileOpKind::Move, &source, &dest, ""));
+        let done = host.wait_for_file_op_terminal(&ops, Duration::from_secs(10));
+        assert!(
+            done.bridge.failures.is_empty(),
+            "{source_name} -> {dest_name}: {:?}",
+            done.bridge.failures
+        );
+        assert!(!source.exists());
+        assert!(dest.join(source_name).join("payload.txt").is_file());
+    }
+}
+
+#[test]
+fn a_panicking_request_is_reported_and_the_worker_keeps_running() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let host = TestHostWindow::new(ConflictChoice::Cancel);
+    let ops = FileOperations::new();
+    ops.set_test_hooks(FileOpsTestHooks {
+        panic_in_requests: Some(Arc::new(AtomicU32::new(1))),
+        ..Default::default()
+    });
+    assert!(ops.start(host.bridge_hwnd()));
+    let source = dir.path().join("before.txt");
+    fs::write(&source, b"payload").expect("source");
+
+    let request = || BridgeFileOpRequest {
+        destination: String::new(),
+        ..simple_request(
+            BridgeFileOpKind::Rename,
+            &source,
+            Path::new(""),
+            "after.txt",
+        )
+    };
+    ops.enqueue(request());
+    let failed = host.wait_for_file_op_terminal(&ops, Duration::from_secs(10));
+    assert_eq!(failed.bridge.failures.len(), 1);
+    assert!(source.is_file());
+
+    ops.enqueue(request());
+    let done = host.wait_for_file_op_terminal(&ops, Duration::from_secs(10));
+    assert!(
+        done.bridge.failures.is_empty(),
+        "{:?}",
+        done.bridge.failures
+    );
+    assert!(dir.path().join("after.txt").is_file());
+    assert!(!ops.has_outstanding_work());
+}

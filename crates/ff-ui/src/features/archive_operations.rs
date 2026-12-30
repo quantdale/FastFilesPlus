@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 
-use ff_protocol::windows_path::windows_path_equal;
+use ff_protocol::windows_path::strip_windows_path_prefix;
 use flate2::read::GzDecoder;
 use parking_lot::Mutex;
 use zip::write::SimpleFileOptions;
@@ -322,15 +322,11 @@ fn normalize_path_for_overlap(path: &Path) -> String {
 }
 
 fn path_is_same_or_descendant(parent: &str, candidate: &str) -> bool {
-    if parent.is_empty() || candidate.len() < parent.len() {
+    if parent.is_empty() {
         return false;
     }
-    if !windows_path_equal(parent, &candidate[..parent.len()]) {
-        return false;
-    }
-    candidate.len() == parent.len()
-        || parent.ends_with('\\')
-        || candidate.as_bytes()[parent.len()] == b'\\'
+    strip_windows_path_prefix(candidate, parent)
+        .is_some_and(|rest| rest.is_empty() || parent.ends_with('\\') || rest.starts_with('\\'))
 }
 
 fn validate_destination_outside_sources(
@@ -1017,8 +1013,15 @@ impl ArchiveWorker {
         let done = Arc::new(AtomicBool::new(false));
         let done_flag = Arc::clone(&done);
         let handle = thread::spawn(move || {
+            // Set even if the task panics, or the archive would look busy forever.
+            struct SetOnDrop(Arc<AtomicBool>);
+            impl Drop for SetOnDrop {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Release);
+                }
+            }
+            let _done = SetOnDrop(done_flag);
             task(cancelled);
-            done_flag.store(true, Ordering::Release);
         });
         workers.push(TrackedWorker { handle, done });
         drop(workers);

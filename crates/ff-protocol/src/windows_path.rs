@@ -76,6 +76,33 @@ pub fn windows_path_equal(left: &str, right: &str) -> bool {
     lb.len() == rb.len()
 }
 
+/// Returns what follows `prefix` in `path` when `path` starts with it (ordinal, case-insensitive).
+///
+/// Names may hold any character, so the length of `prefix` need not be a character boundary of
+/// `path`, and two spellings that differ in case can take a different number of UTF-8 bytes. They
+/// always take the same number of UTF-16 units.
+#[must_use]
+pub fn strip_windows_path_prefix<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+    if let Some(head) = path.get(..prefix.len())
+        && windows_path_equal(head, prefix)
+    {
+        return Some(&path[prefix.len()..]);
+    }
+    if path.is_ascii() || prefix.is_ascii() {
+        return None;
+    }
+    let mut units = prefix.encode_utf16().count();
+    let mut end = 0usize;
+    for ch in path.chars() {
+        if units == 0 {
+            break;
+        }
+        units = units.checked_sub(ch.len_utf16())?;
+        end += ch.len_utf8();
+    }
+    (units == 0 && windows_path_equal(&path[..end], prefix)).then(|| &path[end..])
+}
+
 /// Locale-independent ordinal ordering over UTF-8 Windows paths.
 #[must_use]
 pub fn compare_windows_path(left: &str, right: &str) -> Ordering {
@@ -261,6 +288,22 @@ mod tests {
             r"C:\Work"
         ));
         assert!(!is_same_or_descendant_windows_path("", r"C:\Work"));
+    }
+
+    #[test]
+    fn prefixes_are_compared_without_splitting_characters() {
+        let strip = strip_windows_path_prefix;
+        assert_eq!(strip(r"C:\Work\a", r"c:\WORK"), Some(r"\a"));
+        assert_eq!(strip(r"C:\Work", r"C:\Work"), Some(""));
+        assert_eq!(strip(r"C:\W", r"C:\Work"), None);
+        // The prefix ends inside a character of the path.
+        assert_eq!(strip(r"D:\日本語", "D:\\abc\\"), None);
+        assert_eq!(strip(r"D:\写真\a.jpg", "\\\\?\\UNC\\"), None);
+        assert_eq!(strip(r"D:\ФОТО\a", r"d:\фото"), Some(r"\a"));
+        // U+023A takes two bytes and its lower case, U+2C65, three.
+        assert_eq!(strip("D:\\\u{2C65}\\a", "D:\\\u{23A}"), Some(r"\a"));
+        assert_eq!(strip("D:\\\u{23A}\\a", "D:\\\u{2C65}"), Some(r"\a"));
+        assert_eq!(strip("\u{1F600}", "\u{e9}"), None);
     }
 
     #[test]

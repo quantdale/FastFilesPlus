@@ -5,7 +5,7 @@ use std::ffi::c_void;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use ff_protocol::windows_path::windows_path_equal;
+use ff_protocol::windows_path::{strip_windows_path_prefix, windows_path_equal};
 use ff_ui_core::ui_theme::{UiMetrics, get_ui_theme};
 use ff_ui_win32::dark_dialog::erase_dialog_background;
 use ff_ui_win32::extended_path::strip_extended_length_prefix;
@@ -519,11 +519,10 @@ pub fn paths_relative_to(paths: &[String], base: &str) -> (Vec<String>, bool) {
         let p_obj = Path::new(&clean);
         let b_obj = Path::new(base_trimmed);
         // Case-insensitive prefix check on Windows before strip_prefix.
-        if clean.len() > base_trimmed.len()
-            && windows_path_equal(&clean[..base_trimmed.len()], base_trimmed)
-            && matches!(clean.as_bytes()[base_trimmed.len()], b'\\' | b'/')
+        if let Some(rel) = strip_windows_path_prefix(&clean, base_trimmed)
+            .and_then(|rest| rest.strip_prefix(['\\', '/']))
         {
-            result.push(clean[base_trimmed.len() + 1..].to_owned());
+            result.push(rel.to_owned());
         } else if let Ok(rel) = p_obj.strip_prefix(b_obj) {
             result.push(rel.to_string_lossy().into_owned());
         } else {

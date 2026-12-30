@@ -4,7 +4,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use ff_protocol::windows_path::{case_insensitive_path_less, windows_path_equal};
+use ff_protocol::windows_path::{
+    case_insensitive_path_less, strip_windows_path_prefix, windows_path_equal,
+};
 
 pub const K_HRESULT_ERROR_CANCELLED: i32 = -2_147_023_673; // HRESULT_FROM_WIN32(ERROR_CANCELLED = 1223) = 0x800704C7
 pub const K_COPYENGINE_E_USER_CANCELLED: i32 = -2_144_927_744; // 0x80270000
@@ -122,8 +124,8 @@ fn destination_key(path: &str) -> String {
 
 fn normalize_transfer_path(path: &str) -> String {
     let mut value = destination_key(path);
-    if value.len() >= 8 && windows_path_equal(&value[..8], "\\\\?\\UNC\\") {
-        value = format!("\\\\{}", &value[8..]);
+    if let Some(rest) = strip_windows_path_prefix(&value, "\\\\?\\UNC\\") {
+        value = format!("\\\\{rest}");
     } else if let Some(rest) = value.strip_prefix("\\\\?\\") {
         value = rest.to_owned();
     }
@@ -135,13 +137,8 @@ fn normalize_transfer_path(path: &str) -> String {
 }
 
 fn path_contains(parent: &str, child: &str) -> bool {
-    if child.len() < parent.len() {
-        return false;
-    }
-    if !windows_path_equal(parent, &child[..parent.len()]) {
-        return false;
-    }
-    child.len() == parent.len() || child.as_bytes()[parent.len()] == b'\\'
+    strip_windows_path_prefix(child, parent)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('\\'))
 }
 
 #[must_use]

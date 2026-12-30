@@ -17,7 +17,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use ff_protocol::windows_path::{case_insensitive_path_less, windows_path_equal};
+use ff_protocol::windows_path::{
+    case_insensitive_path_less, strip_windows_path_prefix, windows_path_equal,
+};
 use ff_ui_core::file_ops::{
     ConflictChoice, ConflictDecision, HistoryItemOutcome, HistoryReconcileResult,
     HistoryRootOutcome, OperationHistory, ReplacementSafety, ReplacementTarget, RestorePlanItem,
@@ -33,8 +35,8 @@ use ff_ui_win32::owned_message_drain::drain_owned_messages_on_destroy;
 use ff_ui_win32::util::{from_wide_null, to_wide_null};
 use parking_lot::{Condvar, Mutex};
 use windows::Win32::Foundation::{
-    E_ACCESSDENIED, E_FAIL, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_BUSY, ERROR_CANCELLED,
-    ERROR_CANNOT_MAKE, ERROR_DIR_NOT_EMPTY, ERROR_DISK_FULL, ERROR_FILE_EXISTS,
+    E_ACCESSDENIED, E_FAIL, E_UNEXPECTED, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_BUSY,
+    ERROR_CANCELLED, ERROR_CANNOT_MAKE, ERROR_DIR_NOT_EMPTY, ERROR_DISK_FULL, ERROR_FILE_EXISTS,
     ERROR_FILE_NOT_FOUND, ERROR_FILENAME_EXCED_RANGE, ERROR_HANDLE_DISK_FULL, ERROR_HANDLE_EOF,
     ERROR_INVALID_FUNCTION, ERROR_INVALID_LEVEL, ERROR_INVALID_NAME, ERROR_INVALID_PARAMETER,
     ERROR_LOCK_VIOLATION, ERROR_MORE_DATA, ERROR_NO_MORE_FILES, ERROR_NOT_ENOUGH_MEMORY,
@@ -164,6 +166,8 @@ pub struct FileOpsTestHooks {
     pub after_batch_rename_phase1: Option<BatchRenamePhase1Hook>,
     pub after_batch_rename_phase2_commit: Option<BatchRenamePhase2Hook>,
     pub before_batch_rename_uncommit: Option<BatchRenameUncommitHook>,
+    /// Number of upcoming requests that panic inside the worker.
+    pub panic_in_requests: Option<Arc<AtomicU32>>,
 }
 
 /// Internal request queued onto the STA worker.
@@ -431,7 +435,7 @@ fn is_folder_into_self_or_descendant(source: &str, destination_folder: &str) -> 
     } else {
         format!("{norm_src}\\")
     };
-    norm_dst.len() > prefix.len() && windows_path_equal(&norm_dst[..prefix.len()], &prefix)
+    strip_windows_path_prefix(&norm_dst, &prefix).is_some_and(|rest| !rest.is_empty())
 }
 
 fn is_same_folder_transfer(source: &str, destination_folder: &str) -> bool {
@@ -5169,7 +5173,7 @@ fn worker_main(args: WorkerMainArgs) {
                 qs.executing = true;
                 req
             };
-            execute_request(&ctx, next_req);
+            execute_request_contained(&ctx, next_req);
             {
                 queue_state.lock().executing = false;
             }
@@ -5318,7 +5322,31 @@ fn empty_event(kind: BridgeFileOpEventKind, op: BridgeFileOpKind) -> BridgeFileO
     }
 }
 
+/// Runs one request. A panic ends that request with a reported failure instead of
+/// ending the worker, which would leave every later file operation waiting forever.
+fn execute_request_contained(ctx: &WorkerCtx, req: QueuedRequest) {
+    let settle_copy = req.clone();
+    let outcome =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| execute_request(ctx, req)));
+    if outcome.is_err() {
+        let _ = settle_rejected_request(
+            &ctx.poster,
+            &settle_copy,
+            BridgeFileOpEventKind::Completed,
+            E_UNEXPECTED.0,
+            "The operation stopped unexpectedly and may be partly done".to_owned(),
+        );
+    }
+}
+
 fn execute_request(ctx: &WorkerCtx, mut req: QueuedRequest) {
+    if let Some(remaining) = ctx.test_hooks.lock().panic_in_requests.clone()
+        && remaining
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+            .is_ok()
+    {
+        panic!("injected file operation panic");
+    }
     if req.cancelled_before_start {
         let mut ev = empty_event(BridgeFileOpEventKind::Cancelled, req.bridge.kind);
         ev.total = req.bridge.sources.len().max(1) as u32;
