@@ -553,18 +553,39 @@ impl HomeView {
     }
 
     pub fn set_quick_access_items(&mut self, items: Vec<HomeQuickAccessItem>) {
+        let selected = self.selected_path();
         self.quick_access = items;
-        self.layout_dirty = true;
+        self.after_items_replaced(&selected);
     }
 
     pub fn set_favorite_items(&mut self, items: Vec<HomeListItem>) {
+        let selected = self.selected_path();
         self.favorites = items;
-        self.layout_dirty = true;
+        self.after_items_replaced(&selected);
     }
 
     pub fn set_recent_items(&mut self, items: Vec<HomeListItem>) {
+        let selected = self.selected_path();
         self.recent = items;
-        self.layout_dirty = true;
+        self.after_items_replaced(&selected);
+    }
+
+    /// Lays the new items out, so that the next click hits what they show, and keeps
+    /// `selected` selected or, when its section no longer has it, nothing.
+    fn after_items_replaced(&mut self, selected: &str) {
+        self.rebuild_layout();
+        let len = match self.selected_kind {
+            HomeHitKind::QuickAccessCard => self.quick_access.len(),
+            HomeHitKind::FavoriteRow => self.favorites.len(),
+            HomeHitKind::RecentRow => self.recent.len(),
+            _ => 0,
+        };
+        let index = (0..len as i32)
+            .find(|&i| windows_path_equal(&self.path_for_hit(self.selected_kind, i), selected));
+        match index {
+            Some(index) => self.selected_index = index,
+            None => self.clear_selection(),
+        }
     }
 
     pub fn populate_defaults(
@@ -641,10 +662,11 @@ impl HomeView {
             });
         }
 
+        let selected = self.selected_path();
         self.quick_access = qa;
         self.favorites = favorite_items.to_vec();
         self.recent = rec;
-        self.layout_dirty = true;
+        self.after_items_replaced(&selected);
     }
 
     pub fn refresh(&mut self) {
@@ -853,6 +875,13 @@ impl HomeView {
         if let Some(cb) = &self.callbacks.on_request_repaint {
             cb();
         }
+    }
+
+    /// Names the item as well as its place: an action requested before the items changed must
+    /// not reach the item that has taken the place.
+    fn uia_item_key(&self, entry: &HomeLayoutEntry) -> String {
+        let path = self.path_for_hit(entry.kind, entry.index);
+        format!("home.{:?}.{}.{path}", entry.kind, entry.index)
     }
 
     fn activate_item(&self, kind: HomeHitKind, index: i32) {
@@ -1369,7 +1398,10 @@ impl HomeView {
     pub fn on_lbutton_dblclk(&mut self, x: f32, y: f32) -> bool {
         let hit = self.hit_test(x, y);
         match hit.kind {
-            HomeHitKind::QuickAccessCard | HomeHitKind::FavoriteRow | HomeHitKind::RecentRow => {
+            // The first click selected its item, which may have moved away since.
+            HomeHitKind::QuickAccessCard | HomeHitKind::FavoriteRow | HomeHitKind::RecentRow
+                if (hit.kind, hit.index) == (self.selected_kind, self.selected_index) =>
+            {
                 self.activate_item(hit.kind, hit.index);
                 true
             }
@@ -1510,7 +1542,7 @@ impl HomeView {
                     .unwrap_or_default(),
                 _ => continue,
             };
-            let key = format!("home.{:?}.{}", entry.kind, entry.index);
+            let key = self.uia_item_key(entry);
             let selected = self.selected_kind == entry.kind && self.selected_index == entry.index;
             if selected {
                 *focus_key = Some(key.clone());
@@ -1568,7 +1600,7 @@ impl HomeView {
             return true;
         }
         for entry in &self.layout_entries.clone() {
-            let key = format!("home.{:?}.{}", entry.kind, entry.index);
+            let key = self.uia_item_key(entry);
             if uia_hash_str(&key) == scope_hash {
                 match kind {
                     UiaNodeMutationKind::Invoke => {
@@ -1733,6 +1765,7 @@ impl ThisPcView {
     }
 
     pub fn refresh_drives(&mut self) {
+        let selected = self.selected_path();
         self.drives = query_all_drive_metadata();
         let defaults = [
             (&FOLDERID_Desktop, "Desktop", K_GLYPH_DESKTOP),
@@ -1755,17 +1788,40 @@ impl ThisPcView {
                 });
             }
         }
-        self.layout_dirty = true;
+        self.after_items_replaced(&selected);
     }
 
     pub fn set_drives(&mut self, drives: Vec<DriveMetadata>) {
+        let selected = self.selected_path();
         self.drives = drives;
-        self.layout_dirty = true;
+        self.after_items_replaced(&selected);
     }
 
     pub fn set_folders(&mut self, folders: Vec<HomeQuickAccessItem>) {
+        let selected = self.selected_path();
         self.folders = folders;
-        self.layout_dirty = true;
+        self.after_items_replaced(&selected);
+    }
+
+    /// See [`HomeView::after_items_replaced`].
+    fn after_items_replaced(&mut self, selected: &str) {
+        self.rebuild_layout();
+        let len = match self.selected_kind {
+            ThisPcHitKind::DriveCard => self.drives.len(),
+            ThisPcHitKind::FolderCard => self.folders.len(),
+            _ => 0,
+        };
+        let index = (0..len as i32)
+            .find(|&i| windows_path_equal(&self.path_for_hit(self.selected_kind, i), selected));
+        match index {
+            Some(index) => self.selected_index = index,
+            None => self.clear_selection(),
+        }
+    }
+
+    fn uia_item_key(&self, kind: ThisPcHitKind, index: usize) -> String {
+        let path = self.path_for_hit(kind, index as i32);
+        format!("thispc.{kind:?}.{index}.{path}")
     }
 
     #[must_use]
@@ -2445,6 +2501,10 @@ impl ThisPcView {
 
     pub fn on_lbutton_dblclk(&mut self, x: f32, y: f32) -> bool {
         let hit = self.hit_test(x, y);
+        // The first click selected its item, which may have moved away since.
+        if (hit.kind, hit.index) != (self.selected_kind, self.selected_index) {
+            return false;
+        }
         match hit.kind {
             ThisPcHitKind::DriveCard => {
                 if let Some(drive) = self.drives.get(hit.index as usize)
@@ -2552,7 +2612,7 @@ impl ThisPcView {
                 continue;
             }
             if let Some(drive) = self.drives.get(dl.drive_index) {
-                let key = format!("thispc.drive.{}", dl.drive_index);
+                let key = self.uia_item_key(ThisPcHitKind::DriveCard, dl.drive_index);
                 let selected = self.selected_kind == ThisPcHitKind::DriveCard
                     && self.selected_index == dl.drive_index as i32;
                 if selected {
@@ -2572,7 +2632,7 @@ impl ThisPcView {
                 continue;
             }
             if let Some(folder) = self.folders.get(fl.folder_index) {
-                let key = format!("thispc.folder.{}", fl.folder_index);
+                let key = self.uia_item_key(ThisPcHitKind::FolderCard, fl.folder_index);
                 let selected = self.selected_kind == ThisPcHitKind::FolderCard
                     && self.selected_index == fl.folder_index as i32;
                 if selected {
@@ -2590,7 +2650,7 @@ impl ThisPcView {
 
     pub fn handle_uia_action(&mut self, scope_hash: u64, kind: UiaNodeMutationKind) -> bool {
         for dl in &self.drive_layouts.clone() {
-            let key = format!("thispc.drive.{}", dl.drive_index);
+            let key = self.uia_item_key(ThisPcHitKind::DriveCard, dl.drive_index);
             if uia_hash_str(&key) == scope_hash {
                 let idx = dl.drive_index as i32;
                 match kind {
@@ -2615,7 +2675,7 @@ impl ThisPcView {
             }
         }
         for fl in &self.folder_layouts.clone() {
-            let key = format!("thispc.folder.{}", fl.folder_index);
+            let key = self.uia_item_key(ThisPcHitKind::FolderCard, fl.folder_index);
             if uia_hash_str(&key) == scope_hash {
                 let idx = fl.folder_index as i32;
                 match kind {
@@ -2953,12 +3013,19 @@ impl GalleryView {
         if payload.generation != self.scan_generation.load(Ordering::Acquire) {
             return false;
         }
+        let selected = self.selected_path();
         self.items = payload.items;
         self.groups = payload.groups;
-        if self.selected_index >= self.items.len() as i32 {
-            self.selected_index = -1;
+        // Lay the new pictures out now, so that the next click hits what they show.
+        self.rebuild_layout();
+        let index = self
+            .items
+            .iter()
+            .position(|item| windows_path_equal(&item.full_path, &selected));
+        match index {
+            Some(index) => self.selected_index = index as i32,
+            None => self.clear_selection(),
         }
-        self.layout_dirty = true;
         true
     }
 
@@ -3525,7 +3592,9 @@ impl GalleryView {
 
     pub fn on_lbutton_dblclk(&mut self, x: f32, y: f32) -> bool {
         let hit = self.hit_test(x, y);
+        // The first click selected its picture, which may have moved away since.
         if hit.kind == GalleryHitKind::Tile
+            && hit.index == self.selected_index
             && let Some(item) = self.items.get(hit.index as usize)
             && let Some(cb) = &self.callbacks.on_open_file
         {
@@ -3656,7 +3725,7 @@ impl GalleryView {
             if sr.bottom < self.grid_viewport.top || sr.top > self.grid_viewport.bottom {
                 continue;
             }
-            let key = format!("gallery.item.{idx}");
+            let key = gallery_uia_key(idx, item);
             let selected = self.selected_index == idx as i32;
             if selected {
                 *focus_key = Some(key.clone());
@@ -3672,7 +3741,7 @@ impl GalleryView {
 
     pub fn handle_uia_action(&mut self, scope_hash: u64, kind: UiaNodeMutationKind) -> bool {
         for idx in 0..self.items.len() {
-            let key = format!("gallery.item.{idx}");
+            let key = gallery_uia_key(idx, &self.items[idx]);
             if uia_hash_str(&key) == scope_hash {
                 match kind {
                     UiaNodeMutationKind::Invoke => {
@@ -3697,6 +3766,11 @@ impl GalleryView {
         }
         false
     }
+}
+
+/// See [`HomeView::uia_item_key`].
+fn gallery_uia_key(index: usize, item: &ExplorerFileItem) -> String {
+    format!("gallery.item.{index}.{}", item.full_path)
 }
 
 fn scan_gallery_images(roots: &[String], cancel: &AtomicBool) -> Vec<ExplorerFileItem> {
@@ -3812,4 +3886,127 @@ fn group_gallery_by_month(items: &[ExplorerFileItem]) -> Vec<GalleryMonthGroup> 
         }
     }
     groups
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{cell::RefCell, rc::Rc};
+
+    const BOUNDS: RectF = RectF {
+        left: 0.0,
+        top: 0.0,
+        right: 900.0,
+        bottom: 700.0,
+    };
+
+    fn center(rect: RectF) -> (f32, f32) {
+        (
+            (rect.left + rect.right) * 0.5,
+            (rect.top + rect.bottom) * 0.5,
+        )
+    }
+
+    fn show_pictures(view: &mut GalleryView, names: &[&str]) {
+        let items: Vec<_> = names
+            .iter()
+            .map(|name| ExplorerFileItem {
+                name: (*name).to_owned(),
+                full_path: format!(r"C:\Pics\{name}"),
+                ..Default::default()
+            })
+            .collect();
+        *view.pending_payload.lock().unwrap() = Some(GalleryScanPayload {
+            generation: view.scan_generation.load(Ordering::Acquire),
+            groups: group_gallery_by_month(&items),
+            items,
+        });
+        assert!(view.consume_pending_results());
+    }
+
+    #[test]
+    fn gallery_keeps_the_selected_picture_when_a_new_one_arrives() {
+        let opened = Rc::new(RefCell::new(Vec::new()));
+        let sink = Rc::clone(&opened);
+        let mut view = GalleryView::new(0);
+        view.set_callbacks(GalleryViewCallbacks {
+            on_open_file: Some(Box::new(move |p| sink.borrow_mut().push(p.to_owned()))),
+            ..Default::default()
+        });
+        view.set_bounds(BOUNDS);
+        show_pictures(&mut view, &["a.jpg", "b.jpg"]);
+        let mut rect = view.tile_content_rect(1).unwrap();
+        rect.top += view.grid_viewport.top;
+        rect.bottom += view.grid_viewport.top;
+        let (x, y) = center(rect);
+        let mut old_nodes = Vec::new();
+        view.collect_uia_nodes(&mut old_nodes, &mut None);
+        let old_key = old_nodes.last().unwrap().key.clone();
+
+        assert!(view.on_lbutton_down(x, y, false, false));
+        assert_eq!(view.selected_path(), r"C:\Pics\b.jpg");
+        show_pictures(&mut view, &["new.jpg", "a.jpg", "b.jpg"]);
+        assert_eq!(view.selected_path(), r"C:\Pics\b.jpg");
+        // Another picture is now where the first click was.
+        assert!(!view.on_lbutton_dblclk(x, y));
+        assert!(!view.handle_uia_action(uia_hash_str(&old_key), UiaNodeMutationKind::Invoke));
+        assert!(opened.borrow().is_empty());
+
+        assert!(view.on_lbutton_down(x, y, false, false));
+        assert!(view.on_lbutton_dblclk(x, y));
+        assert_eq!(opened.take(), [r"C:\Pics\a.jpg"]);
+
+        show_pictures(&mut view, &["new.jpg", "b.jpg"]);
+        assert_eq!(view.selected_path(), "", "the selected picture was deleted");
+    }
+
+    #[test]
+    fn home_keeps_the_selected_folder_when_the_recent_list_changes() {
+        let recent = |names: &[&str]| -> Vec<HomeListItem> {
+            names
+                .iter()
+                .map(|name| HomeListItem {
+                    name: (*name).to_owned(),
+                    full_path: format!(r"C:\{name}"),
+                    is_directory: true,
+                    ..Default::default()
+                })
+                .collect()
+        };
+        let mut view = HomeView::new();
+        view.set_bounds(BOUNDS);
+        view.set_recent_items(recent(&["a", "b"]));
+        let entry = view.layout_entries[1];
+        let (x, y) = center(entry.rect);
+        assert!(view.on_lbutton_down(x, y, false, false));
+        assert_eq!(view.selected_path(), r"C:\b");
+        view.set_recent_items(recent(&["c", "a", "b"]));
+        assert_eq!(view.selected_path(), r"C:\b");
+        assert!(!view.on_lbutton_dblclk(x, y));
+        view.set_recent_items(recent(&["c", "a"]));
+        assert_eq!(view.selected_path(), "");
+    }
+
+    #[test]
+    fn this_pc_keeps_the_selected_drive_when_another_one_is_plugged_in() {
+        let drives = |roots: &[&str]| -> Vec<DriveMetadata> {
+            roots
+                .iter()
+                .map(|root| DriveMetadata {
+                    root_path: (*root).to_owned(),
+                    ..Default::default()
+                })
+                .collect()
+        };
+        let mut view = ThisPcView::new();
+        view.set_bounds(BOUNDS);
+        view.set_drives(drives(&[r"C:\", r"E:\"]));
+        let (x, y) = center(view.drive_layouts[1].card_rect);
+        assert!(view.on_lbutton_down(x, y, false, false));
+        view.set_drives(drives(&[r"C:\", r"D:\", r"E:\"]));
+        assert_eq!(view.selected_path(), r"E:\");
+        assert!(!view.on_lbutton_dblclk(x, y));
+        view.set_drives(drives(&[r"C:\", r"D:\"]));
+        assert_eq!(view.selected_path(), "");
+    }
 }
