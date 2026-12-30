@@ -545,6 +545,8 @@ fn make_shell_item_from_idlist(pidl_bytes: &[u8]) -> Option<IShellItem> {
 }
 
 /// Whether a recycled item has certainly left the Recycle Bin of a drive that is still there.
+const K_LEFT_RECYCLE_BIN: &str = "No longer in the Recycle Bin";
+
 fn recycled_item_is_gone(pidl_bytes: &[u8]) -> bool {
     recycled_path_is_gone(&get_path_from_idlist_bytes(pidl_bytes))
 }
@@ -4507,7 +4509,7 @@ fn settle_rejected_request(
         .max(req.restore_paths.len())
         .max(req.bridge.batch_rename_pairs.len())
         .max(req.bridge.sources.len()) as u32;
-    let outcomes = all_retryable_outcomes(req);
+    let outcomes = retryable_outcomes(req);
     let ev = BridgeFileOpEvent {
         kind,
         operation: req.bridge.kind,
@@ -5380,7 +5382,8 @@ fn worker_main(args: WorkerMainArgs) {
     drop(co_guard);
 }
 
-fn all_retryable_outcomes(req: &QueuedRequest) -> Vec<HistoryRootOutcome> {
+/// For a request that was not carried out.
+fn retryable_outcomes(req: &QueuedRequest) -> Vec<HistoryRootOutcome> {
     if req.bridge.undo_token == 0 {
         return Vec::new();
     }
@@ -5389,26 +5392,28 @@ fn all_retryable_outcomes(req: &QueuedRequest) -> Vec<HistoryRootOutcome> {
         .max(req.restore_paths.len())
         .max(req.bridge.batch_rename_pairs.len())
         .max(req.bridge.sources.len());
-    // An undo that can never work would otherwise block the ones before it.
-    let is_gone = |index: usize| {
-        req.bridge.kind == BridgeFileOpKind::Restore
-            && req
-                .restore_paths
-                .get(index)
-                .is_some_and(|item| recycled_item_is_gone(&item.shell_item_id))
-    };
     (0..count)
         .map(|root_index| HistoryRootOutcome {
             root_index,
-            outcome: if is_gone(root_index) {
-                HistoryItemOutcome::Irreversible {
-                    reason: "No longer in the Recycle Bin".to_owned(),
-                }
-            } else {
-                HistoryItemOutcome::Retryable
-            },
+            outcome: HistoryItemOutcome::Retryable,
         })
         .collect()
+}
+
+/// Everything can be tried again, except what has left the Recycle Bin: an undo that can never
+/// work would block the ones before it. Looks at the disk, so not for the UI thread.
+fn all_retryable_outcomes(req: &QueuedRequest) -> Vec<HistoryRootOutcome> {
+    let mut outcomes = retryable_outcomes(req);
+    if req.bridge.kind == BridgeFileOpKind::Restore {
+        for (entry, item) in outcomes.iter_mut().zip(&req.restore_paths) {
+            if recycled_item_is_gone(&item.shell_item_id) {
+                entry.outcome = HistoryItemOutcome::Irreversible {
+                    reason: K_LEFT_RECYCLE_BIN.to_owned(),
+                };
+            }
+        }
+    }
+    outcomes
 }
 
 /// Formats a user-facing status caption for a terminal file operation event,
@@ -5678,14 +5683,19 @@ fn execute_request(ctx: &WorkerCtx, mut req: QueuedRequest) {
         };
         // Nothing is asked about an item that has left the Recycle Bin: there is nothing to put in
         // the place of the file that is there now.
-        let is_in_the_way = |original: &str| {
-            path_exists_win32(original)
-                && !req.restore_paths.iter().any(|item| {
-                    windows_path_equal(&item.original_path, original)
-                        && recycled_item_is_gone(&item.shell_item_id)
-                })
-        };
-        let Some(plan) = build_restore_plan(&req.restore_paths, is_in_the_way, |src, dst| {
+        let gone: Vec<bool> = req
+            .restore_paths
+            .iter()
+            .map(|item| recycled_item_is_gone(&item.shell_item_id))
+            .collect();
+        let is_in_the_way =
+            |original: &str| {
+                path_exists_win32(original)
+                    && !req.restore_paths.iter().zip(&gone).any(|(item, gone)| {
+                        *gone && windows_path_equal(&item.original_path, original)
+                    })
+            };
+        let Some(mut plan) = build_restore_plan(&req.restore_paths, is_in_the_way, |src, dst| {
             ctx.request_conflict_decision(&resolve_restore_src(src), dst)
         }) else {
             let mut ev = empty_event(BridgeFileOpEventKind::Cancelled, req.bridge.kind);
@@ -5696,6 +5706,19 @@ fn execute_request(ctx: &WorkerCtx, mut req: QueuedRequest) {
             return;
         };
         skipped = (req.restore_paths.len() - plan.len()) as u32;
+        plan.retain(|p| !gone[p.restore_index]);
+        rejected_sources.extend(
+            req.restore_paths
+                .iter()
+                .zip(&gone)
+                .filter(|(_, gone)| **gone)
+                .map(|(item, _)| BridgeFileOpFailure {
+                    path: item.original_path.clone(),
+                    hresult: hresult_from_win32(ERROR_FILE_NOT_FOUND.0),
+                    cleanup_hresult: S_OK.0,
+                    details: K_LEFT_RECYCLE_BIN.to_owned(),
+                }),
+        );
         req.bridge.sources = plan
             .iter()
             .map(|p| req.restore_paths[p.restore_index].original_path.clone())
@@ -5704,7 +5727,8 @@ fn execute_request(ctx: &WorkerCtx, mut req: QueuedRequest) {
         if restore_plan.is_empty() {
             let mut ev = empty_event(BridgeFileOpEventKind::Completed, req.bridge.kind);
             ev.total = req.restore_paths.len() as u32;
-            ev.percent = 100;
+            ev.percent = if rejected_sources.is_empty() { 100 } else { 0 };
+            ev.failures = rejected_sources;
             ev.skipped = skipped;
             ev.undo_token = req.bridge.undo_token;
             ctx.poster

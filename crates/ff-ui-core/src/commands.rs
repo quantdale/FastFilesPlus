@@ -1644,7 +1644,7 @@ impl ShortcutMap {
 
     /// The text to save when `base` was loaded, `self` edited and `on_disk` is the file as it is
     /// now. Only the commands changed since `base` are written, so that changes by another window
-    /// and commands this version does not know stay. `None` when `on_disk` is no shortcut file.
+    /// and commands this version does not know stay. `None` when `on_disk` is no valid shortcut file.
     #[must_use]
     pub fn merge_into_json_str(
         &self,
@@ -1656,6 +1656,10 @@ impl ShortcutMap {
             serde_json::from_str::<ShortcutDocumentJson>(json)
                 .map(|doc| (doc.version, doc.bindings))
         };
+        let mut disk = Self::new();
+        if !disk.load_json_str(on_disk, registry, |_| {}) {
+            return None;
+        }
         let (version, on_disk) = entries_of(on_disk).ok()?;
         let base = entries_of(base).map_or_else(|_| Vec::new(), |(_, entries)| entries);
         let edited = entries_of(&self.save_json_str()?).ok()?.1;
@@ -1669,38 +1673,47 @@ impl ShortcutMap {
             };
             find(&base) != find(&edited)
         };
-        let merged: Vec<_> = on_disk
+        let merged_entries: Vec<_> = on_disk
             .iter()
             .filter(|entry| !is_changed(&entry.command_id))
             .chain(edited.iter().filter(|entry| is_changed(&entry.command_id)))
             .cloned()
             .collect();
-        let merged = write(merged)?;
+        let merged = write(merged_entries.clone())?;
         if Self::new().load_json_str(&merged, registry, |_| {}) {
             return Some(merged);
         }
-        // Two windows gave one key to different commands. What this one shows was checked; the other
-        // commands take what the file has for them as far as that agrees with it.
-        let is_known = |entry: &ShortcutEntryJson| registry.find(&entry.command_id).is_some();
-        let unknown = on_disk.iter().filter(|entry| !is_known(entry)).cloned();
-        let mut result: Vec<_> = edited.iter().cloned().chain(unknown).collect();
-        let mut ids: Vec<&str> = on_disk
-            .iter()
-            .chain(&edited)
-            .filter(|entry| is_known(entry) && !is_changed(&entry.command_id))
-            .map(|entry| entry.command_id.as_str())
-            .collect();
-        ids.sort_unstable();
-        ids.dedup();
-        for id in ids {
-            let mut candidate = result.clone();
-            candidate.retain(|entry| entry.command_id != id);
-            candidate.extend(on_disk.iter().find(|entry| entry.command_id == id).cloned());
-            if Self::new().load_json_str(&write(candidate.clone())?, registry, |_| {}) {
-                result = candidate;
+        // Another window gave a key of this one to a different command, which loses it.
+        let mut merged = merged_entries;
+        for taken in disk
+            .effective_bindings()
+            .into_iter()
+            .filter(|binding| !is_changed(&binding.command_id))
+        {
+            let mut commands = registry
+                .commands()
+                .iter()
+                .map(|command| &command.command_id);
+            let is_wanted = commands.any(|id| {
+                is_changed(id)
+                    && self
+                        .find_by_command(id)
+                        .is_some_and(|binding| binding.chord == taken.chord)
+            });
+            if is_wanted {
+                merged.retain(|entry| entry.command_id != taken.command_id);
+                merged.push(ShortcutEntryJson {
+                    command_id: taken.command_id,
+                    key: None,
+                    modifiers: None,
+                    unbound: Some(true),
+                });
             }
         }
-        write(result)
+        let merged = write(merged)?;
+        Self::new()
+            .load_json_str(&merged, registry, |_| {})
+            .then_some(merged)
     }
 
     #[must_use]

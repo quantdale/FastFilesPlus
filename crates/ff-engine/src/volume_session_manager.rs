@@ -132,6 +132,9 @@ impl VolumeSession {
     fn begin_reconciliation_pass(&mut self, pipeline: &IndexPipeline) {
         self.reconcile_pass_id = pipeline.begin_crawl_reconciliation_pass(self.volume_row_id);
         self.rules_changed = false;
+        // This scan is as good as the one that was asked for.
+        self.reconcile_now = false;
+        let _ = pipeline.take_rescan_request(self.volume_row_id);
         self.pass_rules = scan_rules_text(&self.setting);
     }
 
@@ -3032,6 +3035,13 @@ mod tests {
             assert!(session.requested_reconciliation_is_due(due));
             session.reconcile_now = false;
             assert!(!session.requested_reconciliation_is_due(due));
+
+            // Any scan answers the request.
+            session.reconcile_now = true;
+            engine.pipeline.request_rescan_for_testing(engine.row);
+            session.begin_reconciliation_pass(&engine.pipeline);
+            assert!(!session.reconcile_now);
+            assert!(!engine.pipeline.take_rescan_request(engine.row));
         }
         engine.pipeline.request_rescan_for_testing(engine.row);
         engine.pipeline.close();

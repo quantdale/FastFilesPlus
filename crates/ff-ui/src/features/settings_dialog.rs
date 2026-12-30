@@ -240,8 +240,12 @@ fn save_shortcuts(
     path: &str,
 ) -> DestinationSaveStatus {
     let path = std::path::Path::new(path);
-    let text = match std::fs::read_to_string(path) {
-        Ok(on_disk) => match draft.merge_into_json_str(base, &on_disk, registry) {
+    let text = match std::fs::read(path) {
+        // Other bytes than UTF-8 are damage like any other.
+        Ok(on_disk) => match std::str::from_utf8(&on_disk)
+            .ok()
+            .and_then(|on_disk| draft.merge_into_json_str(base, on_disk, registry))
+        {
             Some(merged) => merged,
             // Damaged. As for the settings, its text is kept next to the valid file.
             None => {
@@ -3712,7 +3716,43 @@ mod tests {
         assert_ne!(key_of("file.new-folder"), Some(chord(b'J')));
         assert!(text().contains("future.command"));
 
+        // One window gives F2 to another command and a free key to a third one. That key is
+        // what the other window wants, and nothing else changes for it.
+        std::fs::remove_file(&path).unwrap();
+        let (mut first, mut second) = (open(), open());
+        let f2 = KeyChord::new(0x71, KeyModifiers::empty());
+        let _ = first.shortcut_draft.rebind("file.delete", f2, true);
+        let _ = first
+            .shortcut_draft
+            .rebind("file.new-folder", chord(b'J'), true);
+        let _ = second.shortcut_draft.rebind("file.copy", chord(b'J'), true);
+        assert_eq!(save(&mut first), DestinationSaveStatus::Saved);
+        assert_eq!(save(&mut second), DestinationSaveStatus::Saved);
+        let mut loaded = ShortcutMap::new();
+        assert!(loaded.load_json_str(&text(), second.registry(), |_| {}));
+        let key_of = |id: &str| loaded.find_by_command(id).map(|binding| binding.chord);
+        assert_eq!(key_of("file.copy"), Some(chord(b'J')));
+        assert_eq!(key_of("file.delete"), Some(f2));
+        assert_eq!(
+            (key_of("file.rename"), key_of("file.new-folder")),
+            (None, None)
+        );
+
         // A file that cannot be understood is kept as a copy.
+        for damaged in [
+            b"\xff\xfe{\0".as_slice(),
+            br#"{"version":1,"bindings":[{"commandId":"x","unbound":true},{"commandId":"x","unbound":true}]}"#,
+        ] {
+            std::fs::write(&path, damaged).unwrap();
+            let mut session = open();
+            let _ = session
+                .shortcut_draft
+                .rebind("file.delete", chord(b'M'), true);
+            assert_eq!(save(&mut session), DestinationSaveStatus::Saved);
+            assert!(ShortcutMap::new().load_json_str(&text(), session.registry(), |_| {}));
+            let copy = std::fs::read(dir.path().join("shortcuts.json.bak")).unwrap();
+            assert_eq!(copy, damaged);
+        }
         std::fs::write(&path, "{ half").unwrap();
         let mut fourth = open();
         let _ = fourth
