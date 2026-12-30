@@ -8,12 +8,13 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::win32_io::{
-    file_api_path, get_drive_type, get_environment_variable, get_logical_drives, path_is_missing,
-    write_bytes_atomically,
+    append_atomic_log_line_with_rotation, file_api_path, get_drive_type, get_environment_variable,
+    get_logical_drives, path_is_missing, write_bytes_atomically,
 };
 use crate::windows_path::windows_path_equal;
 
 pub const K_MAX_SETTINGS_BYTES: usize = 1024 * 1024;
+const K_MAX_SETTINGS_LOG_BYTES: u64 = 1024 * 1024;
 pub const K_MAX_JSON_DEPTH: usize = 64;
 const DRIVE_FIXED: u32 = 3;
 
@@ -730,14 +731,8 @@ fn log_fallback(log_path: Option<&str>, message: &str) {
     if let Some(parent) = Path::new(target).parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(file_api_path(target))
-    {
-        use std::io::Write;
-        let _ = writeln!(f, "{message}");
-    }
+    let line = format!("{message}\n");
+    let _ = append_atomic_log_line_with_rotation(target, line.as_bytes(), K_MAX_SETTINGS_LOG_BYTES);
 }
 
 struct SettingsInput {
@@ -1615,5 +1610,16 @@ mod tests {
         std::fs::write(&settings_file, bytes).unwrap();
         let loaded = load_settings_from_path(&settings_file.to_string_lossy(), false, None);
         assert_eq!(loaded.theme, ThemePreference::Dark);
+    }
+
+    /// A settings file with a mistake in it adds lines each time it is read, which is often.
+    #[test]
+    fn p6_settings_log_does_not_grow_for_ever() {
+        let dir = TempDir::new().unwrap();
+        let log = dir.path().join("settings.log");
+        std::fs::write(&log, vec![b'x'; K_MAX_SETTINGS_LOG_BYTES as usize]).unwrap();
+        log_fallback(Some(&log.to_string_lossy()), "message");
+        assert_eq!(std::fs::read(&log).unwrap(), b"message\n");
+        assert!(dir.path().join("settings.log.1").exists());
     }
 }

@@ -1355,7 +1355,10 @@ fn verify_service_started_fresh() -> bool {
         eprintln!("FastFilesSetup: verification failed -- machine service log path unavailable");
         return false;
     };
-    let Some(lines) = read_utf8_lines_from_offset(log_path, log_bytes_before) else {
+    // The service moves a large log aside when it starts. Then every line is new.
+    let was_rotated = fs::metadata(log_path).is_ok_and(|m| m.len() < log_bytes_before);
+    let new_lines_at = if was_rotated { 0 } else { log_bytes_before };
+    let Some(lines) = read_utf8_lines_from_offset(log_path, new_lines_at) else {
         eprintln!(
             "FastFilesSetup: verification failed -- machine service log absent or unreadable"
         );

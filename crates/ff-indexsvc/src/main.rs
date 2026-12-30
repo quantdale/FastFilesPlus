@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock};
 
 use ff_indexsvc::connection_registry::ConnectionRegistry;
 use ff_indexsvc::diagnostics_hardening::{
-    ensure_admin_only_log_directory, harden_crash_dump_handling, write_service_lifecycle_log,
+    harden_crash_dump_handling, rotate_service_log, write_service_lifecycle_log,
 };
 use ff_indexsvc::dll_hardening::harden_dll_search_path;
 use ff_indexsvc::privilege_verification::{
@@ -248,7 +248,7 @@ unsafe extern "system" fn service_main(_argc: u32, _argv: *mut *mut u16) {
     }
 
     harden_dll_search_path();
-    let _ = ensure_admin_only_log_directory();
+    rotate_service_log();
     harden_crash_dump_handling();
 
     capture_loaded_binary_hash();
