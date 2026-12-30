@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ptr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -44,6 +44,7 @@ use ff_setup::identifiers::ui_ctrl_pipe_name;
 use ff_setup::security_descriptors::build_current_user_pipe_security_descriptor;
 use parking_lot::{Condvar, Mutex, MutexGuard};
 use windows_sys::Win32::Foundation::{GetLastError, HANDLE};
+use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
 use windows_sys::Win32::System::IO::CancelIoEx;
 use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
 use windows_sys::Win32::System::Threading::{
@@ -1240,6 +1241,8 @@ pub struct UiServer {
     publish_cv: Condvar,
     publish_budgets: Mutex<PublishBudgets>,
     volume_drive_cache: Mutex<HashMap<VolumeKey, u16>>,
+    /// Drive letters in use when `volume_drive_cache` was filled.
+    volume_drive_cache_mask: AtomicU32,
     last_privileged_status: Mutex<PrivilegedPathStatus>,
     last_volume_status_payload: Mutex<Vec<u8>>,
     activity_callback: Mutex<Option<ActivityCallback>>,
@@ -1297,6 +1300,7 @@ impl UiServer {
             publish_cv: Condvar::new(),
             publish_budgets: Mutex::new(PublishBudgets::default()),
             volume_drive_cache: Mutex::new(HashMap::new()),
+            volume_drive_cache_mask: AtomicU32::new(0),
             last_privileged_status: Mutex::new(PrivilegedPathStatus::Unavailable),
             last_volume_status_payload: Mutex::new(Vec::new()),
             activity_callback: Mutex::new(None),
@@ -1690,11 +1694,23 @@ impl UiServer {
     }
 
     fn resolve_drive_letter_cached(&self, key: &VolumeKey) -> Option<u16> {
-        if let Some(&drive) = self.volume_drive_cache.lock().get(key) {
-            return Some(drive);
+        // SAFETY: `GetLogicalDrives` takes no pointers and returns a 26-bit drive mask.
+        let mask = unsafe { GetLogicalDrives() };
+        {
+            let mut cache = self.volume_drive_cache.lock();
+            // A drive that came, went or got another letter may have changed any of them.
+            if self.volume_drive_cache_mask.swap(mask, Ordering::AcqRel) != mask {
+                cache.clear();
+            }
+            if let Some(&drive) = cache.get(key) {
+                return Some(drive);
+            }
         }
         let drive = resolve_drive_letter_for_volume_key(key)?;
-        self.volume_drive_cache.lock().insert(*key, drive);
+        let mut cache = self.volume_drive_cache.lock();
+        if self.volume_drive_cache_mask.load(Ordering::Acquire) == mask {
+            cache.insert(*key, drive);
+        }
         Some(drive)
     }
 
