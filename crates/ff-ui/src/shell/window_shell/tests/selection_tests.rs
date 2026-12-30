@@ -185,3 +185,36 @@ fn search_opened_from_home_acts_on_the_results() {
         Some(2)
     );
 }
+
+#[test]
+fn a_drop_never_lands_in_a_folder_hidden_behind_another_view() {
+    let mut shell = new_headless_shell_for_uia_test();
+    shell.workspace.enable_dual_pane();
+    shell.workspace.activate_pane(1);
+    shell.workspace.navigate_path(r"C:\Work\right");
+    shell.workspace.activate_pane(0);
+    shell.panes[0].current_loaded_path = r"C:\Work".to_owned();
+    shell.panes[1].current_loaded_path = r"C:\Work\right".to_owned();
+    shell.left_pane_rect = RectF::new(240.0, 126.0, 600.0, 700.0);
+    shell.right_pane_rect = RectF::new(600.0, 126.0, 1000.0, 700.0);
+    let destination = |shell: &mut WindowShell, x: i32| {
+        let mut payload = DropQueryPayload {
+            pt: POINTL { x, y: 600 },
+            destination: String::new(),
+        };
+        shell.handle_message(
+            HWND::default(),
+            K_WM_APP_QUERY_DROP_TARGET,
+            WPARAM(0),
+            LPARAM(&raw mut payload as isize),
+        );
+        payload.destination
+    };
+    assert_eq!(destination(&mut shell, 300), r"C:\Work");
+    assert_eq!(destination(&mut shell, 800), r"C:\Work\right");
+    for location in special_locations() {
+        show(&mut shell, &location);
+        assert_eq!(destination(&mut shell, 300), "", "{location}");
+        assert_eq!(destination(&mut shell, 800), "", "{location}");
+    }
+}

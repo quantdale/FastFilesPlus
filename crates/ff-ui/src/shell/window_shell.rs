@@ -4814,6 +4814,19 @@ impl WindowShell {
         String::new()
     }
 
+    /// The pane under a client point whose file list is on screen and can take a drop.
+    fn drop_pane_at(&self, x: f32, y: f32) -> Option<(usize, RectF)> {
+        // Any other view covers both panes.
+        self.visible_list_pane()?;
+        if self.workspace.is_dual_pane() && point_in_rect(self.right_pane_rect, x, y) {
+            Some((1, self.right_pane_rect))
+        } else if point_in_rect(self.left_pane_rect, x, y) {
+            Some((0, self.left_pane_rect))
+        } else {
+            None
+        }
+    }
+
     fn active_pane_rect(&self, pane_idx: usize) -> RectF {
         if self.workspace.is_dual_pane() && pane_idx == 1 {
             self.right_pane_rect
@@ -7782,32 +7795,16 @@ impl WindowShell {
                         payload.destination =
                             self.sidebar
                                 .hit_test_drop_path(x, y, self.current_rects.sidebar);
-                    } else if self.workspace.is_dual_pane()
-                        && point_in_rect(self.right_pane_rect, x, y)
-                    {
-                        payload.destination = self.panes[1]
+                    } else if let Some((pane_idx, rect)) = self.drop_pane_at(x, y) {
+                        let pane = &self.panes[pane_idx];
+                        payload.destination = pane
                             .file_list
-                            .hit_test_drop_folder(x, y, self.right_pane_rect)
-                            .and_then(|idx| {
-                                self.panes[1]
-                                    .file_list
-                                    .items()
-                                    .get(idx)
-                                    .map(|it| it.full_path.clone())
-                            })
-                            .unwrap_or_else(|| self.panes[1].current_loaded_path.clone());
-                    } else if point_in_rect(self.left_pane_rect, x, y) {
-                        payload.destination = self.panes[0]
-                            .file_list
-                            .hit_test_drop_folder(x, y, self.left_pane_rect)
-                            .and_then(|idx| {
-                                self.panes[0]
-                                    .file_list
-                                    .items()
-                                    .get(idx)
-                                    .map(|it| it.full_path.clone())
-                            })
-                            .unwrap_or_else(|| self.panes[0].current_loaded_path.clone());
+                            .hit_test_drop_folder(x, y, rect)
+                            .and_then(|idx| pane.file_list.items().get(idx))
+                            .map_or_else(
+                                || pane.current_loaded_path.clone(),
+                                |item| item.full_path.clone(),
+                            );
                     }
                 }
                 LRESULT(0)
@@ -7852,30 +7849,15 @@ impl WindowShell {
                             );
                             self.panes[0].file_list.set_drop_target_index(None);
                             self.panes[1].file_list.set_drop_target_index(None);
-                        } else if self.workspace.is_dual_pane()
-                            && point_in_rect(self.right_pane_rect, x, y)
-                        {
-                            self.sidebar.clear_drop_target();
-                            self.panes[0].file_list.set_drop_target_index(None);
-                            let idx = self.panes[1].file_list.hit_test_drop_folder(
-                                x,
-                                y,
-                                self.right_pane_rect,
-                            );
-                            self.panes[1].file_list.set_drop_target_index(idx);
-                        } else if point_in_rect(self.left_pane_rect, x, y) {
-                            self.sidebar.clear_drop_target();
-                            self.panes[1].file_list.set_drop_target_index(None);
-                            let idx = self.panes[0].file_list.hit_test_drop_folder(
-                                x,
-                                y,
-                                self.left_pane_rect,
-                            );
-                            self.panes[0].file_list.set_drop_target_index(idx);
                         } else {
                             self.sidebar.clear_drop_target();
-                            self.panes[0].file_list.set_drop_target_index(None);
-                            self.panes[1].file_list.set_drop_target_index(None);
+                            let target = self.drop_pane_at(x, y);
+                            for (idx, pane) in self.panes.iter_mut().enumerate() {
+                                let row = target.filter(|(pane_idx, _)| *pane_idx == idx).and_then(
+                                    |(_, rect)| pane.file_list.hit_test_drop_folder(x, y, rect),
+                                );
+                                pane.file_list.set_drop_target_index(row);
+                            }
                         }
                     }
                     self.request_repaint();
