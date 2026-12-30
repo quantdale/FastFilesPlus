@@ -94,6 +94,9 @@ struct VolumeSession {
     awaiting_attempt_start: bool,
     scan_batch_failed: bool,
     reconciling: bool,
+    /// The index pass this session began. A pass of the crawler on the same volume is not ours to
+    /// finish: it has seen other files, and finishing it would remove the rest.
+    reconcile_pass_id: u64,
     reconcile_failed: bool,
     /// Mirrors the durable marker: only a full reconciliation may complete this volume.
     recovery_pending: bool,
@@ -105,6 +108,12 @@ struct VolumeSession {
     setting: VolumeSetting,
     retry: RetryState,
     journal_retry: RetryState,
+}
+
+impl VolumeSession {
+    fn begin_reconciliation_pass(&mut self, pipeline: &IndexPipeline) {
+        self.reconcile_pass_id = pipeline.begin_crawl_reconciliation_pass(self.volume_row_id);
+    }
 }
 
 #[doc(hidden)]
@@ -365,7 +374,6 @@ impl VolumeSessionManager {
         let loaded = load_settings(false);
         let settings_list = loaded.indexing;
         let mut commands = Vec::new();
-        let mut began_reconcile_rows = Vec::new();
         let mut any_rule_changed = false;
         {
             let mut guard = self.state.lock();
@@ -430,7 +438,7 @@ impl VolumeSessionManager {
                         session.total_records_received = 0;
                         attempt_seq = attempt_seq.wrapping_add(1);
                         session.attempt_id = attempt_seq;
-                        began_reconcile_rows.push(session.volume_row_id);
+                        session.begin_reconciliation_pass(&self.pipeline);
                         commands.push(OutboundCommand::StartScan {
                             ephemeral_id: session.ephemeral_id,
                             flags: K_START_VOLUME_SCAN_LOW_PRIORITY,
@@ -449,9 +457,6 @@ impl VolumeSessionManager {
                 }
             }
             guard.scan_attempt_seq = attempt_seq;
-        }
-        for row_id in began_reconcile_rows {
-            self.pipeline.begin_reconciliation_pass(row_id);
         }
         self.update_bulk_scan_flag();
         self.execute_commands(&commands);
@@ -696,8 +701,7 @@ impl VolumeSessionManager {
                 session.attempt_id = attempt_seq;
                 let ephemeral_id = session.ephemeral_id;
 
-                self.pipeline
-                    .begin_reconciliation_pass(session.volume_row_id);
+                session.begin_reconciliation_pass(&self.pipeline);
                 commands.push(OutboundCommand::StartScan {
                     ephemeral_id,
                     flags: K_START_VOLUME_SCAN_LOW_PRIORITY,
@@ -876,7 +880,8 @@ impl VolumeSessionManager {
                     session.pending_journal_baseline = None;
                     if session.reconciling {
                         session.reconciling = false;
-                        aborted_reconciliations.push(session.volume_row_id);
+                        aborted_reconciliations
+                            .push((session.volume_row_id, session.reconcile_pass_id));
                     }
                     let _ =
                         self.pipeline
@@ -887,8 +892,9 @@ impl VolumeSessionManager {
             }
         }
 
-        for row_id in aborted_reconciliations {
-            self.pipeline.abort_reconciliation_pass(row_id);
+        for (row_id, pass_id) in aborted_reconciliations {
+            self.pipeline
+                .abort_crawl_reconciliation_pass(row_id, pass_id);
         }
         self.update_bulk_scan_flag();
 
@@ -982,6 +988,7 @@ impl VolumeSessionManager {
                     awaiting_attempt_start: false,
                     scan_batch_failed: false,
                     reconciling: false,
+                    reconcile_pass_id: 0,
                     reconcile_failed: false,
                     recovery_pending: meta.as_ref().is_some_and(|m| m.recovery_pending),
                     journal_opening: false,
@@ -1129,7 +1136,7 @@ impl VolumeSessionManager {
     }
 
     fn on_scan_complete(&self, ephemeral_id: VolumeId) {
-        let (row_id, attempt_id, batch_failed, reconciling, pending_baseline) = {
+        let (row_id, attempt_id, batch_failed, reconciling, pass_id, pending_baseline) = {
             let mut guard = self.state.lock();
             let Some(session) = guard.sessions_by_ephemeral.get_mut(&ephemeral_id.0) else {
                 return;
@@ -1147,6 +1154,7 @@ impl VolumeSessionManager {
                 session.attempt_id,
                 failed,
                 rec,
+                session.reconcile_pass_id,
                 baseline,
             )
         };
@@ -1155,7 +1163,8 @@ impl VolumeSessionManager {
 
         if batch_failed {
             if reconciling {
-                self.pipeline.abort_reconciliation_pass(row_id);
+                self.pipeline
+                    .abort_crawl_reconciliation_pass(row_id, pass_id);
                 let _ = append_diagnostic(
                     &DiagnosticEvent {
                         category: DiagnosticCategory::IndexingError,
@@ -1181,7 +1190,9 @@ impl VolumeSessionManager {
             }
             guard.last_snapshot_publish = Instant::now();
         } else if reconciling {
-            let outcome = self.pipeline.finish_reconciliation_pass(row_id);
+            let outcome = self
+                .pipeline
+                .finish_crawl_reconciliation_pass(row_id, pass_id);
             let now_secs = current_unix_secs();
             let durable_ok = outcome == ReconciliationPassOutcome::Completed
                 && self.pipeline.complete_reconciliation_metadata(
@@ -1278,15 +1289,16 @@ impl VolumeSessionManager {
             if session.reconciling {
                 session.reconciling = false;
                 session.reconcile_failed = true;
-                aborted_reconcile_row = Some(session.volume_row_id);
+                aborted_reconcile_row = Some((session.volume_row_id, session.reconcile_pass_id));
                 schedule_retry_locked(session, retry_interval);
             } else {
                 schedule_retry_locked(session, retry_interval);
             }
         }
 
-        if let Some(row_id) = aborted_reconcile_row {
-            self.pipeline.abort_reconciliation_pass(row_id);
+        if let Some((row_id, pass_id)) = aborted_reconcile_row {
+            self.pipeline
+                .abort_crawl_reconciliation_pass(row_id, pass_id);
         }
 
         let _ = append_diagnostic(
@@ -1440,7 +1452,6 @@ impl VolumeSessionManager {
                 // the replacement journal baseline or starting reconciliation.
                 let invalidated = self.pipeline.invalidate_volume_for_reconciliation(row_id);
                 let mut commands = vec![OutboundCommand::CloseJournal { ephemeral_id }];
-                let mut began_reconcile = false;
 
                 {
                     let mut guard = self.state.lock();
@@ -1482,16 +1493,13 @@ impl VolumeSessionManager {
                                     cursor: Vec::new(),
                                     protocol,
                                 });
-                                began_reconcile = true;
+                                session.begin_reconciliation_pass(&self.pipeline);
                             }
                         }
                     }
                     guard.scan_attempt_seq = attempt_seq;
                 }
 
-                if began_reconcile {
-                    self.pipeline.begin_reconciliation_pass(row_id);
-                }
                 self.update_bulk_scan_flag();
                 self.execute_commands(&commands);
                 self.wake_cv.notify_all();
@@ -1681,7 +1689,6 @@ impl VolumeSessionManager {
         if should_close {
             commands.push(OutboundCommand::CloseJournal { ephemeral_id });
         }
-        let mut began_reconcile = false;
 
         {
             let mut guard = self.state.lock();
@@ -1714,7 +1721,7 @@ impl VolumeSessionManager {
                         cursor: Vec::new(),
                         protocol,
                     });
-                    began_reconcile = true;
+                    session.begin_reconciliation_pass(&self.pipeline);
                 } else {
                     // Repeated journal stream failure or failed durable invalidation: back off
                     // with capped retries instead of spinning in a tight recovery loop.
@@ -1725,9 +1732,6 @@ impl VolumeSessionManager {
             guard.scan_attempt_seq = attempt_seq;
         }
 
-        if began_reconcile {
-            self.pipeline.begin_reconciliation_pass(row_id);
-        }
         self.update_bulk_scan_flag();
         self.execute_commands(&commands);
         self.wake_cv.notify_all();
@@ -1813,8 +1817,7 @@ impl VolumeSessionManager {
                                 {
                                     session.reconciling = true;
                                     session.reconcile_failed = false;
-                                    self.pipeline
-                                        .begin_reconciliation_pass(session.volume_row_id);
+                                    session.begin_reconciliation_pass(&self.pipeline);
                                     Vec::new()
                                 } else {
                                     let cursor_len =
@@ -1894,8 +1897,7 @@ impl VolumeSessionManager {
                                     supports_scan_attempt_started(protocol);
                                 attempt_seq = attempt_seq.wrapping_add(1);
                                 session.attempt_id = attempt_seq;
-                                self.pipeline
-                                    .begin_reconciliation_pass(session.volume_row_id);
+                                session.begin_reconciliation_pass(&self.pipeline);
                                 commands.push(OutboundCommand::StartScan {
                                     ephemeral_id: session.ephemeral_id,
                                     flags: K_START_VOLUME_SCAN_LOW_PRIORITY,
@@ -2149,7 +2151,7 @@ fn enqueue_session_activation(
             session.reconciling = true;
             session.reconcile_failed = false;
             session.scan_cursor.clear();
-            pipeline.begin_reconciliation_pass(session.volume_row_id);
+            session.begin_reconciliation_pass(pipeline);
         }
         let cursor_len = session.scan_cursor.len().min(K_SCAN_CURSOR_CAPACITY);
         commands.push(OutboundCommand::StartScan {
@@ -2612,5 +2614,38 @@ mod tests {
         engine.serve_scan(None);
         assert_eq!(engine.names(), ["keep_a.txt", "keep_b.txt"]);
         engine.pipeline.close();
+    }
+
+    /// The crawler may start its own pass on the volume while the service scans it. Finishing the
+    /// scan must not end that pass, which has not seen the files yet.
+    #[test]
+    fn e12_scan_end_does_not_finish_the_pass_of_a_crawl() {
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = J5Engine::open(&tmp.path().join("e12.db"));
+        engine.connect();
+        engine.serve_scan(None);
+        let rows = || {
+            let metadata = engine.pipeline.get_volume_metadata(engine.row);
+            metadata.unwrap().entry_count
+        };
+        let before = rows();
+        assert!(before > 0);
+
+        assert!(engine.manager.request_reconciliation(b'Z' as u16));
+        engine.manager.on_scan_attempt_started(K_J5_VOLUME);
+        for (index, batch) in j5_present().into_iter().enumerate() {
+            engine
+                .manager
+                .on_scan_batch_v2(K_J5_VOLUME, vec![index as u8 + 1], batch);
+        }
+        let crawl_pass = engine.pipeline.begin_crawl_reconciliation_pass(engine.row);
+        engine.manager.on_scan_complete(K_J5_VOLUME);
+
+        assert_eq!(rows(), before);
+        assert!(engine.pipeline.is_reconciliation_pass_active(engine.row));
+        assert!(engine.state().reconcile_failed, "the scan is repeated");
+        engine
+            .pipeline
+            .abort_crawl_reconciliation_pass(engine.row, crawl_pass);
     }
 }
