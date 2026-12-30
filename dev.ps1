@@ -414,7 +414,8 @@ function Invoke-UninstallLocalService {
         if ($Elevate) {
             $pwshExe = (Get-Process -Id $PID).Path
             $proc = Start-Process -FilePath $pwshExe -Verb RunAs -Wait -PassThru -ArgumentList @(
-                '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath, 'uninstall-local-service'
+                # Start-Process joins these with spaces and adds no quotes.
+                '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"", 'uninstall-local-service'
             )
             if ($proc.ExitCode -ne 0) {
                 throw "Elevated uninstall-local-service failed with exit code $($proc.ExitCode)."
@@ -571,8 +572,9 @@ These are unsigned builds for your own computer. Do not pass them on to other pe
                 if ($Elevate) {
                     $pwshExe = (Get-Process -Id $PID).Path
                     $proc = Start-Process -FilePath $pwshExe -Verb RunAs -Wait -PassThru -ArgumentList @(
-                        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath,
-                        'install-local-service', '-CallerUser', $targetUser
+                        # Start-Process joins these with spaces and adds no quotes.
+                        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"",
+                        'install-local-service', '-CallerUser', "`"$targetUser`""
                     )
                     if ($proc.ExitCode -ne 0) {
                         throw "Elevated install-local-service failed with exit code $($proc.ExitCode)."
