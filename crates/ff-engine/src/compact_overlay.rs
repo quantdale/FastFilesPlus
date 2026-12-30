@@ -150,8 +150,6 @@ pub(crate) struct OverlayBase {
     /// Records with no path to their volume root. The index keeps them, but the read plane never
     /// returns them because their folder is unknown. `None` when there are too many to skip.
     unreachable: Option<Vec<u32>>,
-    /// Searching the index never returns a volume root, but the read plane does.
-    roots: Vec<EntryIdentity>,
     record_of: Mutex<HashMap<EntryIdentity, Option<u32>>>,
 }
 
@@ -160,14 +158,6 @@ impl OverlayBase {
         Self {
             index: Arc::downgrade(index),
             unreachable: unreachable_records(index),
-            roots: index
-                .volumes
-                .iter()
-                .filter_map(|v| {
-                    let root = index.records.get(v.root_idx as usize)?;
-                    Some((v.row_id, record_id(root)))
-                })
-                .collect(),
             record_of: Mutex::new(HashMap::new()),
         }
     }
@@ -248,7 +238,7 @@ fn unreachable_records(index: &CompactSearchIndex) -> Option<Vec<u32>> {
 pub(crate) struct ResolvedOverlay {
     /// Index records to ignore, in ascending order.
     pub(crate) hidden: Vec<u32>,
-    /// Current rows of the changed entries and the volume roots, with their folders filled in.
+    /// Current rows of the changed entries, with their folders filled in.
     pub(crate) current: Vec<Candidate>,
 }
 
@@ -270,12 +260,10 @@ pub(crate) fn resolve_overlay(
 ) -> Option<ResolvedOverlay> {
     const DIRECTORY: u32 = 0x10;
     let unreachable = base.unreachable.as_ref()?;
-    let mut ids = base.roots.clone();
-    ids.extend(changed.iter().filter(|id| !base.roots.contains(id)));
-    let records = base.records_of(index, &ids);
+    let records = base.records_of(index, changed);
     let mut hidden = unreachable.clone();
     let mut current = Vec::new();
-    for id in ids {
+    for &id in changed {
         if !index.volumes.iter().any(|v| v.row_id == id.0) {
             // Volumes without a drive letter are in neither the index nor the read plane.
             continue;

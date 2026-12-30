@@ -3387,6 +3387,12 @@ impl IndexPipeline {
         ok
     }
 
+    /// Durably asks for a full scan of the volume, whose rules let more files in than before. What
+    /// is indexed stays in use until then.
+    pub fn require_full_scan(&self, id: VolumeRowId) -> bool {
+        self.lock_state_for_write().store.require_full_scan(id)
+    }
+
     pub fn complete_reconciliation_metadata(
         &self,
         id: VolumeRowId,
@@ -6348,23 +6354,11 @@ impl IndexPipeline {
                             if stale_cell.get() || is_cancelled() || accumulator.is_cancelled() {
                                 break;
                             }
-                            let is_volume_root = row.parent_frn == row.frn;
-                            let mut root_name_storage: Vec<u16> = Vec::new();
-                            let (name_slice, view_name_is_ascii): (&[u16], bool) = if is_volume_root
-                            {
-                                let prefix = &context.prefixes[&row.volume_row_id];
-                                root_name_storage.reserve(prefix.len() + 1);
-                                root_name_storage.extend_from_slice(prefix);
-                                root_name_storage.push(b'\\' as u16);
-                                let is_ascii = root_name_storage.iter().all(|&u| u <= 0x7f);
-                                (&root_name_storage, is_ascii)
-                            } else {
-                                (
-                                    &name_buffer
-                                        [row.name_offset..row.name_offset + row.name_length],
-                                    row.name_is_ascii,
-                                )
-                            };
+                            if row.parent_frn == row.frn {
+                                continue; // Drives are not search results.
+                            }
+                            let name_slice =
+                                &name_buffer[row.name_offset..row.name_offset + row.name_length];
 
                             let view = CandidateView {
                                 name: name_slice,
@@ -6380,13 +6374,12 @@ impl IndexPipeline {
                                 name_ascii_lower: false,
                                 allocated_size_bytes: row.allocated_size_bytes,
                                 allocated_size_known: row.allocated_size_known,
-                                name_is_ascii: view_name_is_ascii,
+                                name_is_ascii: row.name_is_ascii,
                                 is_hidden: row.is_hidden,
                             };
 
                             let full_view_eval = !folder_needed_for_view;
                             if full_view_eval
-                                && !is_volume_root
                                 && accumulator.can_pre_prune_before_match()
                                 && !accumulator.would_admit_view(&view)
                             {
@@ -6408,7 +6401,7 @@ impl IndexPipeline {
                                 continue;
                             }
 
-                            if full_view_eval && !is_volume_root && !accumulator.admit_view(&view) {
+                            if full_view_eval && !accumulator.admit_view(&view) {
                                 hot_rows_rejected_before_mat += 1;
                                 continue;
                             }
@@ -6448,7 +6441,7 @@ impl IndexPipeline {
                                 ok
                             };
 
-                            let cont = if full_view_eval && !is_volume_root {
+                            let cont = if full_view_eval {
                                 accumulator.add_view_matched(cand, Some(&materialize))
                             } else {
                                 accumulator.add(cand, Some(&materialize))
@@ -6517,7 +6510,9 @@ impl IndexPipeline {
                                         continue;
                                     }
                                 }
-                                if context.cold_volumes.contains(&entry.volume_row_id) {
+                                if entry.parent_frn == entry.frn
+                                    || context.cold_volumes.contains(&entry.volume_row_id)
+                                {
                                     continue;
                                 }
                                 let Some(prefix_str) =
@@ -6706,8 +6701,10 @@ impl IndexPipeline {
                                 }
                                 let rec_id = rec.id;
                                 let rec_parent_id = rec.parent_id;
-                                let is_volume_root = rec_parent_id == rec_id;
-                                if use_view_hot_path && !is_volume_root {
+                                if rec_parent_id == rec_id {
+                                    continue; // Drives are not search results.
+                                }
+                                if use_view_hot_path {
                                     if rec.name.is_empty() {
                                         continue;
                                     }
@@ -7068,8 +7065,10 @@ impl IndexPipeline {
                                 }
                                 let rec_id = rec.id;
                                 let rec_parent_id = rec.parent_id;
-                                let is_volume_root = rec_parent_id == rec_id;
-                                if durable_use_view && !is_volume_root {
+                                if rec_parent_id == rec_id {
+                                    continue; // Drives are not search results.
+                                }
+                                if durable_use_view {
                                     if rec.name.is_empty() {
                                         continue;
                                     }
@@ -7487,7 +7486,11 @@ impl OverlayRows for SnapshotRows<'_> {
         (volume_id, id): EntryIdentity,
         row: &EntryRecord,
     ) -> Result<Option<Candidate>, ()> {
-        let Some(prefix) = self.prefixes.get(&volume_id) else {
+        let Some(prefix) = self
+            .prefixes
+            .get(&volume_id)
+            .filter(|_| row.parent_id != id)
+        else {
             return Ok(None);
         };
         let mut candidate = make_durable_candidate(row, volume_id, prefix);

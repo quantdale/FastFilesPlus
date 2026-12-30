@@ -413,6 +413,7 @@ impl VolumeSessionManager {
         let settings_list = loaded.indexing;
         let mut commands = Vec::new();
         let mut any_rule_changed = false;
+        let mut rows_with_new_rules = Vec::new();
         {
             let mut guard = self.state.lock();
             guard.settings_cache = settings_list.clone();
@@ -429,7 +430,11 @@ impl VolumeSessionManager {
                     any_rule_changed = true;
                 }
                 // Stays set until a scan begins from the start, however long that has to wait.
-                session.rules_changed |= new_setting.rules != session.setting.rules;
+                if new_setting.rules != session.setting.rules {
+                    session.rules_changed = true;
+                    session.recovery_pending = true;
+                    rows_with_new_rules.push(session.volume_row_id);
+                }
                 session.setting = new_setting;
                 self.pipeline
                     .set_volume_rules(session.volume_row_id, session.setting.clone());
@@ -498,6 +503,10 @@ impl VolumeSessionManager {
                 }
             }
             guard.scan_attempt_seq = attempt_seq;
+        }
+        // Before any scan can finish, and so that a restart or a lost service does not forget it.
+        for row_id in rows_with_new_rules {
+            let _ = self.pipeline.require_full_scan(row_id);
         }
         self.update_bulk_scan_flag();
         self.execute_commands(&commands);
@@ -1239,7 +1248,7 @@ impl VolumeSessionManager {
     }
 
     fn on_scan_complete(&self, ephemeral_id: VolumeId) {
-        let (row_id, attempt_id, batch_failed, reconciling, pass_id, pending_baseline) = {
+        let (row_id, attempt_id, batch_failed, reconciling, pass_id, pending_baseline, new_rules) = {
             let mut guard = self.state.lock();
             let Some(session) = guard.sessions_by_ephemeral.get_mut(&ephemeral_id.0) else {
                 return;
@@ -1259,6 +1268,7 @@ impl VolumeSessionManager {
                 rec,
                 session.reconcile_pass_id,
                 baseline,
+                session.rules_changed,
             )
         };
 
@@ -1303,6 +1313,10 @@ impl VolumeSessionManager {
                     now_secs,
                     pending_baseline,
                 );
+            if durable_ok && new_rules {
+                // This scan began under older rules, so another one still has to follow.
+                let _ = self.pipeline.require_full_scan(row_id);
+            }
 
             let mut guard = self.state.lock();
             let paused = guard.globally_paused;
@@ -1314,7 +1328,7 @@ impl VolumeSessionManager {
                 session.reconciling = false;
                 if durable_ok {
                     session.reconcile_failed = false;
-                    session.recovery_pending = false;
+                    session.recovery_pending = session.rules_changed;
                     session.scan_complete = true;
                     session.scan_cursor.clear();
                     session.retry = RetryState::default();
@@ -1361,7 +1375,7 @@ impl VolumeSessionManager {
                     {
                         enqueue_journal_open_locked(session, &mut commands);
                     }
-                } else {
+                } else if !session.rescan_for_changed_rules() {
                     session.scan_complete = false;
                     session.reconcile_failed |= session.recovery_pending;
                     schedule_retry_locked(session, retry_interval);
@@ -2563,6 +2577,22 @@ mod tests {
             self.manager.on_scan_complete(K_J5_VOLUME);
         }
 
+        /// Removes an exclusion: tests read default settings, which have none.
+        fn edit_rules(&self) {
+            self.manager
+                .state
+                .lock()
+                .sessions_by_ephemeral
+                .get_mut(&K_J5_VOLUME.0)
+                .unwrap()
+                .setting
+                .rules = vec![ff_protocol::settings::DirectoryRule {
+                path: "Z:\\Other".to_owned(),
+                include: false,
+            }];
+            self.manager.reload_settings();
+        }
+
         fn names(&self) -> Vec<String> {
             let req = ff_protocol::ui_protocol::IndexedSearchRequest {
                 request_id: 1,
@@ -2807,6 +2837,42 @@ mod tests {
         engine.pipeline.close();
     }
 
+    /// The service or the engine may stop before the scan with the new rules is complete.
+    #[test]
+    fn a_rule_edit_survives_a_restart() {
+        for finished in [false, true] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let db = dir.path().join("rules.db");
+            let engine = J5Engine::open(&db);
+            engine.connect();
+            engine.serve_scan((!finished).then_some(1));
+            engine.edit_rules();
+            let meta = engine.pipeline.get_volume_metadata(engine.row).unwrap();
+            assert_eq!(meta.scan_complete, finished, "what is indexed stays in use");
+            engine.pipeline.close();
+
+            let next = J5Engine::open(&db);
+            next.connect();
+            assert!(next.state().scan_active && next.state().reconciling);
+            assert!(next.session_cursor().is_empty(), "from the start");
+            // Another edit during that scan, which began before it, asks for one more.
+            next.serve_scan(Some(1));
+            next.edit_rules();
+            next.serve_scan(None);
+            let meta = next.pipeline.get_volume_metadata(next.row).unwrap();
+            assert!(meta.scan_complete && meta.recovery_pending);
+            next.pipeline.close();
+
+            let last = J5Engine::open(&db);
+            last.connect();
+            assert!(last.state().scan_active && last.state().reconciling);
+            last.serve_scan(None);
+            let meta = last.pipeline.get_volume_metadata(last.row).unwrap();
+            assert!(meta.scan_complete && !meta.recovery_pending);
+            last.pipeline.close();
+        }
+    }
+
     #[test]
     fn a_rule_edit_during_a_pause_leads_to_a_full_scan_on_resume() {
         for finished in [false, true] {
@@ -2815,19 +2881,7 @@ mod tests {
             engine.connect();
             engine.serve_scan((!finished).then_some(1));
             engine.manager.set_paused(true);
-            engine
-                .manager
-                .state
-                .lock()
-                .sessions_by_ephemeral
-                .get_mut(&K_J5_VOLUME.0)
-                .unwrap()
-                .setting
-                .rules = vec![ff_protocol::settings::DirectoryRule {
-                path: "Z:\\Other".to_owned(),
-                include: false,
-            }];
-            engine.manager.reload_settings();
+            engine.edit_rules();
             assert!(!engine.state().scan_active, "still paused");
             engine.manager.set_paused(false);
             let state = engine.state();

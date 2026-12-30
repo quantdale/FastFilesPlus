@@ -301,6 +301,39 @@ fn corpus(rng: &mut Rng) -> Vec<Entry> {
     entries
 }
 
+/// A drive is not a search result, whichever path answers.
+#[test]
+fn drives_are_not_search_results() {
+    let pair = Pair::new(&[Entry::dir(5, 5, "C:"), Entry::dir(100, 5, "Sub")]);
+    let requests: Vec<_> = ["is:folder", "C:", "*", "regex:."]
+        .iter()
+        .map(|query| request(query, ALL, "", 0, 100))
+        .collect();
+    assert_eq!(pair.compare(&requests), requests.len());
+    pair.commit(&[
+        Entry::dir(101, 5, "Sub2").usn(CREATE),
+        Entry::dir(5, 5, "C:").usn(CREATE),
+    ]);
+    assert_eq!(pair.compare(&requests), requests.len());
+    let found = pair.plain.search_indexed(&requests[0], None, None);
+    assert_eq!(found.candidates.len(), 2);
+
+    // Entries held in memory, as right after a scan.
+    let tmp = TempDir::new().expect("tempdir");
+    let pipe = IndexPipeline::new();
+    assert!(pipe.open(&tmp.path().join("hot.db").to_string_lossy(), None));
+    let volume = pipe.resolve_volume(&VolumeKey::new([0x0B; 16], 0x0B));
+    assert!(pipe.set_volume_available(volume, true, 1));
+    let records = [
+        Entry::dir(5, 5, "C:").mft(),
+        Entry::dir(100, 5, "Sub").mft(),
+    ];
+    pipe.set_volume_rules(volume, setting(Vec::new()));
+    assert!(pipe.apply_mft_batch_v2(volume, &records));
+    let found = pipe.search_indexed(&requests[0], None, None);
+    assert_eq!(found.candidates.len(), 1);
+}
+
 /// Names on which a shortcut of the compact index once disagreed with the read plane: folders
 /// and dotfiles with an extension, extensions with unusual characters, and names in which the
 /// byte after a match differs from the search term by one.

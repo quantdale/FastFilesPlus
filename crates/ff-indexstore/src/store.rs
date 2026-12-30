@@ -1410,6 +1410,19 @@ impl Store {
         .is_ok()
     }
 
+    /// Records that only a full reconciliation may complete this volume, without giving up the
+    /// coverage and the journal position it has. Pending until
+    /// [`Self::complete_reconciliation_metadata`].
+    pub fn require_full_scan(&self, volume_row_id: VolumeRowId) -> bool {
+        self.conn.as_ref().is_some_and(|conn| {
+            conn.execute(
+                "UPDATE volumes SET scan_cursor=NULL, recovery_pending=1 WHERE id=?1;",
+                params![volume_row_id.0],
+            )
+            .is_ok()
+        })
+    }
+
     /// Atomically marks reconciliation complete and optionally persists the reconciled
     /// `(journal_id, resume_usn)` baseline in a single SQLite transaction.
     pub fn complete_reconciliation_metadata(

@@ -658,6 +658,7 @@ impl BackgroundVolumeCrawler {
 
         let mut cached_settings: Option<(u64, Vec<VolumeSetting>)> = None;
         let mut last_idle_signature: Option<(u64, u32, u32, u32)> = None;
+        let mut last_paused_drive_mask: Option<u32> = None;
 
         while !self.stopping.load(Ordering::Acquire) {
             let settings_gen = self.settings_generation_atomic.load(Ordering::Acquire);
@@ -666,6 +667,14 @@ impl BackgroundVolumeCrawler {
             }
 
             if self.should_yield(0, settings_gen) {
+                if self.volume_manager.is_paused() {
+                    // SAFETY: `GetLogicalDrives` takes no pointers and returns a drive mask.
+                    let mask = unsafe { GetLogicalDrives() };
+                    if last_paused_drive_mask.replace(mask) != Some(mask) {
+                        let (present, unidentified) = present_volumes(mask);
+                        self.follow_drives_while_paused(&present, &unidentified);
+                    }
+                }
                 let mut guard = self.state.lock();
                 if !self.running_atomic.load(Ordering::Acquire) {
                     break;
@@ -1074,6 +1083,21 @@ impl BackgroundVolumeCrawler {
             guard
                 .known_drives
                 .retain(|_, (_, work)| work.volume_row_id != volume.row_id);
+        }
+    }
+
+    /// Nothing is crawled during a pause, but drives still come and go. One that is back is shown as
+    /// it was when it left.
+    fn follow_drives_while_paused(&self, present: &[PresentVolume], unidentified: &[u16]) {
+        self.hide_absent_volumes(present, unidentified);
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        for volume in self.pipeline.get_all_volumes_metadata() {
+            if !volume.available && present.iter().any(|p| p.key == Some(volume.key)) {
+                self.pipeline
+                    .set_volume_available(volume.row_id, true, now_secs);
+            }
         }
     }
 
@@ -3120,6 +3144,16 @@ mod tests {
         );
         assert!(!available());
         assert!(crawler.state.lock().drive_schedules.is_empty());
+
+        // During a pause it leaves and comes back without a crawl.
+        let back = PresentVolume {
+            guid: key.volume_guid,
+            key: Some(key),
+        };
+        crawler.follow_drives_while_paused(&[back], &[]);
+        assert!(available());
+        crawler.follow_drives_while_paused(&[], &[]);
+        assert!(!available());
         assert!(fixture.pipeline.set_volume_available(row, true, 2));
         assert_eq!(fixture.indexed_files().len(), 3);
     }
