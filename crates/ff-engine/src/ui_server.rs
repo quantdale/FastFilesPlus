@@ -2257,8 +2257,9 @@ impl UiServer {
             ws.revision
         };
 
+        // The callback of such a watch may be waiting for this very publisher.
         for (path, old_token) in watches_to_retire {
-            let _ = self.watcher.unwatch_if_token(&path, old_token);
+            let _ = self.watcher.retire_if_token(&path, old_token);
         }
 
         // P3: Exact encoded-byte budgeting. Reserve requested demand directories first
@@ -3278,6 +3279,12 @@ impl UiServer {
             if installed && self.refresh_if_changed_since_listing(&work.path_u16, owner_token) {
                 return;
             }
+        }
+
+        // The index can have stopped being current since it was asked, before the relisting that
+        // follows from that could see this folder.
+        if indexed_source.is_some_and(|(volume, _)| !self.is_index_current(volume)) {
+            self.relist_folders_without_current_index();
         }
 
         // Free if clients can already read this listing.

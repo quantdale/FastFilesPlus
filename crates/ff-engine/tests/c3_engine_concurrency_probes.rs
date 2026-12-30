@@ -5108,6 +5108,70 @@ fn p7_waiter_takes_over_from_a_panicking_publisher() {
     );
 }
 
+/// The index takes over a watched folder while that folder's watch waits for the publisher.
+#[test]
+fn p7_promotion_does_not_wait_for_a_watch_that_waits_to_publish() {
+    use ff_engine::ui_server::UiServerPublishHookPoint;
+    let fx = PublicationFixture::new("p7w");
+    let watched = fx.dir("watched", 2);
+    let client = PublicationClient::connect(&fx.harness);
+    client.request(&watched);
+    assert_eq!(
+        client.outcome(&fx.harness, &watched),
+        Some(DirectoryOutcome::Visible)
+    );
+    let deadline = Instant::now() + K_PUBLICATION_WATCHDOG;
+    while !fx.harness.server.is_path_watched_for_testing(&watched) {
+        assert!(Instant::now() < deadline, "the folder is never watched");
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_publication_settles(&fx);
+
+    let (held, release) = fx.hold_publisher(UiServerPublishHookPoint::AfterExportBeforeCommit);
+    fx.touch_index(900);
+    let server = Arc::clone(&fx.harness.server);
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        server.publish_snapshot();
+        let _ = done_tx.send(());
+    });
+    held.recv_timeout(K_PUBLICATION_WATCHDOG).expect("held");
+    let calls = fx.publish_calls();
+    let path = String::from_utf16(&watched).expect("path");
+    fs::write(std::path::Path::new(&path).join("new.txt"), b"x").expect("new file");
+    fx.wait_for_publish_calls(calls + 1);
+
+    // The index now covers the folder, so the next pass takes it over.
+    let drive = path.chars().next().expect("drive").to_ascii_uppercase();
+    let key = resolve_volume_key_for_drive_letter(drive as u16).expect("volume key");
+    let volume = fx.pipeline.resolve_volume(&key);
+    assert!(fx.pipeline.set_volume_available(volume, true, 1));
+    fx.pipeline.set_volume_rules(
+        volume,
+        VolumeSetting {
+            key: format!("{drive}:\\"),
+            enabled: true,
+            rules: Vec::new(),
+        },
+    );
+    let mut records = vec![make_mft_v2(5, 5, &format!("{drive}:"), 0, 0, 0x10)];
+    let mut parent = 5u64;
+    for (frn, name) in (5000u64..).zip(path[2..].split('\\').filter(|s| !s.is_empty())) {
+        records.push(make_mft_v2(frn, parent, name, 0, 0, 0x10));
+        parent = frn;
+    }
+    assert!(fx.pipeline.apply_mft_batch_v2(volume, &records));
+    fx.harness.server.assume_index_current_for_testing();
+    release.send(()).expect("publisher is waiting");
+
+    if done_rx.recv_timeout(K_PUBLICATION_WATCHDOG).is_err() {
+        // Dropping the fixture would wait for the stuck threads.
+        std::mem::forget(fx);
+        panic!("the publisher and the watch wait for each other");
+    }
+    assert!(!fx.harness.server.is_path_watched_for_testing(&watched));
+}
+
 #[test]
 fn p8_failed_publication_answers_every_waiting_request() {
     use ff_engine::ui_server::UiServerPublishHookPoint;

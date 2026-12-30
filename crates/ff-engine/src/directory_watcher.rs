@@ -143,13 +143,17 @@ impl WatchEntry {
         self.owner_slot.lock().0
     }
 
-    fn stop(&mut self) {
+    fn signal_stop(&self) {
         self.stop_requested.store(true, Ordering::Release);
         let _ = self.stop_event.set();
         // SAFETY: `directory_handle` is retained alive by `Arc` during `CancelIoEx`.
         unsafe {
             let _ = CancelIoEx(self.directory_handle.as_raw(), ptr::null());
         }
+    }
+
+    fn stop(&mut self) {
+        self.signal_stop();
         if let Some(handle) = self.thread.take()
             && handle.thread().id() != thread::current().id()
         {
@@ -763,7 +767,25 @@ impl DirectoryWatcher {
     }
 
     pub fn unwatch_if_token(&self, path: &[u16], expected_token: u64) -> bool {
-        let removed = {
+        let Some(mut entry) = self.take_if_token(path, expected_token) else {
+            return false;
+        };
+        entry.stop();
+        true
+    }
+
+    /// Like [`Self::unwatch_if_token`], but leaves the watch thread to end by itself. For callers
+    /// that the callback of that watch may be waiting for.
+    pub fn retire_if_token(&self, path: &[u16], expected_token: u64) -> bool {
+        let Some(entry) = self.take_if_token(path, expected_token) else {
+            return false;
+        };
+        entry.signal_stop();
+        true
+    }
+
+    fn take_if_token(&self, path: &[u16], expected_token: u64) -> Option<WatchEntry> {
+        {
             let mut tables = self.tables.lock();
             let key = PathKey(path.to_vec());
             if tables
@@ -788,12 +810,6 @@ impl DirectoryWatcher {
             } else {
                 None
             }
-        };
-        if let Some(mut entry) = removed {
-            entry.stop();
-            true
-        } else {
-            false
         }
     }
 

@@ -324,6 +324,10 @@ pub struct VolumeSessionManager {
     state: Mutex<ManagerState>,
     wake_cv: Condvar,
     request_mutex: Mutex<()>,
+    /// Held while the scan state is read and passed on, so that an older answer never comes last.
+    bulk_scan_flag_mutex: Mutex<()>,
+    #[cfg(test)]
+    sent_commands: Mutex<Vec<OutboundCommand>>,
     callbacks: Mutex<Callbacks>,
     scheduler_thread: Mutex<Option<JoinHandle<()>>>,
     stopping: AtomicBool,
@@ -338,6 +342,9 @@ impl VolumeSessionManager {
             state: Mutex::new(ManagerState::new()),
             wake_cv: Condvar::new(),
             request_mutex: Mutex::new(()),
+            bulk_scan_flag_mutex: Mutex::new(()),
+            #[cfg(test)]
+            sent_commands: Mutex::new(Vec::new()),
             callbacks: Mutex::new(Callbacks::default()),
             scheduler_thread: Mutex::new(None),
             stopping: AtomicBool::new(false),
@@ -1472,8 +1479,11 @@ impl VolumeSessionManager {
                 || session.reconciling
                 || !session.journal_opening
             {
+                // After a quick pause and resume, the answer to the first request can have been
+                // taken for the answer to the second. The stream is then the one in use.
+                let in_use = session.journal_active && session.journal_id == journal_id;
                 OpenAction::Ignore {
-                    close_stray: connected,
+                    close_stray: connected && !in_use,
                 }
             } else {
                 session.journal_opening = false;
@@ -1546,7 +1556,8 @@ impl VolumeSessionManager {
                         && !session.scan_active
                         && !session.reconciling;
                     if !still_valid {
-                        if connected {
+                        // A newer request is under way, and closing would end its stream.
+                        if connected && !session.journal_opening {
                             commands.push(OutboundCommand::CloseJournal { ephemeral_id });
                         }
                     } else if persisted {
@@ -2077,6 +2088,8 @@ impl VolumeSessionManager {
             return;
         }
         let _req_guard = self.request_mutex.lock();
+        #[cfg(test)]
+        self.sent_commands.lock().extend_from_slice(commands);
         for cmd in commands {
             match cmd {
                 OutboundCommand::EnumerateVolumes => {
@@ -2145,6 +2158,7 @@ impl VolumeSessionManager {
     }
 
     fn update_bulk_scan_flag(&self) {
+        let _order = self.bulk_scan_flag_mutex.lock();
         let scanning = self
             .state
             .lock()
@@ -2670,6 +2684,48 @@ mod tests {
         let state = next.state();
         assert!(state.journal_opening && !state.scan_active, "{case}");
         next.pipeline.close();
+    }
+
+    #[test]
+    fn late_journal_answer_does_not_close_the_stream_in_use() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = J5Engine::open(&dir.path().join("late.db"));
+        assert!(
+            engine
+                .pipeline
+                .apply_mft_batch_v2(engine.row, &j5_present().concat())
+        );
+        assert!(engine.pipeline.mark_scan_complete(engine.row));
+        assert!(
+            engine
+                .pipeline
+                .set_journal_position(engine.row, K_J5_OLD_JOURNAL, 5_000)
+        );
+        engine.connect();
+        assert!(engine.state().journal_opening);
+        engine.manager.set_paused(true);
+        engine.manager.set_paused(false);
+        engine.manager.sent_commands.lock().clear();
+        for _ in 0..2 {
+            engine
+                .manager
+                .on_journal_opened(K_J5_VOLUME, K_J5_OLD_JOURNAL, 5_000);
+            assert!(engine.state().journal_active);
+        }
+        let sent = engine.manager.sent_commands.lock().clone();
+        assert!(sent.is_empty(), "{sent:?}");
+
+        // A stream that nobody wants is still closed.
+        engine.manager.set_paused(true);
+        engine.manager.sent_commands.lock().clear();
+        engine
+            .manager
+            .on_journal_opened(K_J5_VOLUME, K_J5_OLD_JOURNAL, 5_000);
+        assert!(matches!(
+            engine.manager.sent_commands.lock()[..],
+            [OutboundCommand::CloseJournal { .. }]
+        ));
+        engine.pipeline.close();
     }
 
     #[test]
