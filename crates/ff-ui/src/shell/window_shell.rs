@@ -713,6 +713,10 @@ struct PaneViewState {
     cached_listing: Option<FolderListingSource>,
     last_dir_signature: Option<DirectoryRenderSignature>,
     latest_load_req_id: u64,
+    /// The load that [`WindowShell::reread_folder_the_engine_cannot_show`] is waiting for, and
+    /// whether the folder has changed since it was submitted.
+    reread_req_id: Option<u64>,
+    reread_again: bool,
     latest_filter_req_id: u64,
     pane_epoch: u64,
     is_partial_fallback: bool,
@@ -800,6 +804,8 @@ impl PaneViewState {
             cached_listing: None,
             last_dir_signature: None,
             latest_load_req_id: 0,
+            reread_req_id: None,
+            reread_again: false,
             latest_filter_req_id: 0,
             pane_epoch: 1,
             is_partial_fallback: false,
@@ -3203,10 +3209,16 @@ impl WindowShell {
         let load = worker.take_load(idx);
         let filter = worker.take_filter(idx);
         let mut changed = false;
+        let reread_again = load.is_some() && self.panes[idx].reread_req_id.take().is_some() && {
+            std::mem::take(&mut self.panes[idx].reread_again)
+        };
         match load {
             Some(FolderOutcome::Ready(result)) => changed |= self.apply_folder_load(idx, result),
             Some(FolderOutcome::Failed) => changed |= self.apply_folder_load_failure(idx),
             None => {}
+        }
+        if reread_again {
+            self.reread_folder_the_engine_cannot_show(idx, DirectoryErrorReason::PublishFailed);
         }
         match filter {
             Some(FolderOutcome::Ready(result)) => {
@@ -3348,6 +3360,11 @@ impl WindowShell {
             .is_some_and(|ctx| ctx.rows.keeps_interaction());
         self.panes[idx].search_state.result_count = result.items.len();
         self.panes[idx].file_list.set_items(result.items, keep);
+        if let Some(ctx) = self.panes[idx].active_search.as_mut()
+            && ctx.rows == SearchRows::Hold
+        {
+            ctx.rows = SearchRows::Extend; // These rows are current.
+        }
         true
     }
 
@@ -3441,8 +3458,15 @@ impl WindowShell {
             && !pane.file_list.is_loading()
             && self.pane_awaits_folder_load(idx)
         {
+            // Starting over each time would never finish in a large folder that is written to.
+            if pane.reread_req_id == Some(pane.latest_load_req_id) {
+                self.panes[idx].reread_again = true;
+                return;
+            }
             let path = pane.current_loaded_path.clone();
             self.submit_folder_load(idx, &path, true, None);
+            self.panes[idx].reread_req_id = Some(self.panes[idx].latest_load_req_id);
+            self.panes[idx].reread_again = false;
         }
     }
 
@@ -3754,6 +3778,8 @@ impl WindowShell {
             pane.search_state.result_count = 0;
             pane.file_list.set_items(Vec::new(), false);
             self.update_inspector_selection();
+            self.mark_or_refresh_uia_structure(false);
+            self.notify_uia_event(UiaEventKind::StructureChanged);
         }
         self.set_transient_status(status);
     }

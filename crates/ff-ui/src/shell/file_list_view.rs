@@ -171,10 +171,14 @@ pub enum RowIdentity {
     Path(String),
 }
 
+fn has_index_identity(item: &ExplorerFileItem) -> bool {
+    item.volume_row_id != 0 && (item.frn != 0 || item.frn_high != 0)
+}
+
 impl RowIdentity {
     #[must_use]
     pub fn from_item(item: &ExplorerFileItem) -> Self {
-        if item.volume_row_id != 0 && (item.frn != 0 || item.frn_high != 0) {
+        if has_index_identity(item) {
             Self::Indexed {
                 volume_row_id: item.volume_row_id,
                 frn: item.frn,
@@ -620,29 +624,31 @@ impl FileListView {
 
         // Rows read from disk have no index identity. Where such a row takes the place of an
         // indexed one, the path has to do, unless it is plainly another item.
-        let prev_facts: HashMap<RowIdentity, (String, bool, u64)> = if preserve {
-            self.selected
-                .iter()
-                .chain(&self.anchor_index)
-                .chain(&self.focused_index)
-                .chain(&self.clicked_index)
-                .chain(&self.marquee_base_selection)
-                .chain(&self.rename_index)
-                .filter_map(|&idx| self.items.get(idx))
-                .map(|item| {
-                    (
-                        RowIdentity::from_item(item),
+        let prev_facts: HashMap<RowIdentity, (String, bool, u64)> =
+            if preserve && items.iter().any(|item| !has_index_identity(item)) {
+                self.selected
+                    .iter()
+                    .chain(&self.anchor_index)
+                    .chain(&self.focused_index)
+                    .chain(&self.clicked_index)
+                    .chain(&self.marquee_base_selection)
+                    .chain(&self.rename_index)
+                    .filter_map(|&idx| self.items.get(idx))
+                    .filter(|item| has_index_identity(item))
+                    .map(|item| {
                         (
-                            item.full_path.to_lowercase(),
-                            item.is_directory,
-                            item.created_time,
-                        ),
-                    )
-                })
-                .collect()
-        } else {
-            HashMap::new()
-        };
+                            RowIdentity::from_item(item),
+                            (
+                                item.full_path.to_lowercase(),
+                                item.is_directory,
+                                item.created_time,
+                            ),
+                        )
+                    })
+                    .collect()
+            } else {
+                HashMap::new()
+            };
 
         self.items = items;
         self.path_to_index.clear();
@@ -668,7 +674,7 @@ impl FileListView {
 
         for (i, item) in self.items.iter().enumerate() {
             self.path_to_index.insert(item.full_path.to_lowercase(), i);
-            if need_id_map && item.volume_row_id != 0 && (item.frn != 0 || item.frn_high != 0) {
+            if need_id_map && has_index_identity(item) {
                 indexed_to_pos.insert((item.volume_row_id, item.frn, item.frn_high), i);
             }
             if item.is_directory {
@@ -702,7 +708,7 @@ impl FileListView {
                         let (path, is_directory, created) = prev_facts.get(id)?;
                         let idx = *self.path_to_index.get(path)?;
                         let row = &self.items[idx];
-                        (matches!(RowIdentity::from_item(row), RowIdentity::Path(_))
+                        (!has_index_identity(row)
                             && row.is_directory == *is_directory
                             && *created != 0
                             && row.created_time == *created)
@@ -768,6 +774,7 @@ impl FileListView {
                         outcome.rename_reindexed = true;
                     }
                     self.rename_index = Some(new_idx);
+                    self.rename_identity = Some(RowIdentity::from_item(&self.items[new_idx]));
                     if self.rename_edit != 0 {
                         self.update_inline_rename_bounds(self.last_bounds, self.last_dpi_scale);
                     }
@@ -4628,6 +4635,16 @@ mod tests {
             assert_eq!(list.selected_count(), 1);
             list.set_items(vec![next], true);
             assert_eq!(list.selected_count(), usize::from(kept));
+        }
+
+        // A rename in progress goes on through that refresh and the ones after it.
+        let mut list = FileListView::new();
+        list.set_items(vec![row(8, 77)], false);
+        list.select_by_path(r"C:\Work\a.txt", true);
+        assert!(list.begin_inline_rename_draft_for_test("b.txt"));
+        for _ in 0..3 {
+            list.set_items(vec![row(0, 77)], true);
+            assert!(list.is_renaming());
         }
     }
 

@@ -205,15 +205,23 @@ fn an_engine_failure_does_not_empty_a_readable_folder() {
 
 #[test]
 fn a_folder_the_engine_cannot_publish_still_follows_changes() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let tmp = TempDir::new().expect("tempdir");
     let path = tmp.path().to_string_lossy().into_owned();
     let files = Arc::new(AtomicUsize::new(1));
-    let on_disk = Arc::clone(&files);
+    let reads = Arc::new(AtomicUsize::new(0));
+    let slow = Arc::new(AtomicBool::new(false));
+    let (on_disk, read_count, is_slow) =
+        (Arc::clone(&files), Arc::clone(&reads), Arc::clone(&slow));
     let mut shell = shell_with_folder_worker(move |_| {
+        let count = on_disk.load(Ordering::SeqCst);
+        read_count.fetch_add(1, Ordering::SeqCst);
+        while is_slow.load(Ordering::SeqCst) {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         Some(SnapshotDirectory {
             status: DirectoryEnumerationStatus::Success,
-            entries: (0..on_disk.load(Ordering::SeqCst))
+            entries: (0..count)
                 .map(|i| SnapshotDirectoryEntry {
                     name: format!("{i}.txt").encode_utf16().collect(),
                     ..Default::default()
@@ -227,19 +235,38 @@ fn a_folder_the_engine_cannot_publish_still_follows_changes() {
     settle_folder_work(&mut shell);
     assert_eq!(shell.panes[0].file_list.items().len(), 1);
 
+    let report = |shell: &mut WindowShell| {
+        let msg = Box::into_raw(Box::new(DirectoryErrorMsg {
+            path: path.clone(),
+            reason: DirectoryErrorReason::PublishFailed,
+        }));
+        shell.handle_message(
+            HWND::default(),
+            K_WM_APP_ENGINE_DIRECTORY_ERROR,
+            WPARAM(0),
+            LPARAM(msg as isize),
+        );
+    };
     files.store(2, Ordering::SeqCst);
-    let msg = Box::into_raw(Box::new(DirectoryErrorMsg {
-        path,
-        reason: DirectoryErrorReason::PublishFailed,
-    }));
-    shell.handle_message(
-        HWND::default(),
-        K_WM_APP_ENGINE_DIRECTORY_ERROR,
-        WPARAM(0),
-        LPARAM(msg as isize),
-    );
+    report(&mut shell);
     settle_folder_work(&mut shell);
     assert_eq!(shell.panes[0].file_list.items().len(), 2);
+
+    // Changes during a slow read let it finish, and lead to one more.
+    slow.store(true, Ordering::SeqCst);
+    report(&mut shell);
+    while reads.load(Ordering::SeqCst) < 3 {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    files.store(3, Ordering::SeqCst);
+    let in_progress = shell.panes[0].latest_load_req_id;
+    report(&mut shell);
+    report(&mut shell);
+    assert_eq!(shell.panes[0].latest_load_req_id, in_progress);
+    slow.store(false, Ordering::SeqCst);
+    settle_folder_work(&mut shell);
+    assert_eq!(shell.panes[0].file_list.items().len(), 3);
+    assert_eq!(reads.load(Ordering::SeqCst), 4);
 }
 
 /// Along with the error, the engine publishes an empty listing for the folder.
