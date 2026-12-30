@@ -1502,6 +1502,7 @@ unsafe extern "system" fn quick_look_wnd_proc(
                 LRESULT(0)
             }
             WM_DPICHANGED => {
+                ff_ui_win32::util::apply_suggested_dpi_bounds(hwnd, lparam);
                 inner.discard_d2d_resources();
                 inner.invalidate();
                 LRESULT(0)
@@ -1683,5 +1684,54 @@ unsafe extern "system" fn quick_look_wnd_proc(
             }
             _ => DefWindowProcW(hwnd, msg, wparam, lparam),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
+
+    fn shown_window(files: usize) -> QuickLookWindow {
+        let mut window = QuickLookWindow::new();
+        let siblings = (0..files)
+            .map(|i| format!(r"C:\ff-quick-look-test\missing{i}.png"))
+            .collect::<Vec<_>>();
+        assert!(window.show(HWND::default(), siblings, 0, false, 1024));
+        window
+    }
+
+    fn send(window: &QuickLookWindow, msg: u32, wparam: usize, lparam: isize) {
+        // SAFETY: Synchronous message to a window of this thread; a pointer in `lparam`
+        // refers to a local of the caller.
+        unsafe {
+            SendMessageW(
+                window.inner.hwnd,
+                msg,
+                Some(WPARAM(wparam)),
+                Some(LPARAM(lparam)),
+            );
+        }
+    }
+
+    #[test]
+    fn moving_to_a_monitor_with_another_scale_resizes_the_window() {
+        let window = shown_window(1);
+        let suggested = RECT {
+            left: 40,
+            top: 30,
+            right: 940,
+            bottom: 730,
+        };
+        send(
+            &window,
+            WM_DPICHANGED,
+            144 | (144 << 16),
+            (&raw const suggested) as isize,
+        );
+        let mut actual = RECT::default();
+        // SAFETY: `actual` is valid storage for the live window's bounds.
+        unsafe { GetWindowRect(window.inner.hwnd, &raw mut actual).unwrap() };
+        assert_eq!(actual, suggested);
     }
 }

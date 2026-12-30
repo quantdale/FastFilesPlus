@@ -8,10 +8,12 @@ use ff_protocol::diagnostics::{
 };
 use ff_ui_core::seams::window_probe::{WindowId, WindowProbe};
 use ff_ui_core::ui_theme::{ColorF, adjust_system_accent_color};
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetDpiForWindow};
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
-use windows::Win32::UI::WindowsAndMessaging::{IsWindow, IsWindowVisible};
+use windows::Win32::UI::WindowsAndMessaging::{
+    IsWindow, IsWindowVisible, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
+};
 
 /// Encodes a Rust `&str` into a NUL-terminated UTF-16 buffer for Win32 `*W` APIs.
 #[must_use]
@@ -92,6 +94,30 @@ pub fn system_dpi_scale() -> f32 {
     // SAFETY: `GetDpiForSystem` takes no pointers and returns the system DPI.
     let dpi = unsafe { GetDpiForSystem() };
     if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 }
+}
+
+/// Moves a window to the bounds Windows suggests with `WM_DPICHANGED`, so that it keeps its
+/// apparent size and does not jump back to the monitor it was dragged from.
+///
+/// # Safety
+/// `lparam` must be the one received with `WM_DPICHANGED`.
+pub unsafe fn apply_suggested_dpi_bounds(hwnd: HWND, lparam: LPARAM) {
+    let suggested = lparam.0 as *const RECT;
+    // SAFETY: Per the contract, `suggested` is null or points to the `RECT` of the message.
+    if let Some(rc) = unsafe { suggested.as_ref() } {
+        // SAFETY: `hwnd` is only passed on; an invalid handle makes the call fail.
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                rc.left,
+                rc.top,
+                rc.right - rc.left,
+                rc.bottom - rc.top,
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
 }
 
 /// Returns the per-window DPI scale factor (`1.0` at 96 DPI), falling back to system DPI.
