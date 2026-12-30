@@ -101,6 +101,8 @@ struct VolumeSession {
     /// finish: it has seen other files, and finishing it would remove the rest.
     reconcile_pass_id: u64,
     reconcile_failed: bool,
+    /// The rules changed while a scan was running, which has left files out by the old ones.
+    rules_changed_during_scan: bool,
     /// Mirrors the durable marker: only a full reconciliation may complete this volume.
     recovery_pending: bool,
     journal_opening: bool,
@@ -116,6 +118,21 @@ struct VolumeSession {
 impl VolumeSession {
     fn begin_reconciliation_pass(&mut self, pipeline: &IndexPipeline) {
         self.reconcile_pass_id = pipeline.begin_crawl_reconciliation_pass(self.volume_row_id);
+        self.rules_changed_during_scan = false;
+    }
+
+    /// After a complete scan: asks for another one if the rules changed meanwhile.
+    fn rescan_for_changed_rules(&mut self) -> bool {
+        let needed = std::mem::take(&mut self.rules_changed_during_scan);
+        if needed {
+            self.reconcile_failed = true;
+            self.retry = RetryState {
+                phase: RetryPhase::Immediate,
+                attempt_count: 0,
+                next_retry_at: Some(Instant::now()),
+            };
+        }
+        needed
     }
 }
 
@@ -435,12 +452,14 @@ impl VolumeSessionManager {
                         session.journal_generation = session.journal_generation.wrapping_add(1);
                     }
                     session.journal_retry = RetryState::default();
+                } else if changed && session.scan_active {
+                    session.rules_changed_during_scan = true;
                 } else if changed
                     && active
                     && !globally_paused
                     && !paused_drives.contains(&ascii_upper_u16(session.drive_letter))
                 {
-                    if session.scan_complete && !session.reconciling && !session.scan_active {
+                    if session.scan_complete && !session.reconciling {
                         if session.journal_active || session.journal_opening {
                             commands.push(OutboundCommand::CloseJournal {
                                 ephemeral_id: session.ephemeral_id,
@@ -466,7 +485,7 @@ impl VolumeSessionManager {
                             cursor: Vec::new(),
                             protocol,
                         });
-                    } else if !session.scan_active {
+                    } else {
                         enqueue_session_activation(
                             &self.pipeline,
                             session,
@@ -1068,6 +1087,7 @@ impl VolumeSessionManager {
                     reconciling: false,
                     reconcile_pass_id: 0,
                     reconcile_failed: false,
+                    rules_changed_during_scan: false,
                     recovery_pending: meta.as_ref().is_some_and(|m| m.recovery_pending),
                     journal_opening: false,
                     journal_active: false,
@@ -1302,7 +1322,8 @@ impl VolumeSessionManager {
                         session.journal_id = jid;
                         session.last_usn = usn;
                     }
-                    if !paused
+                    if !session.rescan_for_changed_rules()
+                        && !paused
                         && !paused_drives.contains(&ascii_upper_u16(session.drive_letter))
                         && session.setting.enabled
                         && !session.journal_active
@@ -1330,7 +1351,8 @@ impl VolumeSessionManager {
                     session.scan_complete = true;
                     session.scan_cursor.clear();
                     session.retry = RetryState::default();
-                    if !paused
+                    if !session.rescan_for_changed_rules()
+                        && !paused
                         && !paused_drives.contains(&ascii_upper_u16(session.drive_letter))
                         && session.setting.enabled
                         && !session.journal_active
@@ -2740,6 +2762,43 @@ mod tests {
         assert_eq!(engine.session_cursor(), [1], "first scans keep progress");
         engine.serve_scan(None);
         assert_eq!(engine.names(), ["keep_a.txt", "keep_b.txt"]);
+        engine.pipeline.close();
+    }
+
+    /// Files left out by a rule that is gone when the scan ends must be fetched after all.
+    #[test]
+    fn a_rule_edit_during_the_first_scan_leads_to_another_one() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = J5Engine::open(&dir.path().join("rules.db"));
+        engine.connect();
+        engine.serve_scan(Some(1));
+        let excluding = VolumeSetting {
+            key: "Z:".to_owned(),
+            enabled: true,
+            rules: vec![ff_protocol::settings::DirectoryRule {
+                path: "Z:\\Other".to_owned(),
+                include: false,
+            }],
+        };
+        engine
+            .manager
+            .state
+            .lock()
+            .sessions_by_ephemeral
+            .get_mut(&K_J5_VOLUME.0)
+            .unwrap()
+            .setting = excluding;
+        // Tests read default settings, which have no such rule.
+        engine.manager.reload_settings();
+        assert!(engine.state().scan_active, "the scan goes on");
+        engine.serve_scan(None);
+        let state = engine.state();
+        assert!(state.reconcile_failed && !state.journal_opening);
+        let mut guard = engine.manager.state.lock();
+        let session = guard.sessions_by_ephemeral.get_mut(&K_J5_VOLUME.0).unwrap();
+        assert_eq!(session.retry.phase, RetryPhase::Immediate);
+        assert!(!session.rules_changed_during_scan, "asked for only once");
+        drop(guard);
         engine.pipeline.close();
     }
 

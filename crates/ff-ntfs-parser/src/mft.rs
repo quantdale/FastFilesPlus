@@ -20,8 +20,9 @@ pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
 /// NTFS never lets an `$ATTRIBUTE_LIST` grow beyond this.
 const MAX_ATTRIBUTE_LIST_BYTES: usize = 256 * 1024;
 
-/// A file needs one or two further records for its name and size. More means a damaged list.
-const MAX_EXTENSION_RECORDS_READ: usize = 16;
+/// Most further records read for a file's name. One or two are enough unless the file has a great
+/// many hard links or the list is damaged. The record with its size comes on top.
+const MAX_NAME_RECORDS_READ: usize = 15;
 
 /// Maximum number of `$MFT` `$DATA` extents accepted before failing closed.
 pub const MAX_MFT_DATA_RUN_EXTENTS: usize = 65_536;
@@ -399,6 +400,7 @@ pub fn parse_mft_file(
 
     let base_segment = file_reference & MFT_SEGMENT_NUMBER_MASK;
     let mut wanted: Vec<u64> = Vec::new();
+    let mut size_segment = None;
     let mut offset = 0usize;
     while let Some(entry) = list.get(offset..).and_then(<[u8]>::first_chunk::<26>) {
         let entry_length = usize::from(le_u16_unchecked_in_chunk(entry, 4));
@@ -407,7 +409,7 @@ pub fn parse_mft_file(
         }
         offset += entry_length;
         let is_wanted = match le_u32_unchecked_in_chunk(entry, 0) {
-            ATTR_TYPE_FILE_NAME => facts.needs_name(),
+            ATTR_TYPE_FILE_NAME => facts.needs_name() && wanted.len() < MAX_NAME_RECORDS_READ,
             // The first piece of the unnamed stream is the one that carries its size.
             ATTR_TYPE_DATA => {
                 facts.needs_data_size() && entry[6] == 0 && le_u64_unchecked_in_chunk(entry, 8) == 0
@@ -415,13 +417,16 @@ pub fn parse_mft_file(
             _ => false,
         };
         let segment = le_u64_unchecked_in_chunk(entry, 16) & MFT_SEGMENT_NUMBER_MASK;
-        if is_wanted && segment != base_segment && !wanted.contains(&segment) {
+        if !is_wanted || segment == base_segment {
+            continue;
+        }
+        if le_u32_unchecked_in_chunk(entry, 0) == ATTR_TYPE_DATA {
+            size_segment = size_segment.or(Some(segment));
+        } else if !wanted.contains(&segment) {
             wanted.push(segment);
         }
-        if wanted.len() >= MAX_EXTENSION_RECORDS_READ {
-            break;
-        }
     }
+    wanted.extend(size_segment.filter(|segment| !wanted.contains(segment)));
 
     let records: Vec<Vec<u8>> = wanted
         .into_iter()
@@ -1806,6 +1811,34 @@ mod tests {
             assert_eq!(parsed.file_name, utf16("VERYLO~1.VHD"));
             assert_eq!(parsed.size_bytes, 0);
         }
+    }
+
+    #[test]
+    fn p3_size_of_a_file_with_very_many_names_is_found() {
+        let mut list: Vec<u8> = (0..40).flat_map(|i| list_entry(0x30, 0, 200 + i)).collect();
+        list.extend(list_entry(0x80, 0, 300));
+        let mut base = SyntheticMftBuilder::new(1024, 0x0001);
+        base.add_standard_info(1, 2, 3, 0x20);
+        write_attribute_list(&mut base, &list, false);
+        base.finalize_without_usa();
+        let mut source = FakeSource {
+            clusters: list,
+            ..Default::default()
+        };
+        for i in 0..40 {
+            let name = extension(FILE, |b| b.add_file_name(5, 0, 0, 1, &utf16("a.txt")));
+            source.records.insert(200 + i, name);
+        }
+        source.records.insert(
+            300,
+            extension(FILE, |b| {
+                b.add_non_resident_data(0, 8192, 7000, &[], 0, 0, 0)
+            }),
+        );
+        let parsed = parse_mft_file(&base.buf, FILE, 1000, &mut source).unwrap();
+        assert_eq!(parsed.file_name, utf16("a.txt"));
+        assert_eq!(parsed.size_bytes, 7000);
+        assert_eq!(source.reads, 1 + MAX_NAME_RECORDS_READ + 1, "still limited");
     }
 
     #[test]

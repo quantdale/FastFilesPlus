@@ -25,6 +25,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ID_EXTD_DIR_INFO, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_SHARE_DELETE, FILE_SHARE_READ,
     FILE_SHARE_WRITE, FileIdExtdDirectoryInfo, FileIdInfo, GetDriveTypeW,
     GetFileInformationByHandle, GetFileInformationByHandleEx, GetLogicalDrives, OPEN_EXISTING,
+    QueryDosDeviceW,
 };
 use windows_sys::Win32::System::Environment::GetEnvironmentVariableW;
 use windows_sys::Win32::System::Threading::{
@@ -714,11 +715,10 @@ impl BackgroundVolumeCrawler {
                         .map_or(&[][..], |(_, list)| list.as_slice())
                 }
             };
-            if let Some(present) = present_volumes(current_drive_mask) {
-                self.hide_absent_volumes(&present);
-                self.volume_manager
-                    .forget_absent_drive_letters(current_drive_mask);
-            }
+            let (present, unidentified) = present_volumes(current_drive_mask);
+            self.hide_absent_volumes(&present, &unidentified);
+            self.volume_manager
+                .forget_absent_drive_letters(current_drive_mask);
             let drives = self.discover_eligible_drives(indexing_settings);
             self.remember_drives(&drives, settings_gen);
 
@@ -1047,7 +1047,10 @@ impl BackgroundVolumeCrawler {
 
     /// Takes volumes that no drive letter leads to any more out of search. Their rows are kept, and
     /// they are crawled again as soon as they are back.
-    fn hide_absent_volumes(&self, present: &[PresentVolume]) {
+    ///
+    /// The volume behind one of the `unidentified` letters may be any that was not seen under
+    /// another letter, so those stay.
+    fn hide_absent_volumes(&self, present: &[PresentVolume], unidentified: &[u16]) {
         let served = self.volume_manager.served_volumes();
         let now_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1056,6 +1059,11 @@ impl BackgroundVolumeCrawler {
             if !volume.available
                 || served.iter().any(|&(_, row)| row == volume.row_id)
                 || present.iter().any(|p| p.may_be(&volume.key))
+                || (!unidentified.is_empty()
+                    && self
+                        .pipeline
+                        .volume_rule_drive_letter(volume.row_id)
+                        .is_none_or(|letter| unidentified.contains(&letter)))
             {
                 continue;
             }
@@ -1086,6 +1094,15 @@ impl BackgroundVolumeCrawler {
             let guard = self.state.lock();
             (guard.paused_drives.clone(), guard.drive_schedules.clone())
         };
+
+        // Such a drive has to be shown again, however recently it was crawled.
+        let hidden: HashSet<VolumeRowId> = self
+            .pipeline
+            .get_all_volumes_metadata()
+            .into_iter()
+            .filter(|volume| !volume.available)
+            .map(|volume| volume.row_id)
+            .collect();
 
         let mut out = Vec::new();
         // SAFETY: `GetLogicalDrives` takes no pointers and returns a 26-bit drive mask.
@@ -1124,6 +1141,7 @@ impl BackgroundVolumeCrawler {
             }
             if let Some(sched) = drive_schedules.get(&row_id)
                 && !sched.is_due(now)
+                && !hidden.contains(&row_id)
             {
                 continue;
             }
@@ -1433,9 +1451,11 @@ impl PresentVolume {
     }
 }
 
-/// The volumes behind the letters of `drive_mask`, or `None` if one of them cannot be identified.
-fn present_volumes(drive_mask: u32) -> Option<Vec<PresentVolume>> {
+/// The volumes behind the letters of `drive_mask`, and the letters of fixed drives whose volume
+/// cannot be identified.
+fn present_volumes(drive_mask: u32) -> (Vec<PresentVolume>, Vec<u16>) {
     let mut present = Vec::new();
+    let mut unidentified = Vec::new();
     for letter in (b'A'..=b'Z').map(u16::from) {
         if drive_mask & drive_letter_bit(letter) == 0 {
             continue;
@@ -1447,11 +1467,25 @@ fn present_volumes(drive_mask: u32) -> Option<Vec<PresentVolume>> {
                 key: resolve_volume_key_for_drive_letter(letter),
             }),
             // SAFETY: `root` is a valid NUL-terminated UTF-16 drive root path.
-            None if unsafe { GetDriveTypeW(root.as_ptr()) } == DRIVE_FIXED => return None,
+            None if unsafe { GetDriveTypeW(root.as_ptr()) } == DRIVE_FIXED
+                && !is_substituted_drive(letter) =>
+            {
+                unidentified.push(letter);
+            }
             None => {}
         }
     }
-    Some(present)
+    (present, unidentified)
+}
+
+/// Whether the letter was made with `subst`: it stands for a folder and has no volume of its own.
+fn is_substituted_drive(letter: u16) -> bool {
+    let device = [letter, b':' as u16, 0];
+    let mut target = [0u16; 512];
+    // SAFETY: `device` is NUL-terminated and `target` is writable for the length passed.
+    let len = unsafe { QueryDosDeviceW(device.as_ptr(), target.as_mut_ptr(), target.len() as u32) };
+    let prefix: Vec<u16> = r"\??\".encode_utf16().collect();
+    len > 0 && target.starts_with(&prefix)
 }
 
 fn make_dir_record_v2(frn: u64, parent_frn: u64, name: &[u16]) -> MftRecordV2 {
@@ -3038,6 +3072,11 @@ mod tests {
         assert_eq!(crawler.discover_eligible_drives(&[]).len(), found.len());
         crawler.record_drive_outcome(first.volume_row_id, CrawlOutcome::Complete, Instant::now());
         assert_eq!(crawler.discover_eligible_drives(&[]).len(), found.len() - 1);
+        // Hidden while the service had it, and back without the service.
+        let row = first.volume_row_id;
+        assert!(fixture.pipeline.set_volume_available(row, false, 1));
+        assert_eq!(crawler.discover_eligible_drives(&[]).len(), found.len());
+        assert!(fixture.pipeline.get_volume_metadata(row).unwrap().available);
     }
 
     #[test]
@@ -3056,15 +3095,29 @@ mod tests {
             guid: key.volume_guid,
             key: None,
         };
-        crawler.hide_absent_volumes(&[locked]);
+        crawler.hide_absent_volumes(&[locked], &[]);
         assert!(available());
+
+        // It may be behind a letter that does not tell its volume, unless it had another one.
+        let setting = |letter: &str| VolumeSetting {
+            key: letter.to_owned(),
+            enabled: true,
+            rules: Vec::new(),
+        };
+        fixture.pipeline.set_volume_rules(row, setting("Q:"));
+        crawler.hide_absent_volumes(&[], &[u16::from(b'Q')]);
+        assert!(available());
+        fixture.pipeline.set_volume_rules(row, setting("X:"));
 
         // Another volume has the letter now.
         let other = VolumeKey::new([0x77; 16], 1);
-        crawler.hide_absent_volumes(&[PresentVolume {
-            guid: other.volume_guid,
-            key: Some(other),
-        }]);
+        crawler.hide_absent_volumes(
+            &[PresentVolume {
+                guid: other.volume_guid,
+                key: Some(other),
+            }],
+            &[u16::from(b'Q')],
+        );
         assert!(!available());
         assert!(crawler.state.lock().drive_schedules.is_empty());
         assert!(fixture.pipeline.set_volume_available(row, true, 2));

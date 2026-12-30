@@ -2563,7 +2563,14 @@ impl IndexPipeline {
     #[must_use]
     pub fn resolve_volume(&self, key: &VolumeKey) -> VolumeRowId {
         let mut s = self.state.lock();
-        let Some((id, created)) = s.store.get_or_create_volume(key) else {
+        let mut found = s.store.get_or_create_volume(key);
+        if found.is_none() {
+            // A new drive needs a row, which cannot be written during store maintenance.
+            drop(s);
+            s = self.lock_state_for_write();
+            found = s.store.get_or_create_volume(key);
+        }
+        let Some((id, created)) = found else {
             return VolumeRowId(0);
         };
         if created {
@@ -5444,7 +5451,7 @@ impl IndexPipeline {
         self.state
             .lock()
             .compact_overlay
-            .store_resolved(revision, &resolved);
+            .store_resolved(&index, revision, &resolved);
         Some((index, excluded, resolved))
     }
 

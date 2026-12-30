@@ -130,8 +130,15 @@ impl OverlayLog {
         self.resolved.clone()
     }
 
-    pub(crate) fn store_resolved(&mut self, revision: u64, resolved: &Arc<ResolvedOverlay>) {
-        if self.revision == revision {
+    /// Keeps what a search worked out for `index` at `revision`, unless either has moved on. The
+    /// revision alone does not tell: the log of a new index counts from the start again.
+    pub(crate) fn store_resolved(
+        &mut self,
+        index: &Arc<CompactSearchIndex>,
+        revision: u64,
+        resolved: &Arc<ResolvedOverlay>,
+    ) {
+        if self.revision == revision && self.base.as_ref().is_some_and(|b| b.describes(index)) {
             self.resolved = Some(Arc::clone(resolved));
         }
     }
@@ -422,11 +429,25 @@ mod tests {
             hidden: Vec::new(),
             current: Vec::new(),
         });
-        log.store_resolved(stale, &resolved);
+        log.store_resolved(&index, stale, &resolved);
         assert!(log.resolved(&index).is_none());
-        log.store_resolved(log.revision(), &resolved);
+        log.store_resolved(&index, log.revision(), &resolved);
         assert!(log.resolved(&index).is_some());
         let other = Arc::new(CompactSearchIndex::default());
         assert!(log.resolved(&other).is_none(), "it belongs to one index");
+
+        // A rebuild publishes `other` with a log of its own while a search still works on `index`.
+        let revision = log.revision();
+        let mut log = OverlayLog::since(3);
+        while log.revision() < revision {
+            let generation = 3 + log.revision();
+            record(&mut log, generation, false, true, 1);
+        }
+        assert_eq!(log.revision(), revision);
+        log.store_resolved(&index, revision, &resolved);
+        assert!(log.resolved(&other).is_none());
+        log.base(&other);
+        log.store_resolved(&index, revision, &resolved);
+        assert!(log.resolved(&other).is_none(), "made for the old index");
     }
 }
