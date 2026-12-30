@@ -152,6 +152,9 @@ const K_PIPE_WRITE_TIMEOUT: Duration = Duration::from_millis(5000);
 const K_CLIENT_MAX_OUTBOUND_FRAMES: usize = 64;
 const K_CLIENT_MAX_OUTBOUND_BYTES: usize = 2 * 1024 * 1024;
 const K_MAX_CONNECT_ATTEMPTS: usize = 5;
+/// Waits after a failed round of attempts, in reconnect delays: 30 seconds, then up to 5 minutes.
+const K_FIRST_UNAVAILABLE_WAIT: u32 = 15;
+const K_MAX_UNAVAILABLE_WAIT: u32 = 150;
 const K_MAX_INVALIDATION_QUEUE_SIZE: usize = 64;
 const K_LOCAL_FALLBACK_ENUM_BUFFER_SIZE: usize = 64 * 1024;
 /// Entries handed out per batch when a directory is read with `FindFirstFileExW`.
@@ -1981,6 +1984,7 @@ impl Inner {
 
     fn management_loop(&self) {
         let mut had_connection = false;
+        let mut failed_rounds = 0u32;
         while self.running.load(Ordering::Acquire) {
             let mut ev = DiagnosticEvent::new(
                 DiagnosticCategory::VolumeStateTransition,
@@ -2002,7 +2006,10 @@ impl Inner {
             };
             let _ = append_diagnostic(&ev, DiagnosticFormat::Text);
 
-            self.set_connection_state(EngineConnectionState::Starting, false);
+            // A background retry stays "unavailable" on screen until it succeeds.
+            if failed_rounds == 0 {
+                self.set_connection_state(EngineConnectionState::Starting, false);
+            }
             let pipe_name = self.engine_pipe_name.lock().clone();
             self.launch_engine_if_not_running(&pipe_name);
 
@@ -2053,14 +2060,22 @@ impl Inner {
                     DiagnosticFormat::Text,
                 );
                 let (lock, cv) = &self.retry_state;
+                failed_rounds = failed_rounds.saturating_add(1);
+                let wait = unavailable_retry_wait(*self.reconnect_delay.lock(), failed_rounds);
+                let deadline = Instant::now() + wait;
                 let mut requested = lock.lock();
                 while self.running.load(Ordering::Acquire) && !*requested {
-                    cv.wait(&mut requested);
+                    if cv.wait_until(&mut requested, deadline).timed_out() {
+                        break;
+                    }
                 }
-                *requested = false;
+                if std::mem::take(&mut *requested) {
+                    failed_rounds = 0;
+                }
                 continue;
             };
 
+            failed_rounds = 0;
             self.set_connection_state(EngineConnectionState::Connected, false);
             self.replay_pending_configuration();
             had_connection = true;
@@ -3218,6 +3233,12 @@ impl EngineControlBridge for EngineClient {
         }
         total_released
     }
+}
+
+/// How long to wait for the engine after `failed_rounds` rounds of attempts in a row.
+fn unavailable_retry_wait(reconnect_delay: Duration, failed_rounds: u32) -> Duration {
+    let doublings = failed_rounds.saturating_sub(1).min(4);
+    reconnect_delay * (K_FIRST_UNAVAILABLE_WAIT << doublings).min(K_MAX_UNAVAILABLE_WAIT)
 }
 
 fn is_local_fallback_dir_info_error(err: windows::Win32::Foundation::WIN32_ERROR) -> bool {
@@ -4531,6 +4552,83 @@ mod tests {
             },
         );
         serialize_snapshot(&dirs).expect("serialize snapshot")
+    }
+
+    #[test]
+    fn an_engine_that_starts_late_is_found_without_a_manual_retry() {
+        let tok = format!(
+            "{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let pipe_name = format!(r"\\.\pipe\FastFiles.Late.{tok}");
+        let section_prefix = format!(r"Local\FastFiles.LateSnap.{tok}");
+        let _mapping = TestSnapshotMapping::create(&section_prefix, 1);
+        let states = Arc::new((Mutex::new(Vec::new()), Condvar::new()));
+        let wait_for = |wanted: EngineConnectionState| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut seen = states.0.lock();
+            while seen.last() != Some(&wanted) {
+                assert!(
+                    !states.1.wait_until(&mut seen, deadline).timed_out(),
+                    "never {wanted:?}, only {seen:?}"
+                );
+            }
+        };
+
+        let client = EngineClient::new();
+        client.set_reconnect_delay_for_testing(Duration::from_millis(5));
+        let seen = Arc::clone(&states);
+        client.start(
+            Arc::new(|_| {}),
+            Arc::new(move |state, _| {
+                seen.0.lock().push(state);
+                seen.1.notify_all();
+            }),
+            Arc::new(|_, _| {}),
+            Some(&pipe_name),
+        );
+        wait_for(EngineConnectionState::Unavailable);
+
+        let listener = PipeListener::new();
+        listener
+            .start_with_shutdown(&pipe_name, None, 2, move |pipe, stop| {
+                let deadline = Some(Instant::now() + Duration::from_secs(5));
+                let (status, _) =
+                    read_frame_overlapped_detailed(&pipe, Some(stop.as_ref()), deadline);
+                if status != FrameReadStatus::Ok {
+                    return;
+                }
+                let ack = SubscribeAckPayload {
+                    generation_id: 1,
+                    section_name: section_prefix.encode_utf16().collect(),
+                }
+                .encode()
+                .unwrap();
+                let _ = write_frame_overlapped(
+                    &pipe,
+                    UiMessageType::SubscribeAck.to_u16(),
+                    &ack,
+                    Some(stop.as_ref()),
+                    deadline,
+                );
+                let _ = stop.wait(10_000);
+            })
+            .expect("start listener");
+        wait_for(EngineConnectionState::Connected);
+        client.stop();
+    }
+
+    #[test]
+    fn retries_become_rare_but_never_stop() {
+        let waits: Vec<u64> = [1, 2, 3, 4, 5, 6, u32::MAX]
+            .into_iter()
+            .map(|rounds| unavailable_retry_wait(K_RECONNECT_DELAY, rounds).as_secs())
+            .collect();
+        assert_eq!(waits, [30, 60, 120, 240, 300, 300, 300]);
     }
 
     /// N1: Writer paused after dequeuing session A's frame while session B connects
