@@ -1863,13 +1863,16 @@ impl ISelectionProvider_Impl for UiaElementProvider_Impl {
         if !node.desc.supports_selection {
             return err_not_available();
         }
+        // The container may be older than its items, so they are published in the current
+        // generation. It is read first: an item replaced meanwhile is then rejected.
+        let generation = self.model.generation();
         let selected_keys = self.model.selected_children(node.desc.key);
         let mut providers = Vec::with_capacity(selected_keys.len());
         for child_key in selected_keys {
             if self.model.resolve_node(child_key).is_some() {
                 let frag = make_provider_for_key(
                     child_key,
-                    self.generation,
+                    generation,
                     Arc::clone(&self.model),
                     Arc::clone(&self.channel),
                     Arc::clone(&self.advised),
@@ -1952,12 +1955,13 @@ impl ISelectionItemProvider_Impl for UiaElementProvider_Impl {
         if !node.desc.supports_selection_item {
             return err_not_available();
         }
+        let generation = self.model.generation();
         let Some(container_key) = self.model.selection_container(node.desc.key) else {
             return err_ok_null();
         };
         let frag = make_provider_for_key(
             container_key,
-            self.generation,
+            generation,
             Arc::clone(&self.model),
             Arc::clone(&self.channel),
             Arc::clone(&self.advised),
@@ -2642,5 +2646,74 @@ mod tests {
         let third = publish(r"C:\a\notes.txt", 0.0);
         assert!(!snapshot.is_same_since(key, first));
         assert!(snapshot.is_same_since(key, third));
+    }
+
+    #[test]
+    fn selection_of_an_older_list_contains_live_items() {
+        let owner = Arc::new(UiaOwnerState::new());
+        let snapshot = Arc::new(UiaTreeSnapshot::new(HWND::default(), owner, 1.0));
+        let root_key = UiaNodeKey::root();
+        let list_key = UiaNodeKey::new(UiaSurfaceNamespace::Browse, 7, 0);
+        let publish = |item: u64| {
+            let item_key = UiaNodeKey::new(UiaSurfaceNamespace::Browse, 7, item);
+            snapshot.replace_tree(
+                1.0,
+                UiaNodeDescriptor {
+                    key: root_key,
+                    children: vec![list_key],
+                    ..Default::default()
+                },
+                vec![
+                    UiaNodeDescriptor {
+                        key: item_key,
+                        name: format!("file {item}"),
+                        supports_selection_item: true,
+                        is_selected: true,
+                        parent: Some(list_key),
+                        ..Default::default()
+                    },
+                    UiaNodeDescriptor {
+                        key: list_key,
+                        name: "Files".to_owned(),
+                        supports_selection: true,
+                        parent: Some(root_key),
+                        children: vec![item_key],
+                        ..Default::default()
+                    },
+                ],
+                None,
+            );
+        };
+        publish(1);
+        let root_com: IRawElementProviderFragmentRoot = UiaRootProvider::new(
+            Arc::clone(&snapshot) as Arc<dyn UiaProviderModel>,
+            Arc::new(UiaMutationChannel::new(HWND::default(), 0x8001)),
+            Arc::new(UiaAdvisedEvents::new()),
+        )
+        .into();
+        // SAFETY: In-process COM calls on live providers. The returned array holds one
+        // `IUnknown`, read with its own reference before the array is destroyed.
+        unsafe {
+            let root: IRawElementProviderFragment = root_com.cast().unwrap();
+            let list: ISelectionProvider = root
+                .Navigate(NavigateDirection_FirstChild)
+                .unwrap()
+                .cast()
+                .unwrap();
+            // The folder shows another file now; the list itself is still the same element.
+            publish(2);
+            let array = list.GetSelection().unwrap();
+            let mut item: Option<windows::core::IUnknown> = None;
+            windows::Win32::System::Ole::SafeArrayGetElement(array, &0i32, (&raw mut item).cast())
+                .unwrap();
+            let _ = SafeArrayDestroy(array);
+            let item: IRawElementProviderSimple = item.unwrap().cast().unwrap();
+            assert_eq!(
+                item.GetPropertyValue(UIA_NamePropertyId)
+                    .expect("the selected item is available")
+                    .to_string(),
+                "file 2"
+            );
+        }
     }
 }
