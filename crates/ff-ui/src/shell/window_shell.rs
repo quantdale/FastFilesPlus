@@ -148,11 +148,11 @@ use crate::features::{
     create_settings_dialog_host,
 };
 use crate::shell_bridge::{
-    BridgeCommandContext, BridgeDriveMetadata, BridgeFileItem, BridgeFileOpEventKind,
-    BridgeFileOpKind, BridgeFileOpRequest, BridgeHwnd, BridgePoint, BridgePreMutationHook,
-    BridgePreviewDescriptor, BridgeRectF, CommandPaletteHost, DiskMapCallbacks, DiskMapHost,
-    EngineControlBridge, FileOpsHost, PreviewHost, SettingsDialogHost, StorageAnalysisCallbacks,
-    StorageAnalysisHost,
+    BridgeCommandContext, BridgeDriveMetadata, BridgeFileItem, BridgeFileOpEvent,
+    BridgeFileOpEventKind, BridgeFileOpKind, BridgeFileOpRequest, BridgeHwnd, BridgePoint,
+    BridgePreMutationHook, BridgePreviewDescriptor, BridgeRectF, CommandPaletteHost,
+    DiskMapCallbacks, DiskMapHost, EngineControlBridge, FileOpsHost, PreviewHost,
+    SettingsDialogHost, StorageAnalysisCallbacks, StorageAnalysisHost,
 };
 
 use super::engine_client::{EngineClient, FolderAggregateDelivery, ScopeCoverage};
@@ -2270,13 +2270,7 @@ impl WindowShell {
                     destination
                 };
                 if !sources.is_empty() && !dest.is_empty() && effect != 0 {
-                    let _ = DROPEFFECT_LINK;
-                    let kind = if (effect & DROPEFFECT_MOVE.0) != 0 {
-                        BridgeFileOpKind::Move
-                    } else {
-                        let _ = DROPEFFECT_COPY;
-                        BridgeFileOpKind::Copy
-                    };
+                    let kind = drop_operation_kind(effect);
                     self.file_ops.enqueue(BridgeFileOpRequest {
                         kind,
                         sources,
@@ -7692,6 +7686,9 @@ impl WindowShell {
                             self.panes[pane_idx].file_list.select_when_listed(created);
                         }
                     }
+                    if let Some(sequence) = finished_cut_sequence(&ev.bridge) {
+                        let _ = QuickActions::empty_clipboard_if_unchanged(self.hwnd, sequence);
+                    }
                     match ev.bridge.kind {
                         BridgeFileOpEventKind::Completed => {
                             if ev.bridge.completed > 0 || ev.bridge.failures.is_empty() {
@@ -7885,6 +7882,29 @@ impl WindowShell {
             }
         }
     }
+}
+
+/// What to do with dropped files, given the effect that the drop target chose.
+fn drop_operation_kind(effect: u32) -> BridgeFileOpKind {
+    if (effect & DROPEFFECT_MOVE.0) != 0 {
+        BridgeFileOpKind::Move
+    } else if (effect & DROPEFFECT_COPY.0) != 0 {
+        BridgeFileOpKind::Copy
+    } else {
+        BridgeFileOpKind::Link
+    }
+}
+
+/// Sequence number of the cut that a finished paste has used up entirely. Files that were not
+/// moved stay on the clipboard, so the user can paste them again.
+fn finished_cut_sequence(event: &BridgeFileOpEvent) -> Option<u32> {
+    (event.kind == BridgeFileOpEventKind::Completed
+        && event.clears_cut_clipboard
+        && event.cut_clipboard_sequence != 0
+        && event.completed > 0
+        && event.skipped == 0
+        && event.failures.is_empty())
+    .then_some(event.cut_clipboard_sequence)
 }
 
 fn directory_error_reason_to_status(reason: DirectoryErrorReason) -> DirectoryEnumerationStatus {
@@ -8330,6 +8350,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+    use crate::shell_bridge::BridgeFileOpFailure;
     use ff_protocol::snapshot_format::SnapshotDirectoryEntry;
     use tempfile::TempDir;
     use windows::Win32::UI::WindowsAndMessaging::{MSG, SW_HIDE};
@@ -9015,6 +9036,55 @@ mod tests {
             uia_client_requested: false,
             uia_tree_dirty: false,
             uia_last_published: None,
+        }
+    }
+
+    #[test]
+    fn ctrl_shift_drop_creates_a_link() {
+        let source = [r"C:\Alpha\file.txt".to_owned()];
+        let all = DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0 | DROPEFFECT_LINK.0;
+        let (ctrl, shift) = (K_MK_CONTROL as u32, K_MK_SHIFT as u32);
+        for (keys, expected) in [
+            (ctrl | shift, BridgeFileOpKind::Link),
+            (ctrl, BridgeFileOpKind::Copy),
+            (shift, BridgeFileOpKind::Move),
+        ] {
+            let effect =
+                crate::features::OleDragDrop::determine_drop_effect(keys, all, &source, r"C:\Beta");
+            assert_eq!(drop_operation_kind(effect), expected);
+        }
+    }
+
+    #[test]
+    fn only_a_cut_that_was_moved_entirely_leaves_the_clipboard() {
+        let pasted = BridgeFileOpEvent {
+            kind: BridgeFileOpEventKind::Completed,
+            operation: BridgeFileOpKind::Move,
+            current_item: String::new(),
+            completed: 2,
+            total: 2,
+            percent: 100,
+            skipped: 0,
+            failures: Vec::new(),
+            affected_paths: Vec::new(),
+            created_paths: Vec::new(),
+            clears_cut_clipboard: true,
+            cut_clipboard_sequence: 7,
+            undo_token: 0,
+            destination_directory: String::new(),
+            preserve_prior_failures: false,
+        };
+        assert_eq!(finished_cut_sequence(&pasted), Some(7));
+        let mut copied = pasted.clone();
+        copied.clears_cut_clipboard = false;
+        let mut cancelled = pasted.clone();
+        cancelled.kind = BridgeFileOpEventKind::Cancelled;
+        let mut skipped = pasted.clone();
+        skipped.skipped = 1;
+        let mut failed = pasted;
+        failed.failures.push(BridgeFileOpFailure::default());
+        for event in [copied, cancelled, skipped, failed] {
+            assert_eq!(finished_cut_sequence(&event), None);
         }
     }
 
