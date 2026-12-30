@@ -52,8 +52,8 @@ use windows::Win32::UI::Accessibility::{
     UIA_ListControlTypeId, UIA_ListItemControlTypeId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SetFocus, VK_BACK, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN,
-    VK_RIGHT, VK_SPACE, VK_UP,
+    GetFocus, SetFocus, VK_BACK, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR,
+    VK_RETURN, VK_RIGHT, VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, ES_AUTOHSCROLL, ES_CENTER, ES_LEFT, GetWindowTextLengthW,
@@ -1650,6 +1650,11 @@ impl FileListView {
         }
         self.in_rename_transition = true;
         self._rename_subclass = None;
+        // SAFETY: `GetFocus` takes no arguments and only reads this thread's focus window.
+        let focus = unsafe { GetFocus() };
+        // When the rename ended because the user went to another control, the focus stays there.
+        // Without any focus (another program is in front) the list gets it for the return.
+        let take_focus = focus.0.is_null() || focus.0 as isize == self.rename_edit;
         if self.rename_edit != 0 {
             let hwnd = HWND(self.rename_edit as *mut core::ffi::c_void);
             self.rename_edit = 0;
@@ -1667,7 +1672,7 @@ impl FileListView {
         self.rename_draft_text = None;
         self.rename_font = None;
         self.rename_action_rx = None;
-        if self.parent_hwnd != 0 {
+        if take_focus && self.parent_hwnd != 0 {
             let p = HWND(self.parent_hwnd as *mut core::ffi::c_void);
             // SAFETY: Returning focus to parent shell window only when ending an active rename.
             unsafe {
@@ -4889,5 +4894,55 @@ mod tests {
         view.set_items(named(&["other.txt", "folder.txt", "more.txt"]), false);
         assert!(view.on_lbutton_dblclk(x, y, b));
         assert_eq!(opened.take(), ["folder.txt"]);
+    }
+
+    #[test]
+    fn ending_a_rename_leaves_the_focus_where_the_user_put_it() {
+        // SAFETY: Creates hidden windows owned by this thread.
+        let create = |class: &str, style, parent| unsafe {
+            CreateWindowExW(
+                Default::default(),
+                &HSTRING::from(class),
+                None,
+                style,
+                0,
+                0,
+                400,
+                300,
+                parent,
+                None,
+                None,
+                None,
+            )
+            .expect("test window")
+        };
+        let parent = create("STATIC", Default::default(), None);
+        let address = create("EDIT", WS_CHILD, Some(parent));
+        // SAFETY: Reads this thread's focus window.
+        let focus = || unsafe { GetFocus() };
+        let bounds = RectF::new(0.0, 0.0, 400.0, 300.0);
+        let mut view = FileListView::new();
+        view.set_items(make_items(3), false);
+        view.select_index(1, false);
+
+        assert!(view.begin_inline_rename(parent, bounds, 1.0, false));
+        assert_eq!(focus(), view.rename_edit_hwnd());
+        // SAFETY: `address` is a live window of this thread.
+        unsafe {
+            let _ = SetFocus(Some(address));
+        }
+        view.process_pending_rename_actions();
+        assert!(!view.is_renaming());
+        assert_eq!(focus(), address);
+
+        assert!(view.begin_inline_rename(parent, bounds, 1.0, false));
+        view.cancel_inline_rename();
+        assert_eq!(focus(), parent, "Escape returns to the list");
+
+        drop(view);
+        // SAFETY: Destroys the windows created above.
+        unsafe {
+            DestroyWindow(parent).expect("destroy test window");
+        }
     }
 }
