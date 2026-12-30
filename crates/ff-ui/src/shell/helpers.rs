@@ -99,6 +99,8 @@ pub fn resolve_effective_theme(
     let gray_text = ff_ui_win32::ui_style::from_d2d_color(ff_ui_win32::ui_style::sys_color_d2d(
         windows::Win32::Graphics::Gdi::COLOR_GRAYTEXT,
     ));
+    // Views draw the normal text color on hovered, pressed and selected items.
+    let item_fill = ff_ui_core::ui_theme::high_contrast_item_fill(hi_bg, win_bg, win_text);
     hc.background = win_bg;
     hc.surface = win_bg;
     hc.surface_elevated = btn_face;
@@ -111,12 +113,12 @@ pub fn resolve_effective_theme(
     hc.card_fill = btn_face;
     hc.card_stroke = win_text;
     hc.control_fill = btn_face;
-    hc.control_hover = hi_bg;
-    hc.control_press = hi_bg;
+    hc.control_hover = item_fill;
+    hc.control_press = item_fill;
     hc.control_stroke = win_text;
     hc.input_active_bg = win_bg;
     hc.tab_active_fill = win_bg;
-    hc.tab_inactive_hover = hi_bg;
+    hc.tab_inactive_hover = item_fill;
     hc.border = win_text;
     hc.divider_subtle = win_text;
     hc.search_border = win_text;
@@ -129,12 +131,12 @@ pub fn resolve_effective_theme(
     hc.text_on_accent = hi_text;
     hc.accent = hi_bg;
     hc.accent_hover = hi_bg;
-    hc.selection_soft = hi_bg;
-    hc.selection_fill = hi_bg;
+    hc.selection_soft = item_fill;
+    hc.selection_fill = item_fill;
     hc.selection_stroke = win_text;
     hc.focus_stroke = win_text;
-    hc.hover_overlay = hi_bg;
-    hc.press_overlay = hi_bg;
+    hc.hover_overlay = item_fill;
+    hc.press_overlay = item_fill;
     hc.drop_target_stroke = hi_bg;
     hc.info = hi_bg;
     hc.success = hi_bg;
