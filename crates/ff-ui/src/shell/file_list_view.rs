@@ -1735,7 +1735,14 @@ impl FileListView {
         if self.rename_edit == 0 {
             return;
         }
-        let r = self.compute_inline_rename_rect(idx, bounds);
+        let mut r = self.compute_inline_rename_rect(idx, bounds);
+        let center = (r.top + r.bottom) * 0.5;
+        if center < self.list_top(bounds) || center > bounds.bottom {
+            // Scrolled out of the list: moved away rather than hidden, so that it keeps the
+            // focus and the text typed so far.
+            let height = r.height();
+            (r.top, r.bottom) = (-10_000.0, -10_000.0 + height);
+        }
         let scale = dpi_scale.max(0.5);
         let hwnd = HWND(self.rename_edit as *mut core::ffi::c_void);
         // SAFETY: Repositioning live inline rename `EDIT`.
@@ -1843,6 +1850,7 @@ impl FileListView {
             let span = (sb.track.height() - sb.thumb.height()).max(1.0);
             let top = (y - sb.track.top - self.scrollbar_drag_offset_y).clamp(0.0, span);
             self.scroll_y = (top / span) * sb.max_scroll_y;
+            self.update_inline_rename_bounds(bounds, self.last_dpi_scale);
             return true;
         }
         if self.pending_drag && (wparam & 0x0001) != 0 {
@@ -1974,6 +1982,7 @@ impl FileListView {
                     / (sb.track.height() - sb.thumb.height()).max(1.0))
                 .clamp(0.0, 1.0);
                 self.scroll_y = ratio * sb.max_scroll_y;
+                self.update_inline_rename_bounds(bounds, self.last_dpi_scale);
             }
             return true;
         }
@@ -2190,6 +2199,7 @@ impl FileListView {
         let next = (self.scroll_y + step).clamp(0.0, max_scroll);
         if (next - self.scroll_y).abs() > 0.1 {
             self.scroll_y = next;
+            self.update_inline_rename_bounds(bounds, self.last_dpi_scale);
             return true;
         }
         false
@@ -5041,5 +5051,59 @@ mod tests {
         assert!(view.shows_focus_outline(focus));
         view.set_focused(false);
         assert!(!view.shows_focus_outline(focus));
+    }
+
+    fn hidden_host_window() -> ff_ui_win32::guards::OwnedHwnd {
+        // SAFETY: Creates a hidden window owned by this thread.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                &HSTRING::from("STATIC"),
+                None,
+                Default::default(),
+                0,
+                0,
+                800,
+                400,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("test window")
+        };
+        ff_ui_win32::guards::OwnedHwnd::from_raw(hwnd).expect("test window")
+    }
+
+    #[test]
+    fn the_rename_box_follows_its_row_when_the_list_scrolls() {
+        use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+        let bounds = RectF::new(0.0, 0.0, 800.0, 400.0);
+        let host = hidden_host_window();
+        let mut view = FileListView::new();
+        view.set_items(make_items(200), false);
+        view.display_mode = FileDisplayMode::Details;
+        view.last_dpi_scale = 1.0;
+        view.select_index(3, false);
+        assert!(view.begin_inline_rename(host.as_raw(), bounds, 1.0, false));
+        let top = |view: &FileListView| {
+            let mut rc = windows::Win32::Foundation::RECT::default();
+            // SAFETY: `rc` is valid storage and the edit box is live.
+            unsafe { GetWindowRect(view.rename_edit_hwnd(), &raw mut rc).unwrap() };
+            rc.top
+        };
+        let before = top(&view);
+        assert!(view.on_mouse_wheel(-120, 10.0, 200.0, bounds));
+        assert_eq!(top(&view), before - view.scroll_y.round() as i32);
+        // Out of the list it covers nothing else, and it comes back.
+        for _ in 0..10 {
+            view.on_mouse_wheel(-120, 10.0, 200.0, bounds);
+        }
+        assert!(top(&view) < before - 5000);
+        for _ in 0..11 {
+            view.on_mouse_wheel(120, 10.0, 200.0, bounds);
+        }
+        assert_eq!(top(&view), before);
+        view.cancel_inline_rename();
     }
 }
