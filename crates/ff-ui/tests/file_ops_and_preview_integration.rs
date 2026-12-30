@@ -3167,3 +3167,136 @@ fn a_panicking_request_is_reported_and_the_worker_keeps_running() {
     assert!(dir.path().join("after.txt").is_file());
     assert!(!ops.has_outstanding_work());
 }
+
+fn write_exact(path: &str, content: &[u8]) {
+    fs::write(extended_length_path(path), content).expect("write exact name");
+}
+
+fn read_exact(path: &str) -> Option<Vec<u8>> {
+    fs::read(extended_length_path(path)).ok()
+}
+
+/// Win32 drops a trailing period or space from a name, so `note.txt.` opened the usual way
+/// is `note.txt`. Every operation must act on the entry that was selected.
+#[test]
+fn names_with_a_trailing_dot_or_space_never_act_on_their_neighbour() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path().to_string_lossy().into_owned();
+    let host = TestHostWindow::new(ConflictChoice::Cancel);
+    let ops = FileOperations::new();
+    assert!(ops.start(host.bridge_hwnd()));
+    let run = |request: BridgeFileOpRequest| {
+        ops.enqueue(request);
+        host.wait_for_file_op_terminal(&ops, Duration::from_secs(10))
+    };
+    let dest = format!(r"{root}\dest");
+    fs::create_dir(&dest).expect("dest");
+
+    for odd_leaf in ["note.txt.", "note.txt ", "note.txt. ."] {
+        let odd = format!(r"{root}\{odd_leaf}");
+        let plain = format!(r"{root}\note.txt");
+        write_exact(&odd, b"chosen");
+        write_exact(&plain, b"neighbour");
+        let request = |kind, destination: &str, recycle| BridgeFileOpRequest {
+            recycle,
+            ..simple_request(kind, Path::new(&odd), Path::new(destination), "")
+        };
+
+        let recycled = run(request(BridgeFileOpKind::Delete, "", true));
+        assert_eq!(read_exact(&odd).as_deref(), Some(&b"chosen"[..]));
+        assert_eq!(read_exact(&plain).as_deref(), Some(&b"neighbour"[..]));
+        assert_eq!(recycled.bridge.failures.len(), 1, "{odd_leaf:?}");
+        assert!(
+            recycled.bridge.failures[0].details.contains("Recycle Bin"),
+            "{:?}",
+            recycled.bridge.failures
+        );
+
+        let landed = format!(r"{dest}\{odd_leaf}");
+        let copied = run(request(BridgeFileOpKind::Copy, &dest, false));
+        assert!(
+            copied.bridge.failures.is_empty(),
+            "{odd_leaf:?}: {:?}",
+            copied.bridge.failures
+        );
+        assert_eq!(read_exact(&landed).as_deref(), Some(&b"chosen"[..]));
+        fs::remove_file(extended_length_path(&landed)).expect("clear copy");
+
+        let moved = run(request(BridgeFileOpKind::Move, &dest, false));
+        assert!(
+            moved.bridge.failures.is_empty(),
+            "{odd_leaf:?}: {:?}",
+            moved.bridge.failures
+        );
+        assert_eq!(read_exact(&landed).as_deref(), Some(&b"chosen"[..]));
+        assert_eq!(read_exact(&odd), None);
+        assert!(ops.execute_undo());
+        let undone = host.wait_for_file_op_terminal(&ops, Duration::from_secs(10));
+        assert!(
+            undone.bridge.failures.is_empty(),
+            "{odd_leaf:?}: {:?}",
+            undone.bridge.failures
+        );
+        assert_eq!(read_exact(&odd).as_deref(), Some(&b"chosen"[..]));
+
+        let linked = run(request(BridgeFileOpKind::Link, &dest, false));
+        assert_eq!(linked.bridge.failures.len(), 1, "{odd_leaf:?}");
+        assert_eq!(fs::read_dir(&dest).expect("dest").count(), 0);
+
+        let deleted = run(request(BridgeFileOpKind::Delete, "", false));
+        assert!(
+            deleted.bridge.failures.is_empty(),
+            "{odd_leaf:?}: {:?}",
+            deleted.bridge.failures
+        );
+        assert_eq!(read_exact(&odd), None);
+        assert_eq!(read_exact(&plain).as_deref(), Some(&b"neighbour"[..]));
+    }
+
+    // The same holds for the folder an operation reads from or writes to.
+    for odd_folder in ["box.", "box "] {
+        let odd = format!(r"{root}\{odd_folder}");
+        let plain = format!(r"{root}\box");
+        fs::create_dir(extended_length_path(&odd)).expect("odd folder");
+        fs::create_dir_all(&plain).expect("plain folder");
+        write_exact(&format!(r"{odd}\a.txt"), b"chosen");
+        write_exact(&format!(r"{plain}\a.txt"), b"neighbour");
+        write_exact(&format!(r"{root}\in.txt"), b"incoming");
+
+        let into = run(simple_request(
+            BridgeFileOpKind::Copy,
+            Path::new(&format!(r"{root}\in.txt")),
+            Path::new(&odd),
+            "",
+        ));
+        assert!(
+            into.bridge.failures.is_empty(),
+            "{:?}",
+            into.bridge.failures
+        );
+        assert_eq!(
+            read_exact(&format!(r"{odd}\in.txt")).as_deref(),
+            Some(&b"incoming"[..])
+        );
+        assert_eq!(read_exact(&format!(r"{plain}\in.txt")), None);
+
+        let inner = run(simple_request(
+            BridgeFileOpKind::Delete,
+            Path::new(&format!(r"{odd}\a.txt")),
+            Path::new(""),
+            "",
+        ));
+        assert!(
+            inner.bridge.failures.is_empty(),
+            "{:?}",
+            inner.bridge.failures
+        );
+        assert_eq!(read_exact(&format!(r"{odd}\a.txt")), None);
+        assert_eq!(
+            read_exact(&format!(r"{plain}\a.txt")).as_deref(),
+            Some(&b"neighbour"[..])
+        );
+        fs::remove_dir_all(extended_length_path(&odd)).expect("clear odd folder");
+    }
+    ops.stop();
+}

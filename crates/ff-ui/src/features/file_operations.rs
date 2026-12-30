@@ -55,9 +55,9 @@ use windows::Win32::Storage::FileSystem::{
     FIND_FIRST_EX_LARGE_FETCH, FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx,
     FileRenameInfo, FileStreamInfo, FindClose, FindExInfoBasic, FindExSearchNameMatch,
     FindFirstFileExW, FindNextFileW, GetFileAttributesW, GetFileInformationByHandle,
-    GetFileInformationByHandleEx, GetVolumeInformationByHandleW, INVALID_FILE_ATTRIBUTES,
-    MOVEFILE_REPLACE_EXISTING, MoveFileExW, OPEN_EXISTING, RemoveDirectoryW,
-    SetFileInformationByHandle, WIN32_FIND_DATAW,
+    GetFileInformationByHandleEx, GetFullPathNameW, GetVolumeInformationByHandleW,
+    INVALID_FILE_ATTRIBUTES, MOVEFILE_REPLACE_EXISTING, MoveFileExW, OPEN_EXISTING,
+    RemoveDirectoryW, SetFileInformationByHandle, WIN32_FIND_DATAW,
 };
 use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
 use windows::Win32::System::Com::{
@@ -457,8 +457,39 @@ fn path_exists_win32(path: &str) -> bool {
     unsafe { GetFileAttributesW(PCWSTR(ext_w.as_ptr())) != INVALID_FILE_ATTRIBUTES }
 }
 
+/// `true` when the ordinary Win32 form of `path` names a different object: Windows drops a
+/// trailing period or space, and turns names such as `NUL` into a device. Only the
+/// extended-length form reaches such an entry.
+pub(crate) fn win32_form_names_another_object(path: &str) -> bool {
+    let clean = strip_extended_length_prefix(path);
+    if extended_length_path(&clean) == clean {
+        return false; // Not a full drive or share path, so it has no extended-length form.
+    }
+    if clean
+        .split('\\')
+        .any(|part| part.ends_with(['.', ' ']) && part != "." && part != "..")
+    {
+        return true;
+    }
+    let clean_w = to_wide_null(&clean);
+    let mut full = [0u16; 16];
+    // SAFETY: `clean_w` is NUL-terminated and `full` is a writable buffer of the passed length.
+    // A result that does not fit leaves `full` unused, and a device path always fits.
+    let len = unsafe { GetFullPathNameW(PCWSTR(clean_w.as_ptr()), Some(&mut full), None) } as usize;
+    len < full.len() && String::from_utf16_lossy(&full[..len]).starts_with(r"\\.\")
+}
+
+/// `true` when the Shell cannot be trusted with `path`: it is too long for it, or the Shell
+/// would act on another object.
+fn needs_extended_path(path: &str) -> bool {
+    is_long_win32_path(path) || win32_form_names_another_object(path)
+}
+
+const K_RECYCLE_NAME_REFUSED: &str = "The Recycle Bin cannot take an item whose path has a name ending in a period or space, or a name reserved by Windows. Rename it first, or delete it permanently.";
+const K_LINK_NAME_REFUSED: &str = "A shortcut cannot point to a path with a name ending in a period or space, or a name reserved by Windows.";
+
 fn make_shell_item(path: &str) -> Option<IShellItem> {
-    if path.is_empty() {
+    if path.is_empty() || win32_form_names_another_object(path) {
         return None;
     }
     let clean = strip_extended_length_prefix(path);
@@ -6138,6 +6169,15 @@ fn execute_link(ctx: &WorkerCtx, req: &QueuedRequest) {
             });
             continue;
         }
+        if win32_form_names_another_object(src) {
+            failures.push(BridgeFileOpFailure {
+                path: src.clone(),
+                hresult: hresult_from_win32(ERROR_INVALID_NAME.0),
+                cleanup_hresult: S_OK.0,
+                details: K_LINK_NAME_REFUSED.to_owned(),
+            });
+            continue;
+        }
         let output = join_win32_path(&req.bridge.destination, &plan_item.destination_name);
         let src_w = to_wide_null(src);
         let write_res = (|| -> std::result::Result<(), (i32, i32)> {
@@ -6318,7 +6358,7 @@ fn execute_shell_file_op(
             req.bridge.kind,
             BridgeFileOpKind::Copy | BridgeFileOpKind::Move
         )
-        && is_long_win32_path(&req.bridge.destination)
+        && needs_extended_path(&req.bridge.destination)
         && path_exists_win32(&req.bridge.destination);
 
     if submit_hr >= 0
@@ -6365,9 +6405,9 @@ fn execute_shell_file_op(
             let (Some(src_item), Some(dst_item)) = (source, restore_folder) else {
                 let target_path =
                     join_win32_path(&strip_extended_length_prefix(&restore_folder_path), name);
-                if (is_long_win32_path(&restore.resulting_path)
-                    || is_long_win32_path(&restore_folder_path)
-                    || is_long_win32_path(&target_path))
+                if (needs_extended_path(&restore.resulting_path)
+                    || needs_extended_path(&restore_folder_path)
+                    || needs_extended_path(&target_path))
                     && path_exists_win32(&restore.resulting_path)
                     && path_exists_win32(&restore_folder_path)
                 {
@@ -6446,8 +6486,8 @@ fn execute_shell_file_op(
                 ) || (req.bridge.kind == BridgeFileOpKind::Delete
                     && !req.bridge.recycle))
                     && (long_dest_fallback
-                        || is_long_win32_path(source_path)
-                        || is_long_win32_path(&req.bridge.destination));
+                        || needs_extended_path(source_path)
+                        || needs_extended_path(&req.bridge.destination));
                 if eligible_long {
                     let leaf = dest_name
                         .map(str::to_owned)
@@ -6468,11 +6508,16 @@ fn execute_shell_file_op(
                     });
                     continue;
                 }
+                let (code, details) = if win32_form_names_another_object(source_path) {
+                    (ERROR_INVALID_NAME.0, K_RECYCLE_NAME_REFUSED.to_owned())
+                } else {
+                    (ERROR_FILE_NOT_FOUND.0, String::new())
+                };
                 submission_failures.push(BridgeFileOpFailure {
                     path: source_path.clone(),
-                    hresult: hresult_from_win32(ERROR_FILE_NOT_FOUND.0),
+                    hresult: hresult_from_win32(code),
                     cleanup_hresult: S_OK.0,
-                    details: String::new(),
+                    details,
                 });
                 continue;
             };
@@ -6968,6 +7013,34 @@ mod tests {
             .filter_map(|e| e.ok())
             .filter(|e| e.file_name().to_string_lossy().starts_with(K_STAGE_PREFIX))
             .count()
+    }
+
+    #[test]
+    fn names_windows_would_change_are_recognised() {
+        for path in [
+            r"C:\d\note.txt.",
+            r"C:\d\note.txt ",
+            r"\\?\C:\d\note.txt.",
+            r"C:\box.\a.txt",
+            "C:/box /a.txt",
+            r"\\server\share\x.",
+            r"C:\d\...",
+            r"C:\d\NUL",
+        ] {
+            assert!(win32_form_names_another_object(path), "{path}");
+        }
+        for path in [
+            r"C:\",
+            r"C:\d\note.txt",
+            r"C:\d\.gitignore",
+            r"C:\d\..\x",
+            r"\\server\share\a b.txt",
+            r"C:\d\NULL",
+            "",
+            "https://example.com/a.",
+        ] {
+            assert!(!win32_form_names_another_object(path), "{path}");
+        }
     }
 
     #[test]

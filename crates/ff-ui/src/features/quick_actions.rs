@@ -50,6 +50,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows_core::PCWSTR;
 
+use crate::features::file_operations::win32_form_names_another_object;
+
 const K_EM_SETSEL: u32 = 0x00B1;
 
 #[repr(C)]
@@ -533,8 +535,33 @@ pub fn paths_relative_to(paths: &[String], base: &str) -> (Vec<String>, bool) {
     (result, used_fallback)
 }
 
+/// Tells the user why `path` is not handed to Windows when Windows would open another object
+/// (`note.txt` for `note.txt.`). Returns `true` when it was refused.
+fn refuse_name_windows_would_change(owner: HWND, path: &str) -> bool {
+    if !win32_form_names_another_object(path) {
+        return false;
+    }
+    let msg = to_wide_null(&format!(
+        "Windows cannot open this item by its name, because a name in its path ends in a period or space, or is reserved. Rename it first.\n\n{path}"
+    ));
+    let cap = to_wide_null("Open");
+    // SAFETY: Displaying error message box owned by `owner`; both strings are NUL-terminated.
+    unsafe {
+        let _ = MessageBoxW(
+            Some(owner),
+            PCWSTR(msg.as_ptr()),
+            PCWSTR(cap.as_ptr()),
+            MB_OK | MB_ICONERROR,
+        );
+    }
+    true
+}
+
 /// Opens `path` with the default registered Windows handler (`ShellExecuteW("open")`).
 pub fn open_with_default_application(owner: HWND, path: &str) -> bool {
+    if refuse_name_windows_would_change(owner, path) {
+        return false;
+    }
     let verb = to_wide_null("open");
     let file = to_wide_null(&strip_extended_length_prefix(path));
     // SAFETY: Invoking `ShellExecuteW` with NUL-terminated UTF-16 verb and path.
@@ -553,6 +580,9 @@ pub fn open_with_default_application(owner: HWND, path: &str) -> bool {
 
 /// Displays the Windows "Open with..." picker (`ShellExecuteExW("openas")`).
 pub fn show_open_with_picker(owner: HWND, path: &str) -> bool {
+    if refuse_name_windows_would_change(owner, path) {
+        return false;
+    }
     let verb = to_wide_null("openas");
     let file = to_wide_null(&strip_extended_length_prefix(path));
     let mut sei = ShellExecuteInfoW {
@@ -578,7 +608,7 @@ pub fn show_open_with_picker(owner: HWND, path: &str) -> bool {
 
 /// Highlights `path` inside Windows File Explorer (`SHOpenFolderAndSelectItems`).
 pub fn reveal_in_explorer(owner: HWND, path: &str) -> bool {
-    if path.is_empty() {
+    if path.is_empty() || refuse_name_windows_would_change(owner, path) {
         return false;
     }
     let clean = strip_extended_length_prefix(path);
