@@ -17,14 +17,14 @@ use ff_protocol::settings::{VolumeSetting, is_path_included, load_settings};
 use parking_lot::{Condvar, Mutex};
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, ERROR_PATH_NOT_FOUND, FILETIME,
-    GetLastError, INVALID_HANDLE_VALUE, MAX_PATH,
+    GetLastError, HANDLE, INVALID_HANDLE_VALUE, MAX_PATH,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL,
-    FILE_ID_EXTD_DIR_INFO, FILE_LIST_DIRECTORY, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FileIdExtdDirectoryInfo, GetDriveTypeW, GetFileInformationByHandle,
-    GetFileInformationByHandleEx, GetLogicalDrives, OPEN_EXISTING,
+    FILE_ID_EXTD_DIR_INFO, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FileIdExtdDirectoryInfo, FileIdInfo, GetDriveTypeW,
+    GetFileInformationByHandle, GetFileInformationByHandleEx, GetLogicalDrives, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Environment::GetEnvironmentVariableW;
 use windows_sys::Win32::System::Threading::{
@@ -244,10 +244,12 @@ trait DirPageStream {
     fn next_page(&mut self) -> DirPageRead;
 }
 
+type OpenedDir = (Option<[u8; 16]>, Box<dyn DirPageStream>);
+
 trait CrawlDirSource: Send + Sync {
-    fn open_dir(&self, path: &[u16])
-    -> Result<(Option<u64>, Box<dyn DirPageStream>), DirOpenError>;
-    fn query_dir_id(&self, path: &[u16]) -> Option<u64>;
+    /// Opens a directory for listing, with the 128-bit identity of what was opened.
+    fn open_dir(&self, path: &[u16]) -> Result<OpenedDir, DirOpenError>;
+    fn query_dir_id(&self, path: &[u16]) -> Option<[u8; 16]>;
     /// Whether `drive_letter` still leads to the readable volume identified by `key`.
     fn volume_present(&self, drive_letter: u16, key: &VolumeKey) -> bool;
 }
@@ -365,10 +367,7 @@ impl DirPageStream for Win32DirPageStream {
 struct Win32CrawlDirSource;
 
 impl CrawlDirSource for Win32CrawlDirSource {
-    fn open_dir(
-        &self,
-        path: &[u16],
-    ) -> Result<(Option<u64>, Box<dyn DirPageStream>), DirOpenError> {
+    fn open_dir(&self, path: &[u16]) -> Result<OpenedDir, DirOpenError> {
         let mut ext_path = extended_api_path_u16(path);
         ext_path.push(0);
         // SAFETY: `ext_path` is NUL-terminated; opens directory metadata-only with no recall.
@@ -395,7 +394,7 @@ impl CrawlDirSource for Win32CrawlDirSource {
         let Some(handle) = RawHandleGuard::from_raw(raw_handle) else {
             return Err(DirOpenError::Other(0));
         };
-        let handle_id = query_handle_file_id_u64(handle.as_raw());
+        let handle_id = query_handle_file_id(handle.as_raw());
         let dir_buffer = Box::new(AlignedDirBuffer {
             bytes: [0u8; K_DIR_INFO_BUFFER_BYTES],
         });
@@ -405,8 +404,8 @@ impl CrawlDirSource for Win32CrawlDirSource {
         ))
     }
 
-    fn query_dir_id(&self, path: &[u16]) -> Option<u64> {
-        query_directory_file_id_u64(path)
+    fn query_dir_id(&self, path: &[u16]) -> Option<[u8; 16]> {
+        query_directory_file_id(path)
     }
 
     fn volume_present(&self, drive_letter: u16, key: &VolumeKey) -> bool {
@@ -663,6 +662,9 @@ impl BackgroundVolumeCrawler {
                     && !self.should_yield(work.drive_letter, settings_gen)
                     && let Some((seed_records, target_frn)) = build_root_and_ancestor_chain(
                         self.dir_source.as_ref(),
+                        &|id, parent, name| {
+                            self.resolve_entry_file_ref(work.volume_row_id, id, parent, name)
+                        },
                         work.drive_letter,
                         work.root_frn,
                         &user_profile,
@@ -1001,9 +1003,11 @@ impl BackgroundVolumeCrawler {
             if row_id.0 <= 0 {
                 continue;
             }
+            let root_path = [drive, b':' as u16, b'\\' as u16];
             let root_frn = self
                 .dir_source
-                .query_dir_id(&[drive, b':' as u16, b'\\' as u16])
+                .query_dir_id(&root_path)
+                .and_then(|id| self.resolve_entry_file_ref(row_id, id, &root_path, &[]))
                 .unwrap_or(K_NTFS_DEFAULT_ROOT_FRN);
 
             let now_ts = SystemTime::now()
@@ -1140,7 +1144,7 @@ impl BackgroundVolumeCrawler {
             }
 
             let is_root = depth == 0;
-            let (opened_handle_id, mut page_stream) = match self.dir_source.open_dir(&dir_path) {
+            let (_, mut page_stream) = match self.dir_source.open_dir(&dir_path) {
                 Ok(pair) => pair,
                 Err(err) => {
                     // Every path stops resolving when the drive goes away, which must not read as
@@ -1166,11 +1170,9 @@ impl BackgroundVolumeCrawler {
                 }
             };
 
-            let dir_frn = if parent_ref != 0 && (parent_ref & K_SYNTHETIC_PARENT_BASE) == 0 {
-                parent_ref
-            } else {
-                opened_handle_id.unwrap_or(parent_ref)
-            };
+            // Children hang below the ID their directory's own row was stored under. ReFS directories
+            // have 128-bit IDs, so that is not the 64-bit index their handle reports.
+            let dir_frn = parent_ref;
             if !seen_in_pass.insert(dir_frn) {
                 continue;
             }
@@ -1344,6 +1346,7 @@ fn make_dir_record_v2(frn: u64, parent_frn: u64, name: &[u16]) -> MftRecordV2 {
 
 fn build_root_and_ancestor_chain(
     dir_source: &dyn CrawlDirSource,
+    resolve_id: &dyn Fn([u8; 16], &[u16], &[u16]) -> Option<u64>,
     drive_letter: u16,
     root_frn: u64,
     target_dir: &[u16],
@@ -1370,8 +1373,10 @@ fn build_root_and_ancestor_chain(
             continue;
         }
         current_path.push(b'\\' as u16);
+        let parent_len = current_path.len();
         current_path.extend_from_slice(seg);
-        let seg_frn = dir_source.query_dir_id(&current_path)?;
+        let seg_id = dir_source.query_dir_id(&current_path)?;
+        let seg_frn = resolve_id(seg_id, &current_path[..parent_len], seg)?;
         records.push(make_dir_record_v2(seg_frn, current_parent_frn, seg));
         current_parent_frn = seg_frn;
     }
@@ -1379,7 +1384,7 @@ fn build_root_and_ancestor_chain(
     Some((records, current_parent_frn))
 }
 
-fn query_directory_file_id_u64(dir_path: &[u16]) -> Option<u64> {
+fn query_directory_file_id(dir_path: &[u16]) -> Option<[u8; 16]> {
     let mut ext = extended_api_path_u16(dir_path);
     ext.push(0);
     // SAFETY: `ext` is NUL-terminated; opens metadata-only directory handle with `OPEN_EXISTING`.
@@ -1395,10 +1400,25 @@ fn query_directory_file_id_u64(dir_path: &[u16]) -> Option<u64> {
         )
     };
     let guard = RawHandleGuard::from_raw(raw)?;
-    query_handle_file_id_u64(guard.as_raw())
+    query_handle_file_id(guard.as_raw())
 }
 
-fn query_handle_file_id_u64(handle: windows_sys::Win32::Foundation::HANDLE) -> Option<u64> {
+/// The identity a directory listing reports for the same file.
+fn query_handle_file_id(handle: HANDLE) -> Option<[u8; 16]> {
+    let mut wide = FILE_ID_INFO::default();
+    // SAFETY: `handle` is open and `wide` is a writable `FILE_ID_INFO` of the size passed.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileIdInfo,
+            (&raw mut wide).cast::<c_void>(),
+            size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    if ok != 0 {
+        let id = wide.FileId.Identifier;
+        return (id != [0u8; 16]).then_some(id);
+    }
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     // SAFETY: `handle` is an open file/directory handle and `info` is stack-allocated.
     let ok = unsafe { GetFileInformationByHandle(handle, &raw mut info) };
@@ -1406,7 +1426,12 @@ fn query_handle_file_id_u64(handle: windows_sys::Win32::Foundation::HANDLE) -> O
         return None;
     }
     let id = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
-    if id == 0 { None } else { Some(id) }
+    if id == 0 {
+        return None;
+    }
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&id.to_le_bytes());
+    Some(bytes)
 }
 
 fn filetime_to_u64(ft: FILETIME) -> u64 {
@@ -1467,7 +1492,7 @@ mod tests {
     use crate::privileged_connection::PrivilegedConnection;
 
     struct SyntheticDirSpec {
-        handle_id: Option<u64>,
+        handle_id: Option<[u8; 16]>,
         open_error: Option<DirOpenError>,
         pages: Vec<DirPageRead>,
     }
@@ -1515,7 +1540,7 @@ mod tests {
             self.dirs.lock().insert(
                 key,
                 SyntheticDirSpec {
-                    handle_id,
+                    handle_id: handle_id.map(native_id),
                     open_error: None,
                     pages,
                 },
@@ -1536,10 +1561,7 @@ mod tests {
     }
 
     impl CrawlDirSource for SyntheticCrawlDirSource {
-        fn open_dir(
-            &self,
-            path: &[u16],
-        ) -> Result<(Option<u64>, Box<dyn DirPageStream>), DirOpenError> {
+        fn open_dir(&self, path: &[u16]) -> Result<OpenedDir, DirOpenError> {
             let k = Self::key(path);
             if let Some(ref hook) = self.on_open {
                 hook(&k);
@@ -1567,7 +1589,7 @@ mod tests {
             Ok((spec.handle_id, Box::new(SyntheticPageStream { pages })))
         }
 
-        fn query_dir_id(&self, path: &[u16]) -> Option<u64> {
+        fn query_dir_id(&self, path: &[u16]) -> Option<[u8; 16]> {
             let k = Self::key(path);
             self.dirs.lock().get(&k).and_then(|s| s.handle_id)
         }
@@ -1625,7 +1647,11 @@ mod tests {
         let drive = ascii_upper_u16(base_u16[0]);
         let key = VolumeKey::new([0x44u8; 16], 0x1122_3344);
         let vol_id = pipeline.resolve_volume(&key);
-        let root_frn = query_directory_file_id_u64(&[drive, b':' as u16, b'\\' as u16])
+        let native = |id: [u8; 16], _: &[u16], _: &[u16]| {
+            Some(u64::from_le_bytes(id[..8].try_into().unwrap()))
+        };
+        let root_frn = query_directory_file_id(&[drive, b':' as u16, b'\\' as u16])
+            .and_then(|id| native(id, &[], &[]))
             .unwrap_or(K_NTFS_DEFAULT_ROOT_FRN);
 
         let prefix = format!("{}:", char::from_u32(u32::from(drive)).unwrap_or('C'));
@@ -1637,9 +1663,14 @@ mod tests {
                 rules: Vec::new(),
             },
         );
-        let (seed_records, seed_frn) =
-            build_root_and_ancestor_chain(&Win32CrawlDirSource, drive, root_frn, &base_u16)
-                .unwrap();
+        let (seed_records, seed_frn) = build_root_and_ancestor_chain(
+            &Win32CrawlDirSource,
+            &native,
+            drive,
+            root_frn,
+            &base_u16,
+        )
+        .unwrap();
         assert!(pipeline.apply_mft_batch_v2(vol_id, &seed_records));
 
         let conn = Arc::new(PrivilegedConnection::new());
@@ -2689,6 +2720,21 @@ mod tests {
             )
         }
 
+        fn folder_of(&self, name: &str) -> String {
+            let request = IndexedSearchRequest {
+                request_id: 1,
+                query: name.encode_utf16().collect(),
+                scope_path: Vec::new(),
+                scope: 3,
+                sort_field: 0,
+                descending: false,
+                max_results: 8,
+            };
+            let found = self.pipeline.search_indexed(&request, None, None);
+            assert_eq!(found.candidates.len(), 1, "{name}");
+            wide_to_string(&found.candidates[0].folder)
+        }
+
         fn indexed_files(&self) -> Vec<String> {
             let request = IndexedSearchRequest {
                 request_id: 1,
@@ -2802,6 +2848,59 @@ mod tests {
         assert_eq!(
             fixture.indexed_files(),
             ["deep.txt", "gone.txt", "stay.txt"]
+        );
+    }
+
+    /// On ReFS a listing gives each entry a 128-bit ID, while the 64-bit index of an opened directory
+    /// is a different number.
+    #[test]
+    fn e8_refs_directories_hold_their_children() {
+        let fixture = SweepFixture::new();
+        let source = SyntheticCrawlDirSource::new();
+        source.insert_dir(
+            r"X:\",
+            Some(5),
+            vec![DirPageRead::Entries(vec![make_entry_with_id(
+                "Refs",
+                wide_id(0, 0x701),
+                true,
+            )])],
+        );
+        source.insert_dir(
+            r"X:\Refs",
+            Some(0x701_0000),
+            vec![DirPageRead::Entries(vec![make_entry_with_id(
+                "leaf.txt",
+                wide_id(3, 0x701),
+                false,
+            )])],
+        );
+        assert_eq!(fixture.crawl(source), CrawlOutcome::Complete);
+        assert_eq!(fixture.folder_of("leaf.txt"), r"X:\Refs");
+    }
+
+    #[test]
+    fn e8_profile_chain_uses_the_ids_that_listings_give() {
+        let fixture = SweepFixture::new();
+        let source = SyntheticCrawlDirSource::new();
+        let dir_id = wide_id(0, 0x702);
+        source.insert_dir(r"X:\Users", None, Vec::new());
+        source.dirs.lock().get_mut(r"X:\USERS").unwrap().handle_id = Some(dir_id);
+        let crawler =
+            BackgroundVolumeCrawler::new(Arc::clone(&fixture.pipeline), Arc::clone(&fixture.vm));
+        let row_id = fixture.work.volume_row_id;
+        let wide = |text: &str| text.encode_utf16().collect::<Vec<u16>>();
+        let (_, chain_id) = build_root_and_ancestor_chain(
+            &source,
+            &|id, parent, name| crawler.resolve_entry_file_ref(row_id, id, parent, name),
+            b'X' as u16,
+            5,
+            &wide(r"X:\Users"),
+        )
+        .unwrap();
+        assert_eq!(
+            Some(chain_id),
+            crawler.resolve_entry_file_ref(row_id, dir_id, &wide(r"X:\"), &wide("Users"))
         );
     }
 }
