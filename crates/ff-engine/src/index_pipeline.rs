@@ -3461,6 +3461,74 @@ impl IndexPipeline {
         }
     }
 
+    /// Counts everything indexed below `dirs` as seen by crawl pass `pass_id`, so that finishing the
+    /// pass keeps it. A crawl calls this for directories it could not read. Returns `false`, and the
+    /// pass must then be aborted, when the rows could not all be listed.
+    #[must_use]
+    pub fn retain_subtrees_in_crawl_pass(
+        &self,
+        id: VolumeRowId,
+        pass_id: u64,
+        dirs: &[FileId],
+        cancelled: &dyn Fn() -> bool,
+    ) -> bool {
+        const K_CHUNK: usize = 4096;
+        if dirs.is_empty() {
+            return true;
+        }
+        let reader = {
+            let s = self.state.lock();
+            if !s.store.is_open() {
+                return false;
+            }
+            s.store
+                .open_read_session_with_options(make_read_session_options(&s, None))
+        };
+        let Some(mut reader) = reader else {
+            return false;
+        };
+        let _lease = CounterLease::new(
+            &self.counters.active_durable_readers,
+            &self.counters.peak_durable_readers,
+        );
+        let record = |ids: &mut Vec<FileId>| -> bool {
+            let mut evidence = None;
+            {
+                let mut s = self.state.lock();
+                let Some(pass) = s
+                    .reconciliation_seen
+                    .get_mut(&id)
+                    .filter(|pass| pass.pass_id == pass_id)
+                else {
+                    return false;
+                };
+                for frn in ids.drain(..) {
+                    pass.record_seen(frn, &mut evidence);
+                }
+            }
+            deliver_evidence(evidence);
+            true
+        };
+        let mut queued: HashSet<FileId> = dirs.iter().copied().collect();
+        let mut pending: Vec<FileId> = queued.iter().copied().collect();
+        let mut ids = Vec::with_capacity(K_CHUNK);
+        while let Some(dir) = pending.pop() {
+            let mut stopped = false;
+            let listed = reader.for_each_direct_child_until(id, dir, |child| {
+                ids.push(child.id);
+                if (child.attributes & K_FILE_ATTRIBUTE_DIRECTORY) != 0 && queued.insert(child.id) {
+                    pending.push(child.id);
+                }
+                stopped = ids.len() >= K_CHUNK && (cancelled() || !record(&mut ids));
+                !stopped
+            });
+            if !listed || stopped || cancelled() {
+                return false;
+            }
+        }
+        record(&mut ids)
+    }
+
     #[must_use]
     pub fn finish_reconciliation_pass(&self, id: VolumeRowId) -> ReconciliationPassOutcome {
         self.finish_reconciliation_pass_inner(id, None)
