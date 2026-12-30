@@ -408,9 +408,29 @@ struct SharedState {
     bitmaps: BTreeMap<ThumbnailKey, ID2D1Bitmap1>,
     lru_key_to_thumb: HashMap<String, ThumbnailKey>,
     lru: IconLru,
+    /// Thumbnails drawn or wanted by the previous frame, and by the current one so far.
+    shown_last_frame: usize,
+    shown_this_frame: usize,
 }
 
 impl SharedState {
+    /// Drops the least recently used bitmaps above the budget, but always keeps room for what
+    /// one frame shows. With less, a large window full of small tiles would evict thumbnails it
+    /// still shows and extract them again with every repaint.
+    fn trim_converted(&mut self) {
+        let limit = self
+            .budget
+            .max_converted_bitmaps
+            .max(self.shown_last_frame)
+            .max(self.shown_this_frame)
+            .max(1);
+        for victim_lru in self.lru.trim_to(limit) {
+            if let Some(victim_key) = self.lru_key_to_thumb.remove(&victim_lru) {
+                self.bitmaps.remove(&victim_key);
+            }
+        }
+    }
+
     fn next_seq(&mut self) -> u64 {
         self.access_seq = self.access_seq.wrapping_add(1).max(1);
         self.access_seq
@@ -588,6 +608,8 @@ impl ThumbnailCache {
                 bitmaps: BTreeMap::new(),
                 lru_key_to_thumb: HashMap::new(),
                 lru: IconLru::new(),
+                shown_last_frame: 0,
+                shown_this_frame: 0,
             }),
             Condvar::new(),
             Condvar::new(),
@@ -742,6 +764,14 @@ impl ThumbnailCache {
         !guard.pending_bitmaps.is_empty()
     }
 
+    /// Call before a frame is drawn. The cache then never holds fewer thumbnails than that
+    /// frame or the one before shows, and gives the extra ones back once fewer are shown.
+    pub fn begin_frame(&self) {
+        let mut guard = self.state.0.lock();
+        guard.shown_last_frame = std::mem::take(&mut guard.shown_this_frame);
+        guard.trim_converted();
+    }
+
     /// Returns cached `ID2D1Bitmap1` or converts a pending `HBITMAP` on the UI thread.
     pub fn get(
         &mut self,
@@ -776,6 +806,7 @@ impl ThumbnailCache {
         let pending_entry = {
             let mut guard = self.state.0.lock();
             expected_gen = guard.generation;
+            guard.shown_this_frame += 1;
             if let Some(bmp) = guard.bitmaps.get(&key).cloned() {
                 guard.lru.touch(&key.lru_string());
                 self.state.3.cache_hits.fetch_add(1, Ordering::Relaxed);
@@ -1054,13 +1085,7 @@ impl ThumbnailCache {
         guard.bitmaps.insert(key.clone(), d2d_bitmap.clone());
         guard.lru_key_to_thumb.insert(lru_str.clone(), key);
         guard.lru.touch(&lru_str);
-        let max_converted = guard.budget.max_converted_bitmaps.max(1);
-        let victims = guard.lru.trim_to(max_converted);
-        for victim_lru in victims {
-            if let Some(victim_key) = guard.lru_key_to_thumb.remove(&victim_lru) {
-                guard.bitmaps.remove(&victim_key);
-            }
-        }
+        guard.trim_converted();
         self.state
             .3
             .peak_converted_count

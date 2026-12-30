@@ -5189,6 +5189,9 @@ impl WindowShell {
 
         let mut icon_cache = self.icon_cache.take();
         let mut thumb_cache = self.thumbnail_cache.take();
+        if let Some(tc) = thumb_cache.as_ref() {
+            tc.begin_frame();
+        }
         // Step 3: Left Navigation Sidebar (directly over translucent Mica Alt) + right hairline divider.
         if self.current_rects.sidebar.width() > 0.0 {
             self.sidebar.render(
