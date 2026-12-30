@@ -234,11 +234,18 @@ impl D2DRenderer {
         self.create_device_chain()
     }
 
+    /// Creates the whole chain or nothing: `begin_frame` tries again only while there is no
+    /// device context, so one left over from a failed attempt would keep the window blank.
     fn create_device_chain(&mut self) -> bool {
-        self.width = self.width.max(1);
-        self.height = self.height.max(1);
+        self.release_device_chain();
+        let created = self.try_create_device_chain();
+        if !created {
+            self.release_device_chain();
+        }
+        created
+    }
 
-        // Release device-bound resources before recreating the DirectComposition target for `self.hwnd`.
+    fn release_device_chain(&mut self) {
         self.shared_brush_base = None;
         self.shared_brush = None;
         self.last_brush_color = None;
@@ -251,6 +258,11 @@ impl D2DRenderer {
         self.dcomp_target = None;
         self.dcomp_device = None;
         self.dxgi_factory = None;
+    }
+
+    fn try_create_device_chain(&mut self) -> bool {
+        self.width = self.width.max(1);
+        self.height = self.height.max(1);
 
         let mut d3d_device: Option<ID3D11Device> = None;
         let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT;
@@ -480,11 +492,15 @@ impl D2DRenderer {
 
     /// Resizes the swap chain and rebinds the target bitmap, recovering via full ladder on failure.
     pub fn resize(&mut self, width: u32, height: u32) {
-        if width == 0 || height == 0 || self.swap_chain.is_none() {
+        if width == 0 || height == 0 {
             return;
         }
+        // Kept without a swap chain too: the next attempt to create one uses this size.
         self.width = width;
         self.height = height;
+        if self.swap_chain.is_none() {
+            return;
+        }
         if let Some(ctx) = self.d2d_context.as_ref() {
             // SAFETY: Detaching target bitmap before `ResizeBuffers`.
             unsafe {
@@ -949,5 +965,19 @@ mod tests {
         assert_eq!(r.pixel_height(), 1);
         assert!(!resolve_ui_text_font_family(None).is_empty());
         assert!(!resolve_ui_icon_font_family(None).is_empty());
+    }
+
+    #[test]
+    fn a_partly_failed_device_chain_leaves_nothing_behind() {
+        let mut r = D2DRenderer::new();
+        // The device and its context are created first; the composition target then fails,
+        // because there is no window.
+        assert!(!r.initialize(HWND::default()));
+        assert!(r.d2d_factory().is_some(), "the attempt must get that far");
+        assert!(r.device_context().is_none());
+        assert!(r.begin_frame().is_none());
+        // The size of a window resized meanwhile is the one the next attempt uses.
+        r.resize(640, 480);
+        assert_eq!((r.pixel_width(), r.pixel_height()), (640, 480));
     }
 }

@@ -15,12 +15,12 @@ use std::time::{Duration, Instant};
 use ff_protocol::windows_path::{is_same_or_descendant_windows_path, windows_path_equal};
 use ff_ui_core::preview_model::{
     K_MAX_ZIP_CD_BYTES, K_MAX_ZIP_ENTRIES_SHOWN, K_MAX_ZIP_EOCD_TAIL_BYTES, MatchResult,
-    PreviewKind, PreviewResult, PreviewState, apply_exif_dimensions, decode_text_preview,
-    exif_transform_for_orientation, format_zip_archive_listing, is_archive_preview_extension,
-    is_cloud_placeholder_attributes, is_image_preview_extension, is_known_binary_extension,
-    is_shell_thumbnail_preview_extension, is_text_extension_match, parse_zip_central_directory,
-    parse_zip_eocd, scale_preview_dimensions, sniff_text_content, text_preview_byte_budget,
-    validate_image_preview_dimensions,
+    PreviewKind, PreviewResult, PreviewState, apply_exif_dimensions, complete_utf8_len,
+    decode_text_preview, exif_transform_for_orientation, format_zip_archive_listing,
+    is_archive_preview_extension, is_cloud_placeholder_attributes, is_image_preview_extension,
+    is_known_binary_extension, is_shell_thumbnail_preview_extension, is_text_extension_match,
+    parse_zip_central_directory, parse_zip_eocd, scale_preview_dimensions, sniff_text_content,
+    text_preview_byte_budget, validate_image_preview_dimensions,
 };
 use ff_ui_win32::extended_path::{
     extended_length_path, extended_length_path_wide, strip_extended_length_prefix,
@@ -765,6 +765,10 @@ impl PreviewProvider for TextPreviewProvider {
         }
         bytes.truncate(total_read);
         let byte_truncated = got_size && file_size > ceiling as i64;
+        if byte_truncated {
+            // The budget may end inside a character, which would make UTF-8 text look like ANSI.
+            bytes.truncate(complete_utf8_len(&bytes));
+        }
 
         // Check BOM-less invalid UTF-8 and decode via CP_ACP when appropriate.
         if !bytes.starts_with(&[0xFF, 0xFE])
@@ -1930,5 +1934,25 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(cloud_res.state, BridgePreviewState::CloudPlaceholder);
+    }
+
+    #[test]
+    fn utf8_text_cut_inside_a_character_is_not_shown_as_ansi() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("long.txt");
+        let ctrl = PreviewController::with_completion(Box::new(|_, _| {}));
+        // One of the offsets puts the end of the budget inside a three-byte character.
+        for prefix in ["", "a", "aa"] {
+            let text = format!("{prefix}{}", "\u{65E5}".repeat(100_000));
+            for bom in ["", "\u{FEFF}"] {
+                std::fs::write(&path, format!("{bom}{text}")).expect("write text");
+                let res = ctrl.evaluate_sync(&BridgePreviewDescriptor {
+                    path: path.to_string_lossy().into_owned(),
+                    ..Default::default()
+                });
+                assert!(res.truncated && !res.text.is_empty());
+                assert!(text.starts_with(&res.text), "{:?}", res.text.get(..12));
+            }
+        }
     }
 }

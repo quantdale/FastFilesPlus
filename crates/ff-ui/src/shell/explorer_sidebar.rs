@@ -1361,8 +1361,9 @@ impl ExplorerSidebar {
             bounds.bottom - 4.0,
         );
         let track_h = hit_rect.height().max(1.0);
-        let thumb_h =
-            ((view_h / self.content_height) * track_h).clamp(K_SCROLLBAR_MIN_THUMB, track_h);
+        let thumb_h = ((view_h / self.content_height) * track_h)
+            .max(K_SCROLLBAR_MIN_THUMB)
+            .min(track_h);
         let thumb_travel = (track_h - thumb_h).max(0.0);
         let thumb_top = hit_rect.top + (self.scroll_y / max_scroll) * thumb_travel;
         let bar_w = if self.dragging_scrollbar || self.scrollbar_hovered {
@@ -1733,6 +1734,22 @@ fn draw_leading_text(
         );
         if prev != DWRITE_TEXT_ALIGNMENT_LEADING {
             let _ = fmt.SetTextAlignment(prev);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_very_short_sidebar_still_lays_out_its_scrollbar() {
+        let mut sidebar = ExplorerSidebar::new();
+        sidebar.content_height = 900.0;
+        for height in 0..60 {
+            let bar =
+                sidebar.compute_scrollbar_geometry(RectF::new(0.0, 0.0, 200.0, height as f32));
+            assert!(bar.thumb_rect.height() <= bar.hit_rect.height().max(1.0) + 0.01);
         }
     }
 }

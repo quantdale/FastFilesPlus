@@ -2358,7 +2358,7 @@ impl ExplorerChrome {
                 continue;
             }
             let max_w = (bar.right - 12.0 - x).max(24.0);
-            let seg_w = (seg.text_width_dip + 14.0).clamp(28.0, max_w.min(220.0));
+            let seg_w = (seg.text_width_dip + 14.0).max(28.0).min(max_w.min(220.0));
             seg.segment_rect = RectF::new(x, top, x + seg_w, bottom);
             x += seg_w;
             if seg.has_chevron && x + 16.0 <= bar.right - 6.0 {

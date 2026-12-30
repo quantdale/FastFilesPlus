@@ -3447,3 +3447,72 @@ fn nothing_is_deleted_for_good_when_there_is_no_recycle_bin() {
     );
     ops.stop();
 }
+
+/// A window can show more thumbnails than the cache budget holds. They must all settle in the
+/// cache instead of evicting each other on every repaint.
+#[test]
+fn more_visible_thumbnails_than_the_budget_are_extracted_once() {
+    const BUDGET: usize = 8;
+    const VISIBLE: usize = 24;
+    let _co = ff_ui_win32::guards::CoInitGuard::sta();
+    let class = ff_ui_win32::util::to_wide_null("STATIC");
+    // SAFETY: Creating a hidden host window of a system class.
+    let raw = unsafe {
+        windows::Win32::UI::WindowsAndMessaging::CreateWindowExW(
+            Default::default(),
+            windows::core::PCWSTR(class.as_ptr()),
+            windows::core::PCWSTR::null(),
+            Default::default(),
+            0,
+            0,
+            64,
+            64,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("host window")
+    };
+    let hwnd = OwnedHwnd::from_raw(raw).expect("host window");
+    let mut renderer = ff_ui_win32::d2d_renderer::D2DRenderer::new();
+    assert!(renderer.initialize(hwnd.as_raw()));
+    let ctx = renderer.device_context().cloned().expect("D2D context");
+    let mut cache = ThumbnailCache::with_budget_and_resolver(
+        hwnd.as_raw(),
+        ThumbnailCacheBudget {
+            max_converted_bitmaps: BUDGET,
+            ..Default::default()
+        },
+        Some(Arc::new(|_path, px, _rev, _cancel| {
+            Some(make_test_hbitmap(px as i32))
+        })),
+    );
+    let rev = ContentRevision {
+        size_bytes: 1,
+        ..Default::default()
+    };
+    let paint = |cache: &mut ThumbnailCache, count: usize| {
+        cache.begin_frame();
+        let mut drawn = 0;
+        for i in 0..count {
+            let path = format!(r"C:\many\{i}.png");
+            cache.prefetch_with_revision(&path, 32, rev);
+            drawn += usize::from(cache.get_with_revision(&ctx, &path, 32, rev).is_some());
+        }
+        assert!(wait_until(Duration::from_secs(3), || {
+            let m = cache.metrics();
+            m.queued_count == 0 && m.active_count == 0
+        }));
+        drawn
+    };
+    for _ in 0..4 {
+        paint(&mut cache, VISIBLE);
+    }
+    assert_eq!(paint(&mut cache, VISIBLE), VISIBLE);
+    assert_eq!(cache.metrics().resolutions_started, VISIBLE as u64);
+    // The memory is given back when fewer are shown.
+    paint(&mut cache, 2);
+    paint(&mut cache, 2);
+    assert_eq!(cache.metrics().converted_count, BUDGET);
+}

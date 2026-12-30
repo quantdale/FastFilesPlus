@@ -449,6 +449,39 @@ pub fn ui_lerp_color(a: ColorF, b: ColorF, t: f32) -> ColorF {
     }
 }
 
+fn relative_luminance(color: ColorF) -> f32 {
+    let linear = |c: f32| {
+        if c <= 0.040_45 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b)
+}
+
+fn contrast_ratio(a: ColorF, b: ColorF) -> f32 {
+    let (a, b) = (relative_luminance(a), relative_luminance(b));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// The high-contrast highlight color made transparent enough that `text`, which the views keep
+/// on hovered and selected items, stays readable over it. The highlight color itself is only
+/// meant to be read with its own text color and is often close to the normal one.
+#[must_use]
+pub fn high_contrast_item_fill(highlight: ColorF, background: ColorF, text: ColorF) -> ColorF {
+    const READABLE: f32 = 7.0;
+    let alpha = (1..=20u8)
+        .rev()
+        .map(|step| f32::from(step) / 20.0)
+        .find(|&t| contrast_ratio(ui_lerp_color(background, highlight, t), text) >= READABLE)
+        .unwrap_or(0.05);
+    ColorF {
+        a: alpha,
+        ..highlight
+    }
+}
+
 #[must_use]
 pub fn ui_category_tile_color(category_id: &str, dark: bool) -> ColorF {
     if category_id.is_empty() {
@@ -494,4 +527,27 @@ pub fn ui_category_tile_color(category_id: &str, dark: bool) -> ColorF {
         return ColorF::from_rgb(if dark { 0x243044 } else { 0xD5E2F5 });
     }
     ColorF::from_rgb(if dark { 0x2B3340 } else { 0xDFE6F0 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn high_contrast_items_stay_readable_and_visible() {
+        // (highlight, window, window text) of the Windows 11 contrast themes.
+        for (highlight, window, text) in [
+            (0x8EE3F0, 0x202020, 0xFFFFFF), // Aquatic
+            (0x903909, 0xFFFAEF, 0x3D3D3D), // Desert
+            (0xA1BFDE, 0x2D3236, 0xFFFFFF), // Dusk
+            (0xD6B4FD, 0x000000, 0xFFFFFF), // Night sky
+        ] {
+            let window = ColorF::from_rgb(window);
+            let text = ColorF::from_rgb(text);
+            let fill = high_contrast_item_fill(ColorF::from_rgb(highlight), window, text);
+            let shown = ui_lerp_color(window, ColorF { a: 1.0, ..fill }, fill.a);
+            assert!(contrast_ratio(shown, text) >= 7.0, "{highlight:06X}");
+            assert!(contrast_ratio(shown, window) > 1.2, "{highlight:06X}");
+        }
+    }
 }

@@ -52,8 +52,8 @@ use windows::Win32::UI::Accessibility::{
     UIA_ListControlTypeId, UIA_ListItemControlTypeId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SetFocus, VK_BACK, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN,
-    VK_RIGHT, VK_SPACE, VK_UP,
+    GetFocus, SetFocus, VK_BACK, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR,
+    VK_RETURN, VK_RIGHT, VK_SPACE, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DestroyWindow, ES_AUTOHSCROLL, ES_CENTER, ES_LEFT, GetWindowTextLengthW,
@@ -273,6 +273,8 @@ pub struct FileListView {
     pending_drag: bool,
     pending_drag_index: Option<usize>,
     deferred_collapse_index: Option<usize>,
+    /// Row of the last left press. A double-click only opens this row.
+    clicked_index: Option<usize>,
     drag_start_x: f32,
     drag_start_y: f32,
 
@@ -374,6 +376,7 @@ impl FileListView {
             pending_drag: false,
             pending_drag_index: None,
             deferred_collapse_index: None,
+            clicked_index: None,
             drag_start_x: 0.0,
             drag_start_y: 0.0,
             marquee_pending: false,
@@ -542,6 +545,15 @@ impl FileListView {
         }
     }
 
+    /// Forgets the last press, so that neither its release, a later move nor a second click
+    /// acts on a row other than the pressed one.
+    fn forget_press(&mut self) {
+        self.pending_drag = false;
+        self.pending_drag_index = None;
+        self.deferred_collapse_index = None;
+        self.clicked_index = None;
+    }
+
     fn replace_items_only(
         &mut self,
         items: Vec<ExplorerFileItem>,
@@ -572,6 +584,16 @@ impl FileListView {
         } else {
             None
         };
+        let row_id = |idx: usize| self.items.get(idx).map(RowIdentity::from_item);
+        let prev_clicked_id = self.clicked_index.and_then(row_id);
+        let prev_marquee_base_ids: Vec<RowIdentity> = if preserve {
+            self.marquee_base_selection
+                .iter()
+                .filter_map(|&idx| row_id(idx))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let prev_rename_active = self.is_renaming();
         let prev_rename_idx = self.rename_index;
         let prev_rename_id = if preserve && prev_rename_active {
@@ -597,11 +619,12 @@ impl FileListView {
         self.path_to_index.reserve(self.items.len());
         self.max_folder_size_bytes = 0;
 
-        let need_id_map = preserve
-            && (!prev_selected_ids.is_empty()
-                || prev_anchor_id.is_some()
-                || prev_focus_id.is_some()
-                || prev_rename_id.is_some());
+        let need_id_map = !prev_selected_ids.is_empty()
+            || prev_anchor_id.is_some()
+            || prev_focus_id.is_some()
+            || prev_clicked_id.is_some()
+            || !prev_marquee_base_ids.is_empty()
+            || prev_rename_id.is_some();
         let mut indexed_to_pos: HashMap<(i64, u64, u64), usize> = if need_id_map {
             HashMap::with_capacity(self.items.len())
         } else {
@@ -659,6 +682,16 @@ impl FileListView {
         self.focused_index = None;
         self.hovered_index = None;
         self.drop_target_index = None;
+
+        let clicked_index = prev_clicked_id.as_ref().and_then(resolve_identity);
+        self.marquee_base_selection = prev_marquee_base_ids
+            .iter()
+            .filter_map(resolve_identity)
+            .collect();
+        if !preserve {
+            self.marquee_pending = false;
+            self.marquee_active = false;
+        }
 
         if preserve {
             for id in &prev_selected_ids {
@@ -721,6 +754,14 @@ impl FileListView {
             outcome.focus_changed = prev_focused.is_some();
         }
 
+        if preserve && clicked_index.is_some() {
+            self.pending_drag_index = self.pending_drag_index.and(clicked_index);
+            self.deferred_collapse_index = self.deferred_collapse_index.and(clicked_index);
+        } else {
+            self.forget_press();
+        }
+        self.clicked_index = clicked_index;
+
         self.summary = summary;
         outcome
     }
@@ -767,6 +808,18 @@ impl FileListView {
         if let Some(f) = self.focused_index {
             self.focused_index = Some(inv[f] as usize);
         }
+        for index in [
+            &mut self.clicked_index,
+            &mut self.pending_drag_index,
+            &mut self.deferred_collapse_index,
+        ] {
+            *index = index.map(|i| inv[i] as usize);
+        }
+        self.marquee_base_selection = self
+            .marquee_base_selection
+            .iter()
+            .map(|&i| inv[i] as usize)
+            .collect();
         if let Some(r) = self.rename_index {
             let new_r = inv[r] as usize;
             self.rename_index = Some(new_r);
@@ -1162,6 +1215,7 @@ impl FileListView {
         if index >= self.items.len() {
             return;
         }
+        self.forget_press();
         self.selected.clear();
         self.selected.insert(index);
         self.clear_selection_summary();
@@ -1596,6 +1650,11 @@ impl FileListView {
         }
         self.in_rename_transition = true;
         self._rename_subclass = None;
+        // SAFETY: `GetFocus` takes no arguments and only reads this thread's focus window.
+        let focus = unsafe { GetFocus() };
+        // When the rename ended because the user went to another control, the focus stays there.
+        // Without any focus (another program is in front) the list gets it for the return.
+        let take_focus = focus.0.is_null() || focus.0 as isize == self.rename_edit;
         if self.rename_edit != 0 {
             let hwnd = HWND(self.rename_edit as *mut core::ffi::c_void);
             self.rename_edit = 0;
@@ -1613,7 +1672,7 @@ impl FileListView {
         self.rename_draft_text = None;
         self.rename_font = None;
         self.rename_action_rx = None;
-        if self.parent_hwnd != 0 {
+        if take_focus && self.parent_hwnd != 0 {
             let p = HWND(self.parent_hwnd as *mut core::ffi::c_void);
             // SAFETY: Returning focus to parent shell window only when ending an active rename.
             unsafe {
@@ -1886,6 +1945,7 @@ impl FileListView {
         shift: bool,
     ) -> bool {
         self.last_bounds = bounds;
+        self.forget_press();
         if self.items.is_empty() && !self.custom_empty_action_label.is_empty() {
             let r = self.compute_empty_action_rect(bounds);
             if r.contains(x, y) {
@@ -1967,7 +2027,6 @@ impl FileListView {
             if self.selected.contains(&idx) && !ctrl && !shift && self.selected.len() > 1 {
                 self.deferred_collapse_index = Some(idx);
             } else {
-                self.deferred_collapse_index = None;
                 let was_selected = self.selected.contains(&idx);
                 apply_selection_click(
                     &mut self.selected,
@@ -1993,6 +2052,7 @@ impl FileListView {
             }
             self.pending_drag = true;
             self.pending_drag_index = Some(idx);
+            self.clicked_index = Some(idx);
             self.drag_start_x = x;
             self.drag_start_y = y;
             return true;
@@ -2068,6 +2128,8 @@ impl FileListView {
         was_marquee
     }
 
+    /// Opens the double-clicked row. Returns `false` when the first click was not on that row,
+    /// for example because the list was refreshed in between; the click is then a plain press.
     pub fn on_lbutton_dblclk(&mut self, x: f32, y: f32, bounds: RectF) -> bool {
         if self.display_mode == FileDisplayMode::Details {
             let (_hdr, div) = self.hit_test_details_header(x, y, bounds);
@@ -2077,6 +2139,7 @@ impl FileListView {
             }
         }
         if let Some(idx) = self.hit_test_item(x, y, bounds)
+            && self.clicked_index == Some(idx)
             && let Some(item) = self.items.get(idx).cloned()
         {
             if let Some(ref cb) = self.callbacks.on_activate_item {
@@ -2614,7 +2677,9 @@ impl FileListView {
             bounds.bottom - 2.0,
         );
         let track_h = track.height().max(1.0);
-        let thumb_h = ((view_h / content_h) * track_h).clamp(K_SCROLLBAR_MIN_THUMB, track_h);
+        let thumb_h = ((view_h / content_h) * track_h)
+            .max(K_SCROLLBAR_MIN_THUMB)
+            .min(track_h);
         let travel = (track_h - thumb_h).max(0.0);
         let thumb_top = track.top + (self.scroll_y / max_scroll) * travel;
         let bar_w = if self.scrollbar_dragging || self.hovered_scrollbar {
@@ -4678,5 +4743,206 @@ mod tests {
         view.set_items(vec![item("b.txt")], false);
         view.set_items(vec![item("never.txt")], false);
         assert!(view.selected_paths().is_empty());
+    }
+
+    #[test]
+    fn a_very_short_list_still_lays_out_its_scrollbar() {
+        let mut view = FileListView::new();
+        view.set_items(make_items(200), false);
+        for mode in [FileDisplayMode::Details, FileDisplayMode::LargeIcons] {
+            view.set_display_mode(mode);
+            for height in 0..120 {
+                let bounds = RectF::new(0.0, 0.0, 300.0, height as f32);
+                let bar = view.compute_scrollbar(bounds);
+                assert!(bar.thumb.height() <= bar.track.height().max(1.0) + 0.01);
+                let _ = view.on_mouse_move(290.0, height as f32 - 1.0, bounds, 0);
+            }
+        }
+    }
+
+    fn at(view: &FileListView, idx: usize, bounds: RectF) -> (f32, f32) {
+        let r = view.get_item_rect(idx, bounds);
+        (r.left + 60.0, (r.top + r.bottom) * 0.5)
+    }
+
+    fn named(names: &[&str]) -> Vec<ExplorerFileItem> {
+        names
+            .iter()
+            .map(|name| ExplorerFileItem {
+                name: (*name).to_owned(),
+                full_path: format!(r"C:\Dir\{name}"),
+                ..ExplorerFileItem::default()
+            })
+            .collect()
+    }
+
+    fn selected_names(view: &FileListView) -> Vec<&str> {
+        view.selected_items()
+            .iter()
+            .map(|it| it.name.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn releasing_after_a_refresh_selects_the_pressed_file() {
+        let b = RectF::new(0.0, 0.0, 800.0, 400.0);
+        for (rows, expected) in [
+            (vec!["0.txt", "a.txt", "b.txt", "c.txt"], vec!["b.txt"]),
+            // The pressed file is gone: the others stay selected.
+            (vec!["a.txt", "c.txt"], vec!["a.txt", "c.txt"]),
+        ] {
+            let mut view = FileListView::new();
+            view.set_items(named(&["a.txt", "b.txt", "c.txt"]), false);
+            view.select_all();
+            let (x, y) = at(&view, 1, b);
+            view.on_lbutton_down(x, y, b, false, false);
+            view.set_items(named(&rows), true);
+            view.on_lbutton_up(x, y, b, false, false);
+            assert_eq!(selected_names(&view), expected);
+            assert_eq!(view.summary(), view.recompute_summary_oracle());
+        }
+
+        let mut view = FileListView::new();
+        view.set_items(named(&["a.txt", "b.txt", "c.txt"]), false);
+        view.select_all();
+        let (x, y) = at(&view, 0, b);
+        view.on_lbutton_down(x, y, b, false, false);
+        view.sort_in_place(ExplorerSortField::Name, false);
+        view.on_lbutton_up(x, y, b, false, false);
+        assert_eq!(selected_names(&view), ["a.txt"]);
+    }
+
+    #[test]
+    fn a_drag_after_a_refresh_only_starts_from_the_pressed_file() {
+        use std::{cell::RefCell, rc::Rc};
+        let b = RectF::new(0.0, 0.0, 800.0, 400.0);
+        let drag = |change: &dyn Fn(&mut FileListView)| {
+            let dragged = Rc::new(RefCell::new(Vec::new()));
+            let sink = Rc::clone(&dragged);
+            let mut view = FileListView::new();
+            view.callbacks.on_start_drag = Some(Box::new(move |paths| {
+                sink.borrow_mut().extend_from_slice(paths);
+            }));
+            view.set_items(named(&["a.txt", "b.txt", "c.txt"]), false);
+            view.select_index(0, false);
+            view.add_to_selection(1);
+            let (x, y) = at(&view, 1, b);
+            view.on_lbutton_down(x, y, b, false, false);
+            change(&mut view);
+            view.on_mouse_move(x + 40.0, y, b, 1);
+            dragged.take()
+        };
+        assert_eq!(
+            drag(&|view| view.set_items(named(&["0.txt", "a.txt", "b.txt"]), true)),
+            [r"C:\Dir\a.txt", r"C:\Dir\b.txt"]
+        );
+        // The pressed file was deleted.
+        assert!(drag(&|view| view.set_items(named(&["a.txt", "c.txt"]), true)).is_empty());
+        // A finished operation selected its result while the button was down.
+        assert!(
+            drag(&|view| {
+                view.select_when_listed(r"C:\Dir\new.txt");
+                view.set_items(named(&["a.txt", "b.txt", "new.txt"]), true);
+            })
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_marquee_keeps_its_starting_selection_by_file_across_a_refresh() {
+        let b = RectF::new(0.0, 0.0, 800.0, 400.0);
+        let mut view = FileListView::new();
+        view.set_items(named(&["a.txt", "b.txt", "c.txt"]), false);
+        view.select_index(1, false);
+        view.on_lbutton_down(300.0, 380.0, b, true, false);
+        view.set_items(named(&["0.txt", "a.txt", "b.txt", "c.txt"]), true);
+        view.on_mouse_move(320.0, 370.0, b, 1);
+        assert_eq!(selected_names(&view), ["b.txt"]);
+        // Another folder ends the marquee.
+        view.set_items(named(&["x.txt", "y.txt"]), false);
+        view.on_mouse_move(320.0, 40.0, b, 1);
+        assert!(view.selected_paths().is_empty());
+    }
+
+    #[test]
+    fn a_double_click_only_opens_the_row_of_its_first_click() {
+        use std::{cell::RefCell, rc::Rc};
+        let b = RectF::new(0.0, 0.0, 800.0, 400.0);
+        let opened = Rc::new(RefCell::new(Vec::new()));
+        let sink = Rc::clone(&opened);
+        let mut view = FileListView::new();
+        view.callbacks.on_activate_item = Some(Box::new(move |item| {
+            sink.borrow_mut().push(item.name.clone());
+        }));
+        let click = |view: &mut FileListView, x, y| {
+            view.on_lbutton_down(x, y, b, false, false);
+            view.on_lbutton_up(x, y, b, false, false);
+        };
+        view.set_items(named(&["a.txt", "b.txt"]), false);
+        let (x, y) = at(&view, 1, b);
+        click(&mut view, x, y);
+        assert!(view.on_lbutton_dblclk(x, y, b));
+        click(&mut view, x, y);
+        view.set_items(named(&["0.txt", "a.txt", "b.txt"]), true);
+        assert!(!view.on_lbutton_dblclk(x, y, b));
+        click(&mut view, x, y);
+        view.set_items(named(&["other.txt", "folder.txt"]), false);
+        assert!(!view.on_lbutton_dblclk(x, y, b));
+        assert_eq!(opened.take(), ["b.txt"]);
+        // More search results arrive while the file stays where it is.
+        click(&mut view, x, y);
+        view.set_items(named(&["other.txt", "folder.txt", "more.txt"]), false);
+        assert!(view.on_lbutton_dblclk(x, y, b));
+        assert_eq!(opened.take(), ["folder.txt"]);
+    }
+
+    #[test]
+    fn ending_a_rename_leaves_the_focus_where_the_user_put_it() {
+        // SAFETY: Creates hidden windows owned by this thread.
+        let create = |class: &str, style, parent| unsafe {
+            CreateWindowExW(
+                Default::default(),
+                &HSTRING::from(class),
+                None,
+                style,
+                0,
+                0,
+                400,
+                300,
+                parent,
+                None,
+                None,
+                None,
+            )
+            .expect("test window")
+        };
+        let parent = create("STATIC", Default::default(), None);
+        let address = create("EDIT", WS_CHILD, Some(parent));
+        // SAFETY: Reads this thread's focus window.
+        let focus = || unsafe { GetFocus() };
+        let bounds = RectF::new(0.0, 0.0, 400.0, 300.0);
+        let mut view = FileListView::new();
+        view.set_items(make_items(3), false);
+        view.select_index(1, false);
+
+        assert!(view.begin_inline_rename(parent, bounds, 1.0, false));
+        assert_eq!(focus(), view.rename_edit_hwnd());
+        // SAFETY: `address` is a live window of this thread.
+        unsafe {
+            let _ = SetFocus(Some(address));
+        }
+        view.process_pending_rename_actions();
+        assert!(!view.is_renaming());
+        assert_eq!(focus(), address);
+
+        assert!(view.begin_inline_rename(parent, bounds, 1.0, false));
+        view.cancel_inline_rename();
+        assert_eq!(focus(), parent, "Escape returns to the list");
+
+        drop(view);
+        // SAFETY: Destroys the windows created above.
+        unsafe {
+            DestroyWindow(parent).expect("destroy test window");
+        }
     }
 }

@@ -411,6 +411,16 @@ fn limit_preview_lines(result: &mut PreviewResult, byte_truncated: bool) {
     result.truncated = byte_truncated;
 }
 
+/// Length of `bytes` without a UTF-8 character that was cut off at the end. Text in another
+/// encoding keeps its full length unless its last bytes look like such a character.
+#[must_use]
+pub fn complete_utf8_len(bytes: &[u8]) -> usize {
+    match std::str::from_utf8(bytes) {
+        Err(e) if e.error_len().is_none() => e.valid_up_to(),
+        _ => bytes.len(),
+    }
+}
+
 /// Decodes raw bytes using BOM detection (`UTF-8`, `UTF-16 LE`, `UTF-16 BE`),
 /// strict `UTF-8`, or single-byte Latin-1/ACP fallback, enforcing the 4000-line ceiling.
 #[must_use]

@@ -48,12 +48,13 @@ use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, CoTask
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
     LIST_VIEW_ITEM_STATE_FLAGS, LVCF_FMT, LVCF_TEXT, LVCF_WIDTH, LVCFMT_LEFT, LVCOLUMNW,
-    LVIF_STATE, LVIF_TEXT, LVITEMW, LVM_DELETEALLITEMS, LVM_GETNEXTITEM, LVM_INSERTCOLUMNW,
-    LVM_INSERTITEMW, LVM_SETBKCOLOR, LVM_SETCOLUMNWIDTH, LVM_SETEXTENDEDLISTVIEWSTYLE,
-    LVM_SETITEMSTATE, LVM_SETITEMTEXTW, LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR, LVNI_SELECTED,
-    LVS_EX_CHECKBOXES, LVS_EX_FULLROWSELECT, LVS_REPORT, LVS_SHOWSELALWAYS, LVS_SINGLESEL, NMHDR,
-    NMITEMACTIVATE, NMLISTVIEW, NMLVKEYDOWN, TCIF_TEXT, TCITEMW, TCM_GETCURSEL, TCM_INSERTITEMW,
-    TCM_SETCURSEL, TCN_SELCHANGE, WC_LISTVIEWW, WC_TABCONTROLW,
+    LVIF_STATE, LVIF_TEXT, LVIS_FOCUSED, LVIS_SELECTED, LVITEMW, LVM_DELETEALLITEMS,
+    LVM_GETNEXTITEM, LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETBKCOLOR, LVM_SETCOLUMNWIDTH,
+    LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMSTATE, LVM_SETITEMTEXTW, LVM_SETTEXTBKCOLOR,
+    LVM_SETTEXTCOLOR, LVNI_SELECTED, LVS_EX_CHECKBOXES, LVS_EX_FULLROWSELECT, LVS_REPORT,
+    LVS_SHOWSELALWAYS, LVS_SINGLESEL, NMHDR, NMITEMACTIVATE, NMLISTVIEW, NMLVKEYDOWN, TCIF_TEXT,
+    TCITEMW, TCM_GETCURSEL, TCM_INSERTITEMW, TCM_SETCURSEL, TCN_SELCHANGE, WC_LISTVIEWW,
+    WC_TABCONTROLW,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, SetFocus, VK_CONTROL, VK_ESCAPE, VK_F2, VK_MENU, VK_RETURN, VK_SHIFT,
@@ -1116,6 +1117,31 @@ fn lv_set_check(lv: HWND, row: usize, checked: bool) {
     }
 }
 
+/// Makes `row` the only selected row.
+fn lv_select_row(lv: HWND, row: usize) {
+    if lv.0.is_null() {
+        return;
+    }
+    let state = LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0);
+    // `WPARAM(-1)` addresses every row.
+    for (target, state) in [(usize::MAX, LIST_VIEW_ITEM_STATE_FLAGS(0)), (row, state)] {
+        let mut item = LVITEMW {
+            stateMask: LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0),
+            state,
+            ..Default::default()
+        };
+        // SAFETY: `item` is a live `LVITEMW` for the duration of the synchronous message.
+        unsafe {
+            let _ = SendMessageW(
+                lv,
+                LVM_SETITEMSTATE,
+                Some(WPARAM(target)),
+                Some(LPARAM((&raw mut item) as isize)),
+            );
+        }
+    }
+}
+
 fn lv_get_check(lv: HWND, row: usize) -> bool {
     const LVM_GETITEMSTATE_MSG: u32 = 0x102C;
     // SAFETY: Reading `LVIS_STATEIMAGEMASK` bits from `SysListView32` row.
@@ -1913,6 +1939,8 @@ impl SettingsInner {
         if self.volume_list.0.is_null() {
             return;
         }
+        // Rebuilding the rows drops the selection that the buttons below the list act on.
+        let selected = lv_selected_index(self.volume_list);
         self.updating_volume_list = true;
         // SAFETY: Updating `SysListView32` volume list rows and checkboxes.
         unsafe {
@@ -1928,7 +1956,11 @@ impl SettingsInner {
             lv_insert_row(self.volume_list, i, &[&v.display_name, &status]);
             lv_set_check(self.volume_list, i, v.indexed);
         }
+        if let Some(row) = selected.filter(|&row| row < self.volumes.len()) {
+            lv_select_row(self.volume_list, row);
+        }
         self.updating_volume_list = false;
+        self.update_status_explanation(selected.unwrap_or(0));
     }
 
     fn update_volume_status_row(&self, row: usize) {
@@ -2020,8 +2052,6 @@ impl SettingsInner {
         }
         self.volume_status_received = true;
         self.update_volume_list();
-        let sel = lv_selected_index(self.volume_list).unwrap_or(0);
-        self.update_status_explanation(sel);
     }
 
     fn update_status_explanation(&self, volume_idx: usize) {
@@ -2371,22 +2401,48 @@ impl SettingsInner {
         let Some(path) = self.pick_folder("Select Folder for Indexing Rule") else {
             return;
         };
-        let selected_vol = lv_selected_index(self.volume_list);
-        let mut volume_key = selected_vol
-            .and_then(|sel| self.volumes.get(sel))
-            .map(|v| v.path.clone())
+        // SAFETY: Reading `Exclude` rule checkbox state.
+        let include = unsafe {
+            SendMessageW(
+                self.exclude_rule_check,
+                BM_GETCHECK,
+                Some(WPARAM(0)),
+                Some(LPARAM(0)),
+            )
+            .0 as usize
+                != BST_CHECKED_VAL
+        };
+        if !self.add_rule_for_folder(path, include) {
+            let text_w = to_wide_null("This folder is not on a drive that can be indexed.");
+            let title_w = to_wide_null("Add Rule");
+            // SAFETY: Both strings are NUL-terminated and outlive the modal call.
+            unsafe {
+                let _ = MessageBoxW(
+                    Some(self.dialog),
+                    PCWSTR(text_w.as_ptr()),
+                    PCWSTR(title_w.as_ptr()),
+                    MB_OK | MB_ICONWARNING,
+                );
+            }
+        }
+    }
+
+    /// Adds a rule to the drive that holds `path`, whichever drive is selected: rules of any
+    /// other drive never apply to the folder. Returns `false` when no listed drive holds it.
+    fn add_rule_for_folder(&mut self, path: String, include: bool) -> bool {
+        let root = std::path::Path::new(&path)
+            .ancestors()
+            .last()
+            .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
-        if volume_key.is_empty() {
-            let root = std::path::Path::new(&path)
-                .ancestors()
-                .last()
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            volume_key = root;
-        }
-        if volume_key.is_empty() {
-            return;
-        }
+        let Some(volume) = self
+            .volumes
+            .iter()
+            .position(|v| windows_path_equal(&v.path, &root))
+        else {
+            return false;
+        };
+        let volume_key = self.volumes[volume].path.clone();
 
         let vs_idx = match self
             .settings_draft
@@ -2405,17 +2461,6 @@ impl SettingsInner {
             }
         };
 
-        // SAFETY: Reading `Exclude` rule checkbox state.
-        let include = unsafe {
-            SendMessageW(
-                self.exclude_rule_check,
-                BM_GETCHECK,
-                Some(WPARAM(0)),
-                Some(LPARAM(0)),
-            )
-            .0 as usize
-                != BST_CHECKED_VAL
-        };
         let rules = &mut self.settings_draft.indexing[vs_idx].rules;
         if !rules
             .iter()
@@ -2423,7 +2468,9 @@ impl SettingsInner {
         {
             rules.push(DirectoryRule { path, include });
         }
+        lv_select_row(self.volume_list, volume);
         self.update_rule_list();
+        true
     }
 
     fn begin_category_edit(&mut self, row: usize, col: usize) {
@@ -3102,14 +3149,11 @@ unsafe extern "system" fn settings_wnd_proc(
                     }
                     if hdr.idFrom == K_VOLUME_LIST_ID && hdr.code == K_LVN_ITEMCHANGED {
                         let nmlv = &*(lparam.0 as *const NMLISTVIEW);
-                        if nmlv.iItem >= 0 {
+                        if nmlv.iItem >= 0 && !inner.updating_volume_list {
                             let row = nmlv.iItem as usize;
                             let state_changed = (nmlv.uChanged & LVIF_STATE).0 != 0
                                 && ((nmlv.uNewState ^ nmlv.uOldState) & 0xF000) != 0;
-                            if state_changed
-                                && !inner.updating_volume_list
-                                && row < inner.volumes.len()
-                            {
+                            if state_changed && row < inner.volumes.len() {
                                 let checked = ((nmlv.uNewState >> 12) & 0xF) == 2;
                                 let vol_path = inner.volumes[row].path.clone();
                                 inner.volumes[row].indexed = checked;
@@ -3652,5 +3696,54 @@ mod tests {
         let persisted = load_settings_from_path(&s_str, false, None);
         assert_eq!(persisted.preferred_terminal, "Command Prompt");
         assert!(persisted.indexing.iter().any(|v| v.key == r"Y:\"));
+    }
+
+    fn two_drives() -> SettingsDialog {
+        let mut dialog = SettingsDialog::new(BridgeHwnd(0));
+        dialog.inner.settings_draft = default_settings();
+        dialog.inner.settings_draft.indexing.clear();
+        dialog.inner.volumes = [r"C:\", r"D:\"]
+            .map(|root| VolumeToggle {
+                path: root.to_owned(),
+                display_name: root.to_owned(),
+                indexed: false,
+                in_selection: false,
+            })
+            .into();
+        dialog
+    }
+
+    #[test]
+    fn a_rule_is_added_to_the_drive_that_holds_its_folder() {
+        let mut dialog = two_drives();
+        let inner = &mut dialog.inner;
+        inner.ensure_dialog();
+        inner.volumes = two_drives().inner.volumes.clone();
+        inner.settings_draft.indexing.clear();
+        inner.update_volume_list();
+        lv_select_row(inner.volume_list, 0);
+
+        assert!(inner.add_rule_for_folder(r"d:\Build".to_owned(), false));
+        assert_eq!(inner.settings_draft.indexing.len(), 1);
+        let volume = &inner.settings_draft.indexing[0];
+        assert_eq!(volume.key, r"D:\");
+        assert_eq!(volume.rules[0].path, r"d:\Build");
+        // The rule is visible: its drive became the selected one.
+        assert_eq!(lv_selected_index(inner.volume_list), Some(1));
+
+        assert!(!inner.add_rule_for_folder(r"\\server\share\x".to_owned(), false));
+        assert_eq!(inner.settings_draft.indexing.len(), 1);
+    }
+
+    #[test]
+    fn a_status_update_keeps_the_selected_drive() {
+        let mut dialog = two_drives();
+        let inner = &mut dialog.inner;
+        inner.ensure_dialog();
+        inner.volumes = two_drives().inner.volumes.clone();
+        inner.update_volume_list();
+        lv_select_row(inner.volume_list, 1);
+        inner.apply_volume_statuses(Vec::new());
+        assert_eq!(lv_selected_index(inner.volume_list), Some(1));
     }
 }

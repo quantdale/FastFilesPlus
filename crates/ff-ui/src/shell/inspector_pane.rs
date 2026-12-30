@@ -623,7 +623,9 @@ impl ExplorerInspectorPane {
             viewport.bottom - 4.0,
         );
         let track_h = track_rect.height().max(1.0);
-        let thumb_h = (track_h * (view_h / content_h.max(view_h))).clamp(28.0, track_h);
+        let thumb_h = (track_h * (view_h / content_h.max(view_h)))
+            .max(28.0)
+            .min(track_h);
         let travel = (track_h - thumb_h).max(1.0);
         let top = track_rect.top + (scroll_y / max_scroll).clamp(0.0, 1.0) * travel;
         let thumb_rect = RectF::new(
@@ -1965,5 +1967,20 @@ impl ExplorerInspectorPane {
             return true;
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_very_short_pane_still_lays_out_its_scrollbar() {
+        let pane = ExplorerInspectorPane::new();
+        for height in 0..60 {
+            let viewport = RectF::new(0.0, 0.0, 200.0, height as f32);
+            let bar = pane.compute_scrollbar(viewport, 0.0, 900.0);
+            assert!(bar.thumb_rect.height() <= bar.track_rect.height().max(1.0) + 0.01);
+        }
     }
 }
