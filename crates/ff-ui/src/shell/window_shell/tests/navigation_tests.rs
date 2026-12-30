@@ -1,6 +1,20 @@
 //! Searches, tabs, panes and settings as the user moves around (S5-S7, S10-S12).
 
+use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
 use super::*;
+
+/// Runs `check` on the shell of a hidden window, which has the real text boxes and timers.
+fn with_window(check: impl FnOnce(&mut WindowShell)) {
+    let tmp = TempDir::new().expect("tempdir");
+    let hwnd = WindowShell::create(tmp.path().to_str(), SW_HIDE.0).expect("window");
+    // SAFETY: `hwnd` is a live shell window created on this thread.
+    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowShell;
+    // SAFETY: The window owns the shell until it is destroyed below.
+    check(unsafe { &mut *ptr });
+    // SAFETY: Destroying the window created above on its own thread.
+    unsafe { DestroyWindow(hwnd) }.expect("destroy");
+}
 
 fn search(shell: &mut WindowShell, query: &str) {
     shell.chrome.set_search_text(query, false);
@@ -62,4 +76,45 @@ fn going_nowhere_keeps_the_search_on_screen() {
     }
     shell.execute_action(ShellAction::NavigatePath("This PC".to_owned()));
     assert_eq!(shell.effective_active_view_kind(), ExplorerViewKind::ThisPc);
+}
+
+#[test]
+fn the_search_box_shows_the_search_of_the_active_pane() {
+    with_window(|shell| {
+        shell.workspace.enable_dual_pane();
+        search(shell, "report");
+        shell.focus_region = FocusRegion::CenterView;
+        assert!(shell.handle_global_shortcut(VK_F6.0, false));
+        assert_eq!(shell.workspace.active_pane_index(), 1);
+        assert_eq!(shell.chrome.search_text(), "");
+
+        shell.recompute_layout();
+        let (hwnd, rect) = (shell.hwnd, shell.left_pane_rect);
+        let scale = shell.renderer.dpi_scale().max(1.0);
+        let at = |v: f32| (v * scale) as isize & 0xFFFF;
+        let point = LPARAM(at(rect.left + 20.0) | (at(rect.bottom - 20.0) << 16));
+        for message in [WM_LBUTTONDOWN, WM_LBUTTONUP] {
+            shell.handle_message(hwnd, message, WPARAM(0), point);
+        }
+        assert_eq!(shell.workspace.active_pane_index(), 0);
+        assert_eq!(shell.chrome.search_text(), "report");
+    });
+}
+
+#[test]
+fn a_search_does_not_follow_into_another_tab_or_layout() {
+    with_window(|shell| {
+        shell.workspace.start_at(NavigationLocation::home());
+        shell.workspace.enable_dual_pane();
+        shell.workspace.activate_pane(1);
+        search(shell, "report");
+        shell.workspace.activate_pane(0);
+        shell.execute_action(ShellAction::NewTab(None));
+        assert!(!shell.panes[1].search_state.active);
+
+        search(shell, "report");
+        shell.execute_action(ShellAction::ToggleSplitPane);
+        assert!(!shell.panes[0].search_state.active);
+        assert_eq!(shell.chrome.search_text(), "");
+    });
 }

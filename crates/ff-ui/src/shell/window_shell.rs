@@ -2042,7 +2042,7 @@ impl WindowShell {
             ShellAction::NavigatePath(raw) => self.navigate_to_input(&raw),
             ShellAction::ShowBreadcrumbMenu(path, pt) => self.show_breadcrumb_popup(&path, pt),
             ShellAction::SelectTab(idx) => {
-                self.clear_active_search();
+                self.clear_all_searches();
                 if self.workspace.switch_tab(idx) {
                     self.invalidate_all_pane_async_work();
                     self.sync_ui_to_active_context(true);
@@ -2053,14 +2053,14 @@ impl WindowShell {
                     self.close_window();
                     return;
                 }
-                self.clear_active_search();
+                self.clear_all_searches();
                 if self.workspace.close_tab(idx) {
                     self.invalidate_all_pane_async_work();
                     self.sync_ui_to_active_context(true);
                 }
             }
             ShellAction::NewTab(opt_path) => {
-                self.clear_active_search();
+                self.clear_all_searches();
                 match opt_path {
                     Some(p) if !p.eq_ignore_ascii_case("home") => self.workspace.open_path_tab(p),
                     _ => self.workspace.open_home_tab(),
@@ -2088,6 +2088,7 @@ impl WindowShell {
                 self.request_repaint();
             }
             ShellAction::ToggleSplitPane => {
+                self.clear_all_searches();
                 if self.workspace.is_dual_pane() {
                     self.workspace.disable_dual_pane();
                 } else {
@@ -2399,13 +2400,37 @@ impl WindowShell {
     }
 
     fn clear_active_search(&mut self) {
+        if self.clear_pane_search(self.workspace.active_pane_index().min(1)) {
+            self.chrome.set_search_text("", false);
+            self.recompute_layout();
+        }
+    }
+
+    /// Ends the searches of both panes, which all tabs share.
+    fn clear_all_searches(&mut self) {
+        self.clear_pane_search(0);
+        self.clear_pane_search(1);
+        self.show_active_pane_search();
+    }
+
+    /// Makes the search box and the search strip show the search of the active pane.
+    fn show_active_pane_search(&mut self) {
         let pane_idx = self.workspace.active_pane_index().min(1);
+        let query = &self.panes[pane_idx].search_state.query;
+        if self.chrome.search_text().trim() != query {
+            self.chrome.set_search_text(query, false);
+        }
+        self.recompute_layout();
+    }
+
+    /// Ends the search of a pane; `false` when it had none.
+    fn clear_pane_search(&mut self, pane_idx: usize) -> bool {
         let was_active = self.panes[pane_idx].search_state.active
             || !self.panes[pane_idx].search_state.query.is_empty()
             || self.panes[pane_idx].last_search_request_id != 0
             || self.panes[pane_idx].active_search.is_some();
         if !was_active {
-            return;
+            return false;
         }
         self.cancel_pane_search_work(pane_idx);
         self.panes[pane_idx].explicit_search_scope = None;
@@ -2419,8 +2444,7 @@ impl WindowShell {
             .file_list
             .set_search_mode(false, "", false);
         self.panes[pane_idx].file_list.set_loading(false);
-        self.chrome.set_search_text("", false);
-        self.recompute_layout();
+        true
     }
 
     /// Leaves a search on screen unless there is somewhere to go: its rows belong to it.
@@ -3822,11 +3846,13 @@ impl WindowShell {
             "navigation.duplicate-tab" => {
                 let idx = self.workspace.active_tab_index();
                 if self.workspace.duplicate_tab(idx) {
+                    self.clear_all_searches();
                     self.sync_ui_to_active_context(true);
                 }
             }
             "tabs.reopen" | "navigation.reopen-tab" => {
                 if self.workspace.reopen_closed_tab() {
+                    self.clear_all_searches();
                     self.sync_ui_to_active_context(true);
                 }
             }
@@ -4143,6 +4169,7 @@ impl WindowShell {
                 }
             }
             if self.workspace.active_pane_index().min(1) != prev_pane {
+                self.show_active_pane_search();
                 self.mark_or_refresh_uia_structure(false);
                 self.notify_uia_event(UiaEventKind::StructureChanged);
             } else {
@@ -5608,6 +5635,7 @@ impl WindowShell {
         if muts.is_empty() {
             return;
         }
+        let prev_pane = self.workspace.active_pane_index().min(1);
         let tabs = self.build_tab_infos();
         let mut any_changed = false;
         let mut structure_changed = false;
@@ -5876,6 +5904,9 @@ impl WindowShell {
                     }
                 },
             }
+        }
+        if self.workspace.active_pane_index().min(1) != prev_pane {
+            self.show_active_pane_search();
         }
         self.drain_actions();
         if any_changed {
@@ -6871,6 +6902,7 @@ impl WindowShell {
                 }
                 self.drain_actions();
                 if self.workspace.active_pane_index().min(1) != prev_pane {
+                    self.show_active_pane_search();
                     self.mark_or_refresh_uia_structure(false);
                     self.notify_uia_event(UiaEventKind::StructureChanged);
                     self.notify_uia_event(UiaEventKind::FocusChanged);
@@ -7005,6 +7037,7 @@ impl WindowShell {
                                     .on_rbutton_down(x, y, self.left_pane_rect);
                         }
                         if self.workspace.active_pane_index().min(1) != prev_pane {
+                            self.show_active_pane_search();
                             self.mark_or_refresh_uia_structure(false);
                             self.notify_uia_event(UiaEventKind::StructureChanged);
                             self.notify_uia_event(UiaEventKind::FocusChanged);
