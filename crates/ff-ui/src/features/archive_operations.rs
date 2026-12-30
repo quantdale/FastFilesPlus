@@ -760,6 +760,13 @@ fn extract_tar_reader<R: Read>(
             .map_err(|e| e.to_string())?
             .to_string_lossy()
             .into_owned();
+        if let Ok(Some(mut extensions)) = entry.pax_extensions()
+            && extensions.any(|e| e.is_ok_and(|e| e.key_bytes().starts_with(b"GNU.sparse.")))
+        {
+            return Err(format!(
+                "This TAR stores a sparse file in a form that is not supported: {raw_path}"
+            ));
+        }
         total_name_bytes = total_name_bytes.saturating_add(raw_path.len());
         if total_name_bytes > K_MAX_METADATA_LISTING_BYTES {
             return Err("Archive metadata exceeds 32 MiB safety limit.".to_owned());
@@ -772,7 +779,7 @@ fn extract_tar_reader<R: Read>(
         ensure_within_root(extract_dir, &target)?;
         if entry_type.is_dir() {
             ensure_extract_dir(extract_dir, &target)?;
-        } else if entry_type.is_file() {
+        } else if entry_type.is_file() || entry_type.is_contiguous() || entry_type.is_gnu_sparse() {
             if let Some(parent) = target.parent() {
                 ensure_extract_dir(extract_dir, parent)?;
             }
@@ -1594,6 +1601,73 @@ mod tests {
             fs::read(gz_out.join("single.bin").join("keep.txt")).expect("gz sentinel"),
             b"GZ_KEEP"
         );
+    }
+
+    /// Sparse and contiguous entries hold ordinary file data under another type letter.
+    #[test]
+    fn sparse_and_contiguous_tar_entries_are_extracted() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let extract = |name: &str, bytes: &[u8]| {
+            let path = dir.path().join(name);
+            fs::write(&path, bytes).expect("archive");
+            extract_archive_sync(
+                &path.to_string_lossy(),
+                &dir.path().to_string_lossy(),
+                &AtomicBool::new(false),
+            )
+        };
+
+        // 1024 bytes in the file, of which only the last 512 are stored.
+        let mut sparse = tar::Header::new_gnu();
+        sparse.set_entry_type(tar::EntryType::GNUSparse);
+        sparse.set_path("sparse.bin").expect("name");
+        sparse.set_size(512);
+        {
+            let gnu = sparse.as_gnu_mut().expect("gnu header");
+            gnu.sparse[0].offset.copy_from_slice(b"00000001000\0");
+            gnu.sparse[0].numbytes.copy_from_slice(b"00000001000\0");
+            gnu.realsize.copy_from_slice(b"00000002000\0");
+        }
+        sparse.set_cksum();
+        let mut contiguous = tar::Header::new_gnu();
+        contiguous.set_entry_type(tar::EntryType::Continuous);
+        contiguous.set_path("contiguous.bin").expect("name");
+        contiguous.set_size(4);
+        contiguous.set_cksum();
+        let mut builder = tar::Builder::new(Vec::new());
+        builder
+            .append(&sparse, [7u8; 512].as_slice())
+            .expect("sparse");
+        builder
+            .append(&contiguous, b"data".as_slice())
+            .expect("contiguous");
+        let done = extract("kinds.tar", &builder.into_inner().expect("tar"));
+        assert!(done.succeeded, "{}", done.summary);
+        let out = PathBuf::from(&done.output_path);
+        let mut expected = vec![0u8; 512];
+        expected.extend([7u8; 512]);
+        assert_eq!(fs::read(out.join("sparse.bin")).expect("sparse"), expected);
+        assert_eq!(
+            fs::read(out.join("contiguous.bin")).expect("contiguous"),
+            b"data"
+        );
+
+        // The PAX form of a sparse file stores a map before the data. Written out as it is,
+        // the file would be silently wrong.
+        let mut builder = tar::Builder::new(Vec::new());
+        builder
+            .append_pax_extensions([("GNU.sparse.major", b"1".as_slice())])
+            .expect("pax");
+        let mut header = tar::Header::new_ustar();
+        header.set_size(4);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, "GNUSparseFile.0/a.bin", b"map!".as_slice())
+            .expect("entry");
+        let refused = extract("pax.tar", &builder.into_inner().expect("tar"));
+        assert!(!refused.succeeded);
+        assert!(refused.summary.contains("sparse"), "{}", refused.summary);
+        assert!(!dir.path().join("pax").exists());
     }
 
     /// Several gzip members in a row are one file; stopping at the first loses the rest.
