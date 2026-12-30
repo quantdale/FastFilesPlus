@@ -926,7 +926,10 @@ mod drive_icon_tests {
         let resolved = |cache: &IconCache, name: &str, count: u64| {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
             while cache.state.2.resolutions_started.load(Ordering::Relaxed) < count {
-                assert!(std::time::Instant::now() < deadline, "{name} was not resolved");
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "{name} was not resolved"
+                );
                 cache.prefetch(name);
                 std::thread::sleep(std::time::Duration::from_millis(20));
             }
