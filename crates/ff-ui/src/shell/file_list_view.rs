@@ -2614,7 +2614,9 @@ impl FileListView {
             bounds.bottom - 2.0,
         );
         let track_h = track.height().max(1.0);
-        let thumb_h = ((view_h / content_h) * track_h).clamp(K_SCROLLBAR_MIN_THUMB, track_h);
+        let thumb_h = ((view_h / content_h) * track_h)
+            .max(K_SCROLLBAR_MIN_THUMB)
+            .min(track_h);
         let travel = (track_h - thumb_h).max(0.0);
         let thumb_top = track.top + (self.scroll_y / max_scroll) * travel;
         let bar_w = if self.scrollbar_dragging || self.hovered_scrollbar {
@@ -4678,5 +4680,20 @@ mod tests {
         view.set_items(vec![item("b.txt")], false);
         view.set_items(vec![item("never.txt")], false);
         assert!(view.selected_paths().is_empty());
+    }
+
+    #[test]
+    fn a_very_short_list_still_lays_out_its_scrollbar() {
+        let mut view = FileListView::new();
+        view.set_items(make_items(200), false);
+        for mode in [FileDisplayMode::Details, FileDisplayMode::LargeIcons] {
+            view.set_display_mode(mode);
+            for height in 0..120 {
+                let bounds = RectF::new(0.0, 0.0, 300.0, height as f32);
+                let bar = view.compute_scrollbar(bounds);
+                assert!(bar.thumb.height() <= bar.track.height().max(1.0) + 0.01);
+                let _ = view.on_mouse_move(290.0, height as f32 - 1.0, bounds, 0);
+            }
+        }
     }
 }

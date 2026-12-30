@@ -232,7 +232,9 @@ impl ScrollbarState {
         let tr = self.track_rect();
         let tr_h = (tr.bottom - tr.top).max(1.0);
         let vp_h = (self.viewport.bottom - self.viewport.top).max(1.0);
-        let thumb_h = ((vp_h / self.content_height.max(1.0)) * tr_h).clamp(24.0, tr_h);
+        let thumb_h = ((vp_h / self.content_height.max(1.0)) * tr_h)
+            .max(24.0)
+            .min(tr_h);
         let ratio = if self.max_scroll_y > 0.0 {
             self.scroll_y / self.max_scroll_y
         } else {
@@ -3243,6 +3245,16 @@ fn find_node_by_path(
 mod tests {
     use super::*;
     use ff_ui_core::storage::{K_STORAGE_FLAG_ALLOCATED_KNOWN, K_STORAGE_FLAG_DIR, StorageNode};
+
+    #[test]
+    fn scrollbar_thumb_fits_a_very_short_view() {
+        for height in 0..60 {
+            let mut bar = ScrollbarState::default();
+            bar.set_metrics(RectF::new(0.0, 0.0, 300.0, height as f32), 5000.0);
+            let thumb = bar.thumb_rect();
+            assert!(thumb.top >= 0.0 && thumb.bottom <= (height as f32).max(1.0) + 0.01);
+        }
+    }
 
     #[test]
     fn toolbar_always_ends_inside_the_view() {
