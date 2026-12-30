@@ -555,7 +555,7 @@ impl FoundPath {
     /// The same for an item picked in a view. One that needs a sign-in counts as a file, so that
     /// Windows is asked to open it and can say so.
     fn look_up_picked(path: &str) -> Self {
-        const REFUSALS: [i32; 7] = [5, 86, 1219, 1244, 1326, 1327, 1331];
+        const REFUSALS: [i32; 10] = [5, 86, 1219, 1244, 1326, 1327, 1330, 1331, 1907, 1909];
         let found = Self::look_up(path);
         if found == Self::Nothing
             && let Err(error) = std::fs::symlink_metadata(path)
@@ -643,7 +643,7 @@ enum ShellAction {
     FileContextMenu(Option<usize>, ScreenPoint, usize),
     PathContextMenu(String, ScreenPoint),
     /// A network path that was typed or picked has been looked up.
-    PathLookedUp(PathLookup, FoundPath),
+    PathLookedUp(Arc<PathLookup>, FoundPath),
     RenameItem(ExplorerFileItem, String),
     TogglePin(String, bool),
     InspectorSetMode(InspectorPaneMode),
@@ -905,7 +905,7 @@ pub struct WindowShell {
     tracking_mouse_leave: bool,
     marquee_timer_active: bool,
     /// The network path, typed or picked, that is being looked up; a later navigation takes its place.
-    path_lookup: Option<PathLookup>,
+    path_lookup: Option<Arc<PathLookup>>,
     shortcuts: ShortcutMap,
     drop_target: Option<IDropTarget>,
 
@@ -2177,7 +2177,12 @@ impl WindowShell {
                     self.close_window();
                     return;
                 }
+                // Closing another tab leaves the user where the path was typed.
+                let lookup = self
+                    .path_lookup
+                    .take_if(|_| idx != self.workspace.active_tab_index());
                 self.clear_all_searches();
+                self.path_lookup = lookup;
                 if self.workspace.close_tab(idx) {
                     self.invalidate_all_pane_async_work();
                     self.sync_ui_to_active_context(true);
@@ -2697,15 +2702,15 @@ impl WindowShell {
     }
 
     fn start_path_lookup(&mut self, path: String, is_picked: bool, look_up: fn(&str) -> FoundPath) {
-        let lookup = PathLookup {
+        let lookup = Arc::new(PathLookup {
             path,
             pane_idx: self.workspace.active_pane_index().min(1),
             from: location_of(self.workspace.active_context()),
             is_picked,
-        };
+        });
         let actions = Arc::clone(&self.actions);
         let hwnd = self.hwnd.0 as usize;
-        let asked = lookup.clone();
+        let asked = Arc::clone(&lookup);
         let started = WorkerPool::path_lookups().start("ff-path-lookup", move || {
             let found = look_up(&asked.path);
             if let Ok(mut actions) = actions.lock() {
@@ -2748,8 +2753,12 @@ impl WindowShell {
     }
 
     /// Opens what was found, unless the user has gone elsewhere since.
-    fn finish_path_lookup(&mut self, lookup: &PathLookup, found: FoundPath) {
-        let is_awaited = self.path_lookup.as_ref() == Some(lookup);
+    fn finish_path_lookup(&mut self, lookup: &Arc<PathLookup>, found: FoundPath) {
+        // Retrying the same path from the same pane still creates a distinct request.
+        let is_awaited = self
+            .path_lookup
+            .as_ref()
+            .is_some_and(|pending| Arc::ptr_eq(pending, lookup));
         if is_awaited {
             self.drop_path_lookup();
         }
@@ -9856,6 +9865,19 @@ mod tests {
         let opened = location_of(shell.workspace.active_context());
         assert_eq!(opened.path(), r"\\server\share");
 
+        // A retry from the same location must ignore the first request's late failure.
+        shell.start_path_lookup(r"\\server\retry".to_owned(), false, |_| FoundPath::Nothing);
+        let stale = shell.path_lookup.clone().unwrap();
+        shell.start_path_lookup(r"\\server\retry".to_owned(), false, |_| FoundPath::Folder);
+        shell.finish_path_lookup(&stale, FoundPath::Nothing);
+        assert!(shell.path_lookup.is_some());
+        answer(&mut shell);
+        answer(&mut shell);
+        assert_eq!(
+            location_of(shell.workspace.active_context()).path(),
+            r"\\server\retry"
+        );
+
         // Whoever has gone elsewhere stays there.
         shell.start_path_lookup(r"\\server\late".to_owned(), false, |_| FoundPath::Folder);
         shell.navigate_to_input("This PC", true);
@@ -9870,6 +9892,14 @@ mod tests {
         shell.workspace.navigate(elsewhere.clone());
         answer(&mut shell);
         assert_eq!(location_of(shell.workspace.active_context()), elsewhere);
+
+        // Closing another tab is no reason to forget the path.
+        shell.start_path_lookup(r"\\server\share".to_owned(), false, |_| FoundPath::Folder);
+        shell.execute_action(ShellAction::CloseTab(0));
+        answer(&mut shell);
+        let opened = location_of(shell.workspace.active_context());
+        assert_eq!(opened.path(), r"\\server\share");
+        shell.workspace.navigate(elsewhere.clone());
 
         shell.start_path_lookup(r"\\server\search".to_owned(), false, |_| FoundPath::Folder);
         shell.on_search_query_changed("report");
