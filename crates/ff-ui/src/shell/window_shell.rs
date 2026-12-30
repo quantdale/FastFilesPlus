@@ -2023,11 +2023,11 @@ impl WindowShell {
                 let loc = location_of(self.workspace.active_context());
                 let vk = location_to_view_kind(&loc);
                 if vk == ExplorerViewKind::Folder {
-                    if let Some(parent) = parent_navigation_path(loc.path()) {
-                        self.workspace.navigate_path(parent);
-                    } else {
-                        self.workspace.navigate_path("This PC");
-                    }
+                    // A drive or share root has an empty parent.
+                    let parent = parent_navigation_path(loc.path())
+                        .filter(|parent| !parent.is_empty())
+                        .unwrap_or_else(|| "This PC".to_owned());
+                    self.workspace.navigate_path(parent);
                 } else if vk != ExplorerViewKind::Home {
                     self.workspace.navigate(NavigationLocation::home());
                 }
@@ -6242,6 +6242,15 @@ impl WindowShell {
     }
 
     fn show_breadcrumb_popup(&mut self, path: &str, pt: ScreenPoint) {
+        if path == "This PC" {
+            let drives = self
+                .drives
+                .iter()
+                .map(|drive| (drive.display_name(), drive.root_path.clone()))
+                .collect();
+            self.show_navigation_menu(drives, pt);
+            return;
+        }
         let wide_pat = extended_length_path_wide(&join_path(path, "*"));
         let mut ffd = windows::Win32::Storage::FileSystem::WIN32_FIND_DATAW::default();
         let mut subdirs: Vec<(String, String)> = Vec::new();
@@ -6280,11 +6289,15 @@ impl WindowShell {
                 let _ = windows::Win32::Storage::FileSystem::FindClose(h);
             }
         }
-        if subdirs.is_empty() {
+        self.show_navigation_menu(subdirs, pt);
+    }
+
+    /// Shows a menu of `(label, path)` entries and opens the one picked.
+    fn show_navigation_menu(&mut self, folders: Vec<(String, String)>, pt: ScreenPoint) {
+        if folders.is_empty() {
             return;
         }
-        let labels: Vec<String> = subdirs.iter().map(|(n, _)| n.clone()).collect();
-        let targets: Vec<String> = subdirs.into_iter().map(|(_, p)| p).collect();
+        let (labels, targets): (Vec<String>, Vec<String>) = folders.into_iter().unzip();
         let entries: Vec<(u32, &str)> = labels
             .iter()
             .enumerate()
@@ -8061,7 +8074,7 @@ fn location_to_view_kind(loc: &NavigationLocation) -> ExplorerViewKind {
         return ExplorerViewKind::Home;
     }
     let p = loc.path();
-    if p.eq_ignore_ascii_case("This PC") {
+    if p.is_empty() || p.eq_ignore_ascii_case("This PC") {
         ExplorerViewKind::ThisPc
     } else if p.eq_ignore_ascii_case("Gallery") {
         ExplorerViewKind::Gallery
@@ -8108,6 +8121,9 @@ fn display_path_for_location(loc: &NavigationLocation) -> String {
     }
     if let Some(rest) = p.strip_prefix(K_SPECIAL_STORAGE_ANALYSIS_PREFIX) {
         return rest.to_owned();
+    }
+    if p.is_empty() {
+        return "This PC".to_owned();
     }
     p.to_owned()
 }
@@ -8234,6 +8250,7 @@ mod tests {
     };
     use windows::Win32::UI::WindowsAndMessaging::{MSG, SW_HIDE};
 
+    mod navigation_tests;
     mod selection_tests;
     mod storage_refresh_tests;
 

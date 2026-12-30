@@ -2228,7 +2228,7 @@ impl ExplorerChrome {
             ExplorerViewKind::Gallery => {
                 self.breadcrumbs.push(BreadcrumbSegment {
                     label: "Gallery".to_owned(),
-                    target_path: String::new(),
+                    target_path: "Gallery".to_owned(),
                     text_width_dip: measure("Gallery"),
                     has_chevron: false,
                     ..Default::default()
@@ -2237,7 +2237,7 @@ impl ExplorerChrome {
             ExplorerViewKind::ThisPc => {
                 self.breadcrumbs.push(BreadcrumbSegment {
                     label: "This PC".to_owned(),
-                    target_path: String::new(),
+                    target_path: "This PC".to_owned(),
                     text_width_dip: measure("This PC"),
                     has_chevron: true,
                     ..Default::default()
@@ -2278,7 +2278,7 @@ impl ExplorerChrome {
             ExplorerViewKind::Folder => {
                 self.breadcrumbs.push(BreadcrumbSegment {
                     label: "This PC".to_owned(),
-                    target_path: String::new(),
+                    target_path: "This PC".to_owned(),
                     text_width_dip: measure("This PC"),
                     has_chevron: true,
                     ..Default::default()
@@ -3852,5 +3852,21 @@ mod status_tests {
         );
         status.transient_notice = "Copied to clipboard".to_owned();
         assert_eq!(status_summary(&status), "Copied to clipboard");
+    }
+
+    #[test]
+    fn breadcrumbs_lead_where_they_say() {
+        let mut chrome = ExplorerChrome::new();
+        let mut renderer = D2DRenderer::new();
+        for (view, path, labels) in [
+            (ExplorerViewKind::Folder, r"C:\Work", 3),
+            (ExplorerViewKind::ThisPc, "This PC", 1),
+            (ExplorerViewKind::Gallery, "Gallery", 1),
+        ] {
+            chrome.rebuild_breadcrumbs(&mut renderer, view, path);
+            assert_eq!(chrome.breadcrumbs.len(), labels);
+            let first = &chrome.breadcrumbs[0];
+            assert_eq!(first.target_path, first.label);
+        }
     }
 }
