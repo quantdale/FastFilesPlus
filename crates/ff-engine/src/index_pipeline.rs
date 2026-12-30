@@ -8586,7 +8586,12 @@ fn note_rules_of_new_rows_locked(s: &mut PipelineState, volume_id: VolumeRowId) 
     let Some(setting) = s.volume_rules.get(&volume_id) else {
         return true;
     };
-    let rules = scan_rules_text(setting);
+    // A drive that is turned off keeps no rows at all.
+    let rules = if setting.enabled {
+        scan_rules_text(setting)
+    } else {
+        K_MIXED_RULES.to_owned()
+    };
     let noted = match s.store.scanned_rules(volume_id) {
         None => s.store.set_scanned_rules(volume_id, &rules),
         Some(scanned) if scanned == rules || scanned == K_MIXED_RULES => true,

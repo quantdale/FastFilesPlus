@@ -669,6 +669,7 @@ impl BackgroundVolumeCrawler {
             }
 
             if self.should_yield(0, settings_gen) {
+                last_idle_signature = None; // A drive may have changed by the time this ends.
                 if self.volume_manager.is_paused() {
                     // SAFETY: `GetLogicalDrives` takes no pointers and returns a drive mask.
                     let mask = unsafe { GetLogicalDrives() };
@@ -1210,6 +1211,7 @@ impl BackgroundVolumeCrawler {
             if let Some(sched) = drive_schedules.get(&row_id)
                 && !sched.is_due(now)
                 && !hidden.contains(&row_id)
+                && self.pipeline.volume_rule_drive_letter(row_id) == Some(drive)
             {
                 continue;
             }

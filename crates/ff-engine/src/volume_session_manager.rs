@@ -2871,30 +2871,36 @@ mod tests {
     /// Going back to the scanned rules does not bring back what the others removed meanwhile.
     #[test]
     fn rules_changed_back_and_forth_lead_to_a_full_scan() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let db = dir.path().join("rules.db");
-        let engine = J5Engine::open(&db);
-        engine.connect();
-        engine.serve_scan(None);
         let scanned = VolumeSetting::for_drive(&[], 'Z');
-        let mut other = scanned.clone();
-        other.rules.push(ff_protocol::settings::DirectoryRule {
+        let mut excluding = scanned.clone();
+        excluding.rules.push(ff_protocol::settings::DirectoryRule {
             path: "Z:\\Other".to_owned(),
             include: false,
         });
-        engine.pipeline.set_volume_rules(engine.row, other);
-        assert!(
+        let mut off = scanned.clone();
+        off.enabled = false;
+        for other in [excluding, off] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let db = dir.path().join("rules.db");
+            let engine = J5Engine::open(&db);
+            engine.connect();
+            engine.serve_scan(None);
+            engine.pipeline.set_volume_rules(engine.row, other);
+            assert!(
+                engine
+                    .pipeline
+                    .apply_mft_batch_v2(engine.row, &j5_present()[0])
+            );
             engine
                 .pipeline
-                .apply_mft_batch_v2(engine.row, &j5_present()[0])
-        );
-        engine.pipeline.set_volume_rules(engine.row, scanned);
-        engine.pipeline.close();
+                .set_volume_rules(engine.row, scanned.clone());
+            engine.pipeline.close();
 
-        let next = J5Engine::open(&db);
-        next.connect();
-        assert!(next.state().scan_active && next.state().reconciling);
-        next.pipeline.close();
+            let next = J5Engine::open(&db);
+            next.connect();
+            assert!(next.state().scan_active && next.state().reconciling);
+            next.pipeline.close();
+        }
     }
 
     #[test]
