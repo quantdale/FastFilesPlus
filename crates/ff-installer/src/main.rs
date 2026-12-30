@@ -8,6 +8,7 @@ use ff_installer::install_steps::{
     run_uninstall,
 };
 use ff_setup::authenticode::verify_authenticode_and_get_thumbprint_at_path;
+use ff_setup::group_setup::is_current_token_in_authorized_client_group;
 use ff_setup::identifiers::SETUP_EXE_NAME;
 use ff_setup::package_trust::{
     approved_package_signers, find_package_manifest_entry, read_authenticated_package_manifest,
@@ -309,6 +310,16 @@ fn elevated_arguments(command: InstallerCommand, client_user: &str) -> String {
     }
 }
 
+/// The service admits members of `FastFilesUsers`, and Windows notices a new membership only when
+/// the user signs in.
+fn print_sign_in_hint() {
+    if !is_current_token_in_authorized_client_group() {
+        println!(
+            "FastFiles is installed. Sign out of Windows and in again to use the indexing service."
+        );
+    }
+}
+
 fn main() {
     // First statement in main(): DLL search-order hardening before any COM/shell call.
     // SAFETY: `SetDefaultDllDirectories` takes only bitmask flags.
@@ -370,6 +381,9 @@ fn main() {
                 CoUninitialize();
             }
         }
+        if code == 0 && require_manifest {
+            print_sign_in_hint();
+        }
         std::process::exit(code);
     }
 
@@ -378,7 +392,14 @@ fn main() {
     }
 
     let exit_code = match command {
-        InstallerCommand::Install | InstallerCommand::Upgrade => run_install(client_user),
+        InstallerCommand::Install | InstallerCommand::Upgrade => {
+            let result = run_install(client_user);
+            // With a client user, the process that started this one tells them.
+            if result == 0 && client_user.is_none() {
+                print_sign_in_hint();
+            }
+            result
+        }
         InstallerCommand::Uninstall => {
             let result = run_uninstall(Some(&own_path));
             if result == 0

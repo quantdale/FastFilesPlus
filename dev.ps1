@@ -176,6 +176,16 @@ function Get-LocalWorkstationPaths {
     }
 }
 
+# The service admits members of FastFilesUsers, and Windows notices a new membership only when the
+# user signs in.
+function Write-SignInHint {
+    $group = Get-LocalGroup -Name 'FastFilesUsers' -ErrorAction SilentlyContinue
+    $groups = [Security.Principal.WindowsIdentity]::GetCurrent().Groups
+    if ($null -ne $group -and $groups -notcontains $group.SID) {
+        Write-Host 'Sign out of Windows and in again before you use the service: FastFiles+ cannot reach it, and verify-live-service fails, until then.' -ForegroundColor Yellow
+    }
+}
+
 function Set-LocalWorkstationBinarySignatures {
     param(
         [Parameter(Mandatory)] [System.Security.Cryptography.X509Certificates.X509Certificate2] $Certificate,
@@ -586,6 +596,9 @@ These are unsigned builds for your own computer. Do not pass them on to other pe
                     $null = Invoke-PrepareLocalServiceBuild
                 }
                 Invoke-ElevatedLocalServiceInstall -TargetUser $targetUser
+                if ([string]::IsNullOrWhiteSpace($CallerUser)) {
+                    Write-SignInHint
+                }
             } else {
                 $prep = Invoke-PrepareLocalServiceBuild
                 if ($Elevate) {
@@ -608,6 +621,7 @@ These are unsigned builds for your own computer. Do not pass them on to other pe
                     Copy-Item -LiteralPath $prep.Paths.EngineExe -Destination (Join-Path $plusPrograms 'FastFilesEngine.exe') -Force
                     Copy-Item -LiteralPath $prep.Paths.ServiceExe -Destination (Join-Path $plusPrograms 'FastFilesIndexSvc.exe') -Force
                     Write-Host "PASS: Updated signed pinned FastFilesPlus.exe at '$desktopExe'." -ForegroundColor Green
+                    Write-SignInHint
                 } else {
                     Write-Host 'Prepared signed local-release binaries in target\local-release\ and .local\workstation-pin.env.' -ForegroundColor Green
                     Write-Host 'To finish installing FastFilesIndexSvc, re-run with -Elevate:' -ForegroundColor Yellow
