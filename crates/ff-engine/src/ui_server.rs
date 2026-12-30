@@ -3154,7 +3154,10 @@ impl UiServer {
             return;
         }
 
-        if indexed_source.is_none() && !already_watched {
+        // A watch can have ended, or have followed a folder that was renamed away.
+        if indexed_source.is_none()
+            && !(already_watched && self.watcher.is_watching_current_directory(&work.path_u16))
+        {
             self.invoke_directory_hook(
                 UiServerDirectoryHookPoint::AfterInsertBeforeWatchRegister,
                 &work.path_u16,
@@ -3950,6 +3953,46 @@ mod tests {
 
     fn wide_path(path: &std::path::Path) -> Vec<u16> {
         normalize_path_u16(&path.to_string_lossy().encode_utf16().collect::<Vec<u16>>())
+    }
+
+    impl ServerFixture {
+        fn request(&self, path: &[u16]) {
+            let release_seq_at_enqueue = self.server.working_set.lock().release_seq;
+            self.server.process_directory_request(QueuedDirectoryWork {
+                path_u16: path.to_vec(),
+                requesters: Vec::new(),
+                release_seq_at_enqueue,
+            });
+        }
+
+        fn listed(&self, path: &[u16]) -> Vec<String> {
+            let key: Vec<u16> = path.iter().map(|&c| fold_ascii_char(c)).collect();
+            let ws = self.server.working_set.lock();
+            let entries = &ws.directories[&key].directory.entries;
+            let names = entries.iter().map(|e| String::from_utf16_lossy(&e.name));
+            names.collect()
+        }
+    }
+
+    #[test]
+    fn e7_replaced_folder_keeps_updating_after_it_is_opened_again() {
+        let fixture = ServerFixture::new();
+        let dir = tempfile::tempdir().unwrap();
+        let shown = dir.path().join("shown");
+        std::fs::create_dir(&shown).unwrap();
+        let path = wide_path(&shown);
+        fixture.request(&path);
+        std::fs::rename(&shown, dir.path().join("moved")).unwrap();
+        std::fs::create_dir(&shown).unwrap();
+        // Same empty listing as before.
+        fixture.request(&path);
+        std::fs::write(shown.join("new.txt"), b"x").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while fixture.listed(&path).is_empty() {
+            assert!(Instant::now() < deadline, "the new file never appears");
+            thread::sleep(Duration::from_millis(10));
+        }
+        fixture.server.watcher.unwatch_all();
     }
 
     #[test]
