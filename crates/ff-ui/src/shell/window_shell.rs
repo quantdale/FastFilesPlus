@@ -2007,14 +2007,14 @@ impl WindowShell {
     fn execute_action(&mut self, action: ShellAction) {
         match action {
             ShellAction::Back => {
-                self.clear_active_search();
                 if self.workspace.go_back() {
+                    self.clear_active_search();
                     self.sync_ui_to_active_context(true);
                 }
             }
             ShellAction::Forward => {
-                self.clear_active_search();
                 if self.workspace.go_forward() {
+                    self.clear_active_search();
                     self.sync_ui_to_active_context(true);
                 }
             }
@@ -2423,20 +2423,23 @@ impl WindowShell {
         self.recompute_layout();
     }
 
+    /// Leaves a search on screen unless there is somewhere to go: its rows belong to it.
     fn navigate_to_input(&mut self, raw: &str) {
-        self.clear_active_search();
         let trimmed = raw.trim();
         if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("home") {
+            self.clear_active_search();
             self.workspace.navigate(NavigationLocation::home());
             self.sync_ui_to_active_context(true);
             return;
         }
         if trimmed.eq_ignore_ascii_case("this pc") || trimmed.eq_ignore_ascii_case("computer") {
+            self.clear_active_search();
             self.workspace.navigate_path("This PC");
             self.sync_ui_to_active_context(true);
             return;
         }
         if trimmed.eq_ignore_ascii_case("gallery") {
+            self.clear_active_search();
             self.workspace.navigate_path("Gallery");
             self.sync_ui_to_active_context(true);
             return;
@@ -2459,6 +2462,7 @@ impl WindowShell {
             return;
         }
         if is_directory_on_disk(&parsed.path) {
+            self.clear_active_search();
             self.workspace.navigate_path(&parsed.path);
             self.sync_ui_to_active_context(true);
         } else if path_exists_on_disk(&parsed.path) {
@@ -2859,6 +2863,11 @@ impl WindowShell {
             };
             let loc = location_of(&ctx);
             let vk = location_to_view_kind(&loc);
+            if preserve_interaction && self.panes[pane_idx].search_state.active {
+                let query = self.panes[pane_idx].search_state.query.clone();
+                self.execute_pane_search(pane_idx, &query);
+                continue;
+            }
             if vk != ExplorerViewKind::Folder && !self.panes[pane_idx].search_state.active {
                 self.empty_hidden_file_list(pane_idx, vk);
             }
