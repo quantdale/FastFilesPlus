@@ -2913,7 +2913,17 @@ impl WindowShell {
             let vk = location_to_view_kind(&loc);
             if preserve_interaction && self.panes[pane_idx].search_state.active {
                 let query = self.panes[pane_idx].search_state.query.clone();
-                self.start_pane_search(pane_idx, &query, SearchRows::Hold);
+                // An answer that was still coming in has no complete rows to hold on to.
+                let rows = match &self.panes[pane_idx].active_search {
+                    Some(ctx)
+                        if self.panes[pane_idx].search_state.searching
+                            && ctx.rows != SearchRows::Hold =>
+                    {
+                        SearchRows::Extend
+                    }
+                    _ => SearchRows::Hold,
+                };
+                self.start_pane_search(pane_idx, &query, rows);
                 continue;
             }
             if vk != ExplorerViewKind::Folder && !self.panes[pane_idx].search_state.active {
@@ -3031,6 +3041,9 @@ impl WindowShell {
             } else {
                 None
             };
+        // The engine has the listing again, so a disk read that is still going on is dropped.
+        let was_loading = self.panes[pane_idx].file_list.is_loading();
+        self.panes[pane_idx].file_list.set_loading(false);
         let identity_changed = self.panes[pane_idx].current_dir_identity != next_identity;
         self.panes[pane_idx].current_dir_identity = next_identity;
 
@@ -3045,10 +3058,9 @@ impl WindowShell {
             show_hidden,
         );
         if outcome.is_some() {
-            self.panes[pane_idx].file_list.set_loading(false);
             return outcome;
         }
-        if identity_changed {
+        if identity_changed || was_loading {
             return Some(ListRefreshOutcome::default());
         }
         None
@@ -4128,7 +4140,8 @@ impl WindowShell {
             "file.open_terminal" | "item.open-terminal" => {
                 let hwnd = self.hwnd;
                 let _ = self.dispatch_open_terminal_with(|dir, pref| {
-                    QuickActions::launch_terminal_here(hwnd, dir, pref)
+                    !crate::features::quick_actions::refuse_name_windows_would_change(hwnd, dir)
+                        && QuickActions::launch_terminal_here(hwnd, dir, pref)
                 });
             }
             "tools.disk_map" => {
@@ -4748,10 +4761,7 @@ impl WindowShell {
             ExplorerViewKind::DiskMap => self
                 .disk_map
                 .selected_item()
-                .filter(|item| {
-                    !windows_path_equal(&item.full_path, self.disk_map.scope_path())
-                        && !windows_path_equal(&item.full_path, &self.disk_map.shown_folder())
-                })
+                .filter(|_| !self.disk_map.selection_holds_view())
                 .map(explorer_item_from_storage),
             ExplorerViewKind::StorageAnalysis => self
                 .storage_analysis

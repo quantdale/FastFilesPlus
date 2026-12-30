@@ -159,8 +159,8 @@ pub trait DiskMapHost {
     fn set_owner_hwnd(&mut self, hwnd: BridgeHwnd);
     fn set_scope_path(&mut self, scope_path: &str);
     fn scope_path(&self) -> &str;
-    /// The folder whose contents fill the map: the scanned one, or one opened in it.
-    fn shown_folder(&self) -> String;
+    /// Whether the selected item is the folder whose contents fill the map, or one around it.
+    fn selection_holds_view(&self) -> bool;
     fn refresh_drives(&mut self);
     fn set_scan_progress(&mut self, scanning: bool, files: u64, folders: u64, bytes: u64);
     fn is_scanning(&self) -> bool;

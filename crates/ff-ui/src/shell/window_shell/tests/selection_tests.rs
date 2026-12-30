@@ -166,6 +166,32 @@ fn commands_act_on_the_selection_of_the_special_view_itself() {
     assert!(shell.file_ops.has_outstanding_work());
 }
 
+/// A double-click selects the folder and opens it. Delete is then for something in it.
+#[test]
+fn the_folder_that_fills_the_disk_map_is_not_a_target() {
+    with_window(|shell| {
+        show(shell, &special_locations()[3]);
+        shell.disk_map.set_scope_path(r"C:\Scan");
+        shell.disk_map.set_tree(Some(scanned_tree()));
+        shell.inspector_mode = InspectorPaneMode::Details;
+        shell.disk_map.select_path_for_test(r"C:\Scan\sub");
+        shell.update_inspector_selection();
+        assert_eq!(shell.active_selected_paths(), [r"C:\Scan\sub"]);
+        assert_eq!(shell.inspector.retained_item_count(), 1);
+
+        shell.disk_map.zoom_to_path_for_test(r"C:\Scan\sub");
+        shell.drain_actions();
+        assert!(shell.active_selected_paths().is_empty());
+        assert_eq!(shell.inspector.retained_item_count(), 0);
+
+        // The folder around it would take it along.
+        shell.disk_map.select_path_for_test(r"C:\Scan");
+        assert!(shell.active_selected_paths().is_empty());
+        shell.disk_map.select_path_for_test(r"C:\Scan\sub\big.bin");
+        assert_eq!(shell.active_selected_paths(), [r"C:\Scan\sub\big.bin"]);
+    });
+}
+
 #[test]
 fn search_opened_from_home_acts_on_the_results() {
     let mut shell = new_headless_shell_for_uia_test();

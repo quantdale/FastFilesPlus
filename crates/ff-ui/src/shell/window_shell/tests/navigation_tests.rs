@@ -246,6 +246,16 @@ fn an_empty_listing_after_an_engine_failure_does_not_empty_a_readable_folder() {
     settle_folder_work(&mut shell);
     assert_eq!(shell.panes[0].file_list.items().len(), 1);
 
+    // The engine recovers with what it had before, while the disk is still being read.
+    publish(&shell, DirectoryEnumerationStatus::Success);
+    let _ = shell.refresh_pane_from_snapshot(0, &path);
+    publish(&shell, DirectoryEnumerationStatus::IoError);
+    let _ = shell.refresh_pane_from_snapshot(0, &path);
+    assert!(shell.panes[0].file_list.is_loading());
+    publish(&shell, DirectoryEnumerationStatus::Success);
+    let _ = shell.refresh_pane_from_snapshot(0, &path);
+    assert!(!shell.panes[0].file_list.is_loading());
+
     // What the engine did find out is still shown.
     publish(&shell, DirectoryEnumerationStatus::AccessDenied);
     let _ = shell.refresh_pane_from_snapshot(0, &path);
@@ -268,7 +278,11 @@ fn a_repeated_search_keeps_its_rows_and_the_selection() {
             !shell.panes[0].search_state.searching
         });
     };
+    let rows = |shell: &WindowShell| shell.panes[0].active_search.as_ref().unwrap().rows;
     search(&mut shell, "hit");
+    // Repeated before the first answer is complete: its parts are shown as they arrive.
+    shell.sync_ui_to_active_context_with_mode(true, true);
+    assert_eq!(rows(&shell), SearchRows::Extend);
     settle(&mut shell);
     let hit = r"C:\Root\child\hit.txt";
     shell.panes[0].file_list.select_by_path(hit, true);
@@ -276,6 +290,7 @@ fn a_repeated_search_keeps_its_rows_and_the_selection() {
     // Any finished file operation repeats the search.
     shell.sync_ui_to_active_context_with_mode(true, true);
     assert_eq!(shell.panes[0].file_list.items().len(), 1, "not blank");
+    assert_eq!(rows(&shell), SearchRows::Hold);
     settle(&mut shell);
     assert_eq!(shell.panes[0].file_list.selected_paths(), [hit]);
 

@@ -1757,6 +1757,13 @@ impl DiskMapView {
         self.select_node(node_idx, false, false);
     }
 
+    #[cfg(test)]
+    pub(crate) fn zoom_to_path_for_test(&mut self, path: &str) {
+        let tree = self.tree.clone().expect("tree");
+        let node_idx = find_node_by_path(&tree, path, None).expect("path in tree");
+        assert!(self.zoom_to_node(node_idx));
+    }
+
     fn select_node(&mut self, node_idx: u32, expand_and_scroll: bool, notify: bool) {
         self.selected_node_idx = node_idx;
         self.refresh_selected_tile_rect();
@@ -1764,11 +1771,18 @@ impl DiskMapView {
             self.expand_ancestors_and_scroll_to(node_idx);
         }
         self.rebuild_header_layout();
-        if notify && let Some(cb) = self.callbacks.as_ref() {
-            let item = self.build_file_item(node_idx);
-            (cb.on_selection_changed)(item.as_ref());
+        if notify {
+            self.notify_selection();
         }
         self.notify_repaint();
+    }
+
+    /// Also after zooming: which commands the selected item allows depends on the folder shown.
+    fn notify_selection(&self) {
+        if let Some(cb) = self.callbacks.as_ref() {
+            let item = self.build_file_item(self.selected_node_idx);
+            (cb.on_selection_changed)(item.as_ref());
+        }
     }
 
     /// Selects the item of a treemap tile. An "Other small items" tile stands for many items and
@@ -1873,6 +1887,7 @@ impl DiskMapView {
         self.selected_tile_rect = None;
         self.rebuild_breadcrumb_layout();
         self.rebuild_header_layout();
+        self.notify_selection();
         self.notify_repaint();
         true
     }
@@ -2700,14 +2715,22 @@ impl DiskMapHost for DiskMapView {
         &self.scope_path
     }
 
-    fn shown_folder(&self) -> String {
-        self.tree
-            .as_ref()
-            .filter(|tree| (self.zoom_root_idx as usize) < tree.nodes.len())
-            .map_or_else(
-                || self.scope_path.clone(),
-                |tree| tree.full_path_of(self.zoom_root_idx),
-            )
+    fn selection_holds_view(&self) -> bool {
+        let Some(tree) = self.tree.as_ref() else {
+            return false;
+        };
+        let mut shown = self.zoom_root_idx;
+        while let Some(node) = tree.nodes.get(shown as usize) {
+            if shown == self.selected_node_idx {
+                return true;
+            }
+            // Parents come before their children, so this ends even in a damaged tree.
+            if node.parent_idx >= shown {
+                break;
+            }
+            shown = node.parent_idx;
+        }
+        false
     }
 
     fn refresh_drives(&mut self) {
@@ -2812,6 +2835,7 @@ impl DiskMapHost for DiskMapView {
         self.selected_tile_rect = None;
         self.rebuild_breadcrumb_layout();
         self.rebuild_header_layout();
+        self.notify_selection();
         self.notify_repaint();
         true
     }
@@ -2828,6 +2852,7 @@ impl DiskMapHost for DiskMapView {
         self.selected_tile_rect = None;
         self.rebuild_breadcrumb_layout();
         self.rebuild_header_layout();
+        self.notify_selection();
         self.notify_repaint();
     }
 
@@ -3043,6 +3068,14 @@ impl DiskMapHost for DiskMapView {
     }
 
     fn on_lbutton_dblclk(&mut self, x_dip: f32, y_dip: f32) -> bool {
+        // The first press started the scan. The second must not cancel it.
+        if self
+            .header_buttons
+            .iter()
+            .any(|b| b.id == HeaderBtnId::ScanOrCancel && b.rect.contains(x_dip, y_dip))
+        {
+            return true;
+        }
         if let Some(hit) = self.hit_test_treemap_dip(x_dip, y_dip)
             && hit.hit
             && !hit.is_aggregated
@@ -3339,6 +3372,26 @@ mod tests {
                 assert_eq!(buttons[0].rect.width(), 170.0);
             }
         }
+    }
+
+    #[test]
+    fn a_double_click_on_scan_does_not_cancel_the_scan() {
+        let mut view = DiskMapView::new();
+        view.set_bounds(BridgeRectF {
+            left: 0.0,
+            top: 0.0,
+            right: 1200.0,
+            bottom: 800.0,
+        });
+        view.set_scan_progress(true, 0, 0, 0);
+        let rect = view
+            .header_buttons
+            .iter()
+            .find(|b| b.id == HeaderBtnId::ScanOrCancel)
+            .expect("button")
+            .rect;
+        // `true`: nothing is left for the window to pass on as another press.
+        assert!(view.on_lbutton_dblclk(rect.left + 4.0, (rect.top + rect.bottom) / 2.0));
     }
 
     #[test]
