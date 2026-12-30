@@ -1591,10 +1591,15 @@ impl DiskMapView {
                     sort_col,
                     TreeSortColumn::Size | TreeSortColumn::PercentOfParent
                 );
+            // Each column sorts by the bytes it shows: "Size" is always the logical size, "On
+            // disk" always the allocated one, and the percentage follows the chosen metric.
+            let metric = |idx: u32| match sort_col {
+                TreeSortColumn::OnDisk => tree.metric_bytes(idx, true),
+                TreeSortColumn::PercentOfParent => tree.metric_bytes(idx, use_alloc),
+                _ => tree.metric_bytes(idx, false),
+            };
             let already_ordered = default_size_desc
-                && tree.nodes[start..end]
-                    .windows(2)
-                    .all(|w| w[0].logical_bytes >= w[1].logical_bytes);
+                && (start as u32 + 1..end as u32).all(|c| metric(c - 1) >= metric(c));
 
             if already_ordered {
                 for c_idx in start as u32..end as u32 {
@@ -1610,12 +1615,9 @@ impl DiskMapView {
                     let nb = &tree.nodes[b as usize];
                     let ord = match sort_col {
                         TreeSortColumn::Name => compare_tree_names_ci(tree, a, b),
-                        TreeSortColumn::PercentOfParent | TreeSortColumn::Size => {
-                            na.logical_bytes.cmp(&nb.logical_bytes)
-                        }
-                        TreeSortColumn::OnDisk => tree
-                            .metric_bytes(a, use_alloc)
-                            .cmp(&tree.metric_bytes(b, use_alloc)),
+                        TreeSortColumn::PercentOfParent
+                        | TreeSortColumn::Size
+                        | TreeSortColumn::OnDisk => metric(a).cmp(&metric(b)),
                         TreeSortColumn::Items => (na.file_count + na.folder_count)
                             .cmp(&(nb.file_count + nb.folder_count)),
                         TreeSortColumn::Files => na.file_count.cmp(&nb.file_count),
@@ -1698,6 +1700,27 @@ impl DiskMapView {
             && self.baked_key.zoom_root_idx == self.zoom_root_idx
     }
 
+    /// The folder tree row drawn at this point. The rows of a replaced tree hold node indices of
+    /// the old one, so until they are rebuilt for the next frame nothing is hit.
+    fn tree_row_at(&self, x_dip: f32, y_dip: f32) -> Option<usize> {
+        if self.tree_rows_dirty || !self.tree_viewport_rect.contains(x_dip, y_dip) {
+            return None;
+        }
+        let rel_y = y_dip - self.tree_viewport_rect.top + self.tree_scrollbar.scroll_y;
+        let idx = (rel_y / K_TREE_ROW_HEIGHT).floor().max(0.0) as usize;
+        (idx < self.visible_rows.len()).then_some(idx)
+    }
+
+    /// The legend row drawn at this point, with the same rule as [`Self::tree_row_at`].
+    fn ext_row_at(&self, x_dip: f32, y_dip: f32) -> Option<usize> {
+        if self.ext_rows_dirty || !self.legend_viewport_rect.contains(x_dip, y_dip) {
+            return None;
+        }
+        let rel_y = y_dip - self.legend_viewport_rect.top + self.ext_scrollbar.scroll_y;
+        let idx = (rel_y / 26.0).floor().max(0.0) as usize;
+        (idx < self.sorted_extensions.len()).then_some(idx)
+    }
+
     #[inline]
     fn hit_test_treemap_dip(&self, x_dip: f32, y_dip: f32) -> Option<TreemapHitResult> {
         if !self.treemap_geometry_matches_current_tree() {
@@ -1739,6 +1762,18 @@ impl DiskMapView {
             (cb.on_selection_changed)(item.as_ref());
         }
         self.notify_repaint();
+    }
+
+    /// Selects the item of a treemap tile. An "Other small items" tile stands for many items and
+    /// carries the index of their folder, so it only brings that folder into view: selecting it
+    /// would let a command act on the whole folder.
+    fn select_tile(&mut self, hit: &TreemapHitResult) {
+        if hit.is_aggregated {
+            self.select_node(u32::MAX, false, true);
+            self.expand_ancestors_and_scroll_to(hit.node_idx);
+        } else {
+            self.select_node(hit.node_idx, true, true);
+        }
     }
 
     fn expand_ancestors_and_scroll_to(&mut self, node_idx: u32) {
@@ -2502,6 +2537,14 @@ impl DiskMapView {
         }
     }
 
+    /// The bytes the hovered tile stands for.
+    fn hovered_tile_bytes(&self) -> u64 {
+        self.treemap
+            .leaf_tiles()
+            .get(self.hovered_hit.tile_index as usize)
+            .map_or(0, |tile| tile.bytes)
+    }
+
     fn render_treemap_tooltip(
         &self,
         ctx: &ID2D1DeviceContext,
@@ -2526,7 +2569,7 @@ impl DiskMapView {
         };
         let node = &tree.nodes[idx as usize];
         let size_str = if self.hovered_hit.is_aggregated {
-            let bytes = tree.metric_bytes(idx, self.use_allocated);
+            let bytes = self.hovered_tile_bytes();
             if node.is_partial() {
                 format!("{} (partial)", treemap_format_size(bytes))
             } else {
@@ -2842,30 +2885,10 @@ impl DiskMapHost for DiskMapView {
         self.splitter_hovered = self.splitter_rect.contains(x_dip, y_dip);
 
         let prev_row = self.hovered_tree_row;
-        self.hovered_tree_row = if self.tree_viewport_rect.contains(x_dip, y_dip) {
-            let rel_y = y_dip - self.tree_viewport_rect.top + self.tree_scrollbar.scroll_y;
-            let idx = (rel_y / K_TREE_ROW_HEIGHT).floor() as isize;
-            if idx >= 0 && (idx as usize) < self.visible_rows.len() {
-                Some(idx as usize)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        self.hovered_tree_row = self.tree_row_at(x_dip, y_dip);
 
         let prev_ext = self.hovered_ext_row;
-        self.hovered_ext_row = if self.legend_viewport_rect.contains(x_dip, y_dip) {
-            let rel_y = y_dip - self.legend_viewport_rect.top + self.ext_scrollbar.scroll_y;
-            let idx = (rel_y / 26.0).floor() as isize;
-            if idx >= 0 && (idx as usize) < self.sorted_extensions.len() {
-                Some(idx as usize)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        self.hovered_ext_row = self.ext_row_at(x_dip, y_dip);
 
         if self.treemap_rect.contains(x_dip, y_dip) {
             self.pointer_in_treemap = true;
@@ -2957,7 +2980,7 @@ impl DiskMapHost for DiskMapView {
                 return true;
             }
         }
-        if let Some(row_idx) = self.hovered_tree_row
+        if let Some(row_idx) = self.tree_row_at(x_dip, y_dip)
             && let Some(row) = self.visible_rows.get(row_idx).copied()
         {
             if row.has_children {
@@ -2973,7 +2996,7 @@ impl DiskMapHost for DiskMapView {
             self.select_node(row.node_idx, false, true);
             return true;
         }
-        if let Some(ext_idx) = self.hovered_ext_row
+        if let Some(ext_idx) = self.ext_row_at(x_dip, y_dip)
             && let Some(ext) = self.sorted_extensions.get(ext_idx)
         {
             let next = if self.highlight_ext_id == ext.ext_id {
@@ -2987,7 +3010,7 @@ impl DiskMapHost for DiskMapView {
         if let Some(hit) = self.hit_test_treemap_dip(x_dip, y_dip)
             && hit.hit
         {
-            self.select_node(hit.node_idx, true, true);
+            self.select_tile(&hit);
             return true;
         }
         false
@@ -3015,6 +3038,9 @@ impl DiskMapHost for DiskMapView {
             if is_dir {
                 return self.zoom_to_node(hit.node_idx);
             }
+            if hit.node_idx != self.selected_node_idx {
+                return false; // The map changed since the first click.
+            }
             if let Some(tree) = self.tree.as_ref() {
                 let path = tree.full_path_of(hit.node_idx);
                 if let Some(cb) = self.callbacks.as_ref() {
@@ -3023,11 +3049,14 @@ impl DiskMapHost for DiskMapView {
                 return true;
             }
         }
-        if let Some(row_idx) = self.hovered_tree_row
+        if let Some(row_idx) = self.tree_row_at(x_dip, y_dip)
             && let Some(row) = self.visible_rows.get(row_idx).copied()
         {
             if row.is_dir {
                 return self.zoom_to_node(row.node_idx);
+            }
+            if row.node_idx != self.selected_node_idx {
+                return false; // The rows moved since the first click.
             }
             if let Some(tree) = self.tree.as_ref() {
                 let path = tree.full_path_of(row.node_idx);
@@ -3044,7 +3073,7 @@ impl DiskMapHost for DiskMapView {
         if let Some(hit) = self.hit_test_treemap_dip(x_dip, y_dip)
             && hit.hit
         {
-            self.select_node(hit.node_idx, true, true);
+            self.select_tile(&hit);
             return true;
         }
         false
@@ -3066,10 +3095,14 @@ impl DiskMapHost for DiskMapView {
 
     fn on_mouse_wheel(&mut self, x_dip: f32, y_dip: f32, wheel_delta: i32) -> bool {
         if self.tree_viewport_rect.contains(x_dip, y_dip) {
-            return self.tree_scrollbar.scroll_by_wheel(wheel_delta, 56.0);
+            let scrolled = self.tree_scrollbar.scroll_by_wheel(wheel_delta, 56.0);
+            self.hovered_tree_row = self.tree_row_at(x_dip, y_dip);
+            return scrolled;
         }
         if self.legend_viewport_rect.contains(x_dip, y_dip) {
-            return self.ext_scrollbar.scroll_by_wheel(wheel_delta, 52.0);
+            let scrolled = self.ext_scrollbar.scroll_by_wheel(wheel_delta, 52.0);
+            self.hovered_ext_row = self.ext_row_at(x_dip, y_dip);
+            return scrolled;
         }
         false
     }
@@ -3820,5 +3853,161 @@ mod tests {
         let r2y = 0.5 * (rev2_tile0.top + rev2_tile0.bottom);
         assert!(view.on_lbutton_down(r2x, r2y));
         assert_eq!(view.selected_path(), r"C:\Order\alpha.bin");
+    }
+
+    /// Folder `C:\Many` with `count` files; file `i` has `logical(i)` and `allocated(i)` bytes.
+    fn flat_tree(
+        count: u32,
+        logical: impl Fn(u32) -> u64,
+        allocated: impl Fn(u32) -> u64,
+    ) -> Arc<StorageTree> {
+        let mut tree = StorageTree::new();
+        tree.root_path = r"C:\Many".to_owned();
+        let (offset, len) = tree.append_name("Many");
+        tree.nodes.push(StorageNode {
+            parent_idx: u32::MAX,
+            first_child_idx: 1,
+            child_count: count,
+            name_offset: offset,
+            name_len: len,
+            flags: K_STORAGE_FLAG_DIR | K_STORAGE_FLAG_ALLOCATED_KNOWN,
+            ..Default::default()
+        });
+        for i in 0..count {
+            let (offset, len) = tree.append_name(&format!("f{i:04}.bin"));
+            tree.nodes.push(StorageNode {
+                parent_idx: 0,
+                name_offset: offset,
+                name_len: len,
+                logical_bytes: logical(i),
+                allocated_bytes: allocated(i),
+                flags: K_STORAGE_FLAG_ALLOCATED_KNOWN,
+                ..Default::default()
+            });
+        }
+        tree.finalize_rollups_at(false, 1);
+        Arc::new(tree)
+    }
+
+    fn view_with(tree: Arc<StorageTree>) -> DiskMapView {
+        let mut view = DiskMapView::new();
+        view.set_bounds(BridgeRectF {
+            left: 0.0,
+            top: 0.0,
+            right: 800.0,
+            bottom: 600.0,
+        });
+        view.set_tree(Some(tree));
+        view.rebuild_visible_tree_rows();
+        view.rebuild_extension_list();
+        view
+    }
+
+    fn bake(view: &mut DiskMapView) {
+        let (width, height) = (view.treemap_rect.width(), view.treemap_rect.height());
+        let tree = Arc::clone(view.tree().unwrap());
+        view.treemap.build_layout(
+            &tree,
+            &TreemapLayoutOptions {
+                width,
+                height,
+                root_node_idx: 0,
+                ..Default::default()
+            },
+        );
+        view.baked_key = view.desired_bake_key(width as u32, height as u32, true);
+    }
+
+    #[test]
+    fn a_click_after_the_wheel_selects_the_row_under_the_pointer() {
+        let mut view = view_with(flat_tree(200, |i| 10_000 - u64::from(i), |_| 1));
+        let x = view.tree_viewport_rect.left + 60.0;
+        let y = view.tree_viewport_rect.top + K_TREE_ROW_HEIGHT * 2.5;
+        assert!(view.on_mouse_move(x, y));
+        assert!(view.on_mouse_wheel(x, y, -120));
+        let under_pointer = ((y - view.tree_viewport_rect.top + view.tree_scrollbar.scroll_y)
+            / K_TREE_ROW_HEIGHT) as usize;
+        assert_ne!(under_pointer, 2, "the wheel must have scrolled");
+        assert!(view.on_lbutton_down(x, y));
+        assert_eq!(
+            view.selected_node_idx,
+            view.visible_rows[under_pointer].node_idx
+        );
+    }
+
+    #[test]
+    fn a_click_on_rows_of_a_replaced_tree_selects_nothing_else() {
+        let mut view = view_with(flat_tree(20, |i| 100 + u64::from(i), |_| 1));
+        let x = view.tree_viewport_rect.left + 60.0;
+        let y = view.tree_viewport_rect.top + K_TREE_ROW_HEIGHT * 2.5;
+        view.on_mouse_move(x, y);
+        assert!(view.on_lbutton_down(x, y));
+        let chosen = view.selected_path();
+        // The new sizes reverse the order, and no frame has shown it yet.
+        view.set_tree(Some(flat_tree(20, |i| 100 - u64::from(i), |_| 1)));
+        view.on_lbutton_down(x, y);
+        assert_eq!(view.selected_path(), chosen);
+        // Once shown, another file is there: the second click must not open it.
+        view.rebuild_visible_tree_rows();
+        assert!(!view.on_lbutton_dblclk(x, y));
+    }
+
+    #[test]
+    fn the_other_small_items_tile_stands_for_no_single_item() {
+        let mut view = view_with(flat_tree(
+            3000,
+            |i| if i == 0 { 100_000_000 } else { 1 },
+            |_| 1,
+        ));
+        bake(&mut view);
+        let tile = *view
+            .treemap
+            .leaf_tiles()
+            .iter()
+            .find(|t| t.is_aggregated)
+            .expect("thousands of tiny files share one tile");
+        let hit = TreemapHitResult {
+            hit: true,
+            tile_index: view
+                .treemap
+                .leaf_tiles()
+                .iter()
+                .position(|t| t.is_aggregated)
+                .unwrap() as u32,
+            node_idx: tile.node_idx,
+            is_aggregated: true,
+            ..Default::default()
+        };
+        view.hovered_hit = hit;
+        assert_eq!(view.hovered_tile_bytes(), tile.bytes);
+        assert!(tile.bytes < 3000);
+        view.select_tile(&hit);
+        assert_eq!(view.selected_path(), "");
+        assert!(view.selected_item().is_none());
+    }
+
+    #[test]
+    fn tree_columns_sort_by_the_bytes_they_show() {
+        // Logical and allocated sizes run in opposite directions.
+        let tree = flat_tree(5, |i| 100 + u64::from(i), |i| 4096 * (5 - u64::from(i)));
+        let mut view = view_with(tree);
+        let mut first_file = |col, use_allocated| {
+            view.sort_col = col;
+            view.sort_asc = false;
+            view.use_allocated = use_allocated;
+            view.rebuild_visible_tree_rows();
+            let node = view.visible_rows[1].node_idx;
+            view.tree().unwrap().name_of(node).to_owned()
+        };
+        assert_eq!(first_file(TreeSortColumn::Size, true), "f0004.bin");
+        assert_eq!(first_file(TreeSortColumn::OnDisk, false), "f0000.bin");
+        assert_eq!(
+            first_file(TreeSortColumn::PercentOfParent, true),
+            "f0000.bin"
+        );
+        assert_eq!(
+            first_file(TreeSortColumn::PercentOfParent, false),
+            "f0004.bin"
+        );
     }
 }
