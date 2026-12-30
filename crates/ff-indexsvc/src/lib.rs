@@ -1,5 +1,6 @@
 //! Privileged stateless NTFS MFT/USN relay service (`FastFilesIndexSvc`).
 
+mod file_records;
 mod win32_util;
 
 pub mod client_authentication;

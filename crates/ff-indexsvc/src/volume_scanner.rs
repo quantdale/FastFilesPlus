@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use ff_ntfs_parser::mft::{
     FixupResult, apply_fixup_and_validate, parse_mft_attributes, parse_mft_data_runs,
+    parse_mft_file,
 };
 use ff_ntfs_parser::usn::decode_usn_record;
 use ff_protocol::commands::{
@@ -40,6 +41,7 @@ use windows_sys::Win32::System::Threading::{
     THREAD_MODE_BACKGROUND_END,
 };
 
+use crate::file_records::VolumeFileRecords;
 use crate::privilege_verification::{
     capture_token_privilege_state, classify_raw_volume_open, ensure_backup_privilege_enabled,
     log_raw_volume_open_diagnostic,
@@ -683,6 +685,7 @@ fn try_run_sequential_mft_scan(
     }
 
     let mut read_buffer = vec![0u8; read_buffer_bytes];
+    let mut other_records = VolumeFileRecords::new(raw_handle, volume_data);
     let mut batch: Vec<MftRecordV2> = Vec::with_capacity(K_BATCH_SIZE);
     let max_batch_records_bytes = max_scan_batch_records_bytes(negotiated_version);
     let mut batch_serialized_bytes = 0usize;
@@ -703,26 +706,6 @@ fn try_run_sequential_mft_scan(
         }
         let extent_offset_bytes = extent.lcn * bytes_per_cluster;
         let extent_length_bytes = extent.cluster_count * bytes_per_cluster;
-
-        // SAFETY: `raw_handle` is open and `extent_offset_bytes` fits in `i64`.
-        let seek_ok = unsafe {
-            SetFilePointerEx(
-                raw_handle,
-                extent_offset_bytes as i64,
-                std::ptr::null_mut(),
-                0, // FILE_BEGIN
-            ) != 0
-        };
-        if !seek_ok {
-            if should_stop.load(Ordering::Acquire) {
-                break;
-            }
-            if !any_batch_sent {
-                return None;
-            }
-            read_failed = true;
-            break;
-        }
 
         let mut extent_bytes_consumed = 0u64;
         while extent_bytes_consumed < extent_length_bytes
@@ -747,16 +730,24 @@ fn try_run_sequential_mft_scan(
                 .min(read_buffer_bytes as u64);
 
             let mut bytes_read = 0u32;
-            // SAFETY: `raw_handle` is open; `read_buffer` is sector-aligned and sized `read_request_bytes`.
+            // `other_records` may have moved the file pointer.
+            // SAFETY: `raw_handle` is open, the offset lies within the extent, which fits in `i64`,
+            // and `read_buffer` is sector-aligned and sized `read_request_bytes`.
             let read_ok = unsafe {
-                ReadFile(
+                SetFilePointerEx(
                     raw_handle,
-                    read_buffer.as_mut_ptr(),
-                    read_request_bytes as u32,
-                    &mut bytes_read,
+                    (extent_offset_bytes + extent_bytes_consumed) as i64,
                     std::ptr::null_mut(),
-                )
-            } != 0;
+                    0, // FILE_BEGIN
+                ) != 0
+                    && ReadFile(
+                        raw_handle,
+                        read_buffer.as_mut_ptr(),
+                        read_request_bytes as u32,
+                        &mut bytes_read,
+                        std::ptr::null_mut(),
+                    ) != 0
+            };
 
             if !read_ok
                 || bytes_read == 0
@@ -841,7 +832,9 @@ fn try_run_sequential_mft_scan(
                     ]);
                     let full_frn =
                         (u64::from(seq_num) << 48) | (current_rec_idx & K_MFT_SEGMENT_NUMBER_MASK);
-                    let Some(parsed) = parse_mft_attributes(slice) else {
+                    let Some(parsed) =
+                        parse_mft_file(slice, full_frn, total_clusters, &mut other_records)
+                    else {
                         continue;
                     };
                     MftRecordV2 {
@@ -1106,6 +1099,8 @@ pub fn run_volume_scan(
         );
     };
 
+    let mut other_records = VolumeFileRecords::new(handle.as_raw(), &volume_data);
+    let total_clusters = volume_data.TotalClusters.max(0) as u64;
     let mut enum_buffer = vec![0u8; K_ENUM_BUFFER_SIZE];
     let mut batch: Vec<MftRecordV2> = Vec::with_capacity(K_BATCH_SIZE);
     let max_batch_records_bytes = max_scan_batch_records_bytes(negotiated_version);
@@ -1253,7 +1248,8 @@ pub fn run_volume_scan(
                 }
             }
 
-            let Some(parsed) = parse_mft_attributes(scratch) else {
+            let Some(parsed) = parse_mft_file(scratch, frn, total_clusters, &mut other_records)
+            else {
                 continue;
             };
 

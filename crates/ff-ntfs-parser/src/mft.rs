@@ -17,6 +17,12 @@ pub const FILE_RECORD_DIRECTORY_FLAG: u16 = 0x0002;
 /// Win32 `FILE_ATTRIBUTE_DIRECTORY` bit merged from the MFT record header.
 pub const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0000_0010;
 
+/// NTFS never lets an `$ATTRIBUTE_LIST` grow beyond this.
+const MAX_ATTRIBUTE_LIST_BYTES: usize = 256 * 1024;
+
+/// A file needs one or two further records for its name and size. More means a damaged list.
+const MAX_EXTENSION_RECORDS_READ: usize = 16;
+
 /// Maximum number of `$MFT` `$DATA` extents accepted before failing closed.
 pub const MAX_MFT_DATA_RUN_EXTENTS: usize = 65_536;
 
@@ -278,6 +284,74 @@ pub fn apply_fixup_and_validate(record: &mut [u8], bytes_per_sector: u32) -> Fix
     FixupResult::Ok
 }
 
+#[derive(Clone, Copy)]
+struct StandardInformation {
+    creation_time: u64,
+    last_modified_time: u64,
+    last_access_time: u64,
+    file_attributes: u32,
+}
+
+#[derive(Clone, Copy)]
+struct FileName<'a> {
+    parent_reference: u64,
+    real_size: u64,
+    allocated_size: u64,
+    namespace: u8,
+    utf16_bytes: &'a [u8],
+}
+
+/// What one record says about its file.
+struct RecordFacts<'a> {
+    base_reference: u64,
+    is_directory: bool,
+    standard_information: Option<StandardInformation>,
+    name: Option<FileName<'a>>,
+    /// Logical and allocated size of the unnamed `$DATA`.
+    data_size: Option<(u64, u64)>,
+}
+
+impl RecordFacts<'_> {
+    fn needs_name(&self) -> bool {
+        self.name
+            .is_none_or(|name| name.namespace == FILE_NAME_NAMESPACE_DOS)
+    }
+
+    fn needs_data_size(&self) -> bool {
+        !self.is_directory && self.data_size.is_none()
+    }
+
+    fn into_parsed(self) -> Option<ParsedMftRecord> {
+        let standard = self.standard_information?;
+        let name = self.name?;
+        let file_attributes = standard.file_attributes
+            | if self.is_directory {
+                FILE_ATTRIBUTE_DIRECTORY
+            } else {
+                0
+            };
+        let is_directory = (file_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        let (size_bytes, allocated_size_bytes) = match self.data_size {
+            Some(sizes) if !is_directory => sizes,
+            _ => (name.real_size, name.allocated_size),
+        };
+        let units = name.utf16_bytes.as_chunks::<2>().0;
+        let mut file_name = Vec::with_capacity(units.len());
+        file_name.extend(units.iter().map(|&pair| u16::from_le_bytes(pair)));
+        Some(ParsedMftRecord {
+            file_reference_number: 0,
+            parent_file_reference_number: name.parent_reference,
+            creation_time: standard.creation_time,
+            last_modified_time: standard.last_modified_time,
+            last_access_time: standard.last_access_time,
+            size_bytes,
+            allocated_size_bytes,
+            file_attributes,
+            file_name,
+        })
+    }
+}
+
 /// Parses allowlisted attributes (`$STANDARD_INFORMATION`, `$FILE_NAME`, and
 /// the fixed header size fields of unnamed `$DATA`) from an already fixed-up
 /// and validated base MFT record.
@@ -287,12 +361,129 @@ pub fn apply_fixup_and_validate(record: &mut [u8], bytes_per_sector: u32) -> Fix
 /// headers, and records without a valid `$FILE_NAME`. Never reads or forwards
 /// `$DATA` content bytes.
 pub fn parse_mft_attributes(record: &[u8]) -> Option<ParsedMftRecord> {
-    let hdr = record.first_chunk::<MINIMUM_MFT_RECORD_HEADER_SIZE>()?;
+    base_record_facts(record)?.into_parsed()
+}
 
-    let base_file_record_segment = le_u64_unchecked_in_chunk(hdr, OFFSET_BASE_FILE_RECORD_SEGMENT);
-    if (base_file_record_segment & MFT_SEGMENT_NUMBER_MASK) != 0 {
+fn base_record_facts(record: &[u8]) -> Option<RecordFacts<'_>> {
+    read_record_facts(record).filter(|facts| (facts.base_reference & MFT_SEGMENT_NUMBER_MASK) == 0)
+}
+
+/// Where [`parse_mft_file`] reads what a base record only refers to.
+pub trait MftSource {
+    /// The record with number `segment`, validated by [`apply_fixup_and_validate`], or `None` if it
+    /// is not in use or cannot be read.
+    fn record(&mut self, segment: u64) -> Option<Vec<u8>>;
+
+    /// The first `length` bytes stored in `extents`.
+    fn clusters(&mut self, extents: &[MftExtent], length: usize) -> Option<Vec<u8>>;
+}
+
+/// Like [`parse_mft_attributes`], and also finds the name and size of a file whose attributes do not
+/// fit into its base record, such as a very fragmented one or one with many hard links.
+///
+/// `file_reference` is the file's reference number. `source` is only used for such files, and only
+/// if the base record lacks something.
+pub fn parse_mft_file(
+    record: &[u8],
+    file_reference: u64,
+    total_volume_clusters: u64,
+    source: &mut impl MftSource,
+) -> Option<ParsedMftRecord> {
+    let mut facts = base_record_facts(record)?;
+    if !facts.needs_name() && !facts.needs_data_size() {
+        return facts.into_parsed();
+    }
+    let Some(list) = read_attribute_list(record, total_volume_clusters, source) else {
+        return facts.into_parsed();
+    };
+
+    let base_segment = file_reference & MFT_SEGMENT_NUMBER_MASK;
+    let mut wanted: Vec<u64> = Vec::new();
+    let mut offset = 0usize;
+    while let Some(entry) = list.get(offset..).and_then(<[u8]>::first_chunk::<26>) {
+        let entry_length = usize::from(le_u16_unchecked_in_chunk(entry, 4));
+        if entry_length < entry.len() {
+            break;
+        }
+        offset += entry_length;
+        let is_wanted = match le_u32_unchecked_in_chunk(entry, 0) {
+            ATTR_TYPE_FILE_NAME => facts.needs_name(),
+            // The first piece of the unnamed stream is the one that carries its size.
+            ATTR_TYPE_DATA => {
+                facts.needs_data_size() && entry[6] == 0 && le_u64_unchecked_in_chunk(entry, 8) == 0
+            }
+            _ => false,
+        };
+        let segment = le_u64_unchecked_in_chunk(entry, 16) & MFT_SEGMENT_NUMBER_MASK;
+        if is_wanted && segment != base_segment && !wanted.contains(&segment) {
+            wanted.push(segment);
+        }
+        if wanted.len() >= MAX_EXTENSION_RECORDS_READ {
+            break;
+        }
+    }
+
+    let records: Vec<Vec<u8>> = wanted
+        .into_iter()
+        .filter_map(|segment| source.record(segment))
+        .collect();
+    for extension in records.iter().filter_map(|bytes| read_record_facts(bytes)) {
+        // The record may have been given to another file since the list was read.
+        if extension.base_reference != file_reference {
+            continue;
+        }
+        if facts.name.is_none()
+            || (facts.needs_name()
+                && extension
+                    .name
+                    .is_some_and(|name| name.namespace != FILE_NAME_NAMESPACE_DOS))
+        {
+            facts.name = extension.name.or(facts.name);
+        }
+        facts.data_size = facts.data_size.or(extension.data_size);
+    }
+    facts.into_parsed()
+}
+
+/// The contents of the record's `$ATTRIBUTE_LIST`, if it has one that can be read.
+fn read_attribute_list(
+    record: &[u8],
+    total_volume_clusters: u64,
+    source: &mut impl MftSource,
+) -> Option<Vec<u8>> {
+    let mut offset = usize::from(read_u16_le(record, OFFSET_FIRST_ATTRIBUTE_OFFSET)?);
+    let attr = loop {
+        let type_code = read_u32_le(record, offset)?;
+        // Attributes are stored in the order of their types.
+        if type_code > ATTR_TYPE_ATTRIBUTE_LIST {
+            return None;
+        }
+        let length = usize::try_from(read_u32_le(record, offset + 4)?).ok()?;
+        let attr = record.get(offset..offset.checked_add(length)?)?;
+        if type_code == ATTR_TYPE_ATTRIBUTE_LIST {
+            break attr;
+        }
+        if length < 24 {
+            return None;
+        }
+        offset += length;
+    };
+    if *attr.get(8)? == 0 {
+        let length = usize::try_from(read_u32_le(attr, 16)?).ok()?;
+        let start = usize::from(read_u16_le(attr, 20)?);
+        return attr
+            .get(start..start.checked_add(length)?)
+            .map(<[u8]>::to_vec);
+    }
+    let length = usize::try_from(read_u64_le(attr, 48)?).ok()?;
+    if read_u64_le(attr, 16)? != 0 || length > MAX_ATTRIBUTE_LIST_BYTES {
         return None;
     }
+    source.clusters(&decode_data_runs(attr, total_volume_clusters)?, length)
+}
+
+fn read_record_facts(record: &[u8]) -> Option<RecordFacts<'_>> {
+    let hdr = record.first_chunk::<MINIMUM_MFT_RECORD_HEADER_SIZE>()?;
 
     let first_attribute_offset = usize::from(le_u16_unchecked_in_chunk(
         hdr,
@@ -422,44 +613,26 @@ pub fn parse_mft_attributes(record: &[u8]) -> Option<ParsedMftRecord> {
         offset += record_length;
     }
 
-    if !have_end_marker || !have_standard_information {
+    if !have_end_marker {
         return None;
     }
-    let (name_start, name_end) = best_name_range?;
-    let name_slice = &active[name_start..name_end];
-    let mut best_name = Vec::with_capacity(name_slice.len() / 2);
-    best_name.extend(
-        name_slice
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&pair| u16::from_le_bytes(pair)),
-    );
-
-    let merged_attributes = standard_info_attributes
-        | if (header_flags & FILE_RECORD_DIRECTORY_FLAG) != 0 {
-            FILE_ATTRIBUTE_DIRECTORY
-        } else {
-            0
-        };
-    let is_directory = (merged_attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-
-    let (size_bytes, allocated_size_bytes) = if !is_directory && have_data_size {
-        (data_logical_size, data_allocated_size)
-    } else {
-        (real_size, allocated_size)
-    };
-
-    Some(ParsedMftRecord {
-        file_reference_number: 0,
-        parent_file_reference_number: parent_ref,
-        creation_time,
-        last_modified_time,
-        last_access_time,
-        size_bytes,
-        allocated_size_bytes,
-        file_attributes: merged_attributes,
-        file_name: best_name,
+    Some(RecordFacts {
+        base_reference: le_u64_unchecked_in_chunk(hdr, OFFSET_BASE_FILE_RECORD_SEGMENT),
+        is_directory: (header_flags & FILE_RECORD_DIRECTORY_FLAG) != 0,
+        standard_information: have_standard_information.then_some(StandardInformation {
+            creation_time,
+            last_modified_time,
+            last_access_time,
+            file_attributes: standard_info_attributes,
+        }),
+        name: best_name_range.map(|(start, end)| FileName {
+            parent_reference: parent_ref,
+            real_size,
+            allocated_size,
+            namespace: best_namespace,
+            utf16_bytes: &active[start..end],
+        }),
+        data_size: have_data_size.then_some((data_logical_size, data_allocated_size)),
     })
 }
 
@@ -538,9 +711,25 @@ pub fn parse_mft_data_runs(record: &[u8], total_volume_clusters: u64) -> Option<
     }
     let attr = data_attr?;
 
-    let data_runs_offset = usize::from(read_u16_le(attr, 32)?);
     let data_size = read_u64_le(attr, 48)?;
     let valid_data_length = read_u64_le(attr, 56)?;
+    let extents = decode_data_runs(attr, total_volume_clusters)?;
+
+    let valid_data_size = if valid_data_length == 0 {
+        data_size
+    } else {
+        data_size.min(valid_data_length)
+    };
+
+    Some(MftDataRuns {
+        extents,
+        valid_data_size,
+    })
+}
+
+/// Decodes the mapping pairs of the non-resident attribute `attr`, which must not be sparse.
+fn decode_data_runs(attr: &[u8], total_volume_clusters: u64) -> Option<Vec<MftExtent>> {
+    let data_runs_offset = usize::from(read_u16_le(attr, 32)?);
     if data_runs_offset < 64 || data_runs_offset >= attr.len() {
         return None;
     }
@@ -608,20 +797,7 @@ pub fn parse_mft_data_runs(record: &[u8], total_volume_clusters: u64) -> Option<
         });
     }
 
-    if !saw_terminator || extents.is_empty() {
-        return None;
-    }
-
-    let valid_data_size = if valid_data_length == 0 {
-        data_size
-    } else {
-        data_size.min(valid_data_length)
-    };
-
-    Some(MftDataRuns {
-        extents,
-        valid_data_size,
-    })
+    (saw_terminator && !extents.is_empty()).then_some(extents)
 }
 
 #[cfg(test)]
@@ -1513,5 +1689,161 @@ mod tests {
         );
         over_limit_mft.finalize_without_usa();
         assert!(parse_mft_data_runs(&over_limit_mft.buf, 1_000_000).is_none());
+    }
+
+    #[derive(Default)]
+    struct FakeSource {
+        records: std::collections::HashMap<u64, Vec<u8>>,
+        clusters: Vec<u8>,
+        reads: usize,
+    }
+
+    impl MftSource for FakeSource {
+        fn record(&mut self, segment: u64) -> Option<Vec<u8>> {
+            self.reads += 1;
+            self.records.get(&segment).cloned()
+        }
+
+        fn clusters(&mut self, extents: &[MftExtent], length: usize) -> Option<Vec<u8>> {
+            self.reads += 1;
+            assert_eq!(
+                extents,
+                [MftExtent {
+                    lcn: 7,
+                    cluster_count: 1
+                }]
+            );
+            self.clusters.get(..length).map(<[u8]>::to_vec)
+        }
+    }
+
+    const FILE: u64 = (3 << 48) | 100;
+
+    fn list_entry(type_code: u32, lowest_vcn: u64, segment: u64) -> Vec<u8> {
+        let mut entry = vec![0u8; 32];
+        write_u32_le(&mut entry, 0, type_code);
+        write_u16_le(&mut entry, 4, 32);
+        entry[7] = 26;
+        write_u64_le(&mut entry, 8, lowest_vcn);
+        write_u64_le(&mut entry, 16, (1 << 48) | segment);
+        entry
+    }
+
+    fn write_attribute_list(b: &mut SyntheticMftBuilder, list: &[u8], resident: bool) {
+        let p = b.write_pos;
+        let length = if resident { 24 + list.len() } else { 72 };
+        write_u32_le(&mut b.buf, p, 0x20);
+        write_u32_le(&mut b.buf, p + 4, length as u32);
+        if resident {
+            write_u32_le(&mut b.buf, p + 16, list.len() as u32);
+            write_u16_le(&mut b.buf, p + 20, 24);
+            b.buf[p + 24..p + length].copy_from_slice(list);
+        } else {
+            b.buf[p + 8] = 1;
+            write_u16_le(&mut b.buf, p + 32, 64);
+            write_u64_le(&mut b.buf, p + 48, list.len() as u64);
+            // One cluster at cluster 7.
+            b.buf[p + 64..p + 67].copy_from_slice(&[0x11, 1, 7]);
+        }
+        b.write_pos += length;
+    }
+
+    fn extension(base: u64, fill: impl FnOnce(&mut SyntheticMftBuilder)) -> Vec<u8> {
+        let mut b = SyntheticMftBuilder::new(1024, 0x0001);
+        b.set_base_file_record_segment(base);
+        fill(&mut b);
+        b.finalize_without_usa();
+        b.buf
+    }
+
+    #[test]
+    fn p3_size_and_name_are_found_in_extension_records() {
+        let list = [
+            list_entry(0x10, 0, 100),
+            list_entry(0x30, 0, 100),
+            list_entry(0x30, 0, 200),
+            list_entry(0x80, 0, 201),
+            list_entry(0x80, 5000, 202),
+        ]
+        .concat();
+        for resident in [true, false] {
+            let mut base = SyntheticMftBuilder::new(1024, 0x0001);
+            base.add_standard_info(1, 2, 3, 0x20);
+            write_attribute_list(&mut base, &list, resident);
+            base.add_file_name(5, 0, 0, 2, &utf16("VERYLO~1.VHD"));
+            base.finalize_without_usa();
+            let mut source = FakeSource {
+                clusters: list.clone(),
+                ..Default::default()
+            };
+            source.records.insert(
+                200,
+                extension(FILE, |b| {
+                    b.add_file_name(6, 0, 0, 1, &utf16("Very long name.vhdx"));
+                }),
+            );
+            source.records.insert(
+                201,
+                extension(FILE, |b| {
+                    b.add_non_resident_data(0, 8192, 7000, &[], 0, 0, 0);
+                }),
+            );
+            let parsed = parse_mft_file(&base.buf, FILE, 1000, &mut source).unwrap();
+            assert_eq!(parsed.file_name, utf16("Very long name.vhdx"));
+            assert_eq!(parsed.parent_file_reference_number, 6);
+            assert_eq!(
+                (parsed.size_bytes, parsed.allocated_size_bytes),
+                (7000, 8192)
+            );
+            assert_eq!(parsed.creation_time, 1);
+            assert_eq!(source.reads, if resident { 2 } else { 3 });
+
+            // Records that belong to another file by now say nothing about this one.
+            for record in source.records.values_mut() {
+                write_u64_le(record, 32, FILE + (1 << 48));
+            }
+            let parsed = parse_mft_file(&base.buf, FILE, 1000, &mut source).unwrap();
+            assert_eq!(parsed.file_name, utf16("VERYLO~1.VHD"));
+            assert_eq!(parsed.size_bytes, 0);
+        }
+    }
+
+    #[test]
+    fn p3_file_whose_only_name_is_elsewhere_is_found() {
+        let mut base = SyntheticMftBuilder::new(1024, 0x0001);
+        base.add_standard_info(1, 2, 3, 0x20);
+        write_attribute_list(&mut base, &list_entry(0x30, 0, 200), true);
+        base.add_resident_data(b"x", &[]);
+        base.finalize_without_usa();
+        let mut source = FakeSource::default();
+        source.records.insert(
+            200,
+            extension(FILE, |b| b.add_file_name(5, 0, 0, 3, &utf16("a.txt"))),
+        );
+        assert!(parse_mft_attributes(&base.buf).is_none());
+        let parsed = parse_mft_file(&base.buf, FILE, 1000, &mut source).unwrap();
+        assert_eq!(parsed.file_name, utf16("a.txt"));
+        assert_eq!(parsed.size_bytes, 1);
+    }
+
+    #[test]
+    fn p3_nothing_is_read_for_records_that_are_complete_or_have_a_damaged_list() {
+        let mut complete = SyntheticMftBuilder::new(1024, 0x0001);
+        complete.add_standard_info(1, 2, 3, 0x20);
+        write_attribute_list(&mut complete, &list_entry(0x30, 0, 200), true);
+        complete.add_file_name(5, 0, 0, 1, &utf16("a.txt"));
+        complete.add_resident_data(b"x", &[]);
+        complete.finalize_without_usa();
+        let mut source = FakeSource::default();
+        assert!(parse_mft_file(&complete.buf, FILE, 1000, &mut source).is_some());
+
+        let mut damaged = SyntheticMftBuilder::new(1024, 0x0001);
+        damaged.add_standard_info(1, 2, 3, 0x20);
+        write_attribute_list(&mut damaged, &[0x80, 0, 0, 0, 0, 0, 0, 0].repeat(4), true);
+        damaged.add_file_name(5, 10, 9, 1, &utf16("b.txt"));
+        damaged.finalize_without_usa();
+        let parsed = parse_mft_file(&damaged.buf, FILE, 1000, &mut source).unwrap();
+        assert_eq!(parsed.size_bytes, 9);
+        assert_eq!(source.reads, 0);
     }
 }

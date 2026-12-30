@@ -7,9 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
-use ff_ntfs_parser::mft::{
-    FixupResult, ParsedMftRecord, apply_fixup_and_validate, parse_mft_attributes,
-};
+use ff_ntfs_parser::mft::{FixupResult, ParsedMftRecord, apply_fixup_and_validate, parse_mft_file};
 use ff_ntfs_parser::usn::{decode_usn_file_name_into, for_each_usn_record_view};
 use ff_protocol::commands::{
     JournalId, JournalRecordBatchHeader, JournalRecordBatchV2Header, JournalRecordBatchV3Header,
@@ -45,6 +43,7 @@ use windows_sys::Win32::System::Ioctl::{
     READ_USN_JOURNAL_DATA_V0, USN_JOURNAL_DATA_V0,
 };
 
+use crate::file_records::VolumeFileRecords;
 use crate::privilege_verification::{
     capture_token_privilege_state, ensure_backup_privilege_enabled, format_group_context,
 };
@@ -118,6 +117,7 @@ struct Win32JournalSource {
     volume_path: String,
     mft_output_buffer: Vec<u8>,
     mft_scratch: Vec<u8>,
+    volume_data: NTFS_VOLUME_DATA_BUFFER,
 }
 
 impl Win32JournalSource {
@@ -127,6 +127,7 @@ impl Win32JournalSource {
             volume_path: String::new(),
             mft_output_buffer: Vec::new(),
             mft_scratch: Vec::new(),
+            volume_data: NTFS_VOLUME_DATA_BUFFER::default(),
         }
     }
 }
@@ -200,6 +201,7 @@ impl JournalStreamSource for Win32JournalSource {
         }
         let out_buf_size = offset_of!(NTFS_FILE_RECORD_OUTPUT_BUFFER, FileRecordBuffer)
             + geom.record_size as usize;
+        self.volume_data = volume_data;
         self.mft_output_buffer.resize(out_buf_size, 0);
         self.mft_scratch.resize(geom.record_size as usize, 0);
         Some(geom)
@@ -254,6 +256,7 @@ impl JournalStreamSource for Win32JournalSource {
         try_reenrich_from_mft(
             handle,
             frn,
+            &self.volume_data,
             geom.record_size,
             geom.bytes_per_sector,
             &mut self.mft_output_buffer,
@@ -486,6 +489,7 @@ fn send_journal_batch(
 fn try_reenrich_from_mft(
     volume_handle: HANDLE,
     frn: u64,
+    volume_data: &NTFS_VOLUME_DATA_BUFFER,
     record_size: u32,
     bytes_per_sector: u32,
     output_buffer: &mut [u8],
@@ -541,7 +545,9 @@ fn try_reenrich_from_mft(
             return None;
         }
     }
-    parse_mft_attributes(rec_slice)
+    let total_clusters = volume_data.TotalClusters.max(0) as u64;
+    let mut other_records = VolumeFileRecords::new(volume_handle, volume_data);
+    parse_mft_file(rec_slice, frn, total_clusters, &mut other_records)
 }
 
 fn query_or_create_usn_journal(volume_handle: HANDLE) -> Option<USN_JOURNAL_DATA_V0> {
