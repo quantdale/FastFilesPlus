@@ -1089,6 +1089,27 @@ fn account_type_from_int(v: i32) -> Option<ServiceAccountType> {
     }
 }
 
+/// Creates empty `Backup` and `Backup\payload` directories. The caller has just verified the
+/// installed files, so a `Backup` that a crash or a failed clean-up left behind is of no more use.
+/// It is deleted unless it is a link or, with `require_admin_owner`, someone else's.
+fn create_backup_directories(install_dir: &Path, require_admin_owner: bool) -> bool {
+    let backup_dir = backup_root_directory(install_dir);
+    let wide_backup = path_to_wide_null(&backup_dir);
+    let wide_payload = path_to_wide_null(&backup_payload_directory(install_dir));
+
+    let _ = delete_directory_tree_safe(&backup_dir, require_admin_owner);
+    // SAFETY: Creating the `Backup` directory; one that could not be deleted is rejected.
+    if unsafe { CreateDirectoryW(wide_backup.as_ptr(), std::ptr::null()) } == 0 {
+        return false;
+    }
+    // SAFETY: Creating `Backup\payload` directory.
+    if unsafe { CreateDirectoryW(wide_payload.as_ptr(), std::ptr::null()) } == 0 {
+        let _ = delete_directory_tree_safe(&backup_dir, require_admin_owner);
+        return false;
+    }
+    true
+}
+
 fn backup_service_state(
     install_dir: &Path,
     prior_account: &ServiceAccountOptions,
@@ -1103,16 +1124,7 @@ fn backup_service_state(
 
     let backup_dir = backup_root_directory(install_dir);
     let payload_dir = backup_payload_directory(install_dir);
-    let wide_backup = path_to_wide_null(&backup_dir);
-    let wide_payload = path_to_wide_null(&payload_dir);
-
-    // SAFETY: Reject pre-existing ambiguous backup directory.
-    if unsafe { CreateDirectoryW(wide_backup.as_ptr(), std::ptr::null()) } == 0 {
-        return false;
-    }
-    // SAFETY: Creating `Backup\payload` directory.
-    if unsafe { CreateDirectoryW(wide_payload.as_ptr(), std::ptr::null()) } == 0 {
-        let _ = delete_directory_tree_safe(&backup_dir, true);
+    if !create_backup_directories(install_dir, true) {
         return false;
     }
 
@@ -1838,5 +1850,40 @@ pub fn query_install_status() -> InstallStatus {
         service_running,
         group_present,
         installed_version,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_backup_left_by_an_interrupted_upgrade_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let backup = backup_root_directory(dir.path());
+        let payload = backup_payload_directory(dir.path());
+        fs::create_dir_all(&payload).unwrap();
+        fs::write(payload.join(UI_EXE_NAME), b"old").unwrap();
+        fs::write(backup_state_file_path(dir.path()), b"old").unwrap();
+
+        // The temp directory belongs to the user who runs the test, not to an administrator.
+        assert!(create_backup_directories(dir.path(), false));
+        assert!(!backup_state_file_path(dir.path()).exists());
+        assert_eq!(fs::read_dir(&payload).unwrap().count(), 0);
+
+        // A link in its place is not followed and still stops the upgrade.
+        fs::remove_dir_all(&backup).unwrap();
+        let elsewhere = dir.path().join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        fs::write(elsewhere.join("keep.txt"), b"keep").unwrap();
+        let linked = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&backup)
+            .arg(&elsewhere)
+            .output()
+            .unwrap();
+        assert!(linked.status.success());
+        assert!(!create_backup_directories(dir.path(), false));
+        assert!(elsewhere.join("keep.txt").exists());
     }
 }
