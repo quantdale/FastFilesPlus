@@ -1262,6 +1262,12 @@ fn restore_service_state(install_dir: &Path, scratch_dir: &Path, client_group_si
         eprintln!("FastFilesSetup: rollback failed to re-register the prior service");
         return false;
     }
+    // The restored files still carry the administrators-only ACL of the scratch directory.
+    if !apply_install_directory_security(install_dir).success {
+        eprintln!(
+            "FastFilesSetup: rollback could not ACL the install directory; only administrators can start FastFiles"
+        );
+    }
     start_index_service();
 
     if !register_uninstall_metadata(
