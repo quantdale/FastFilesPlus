@@ -1,5 +1,5 @@
 //! Coalesced `ReadDirectoryChangesExW` / `ReadDirectoryChangesW` watcher
-//! (`75 ms` debounce, `32`-root LRU, `8`-overflow cutoff, `FILE_FLAG_OPEN_NO_RECALL`).
+//! (`75 ms` debounce, `32`-root LRU, pause after `8` overflows, `FILE_FLAG_OPEN_NO_RECALL`).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::mem::offset_of;
@@ -25,16 +25,19 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ACTION_ADDED, FILE_ACTION_MODIFIED, FILE_ACTION_REMOVED,
     FILE_ACTION_RENAMED_OLD_NAME, FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY,
+    FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OVERLAPPED, FILE_ID_INFO, FILE_LIST_DIRECTORY,
     FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
     FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE, FILE_NOTIFY_EXTENDED_INFORMATION,
-    FILE_NOTIFY_INFORMATION, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    FILE_NOTIFY_INFORMATION, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FileIdInfo, GetFileInformationByHandleEx, OPEN_EXISTING,
     READ_DIRECTORY_NOTIFY_INFORMATION_CLASS, ReadDirectoryChangesW,
     ReadDirectoryNotifyExtendedInformation,
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
-use windows_sys::Win32::System::Threading::{INFINITE, WaitForMultipleObjects};
+use windows_sys::Win32::System::Threading::{
+    INFINITE, WaitForMultipleObjects, WaitForSingleObject,
+};
 
 use crate::win32_util::{
     RawHandleGuard, extended_api_path_u16, to_wide_nul, u16_to_wide_nul, wide_to_string,
@@ -49,6 +52,8 @@ const K_NOTIFY_FILTER: u32 = FILE_NOTIFY_CHANGE_FILE_NAME
     | FILE_NOTIFY_CHANGE_SIZE
     | FILE_NOTIFY_CHANGE_LAST_WRITE;
 const K_MAX_CONSECUTIVE_WATCH_OVERFLOWS: i32 = 8;
+/// How long a folder that changes faster than it can be listed is left alone between listings.
+const K_WATCH_OVERFLOW_PAUSE: Duration = Duration::from_secs(2);
 const K_WATCH_BUFFER_BYTES: usize = 64 * 1024;
 const K_WATCH_COALESCE_WINDOW: Duration = Duration::from_millis(75);
 
@@ -89,7 +94,42 @@ struct WatchStartupState {
     cv: Condvar,
 }
 
+/// Identifies a directory for as long as it exists, whatever it is called.
+type DirectoryIdentity = (u64, [u8; 16]);
+
+fn directory_identity(directory: &RawHandleGuard) -> Option<DirectoryIdentity> {
+    let mut info = FILE_ID_INFO::default();
+    // SAFETY: `directory` is open and `info` is a writable `FILE_ID_INFO` of the size passed.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            directory.as_raw(),
+            FileIdInfo,
+            (&raw mut info).cast(),
+            size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    (ok != 0).then_some((info.VolumeSerialNumber, info.FileId.Identifier))
+}
+
+fn identity_at_path(path: &[u16]) -> Option<DirectoryIdentity> {
+    let api_path = u16_to_wide_nul(&extended_api_path_u16(path));
+    // SAFETY: `api_path` is NUL-terminated UTF-16 and outlives the call.
+    let raw = unsafe {
+        CreateFileW(
+            api_path.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_NO_RECALL,
+            ptr::null_mut(),
+        )
+    };
+    directory_identity(&RawHandleGuard::from_raw(raw)?)
+}
+
 struct WatchEntry {
+    identity: Option<DirectoryIdentity>,
     directory_handle: Arc<RawHandleGuard>,
     stop_event: Arc<EventGuard>,
     stop_requested: Arc<AtomicBool>,
@@ -394,6 +434,23 @@ impl DirectoryWatcher {
             .is_some_and(|e| !e.finished.load(Ordering::Acquire))
     }
 
+    /// Whether changes to the directory that is at `path` now are being reported. A watch follows
+    /// its directory when that is renamed, and then says nothing about another one put in its place.
+    #[must_use]
+    pub fn is_watching_current_directory(&self, path: &[u16]) -> bool {
+        let watched = {
+            let tables = self.tables.lock();
+            match tables.watches.get(&PathKey(path.to_vec())) {
+                Some(entry) if !entry.finished.load(Ordering::Acquire) => entry.identity,
+                _ => return false,
+            }
+        };
+        match (watched, identity_at_path(path)) {
+            (Some(watched), Some(current)) => watched == current,
+            _ => true,
+        }
+    }
+
     pub fn watch(
         &self,
         path: &[u16],
@@ -412,6 +469,7 @@ impl DirectoryWatcher {
     ) -> bool {
         let key = PathKey(path.to_vec());
         let mut to_stop: Vec<WatchEntry> = Vec::new();
+        let reusable = self.is_watching_current_directory(path);
 
         // Phase 1: Check live watch / reserve slot under brief table lock.
         // Never allow a stale token (`owner_token < existing_token`) to overwrite a newer owner (Z3).
@@ -424,17 +482,19 @@ impl DirectoryWatcher {
                 if owner_token != 0 && slot.0 > owner_token {
                     return false;
                 }
-                *slot = (owner_token, on_changed);
-                drop(slot);
-                if let Some(pos) = tables
-                    .access_order
-                    .iter()
-                    .position(|p| windows_path_equal_u16(p, path))
-                    && let Some(item) = tables.access_order.remove(pos)
-                {
-                    tables.access_order.push_back(item);
+                if reusable {
+                    *slot = (owner_token, on_changed);
+                    drop(slot);
+                    if let Some(pos) = tables
+                        .access_order
+                        .iter()
+                        .position(|p| windows_path_equal_u16(p, path))
+                        && let Some(item) = tables.access_order.remove(pos)
+                    {
+                        tables.access_order.push_back(item);
+                    }
+                    return true;
                 }
-                return true;
             }
             if owner_token != 0
                 && tables
@@ -624,6 +684,7 @@ impl DirectoryWatcher {
             }
 
             let dir_arc = Arc::new(dir_handle);
+            let identity = directory_identity(&dir_arc);
             let stop_requested = Arc::new(AtomicBool::new(false));
             let finished = Arc::new(AtomicBool::new(false));
             let owner_slot = Arc::new(Mutex::new((owner_token, Arc::clone(&on_changed))));
@@ -657,6 +718,7 @@ impl DirectoryWatcher {
                 tables.watches.insert(
                     key,
                     WatchEntry {
+                        identity,
                         directory_handle: dir_arc,
                         stop_event,
                         stop_requested,
@@ -1200,7 +1262,7 @@ fn watch_loop(
             error = ERROR_NOTIFY_ENUM_DIR;
         }
         if error == ERROR_NOTIFY_ENUM_DIR {
-            consecutive_overflows += 1;
+            consecutive_overflows = consecutive_overflows.saturating_add(1);
             append_watch_diag(
                 DiagnosticCode::WatchBufferOverflow,
                 path,
@@ -1218,8 +1280,17 @@ fn watch_loop(
                 break;
             }
             if consecutive_overflows >= K_MAX_CONSECUTIVE_WATCH_OVERFLOWS {
-                append_watch_diag(DiagnosticCode::WatchGaveUp, path, "watch-gave-up", error);
-                break;
+                if consecutive_overflows == K_MAX_CONSECUTIVE_WATCH_OVERFLOWS {
+                    append_watch_diag(DiagnosticCode::WatchGaveUp, path, "watch-slowed", error);
+                }
+                // Changes during the pause are still noted by the system and reported after it.
+                // SAFETY: `stop_event` remains open during the wait.
+                unsafe {
+                    WaitForSingleObject(
+                        stop_event.as_raw(),
+                        K_WATCH_OVERFLOW_PAUSE.as_millis() as u32,
+                    );
+                }
             }
             continue;
         }
@@ -1437,5 +1508,85 @@ mod tests {
 
         watcher.unwatch_all();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn wide(path: &std::path::Path) -> Vec<u16> {
+        path.to_string_lossy().encode_utf16().collect()
+    }
+
+    fn wait_for(what: &str, done: impl Fn() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !done() {
+            assert!(Instant::now() < deadline, "{what}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn e10_folder_that_changes_very_fast_is_still_watched_afterwards() {
+        const K_BUSY_CALLS: usize = 9;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let watcher = DirectoryWatcher::new();
+        let (seen, busy) = (Arc::clone(&calls), root.clone());
+        assert!(watcher.watch(
+            &wide(&root),
+            Arc::new(move |_| {
+                // More changes than the buffer holds while the last ones are being handled.
+                if seen.load(Ordering::Acquire) < K_BUSY_CALLS {
+                    for i in 0..200 {
+                        let name = format!("{i:0>120}");
+                        std::fs::write(busy.join(&name), b"x").unwrap();
+                        std::fs::remove_file(busy.join(&name)).unwrap();
+                    }
+                }
+                seen.fetch_add(1, Ordering::AcqRel);
+            }),
+            false,
+        ));
+        std::fs::write(root.join("start"), b"x").unwrap();
+        wait_for("the busy phase ends", || {
+            calls.load(Ordering::Acquire) > K_BUSY_CALLS || !watcher.is_watching(&wide(&root))
+        });
+        assert!(watcher.is_watching(&wide(&root)));
+        thread::sleep(K_WATCH_COALESCE_WINDOW * 4);
+        let before = calls.load(Ordering::Acquire);
+        std::fs::write(root.join("later"), b"x").unwrap();
+        wait_for("a later change is reported", || {
+            calls.load(Ordering::Acquire) > before
+        });
+    }
+
+    #[test]
+    fn e7_folder_put_in_the_place_of_a_renamed_one_is_watched() {
+        let dir = tempfile::tempdir().unwrap();
+        let shown = dir.path().join("shown");
+        std::fs::create_dir(&shown).unwrap();
+        let path = wide(&shown);
+        let watcher = DirectoryWatcher::new();
+        assert!(watcher.watch_with_token(&path, 5, Arc::new(|_| {}), false));
+        assert!(watcher.is_watching_current_directory(&path));
+        std::fs::rename(&shown, dir.path().join("moved")).unwrap();
+        std::fs::create_dir(&shown).unwrap();
+        assert!(!watcher.is_watching_current_directory(&path));
+
+        // An older owner still cannot take over.
+        assert!(!watcher.watch_with_token(&path, 4, Arc::new(|_| {}), false));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hit = Arc::clone(&hits);
+        assert!(watcher.watch_with_token(
+            &path,
+            6,
+            Arc::new(move |_| {
+                hit.fetch_add(1, Ordering::AcqRel);
+            }),
+            false,
+        ));
+        std::fs::write(shown.join("new"), b"x").unwrap();
+        wait_for("the new folder reports its change", || {
+            hits.load(Ordering::Acquire) > 0
+        });
+        assert_eq!(watcher.active_watch_count(), 1);
     }
 }

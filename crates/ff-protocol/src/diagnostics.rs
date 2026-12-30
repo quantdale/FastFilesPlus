@@ -620,6 +620,21 @@ fn parse_log_line(line: &str) -> Option<LogLine> {
     })
 }
 
+/// The last whole lines of the log at `path`, at most `max_bytes` of them.
+fn read_log_tail(path: &str, max_bytes: u64) -> Option<Vec<u8>> {
+    let mut file = File::open(file_api_path(path)).ok()?;
+    let total_bytes = file.seek(SeekFrom::End(0)).ok()?;
+    let read_offset = total_bytes.saturating_sub(max_bytes);
+    file.seek(SeekFrom::Start(read_offset)).ok()?;
+    let mut bytes = vec![0u8; (total_bytes - read_offset) as usize];
+    file.read_exact(&mut bytes).ok()?;
+    if read_offset > 0 {
+        let first_line = bytes.iter().position(|&b| b == b'\n');
+        bytes.drain(..first_line.map_or(bytes.len(), |end| end + 1));
+    }
+    Some(bytes)
+}
+
 #[must_use]
 pub fn export_diagnostic_bundle_from_log(
     source_path: &str,
@@ -631,31 +646,15 @@ pub fn export_diagnostic_bundle_from_log(
     if source_path.is_empty() || destination_path.is_empty() {
         return false;
     }
-    let Ok(mut file) = File::open(file_api_path(source_path)) else {
-        return false;
-    };
-    let Ok(total_bytes) = file.seek(SeekFrom::End(0)) else {
-        return false;
-    };
-    if total_bytes == 0 {
-        return false;
+    let mut bytes = read_log_tail(source_path, K_MAX_EXPORT_LOG_BYTES).unwrap_or_default();
+    // Right after a rotation nearly everything is in the older file.
+    let room = K_MAX_EXPORT_LOG_BYTES.saturating_sub(bytes.len() as u64);
+    if let Some(mut older) = read_log_tail(&format!("{source_path}.1"), room) {
+        older.append(&mut bytes);
+        bytes = older;
     }
-
-    let read_offset = total_bytes.saturating_sub(K_MAX_EXPORT_LOG_BYTES);
-    let read_size = (total_bytes - read_offset) as usize;
-    if file.seek(SeekFrom::Start(read_offset)).is_err() {
+    if bytes.is_empty() {
         return false;
-    }
-    let mut bytes = vec![0u8; read_size];
-    if file.read_exact(&mut bytes).is_err() {
-        return false;
-    }
-    if read_offset > 0 {
-        if let Some(first_nl) = bytes.iter().position(|&b| b == b'\n') {
-            bytes.drain(..=first_nl);
-        } else {
-            bytes.clear();
-        }
     }
 
     let text = String::from_utf8_lossy(&bytes);
@@ -963,5 +962,24 @@ mod tests {
                 "corrupted/torn line detected after concurrent rotation: {line}"
             );
         }
+    }
+
+    #[test]
+    fn p6_export_includes_the_rotated_log() {
+        let dir = TempDir::new().unwrap();
+        let log = dir.path().join("diagnostics.log");
+        let bundle = dir.path().join("bundle.txt");
+        let (log, bundle) = (log.to_string_lossy(), bundle.to_string_lossy());
+        let export = || {
+            assert!(export_diagnostic_bundle_from_log(&log, &bundle, true));
+            std::fs::read_to_string(&*bundle).unwrap()
+        };
+        std::fs::write(format!("{log}.1"), "older\n").unwrap();
+        assert!(export().contains("older\n"));
+        std::fs::write(&*log, "newer\n").unwrap();
+        assert!(export().contains("older\nnewer\n"));
+
+        std::fs::write(&*log, "cut off here\nkept\n").unwrap();
+        assert_eq!(read_log_tail(&log, 8).unwrap(), b"kept\n");
     }
 }

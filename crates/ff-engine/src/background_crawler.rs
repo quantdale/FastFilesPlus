@@ -32,7 +32,9 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use crate::index_pipeline::IndexPipeline;
-use crate::volume_identity::resolve_volume_key_for_drive_letter;
+use crate::volume_identity::{
+    resolve_volume_guid_for_drive_letter, resolve_volume_key_for_drive_letter,
+};
 use crate::volume_session_manager::VolumeSessionManager;
 use crate::win32_util::{RawHandleGuard, extended_api_path_u16, to_wide_nul, wide_to_string};
 
@@ -282,6 +284,8 @@ trait DirPageStream {
     fn next_page(&mut self) -> DirPageRead;
 }
 
+/// Turns a file's identity, folder and name into the ID its row is stored under.
+type FileRefResolver<'a> = dyn Fn([u8; 16], &[u16], &[u16]) -> Option<u64> + 'a;
 type OpenedDir = (Option<[u8; 16]>, Box<dyn DirPageStream>);
 
 trait CrawlDirSource: Send + Sync {
@@ -472,7 +476,8 @@ pub type SnapshotPublishCallback = Arc<dyn Fn() + Send + Sync>;
 struct CrawlerState {
     paused_drives: HashSet<u16>,
     settings_generation: u64,
-    drive_schedules: HashMap<u16, DriveScheduleState>,
+    /// By volume: a letter can lead to another drive tomorrow.
+    drive_schedules: HashMap<VolumeRowId, DriveScheduleState>,
     fallback_ids: HashMap<VolumeRowId, FallbackIdTable>,
     /// Drives the crawler indexes, by letter, with the settings generation they were found under.
     known_drives: HashMap<u16, (u64, DriveWork)>,
@@ -629,7 +634,7 @@ impl BackgroundVolumeCrawler {
         if self.stopping.load(Ordering::Acquire) || !self.running_atomic.load(Ordering::Acquire) {
             return true;
         }
-        if self.volume_manager.is_paused() || self.volume_manager.is_privileged_active() {
+        if self.volume_manager.is_paused() || self.volume_manager.serves_drive(drive_letter) {
             return true;
         }
         if self.settings_generation_atomic.load(Ordering::Acquire) != start_settings_gen {
@@ -651,7 +656,7 @@ impl BackgroundVolumeCrawler {
         }
 
         let mut cached_settings: Option<(u64, Vec<VolumeSetting>)> = None;
-        let mut last_idle_signature: Option<(u64, u32, u32)> = None;
+        let mut last_idle_signature: Option<(u64, u32, u32, u32)> = None;
 
         while !self.stopping.load(Ordering::Acquire) {
             let settings_gen = self.settings_generation_atomic.load(Ordering::Acquire);
@@ -671,15 +676,24 @@ impl BackgroundVolumeCrawler {
             // SAFETY: `GetLogicalDrives` takes no pointers and returns a 26-bit drive mask.
             let current_drive_mask = unsafe { GetLogicalDrives() };
             let current_paused_mask = self.paused_drives_mask.load(Ordering::Acquire);
-            let idle_sig = (settings_gen, current_drive_mask, current_paused_mask);
+            let served = self.volume_manager.served_volumes();
+            let served_mask = served
+                .iter()
+                .fold(0, |mask, &(letter, _)| mask | drive_letter_bit(letter));
+            let idle_sig = (
+                settings_gen,
+                current_drive_mask,
+                current_paused_mask,
+                served_mask,
+            );
             if last_idle_signature == Some(idle_sig) {
                 let now = Instant::now();
                 let any_refresh_due = self
                     .state
                     .lock()
                     .drive_schedules
-                    .values()
-                    .any(|sched| sched.is_due(now));
+                    .iter()
+                    .any(|(row, sched)| sched.is_due(now) && !served.iter().any(|(_, r)| r == row));
                 if !any_refresh_due {
                     let mut guard = self.state.lock();
                     if !self.running_atomic.load(Ordering::Acquire) {
@@ -700,6 +714,11 @@ impl BackgroundVolumeCrawler {
                         .map_or(&[][..], |(_, list)| list.as_slice())
                 }
             };
+            if let Some(present) = present_volumes(current_drive_mask) {
+                self.hide_absent_volumes(&present);
+                self.volume_manager
+                    .forget_absent_drive_letters(current_drive_mask);
+            }
             let drives = self.discover_eligible_drives(indexing_settings);
             self.remember_drives(&drives, settings_gen);
 
@@ -869,7 +888,7 @@ impl BackgroundVolumeCrawler {
                 root_failed: false,
                 store_write_failed: true,
             };
-            self.record_drive_outcome(work.drive_letter, outcome, now);
+            self.record_drive_outcome(work.volume_row_id, outcome, now);
             return outcome;
         }
 
@@ -914,7 +933,7 @@ impl BackgroundVolumeCrawler {
         ) {
             self.trigger_publish(true);
         }
-        self.record_drive_outcome(work.drive_letter, final_outcome, now);
+        self.record_drive_outcome(work.volume_row_id, final_outcome, now);
         final_outcome
     }
 
@@ -977,12 +996,17 @@ impl BackgroundVolumeCrawler {
         }
     }
 
-    fn record_drive_outcome(&self, drive_letter: u16, outcome: CrawlOutcome, now: Instant) {
+    fn record_drive_outcome(
+        &self,
+        volume_row_id: VolumeRowId,
+        outcome: CrawlOutcome,
+        now: Instant,
+    ) {
         let mut guard = self.state.lock();
         match outcome {
             CrawlOutcome::Complete => {
                 guard.drive_schedules.insert(
-                    drive_letter,
+                    volume_row_id,
                     DriveScheduleState::Complete {
                         next_due: now + K_COMPLETED_DRIVE_REFRESH_INTERVAL,
                     },
@@ -990,14 +1014,14 @@ impl BackgroundVolumeCrawler {
             }
             CrawlOutcome::Partial { .. } => {
                 guard.drive_schedules.insert(
-                    drive_letter,
+                    volume_row_id,
                     DriveScheduleState::Partial {
                         next_due: now + K_PARTIAL_DRIVE_REFRESH_INTERVAL,
                     },
                 );
             }
             CrawlOutcome::Failed { .. } => {
-                let prev_failures = match guard.drive_schedules.get(&drive_letter) {
+                let prev_failures = match guard.drive_schedules.get(&volume_row_id) {
                     Some(DriveScheduleState::RetryPending {
                         consecutive_failures,
                         ..
@@ -1007,7 +1031,7 @@ impl BackgroundVolumeCrawler {
                 let consecutive_failures = prev_failures.saturating_add(1);
                 let delay = compute_retry_backoff(consecutive_failures);
                 guard.drive_schedules.insert(
-                    drive_letter,
+                    volume_row_id,
                     DriveScheduleState::RetryPending {
                         consecutive_failures,
                         next_due: now + delay,
@@ -1016,8 +1040,32 @@ impl BackgroundVolumeCrawler {
             }
             CrawlOutcome::Interrupted => {
                 // Do not mark complete or defer; eligible immediately once unpaused/resumed.
-                guard.drive_schedules.remove(&drive_letter);
+                guard.drive_schedules.remove(&volume_row_id);
             }
+        }
+    }
+
+    /// Takes volumes that no drive letter leads to any more out of search. Their rows are kept, and
+    /// they are crawled again as soon as they are back.
+    fn hide_absent_volumes(&self, present: &[PresentVolume]) {
+        let served = self.volume_manager.served_volumes();
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        for volume in self.pipeline.get_all_volumes_metadata() {
+            if !volume.available
+                || served.iter().any(|&(_, row)| row == volume.row_id)
+                || present.iter().any(|p| p.may_be(&volume.key))
+            {
+                continue;
+            }
+            self.pipeline
+                .set_volume_available(volume.row_id, false, now_secs);
+            let mut guard = self.state.lock();
+            guard.drive_schedules.remove(&volume.row_id);
+            guard
+                .known_drives
+                .retain(|_, (_, work)| work.volume_row_id != volume.row_id);
         }
     }
 
@@ -1052,12 +1100,7 @@ impl BackgroundVolumeCrawler {
                 continue;
             }
             let drive = b'A' as u16 + idx as u16;
-            if paused_drives.contains(&drive) {
-                continue;
-            }
-            if let Some(sched) = drive_schedules.get(&drive)
-                && !sched.is_due(now)
-            {
+            if paused_drives.contains(&drive) || self.volume_manager.serves_drive(drive) {
                 continue;
             }
 
@@ -1077,6 +1120,11 @@ impl BackgroundVolumeCrawler {
             if !setting.enabled {
                 // Entries stored before the drive was turned off must not turn up in searches.
                 self.pipeline.set_volume_rules(row_id, setting);
+                continue;
+            }
+            if let Some(sched) = drive_schedules.get(&row_id)
+                && !sched.is_due(now)
+            {
                 continue;
             }
             let root_path = [drive, b':' as u16, b'\\' as u16];
@@ -1372,6 +1420,40 @@ impl BackgroundVolumeCrawler {
     }
 }
 
+/// A volume that a drive letter leads to. The serial number is unknown while it cannot be read, for
+/// example because it is locked.
+struct PresentVolume {
+    guid: [u8; 16],
+    key: Option<VolumeKey>,
+}
+
+impl PresentVolume {
+    fn may_be(&self, key: &VolumeKey) -> bool {
+        self.guid == key.volume_guid && self.key.is_none_or(|own| own == *key)
+    }
+}
+
+/// The volumes behind the letters of `drive_mask`, or `None` if one of them cannot be identified.
+fn present_volumes(drive_mask: u32) -> Option<Vec<PresentVolume>> {
+    let mut present = Vec::new();
+    for letter in (b'A'..=b'Z').map(u16::from) {
+        if drive_mask & drive_letter_bit(letter) == 0 {
+            continue;
+        }
+        let root = [letter, b':' as u16, b'\\' as u16, 0];
+        match resolve_volume_guid_for_drive_letter(letter) {
+            Some(guid) => present.push(PresentVolume {
+                guid,
+                key: resolve_volume_key_for_drive_letter(letter),
+            }),
+            // SAFETY: `root` is a valid NUL-terminated UTF-16 drive root path.
+            None if unsafe { GetDriveTypeW(root.as_ptr()) } == DRIVE_FIXED => return None,
+            None => {}
+        }
+    }
+    Some(present)
+}
+
 fn make_dir_record_v2(frn: u64, parent_frn: u64, name: &[u16]) -> MftRecordV2 {
     let name_len = u16::try_from(name.len()).unwrap_or(u16::MAX);
     MftRecordV2 {
@@ -1388,7 +1470,7 @@ fn make_dir_record_v2(frn: u64, parent_frn: u64, name: &[u16]) -> MftRecordV2 {
 
 fn build_root_and_ancestor_chain(
     dir_source: &dyn CrawlDirSource,
-    resolve_id: &dyn Fn([u8; 16], &[u16], &[u16]) -> Option<u64>,
+    resolve_id: &FileRefResolver<'_>,
     drive_letter: u16,
     root_frn: u64,
     target_dir: &[u16],
@@ -1512,6 +1594,7 @@ fn query_user_profile_u16() -> Option<Vec<u16>> {
 
 #[cfg(test)]
 mod tests {
+    use ff_protocol::commands::{VolumeId, VolumeInfo};
     use std::sync::atomic::AtomicUsize;
 
     use ff_protocol::settings::DirectoryRule;
@@ -1890,7 +1973,7 @@ mod tests {
         assert!(!pipeline.get_volume_metadata(vol_id).unwrap().scan_complete);
         {
             let guard = crawler.state.lock();
-            let sched = guard.drive_schedules.get(&(b'Z' as u16)).copied().unwrap();
+            let sched = guard.drive_schedules.get(&vol_id).copied().unwrap();
             assert_eq!(
                 sched,
                 DriveScheduleState::RetryPending {
@@ -1929,7 +2012,7 @@ mod tests {
         assert!(pipeline.get_volume_metadata(vol_id).unwrap().scan_complete);
         {
             let guard = crawler.state.lock();
-            let sched = guard.drive_schedules.get(&(b'Z' as u16)).copied().unwrap();
+            let sched = guard.drive_schedules.get(&vol_id).copied().unwrap();
             assert_eq!(
                 sched,
                 DriveScheduleState::Complete {
@@ -2053,7 +2136,7 @@ mod tests {
         );
         // Partial cooldown prevents tight retry loops for inaccessible system folders.
         assert_eq!(
-            c2.state.lock().drive_schedules.get(&(b'Y' as u16)).copied(),
+            c2.state.lock().drive_schedules.get(&vol_id).copied(),
             Some(DriveScheduleState::Partial {
                 next_due: t0 + K_PARTIAL_DRIVE_REFRESH_INTERVAL
             })
@@ -2099,7 +2182,7 @@ mod tests {
         c3.set_volume_paused(b'Y' as u16, true);
         let res_paused = c3.run_deep_drive_pass(&work, 0, &confirmed, t0);
         assert_eq!(res_paused, CrawlOutcome::Interrupted);
-        assert!(!c3.state.lock().drive_schedules.contains_key(&(b'Y' as u16)));
+        assert!(!c3.state.lock().drive_schedules.contains_key(&vol_id));
         assert!(!pause_trigger.load(Ordering::Acquire));
 
         // Settings change bumps generation and clears schedules.
@@ -2936,5 +3019,82 @@ mod tests {
             Some(chain_id),
             crawler.resolve_entry_file_ref(row_id, dir_id, &wide(r"X:\"), &wide("Users"))
         );
+    }
+
+    #[test]
+    fn e6_schedule_belongs_to_the_volume_and_not_to_its_letter() {
+        let fixture = SweepFixture::new();
+        let crawler =
+            BackgroundVolumeCrawler::new(Arc::clone(&fixture.pipeline), Arc::clone(&fixture.vm));
+        crawler.running_atomic.store(true, Ordering::Release);
+        let found = crawler.discover_eligible_drives(&[]);
+        let first = found.first().expect("a fixed drive");
+        // The volume that had this letter before was crawled a moment ago.
+        crawler.record_drive_outcome(
+            fixture.work.volume_row_id,
+            CrawlOutcome::Complete,
+            Instant::now(),
+        );
+        assert_eq!(crawler.discover_eligible_drives(&[]).len(), found.len());
+        crawler.record_drive_outcome(first.volume_row_id, CrawlOutcome::Complete, Instant::now());
+        assert_eq!(crawler.discover_eligible_drives(&[]).len(), found.len() - 1);
+    }
+
+    #[test]
+    fn e6_unplugged_drive_leaves_search_and_is_crawled_when_it_returns() {
+        let fixture = SweepFixture::new();
+        let crawler =
+            BackgroundVolumeCrawler::new(Arc::clone(&fixture.pipeline), Arc::clone(&fixture.vm));
+        let row = fixture.work.volume_row_id;
+        let key = fixture.work.volume_key;
+        let available = || {
+            let metadata = fixture.pipeline.get_volume_metadata(row);
+            metadata.unwrap().available
+        };
+        crawler.record_drive_outcome(row, CrawlOutcome::Complete, Instant::now());
+        let locked = PresentVolume {
+            guid: key.volume_guid,
+            key: None,
+        };
+        crawler.hide_absent_volumes(&[locked]);
+        assert!(available());
+
+        // Another volume has the letter now.
+        let other = VolumeKey::new([0x77; 16], 1);
+        crawler.hide_absent_volumes(&[PresentVolume {
+            guid: other.volume_guid,
+            key: Some(other),
+        }]);
+        assert!(!available());
+        assert!(crawler.state.lock().drive_schedules.is_empty());
+        assert!(fixture.pipeline.set_volume_available(row, true, 2));
+        assert_eq!(fixture.indexed_files().len(), 3);
+    }
+
+    /// The service indexes NTFS drives only. Others must be crawled while it is connected.
+    #[test]
+    fn e5_drives_the_service_does_not_serve_are_still_crawled() {
+        let fixture = SweepFixture::new();
+        let crawler =
+            BackgroundVolumeCrawler::new(Arc::clone(&fixture.pipeline), Arc::clone(&fixture.vm));
+        crawler.running_atomic.store(true, Ordering::Release);
+        let found = crawler.discover_eligible_drives(&[]);
+        let served = found.first().expect("a fixed drive");
+        fixture.vm.mark_connected_for_testing();
+        assert!(crawler.should_yield(0, 0), "the service has not said yet");
+        fixture.vm.inject_volume_list_for_testing(
+            vec![VolumeInfo {
+                id: VolumeId(3),
+                drive_letter: served.drive_letter,
+            }],
+            served.volume_key,
+        );
+        assert!(fixture.vm.is_privileged_active());
+        assert!(!crawler.should_yield(0, 0));
+        assert!(crawler.should_yield(served.drive_letter, 0));
+        assert!(!crawler.should_yield(b'X' as u16, 0));
+        let left = crawler.discover_eligible_drives(&[]);
+        assert_eq!(left.len(), found.len() - 1);
+        assert!(left.iter().all(|d| d.drive_letter != served.drive_letter));
     }
 }

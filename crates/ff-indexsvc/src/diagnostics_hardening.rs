@@ -1,10 +1,11 @@
 //! Admin-only service log directory and WER crash-dump hardening.
 
 use std::os::windows::io::AsRawHandle;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use ff_setup::hardened_directory::{ensure_hardened_directory, open_confined_log_file};
 use ff_setup::identifiers::INDEX_SVC_EXE_NAME;
+use parking_lot::Mutex;
 use windows_sys::Win32::Foundation::ERROR_SUCCESS;
 use windows_sys::Win32::Storage::FileSystem::WriteFile;
 use windows_sys::Win32::System::ErrorReporting::WerAddExcludedApplication;
@@ -29,6 +30,28 @@ pub fn ensure_admin_only_log_directory() -> Option<PathBuf> {
     Some(log_dir)
 }
 
+const K_MAX_SERVICE_LOG_BYTES: u64 = 1024 * 1024;
+
+/// Moves a `service.log` that has become large to `service.log.1`.
+///
+/// Call it when the service starts, before it logs anything. The limit is lower than that for later
+/// writes, so that the lines of the start, which Setup looks for, stay in one file.
+pub fn rotate_service_log() {
+    if let Some(log_dir) = ensure_admin_only_log_directory() {
+        rotate_log_if_large(&log_dir.join("service.log"), K_MAX_SERVICE_LOG_BYTES / 2);
+    }
+}
+
+fn rotate_log_if_large(log: &Path, max_bytes: u64) {
+    // Two threads that both found the log large would move the new one over the old one.
+    static ROTATING: Mutex<()> = Mutex::new(());
+    let _rotating = ROTATING.lock();
+    let is_large = std::fs::symlink_metadata(log).is_ok_and(|m| m.is_file() && m.len() > max_bytes);
+    if is_large {
+        let _ = std::fs::rename(log, log.with_added_extension("1"));
+    }
+}
+
 /// Appends a timestamped UTF-8 lifecycle record to `%ProgramData%\FastFiles\Logs\service.log`.
 pub fn write_service_lifecycle_log(message: &str) {
     if message.is_empty() {
@@ -37,6 +60,7 @@ pub fn write_service_lifecycle_log(message: &str) {
     let Some(log_dir) = ensure_admin_only_log_directory() else {
         return;
     };
+    rotate_log_if_large(&log_dir.join("service.log"), K_MAX_SERVICE_LOG_BYTES);
     let Some(file) = open_confined_log_file(&log_dir, "service.log", true) else {
         return;
     };
@@ -142,5 +166,24 @@ pub fn harden_crash_dump_handling() {
             );
             let _ = RegCloseKey(key);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn p6_large_service_log_is_moved_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("service.log");
+        let older = dir.path().join("service.log.1");
+        std::fs::write(&older, "oldest").unwrap();
+        std::fs::write(&log, "12345").unwrap();
+        rotate_log_if_large(&log, 5);
+        assert!(log.exists());
+        rotate_log_if_large(&log, 4);
+        assert!(!log.exists());
+        assert_eq!(std::fs::read(&older).unwrap(), b"12345");
     }
 }

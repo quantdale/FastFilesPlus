@@ -38,9 +38,8 @@ fn parse_guid_to_windows_bytes(text: &str) -> Option<[u8; 16]> {
     Some(out)
 }
 
-/// Resolves a drive letter (`'C'` or `b'C' as u16`) to its durable `(volume_guid, serial_number)`.
-#[must_use]
-pub fn resolve_volume_key_for_drive_letter(drive_letter: u16) -> Option<VolumeKey> {
+/// Resolves a drive letter to its volume GUID, which is known even while the volume cannot be read.
+pub(crate) fn resolve_volume_guid_for_drive_letter(drive_letter: u16) -> Option<[u8; 16]> {
     let upper = uppercase_ascii_u16(drive_letter);
     if upper < b'A' as u16 || upper > b'Z' as u16 {
         return None;
@@ -71,7 +70,15 @@ pub fn resolve_volume_key_for_drive_letter(drive_letter: u16) -> Option<VolumeKe
         return None;
     }
     let guid_text = &mount_str[open_brace + 1..close_brace];
-    let volume_guid = parse_guid_to_windows_bytes(guid_text)?;
+    parse_guid_to_windows_bytes(guid_text)
+}
+
+/// Resolves a drive letter (`'C'` or `b'C' as u16`) to its durable `(volume_guid, serial_number)`.
+#[must_use]
+pub fn resolve_volume_key_for_drive_letter(drive_letter: u16) -> Option<VolumeKey> {
+    let volume_guid = resolve_volume_guid_for_drive_letter(drive_letter)?;
+    let upper = uppercase_ascii_u16(drive_letter);
+    let root_path: [u16; 4] = [upper, b':' as u16, b'\\' as u16, 0];
 
     let mut serial_number: u32 = 0;
     // SAFETY: `root_path` is NUL-terminated and optional pointers are null.

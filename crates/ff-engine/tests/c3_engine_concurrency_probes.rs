@@ -49,6 +49,10 @@ use windows_sys::Win32::System::Memory::{
     VirtualQuery,
 };
 use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetClassNameW, GetWindowThreadProcessId, SMTO_BLOCK, SendMessageTimeoutW,
+    WM_ENDSESSION, WM_QUERYENDSESSION,
+};
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
@@ -1277,6 +1281,110 @@ fn c3_probe_engine_restart_persistence_without_rebuild_all_and_real_exe() {
         FolderAggregateStatus::Resolved,
         "BUG REPRODUCED (R5): FastFilesEngine.exe startup never calls IndexPipeline::rebuild_all(), returning {agg_res:?}"
     );
+}
+
+/// Windows tells only top-level windows that it is shutting down, and may end the process as soon as
+/// the notice is answered, so by then the index must be closed.
+#[test]
+fn e13_windows_shutdown_closes_the_index_before_it_is_answered() {
+    struct Engine(std::process::Child);
+    impl Drop for Engine {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    struct Search {
+        pid: u32,
+        window: isize,
+    }
+    unsafe extern "system" fn find(window: *mut core::ffi::c_void, search: isize) -> i32 {
+        // SAFETY: `search` is the `Search` that `EnumWindows` was given, alive during the call.
+        let search = unsafe { &mut *(search as *mut Search) };
+        let mut pid = 0u32;
+        let mut class = [0u16; 64];
+        // SAFETY: `pid` and `class` are writable, and the length passed is that of `class`.
+        let len = unsafe {
+            GetWindowThreadProcessId(window, &raw mut pid);
+            GetClassNameW(window, class.as_mut_ptr(), class.len() as i32)
+        };
+        let name = String::from_utf16_lossy(&class[..len.max(0) as usize]);
+        if pid == search.pid && name == "FastFilesEngineShutdownWindow" {
+            search.window = window as isize;
+            return 0;
+        }
+        1
+    }
+
+    let tmp = TempDir::new().expect("tempdir");
+    let test_dir = std::env::current_exe().unwrap();
+    let exe_path = test_dir.ancestors().nth(2).unwrap();
+    let tok = unique_token("e13");
+    let pipe_name = format!(r"\\.\pipe\FastFiles.E13.{tok}");
+    let mut engine = Engine(
+        Command::new(exe_path.join("FastFilesEngine.exe"))
+            .env("LOCALAPPDATA", tmp.path())
+            .args(["--ui-owned", &std::process::id().to_string()])
+            .args(["--data-dir", &tmp.path().to_string_lossy()])
+            .args(["--ui-pipe", &pipe_name])
+            .args([
+                "--snapshot-prefix",
+                &format!(r"Local\FastFiles.E13Snap.{tok}"),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn FastFilesEngine.exe"),
+    );
+    // Without a client the engine would close by itself.
+    let client = connect_pipe_client(&pipe_name);
+    assert!(PipeFraming::write_frame_overlapped(
+        &client,
+        UiMessageType::Subscribe.to_u16(),
+        &[],
+        None,
+        Some(Instant::now() + Duration::from_secs(6)),
+    ));
+
+    let mut search = Search {
+        pid: engine.0.id(),
+        window: 0,
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while search.window == 0 {
+        assert!(Instant::now() < deadline, "no top-level window");
+        // SAFETY: `search` outlives the call, and nothing else uses it meanwhile.
+        unsafe { EnumWindows(Some(find), &raw mut search as isize) };
+        thread::sleep(Duration::from_millis(20));
+    }
+    let wal = tmp.path().join("fastfiles.db-wal");
+    assert!(wal.exists(), "the index is open");
+    let send = |message: u32| {
+        let mut answer = 0usize;
+        // SAFETY: Neither message carries a pointer, and `answer` is writable.
+        let sent = unsafe {
+            SendMessageTimeoutW(
+                search.window as *mut core::ffi::c_void,
+                message,
+                1,
+                0,
+                SMTO_BLOCK,
+                10_000,
+                &raw mut answer,
+            )
+        };
+        assert_ne!(sent, 0, "message {message:#x} not answered");
+        answer
+    };
+    assert_eq!(send(WM_QUERYENDSESSION), 1);
+    send(WM_ENDSESSION);
+    assert!(!wal.exists(), "answered before the index was closed");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while engine.0.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline, "the engine keeps running");
+        thread::sleep(Duration::from_millis(20));
+    }
 }
 
 fn query_win32_file_id(path: &std::path::Path, is_dir: bool) -> u64 {

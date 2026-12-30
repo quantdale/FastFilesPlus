@@ -6,7 +6,8 @@ use std::os::windows::io::BorrowedHandle;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use ff_ntfs_parser::mft::{
-    FixupResult, apply_fixup_and_validate, parse_mft_attributes, parse_mft_data_runs,
+    FixupResult, MftSource, apply_fixup_and_validate, parse_mft_attributes, parse_mft_data_runs,
+    parse_mft_file,
 };
 use ff_ntfs_parser::usn::decode_usn_record;
 use ff_protocol::commands::{
@@ -24,7 +25,7 @@ use ff_protocol::records::{
 use ff_protocol::version::{ProtocolVersion, supports_allocated_size, supports_scan_failed};
 use parking_lot::Mutex;
 use windows_sys::Win32::Foundation::{
-    ERROR_HANDLE_EOF, ERROR_SUCCESS, GENERIC_READ, GetLastError, HANDLE,
+    ERROR_FILE_CORRUPT, ERROR_HANDLE_EOF, ERROR_SUCCESS, GENERIC_READ, GetLastError, HANDLE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ,
@@ -40,6 +41,7 @@ use windows_sys::Win32::System::Threading::{
     THREAD_MODE_BACKGROUND_END,
 };
 
+use crate::file_records::VolumeFileRecords;
 use crate::privilege_verification::{
     capture_token_privilege_state, classify_raw_volume_open, ensure_backup_privilege_enabled,
     log_raw_volume_open_diagnostic,
@@ -565,6 +567,38 @@ fn fetch_volume_root_record(
     build_fallback_root_record()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RawRecord {
+    Usable,
+    /// Not in use, or gone by now.
+    Absent,
+    /// Damaged on the disk. Windows cannot open such a file either.
+    Unreadable,
+}
+
+/// Prepares record `segment`, read directly from the disk, for parsing.
+///
+/// Windows may have been writing the record at that moment, which leaves it half old and half new.
+/// It is then read again through the file system, which returns it whole.
+fn prepare_raw_record(
+    record: &mut [u8],
+    bytes_per_sector: u32,
+    segment: u64,
+    source: &mut impl MftSource,
+) -> RawRecord {
+    match apply_fixup_and_validate(record, bytes_per_sector) {
+        FixupResult::Ok => RawRecord::Usable,
+        FixupResult::NotAFileRecord | FixupResult::NotInUse => RawRecord::Absent,
+        FixupResult::Malformed => match source.record(segment) {
+            Some(whole) if whole.len() == record.len() => {
+                record.copy_from_slice(&whole);
+                RawRecord::Usable
+            }
+            _ => RawRecord::Unreadable,
+        },
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn try_run_sequential_mft_scan(
     volume_handle: &mut Option<Win32Handle>,
@@ -683,6 +717,7 @@ fn try_run_sequential_mft_scan(
     }
 
     let mut read_buffer = vec![0u8; read_buffer_bytes];
+    let mut other_records = VolumeFileRecords::new(raw_handle, volume_data);
     let mut batch: Vec<MftRecordV2> = Vec::with_capacity(K_BATCH_SIZE);
     let max_batch_records_bytes = max_scan_batch_records_bytes(negotiated_version);
     let mut batch_serialized_bytes = 0usize;
@@ -690,6 +725,7 @@ fn try_run_sequential_mft_scan(
     let mut any_batch_sent = false;
     let mut write_failed = false;
     let mut read_failed = false;
+    let mut unreadable_records = 0u64;
     let mut record_index = 0u64;
     let mut bytes_consumed = 0u64;
 
@@ -703,26 +739,6 @@ fn try_run_sequential_mft_scan(
         }
         let extent_offset_bytes = extent.lcn * bytes_per_cluster;
         let extent_length_bytes = extent.cluster_count * bytes_per_cluster;
-
-        // SAFETY: `raw_handle` is open and `extent_offset_bytes` fits in `i64`.
-        let seek_ok = unsafe {
-            SetFilePointerEx(
-                raw_handle,
-                extent_offset_bytes as i64,
-                std::ptr::null_mut(),
-                0, // FILE_BEGIN
-            ) != 0
-        };
-        if !seek_ok {
-            if should_stop.load(Ordering::Acquire) {
-                break;
-            }
-            if !any_batch_sent {
-                return None;
-            }
-            read_failed = true;
-            break;
-        }
 
         let mut extent_bytes_consumed = 0u64;
         while extent_bytes_consumed < extent_length_bytes
@@ -747,16 +763,24 @@ fn try_run_sequential_mft_scan(
                 .min(read_buffer_bytes as u64);
 
             let mut bytes_read = 0u32;
-            // SAFETY: `raw_handle` is open; `read_buffer` is sector-aligned and sized `read_request_bytes`.
+            // `other_records` may have moved the file pointer.
+            // SAFETY: `raw_handle` is open, the offset lies within the extent, which fits in `i64`,
+            // and `read_buffer` is sector-aligned and sized `read_request_bytes`.
             let read_ok = unsafe {
-                ReadFile(
+                SetFilePointerEx(
                     raw_handle,
-                    read_buffer.as_mut_ptr(),
-                    read_request_bytes as u32,
-                    &mut bytes_read,
+                    (extent_offset_bytes + extent_bytes_consumed) as i64,
                     std::ptr::null_mut(),
-                )
-            } != 0;
+                    0, // FILE_BEGIN
+                ) != 0
+                    && ReadFile(
+                        raw_handle,
+                        read_buffer.as_mut_ptr(),
+                        read_request_bytes as u32,
+                        &mut bytes_read,
+                        std::ptr::null_mut(),
+                    ) != 0
+            };
 
             if !read_ok
                 || bytes_read == 0
@@ -792,7 +816,13 @@ fn try_run_sequential_mft_scan(
 
                 let record = if current_rec_idx == K_NTFS_ROOT_SEGMENT_NUMBER {
                     let mut root_opt = None;
-                    if apply_fixup_and_validate(slice, bytes_per_sector) == FixupResult::Ok {
+                    if prepare_raw_record(
+                        slice,
+                        bytes_per_sector,
+                        current_rec_idx,
+                        &mut other_records,
+                    ) == RawRecord::Usable
+                    {
                         let seq_num = u16::from_le_bytes([
                             slice[K_MFT_SEQUENCE_NUMBER_OFFSET],
                             slice[K_MFT_SEQUENCE_NUMBER_OFFSET + 1],
@@ -832,8 +862,18 @@ fn try_run_sequential_mft_scan(
                     }
                     root_opt.unwrap_or_else(build_fallback_root_record)
                 } else {
-                    if apply_fixup_and_validate(slice, bytes_per_sector) != FixupResult::Ok {
-                        continue;
+                    match prepare_raw_record(
+                        slice,
+                        bytes_per_sector,
+                        current_rec_idx,
+                        &mut other_records,
+                    ) {
+                        RawRecord::Usable => {}
+                        RawRecord::Absent => continue,
+                        RawRecord::Unreadable => {
+                            unreadable_records += 1;
+                            continue;
+                        }
                     }
                     let seq_num = u16::from_le_bytes([
                         slice[K_MFT_SEQUENCE_NUMBER_OFFSET],
@@ -841,7 +881,9 @@ fn try_run_sequential_mft_scan(
                     ]);
                     let full_frn =
                         (u64::from(seq_num) << 48) | (current_rec_idx & K_MFT_SEGMENT_NUMBER_MASK);
-                    let Some(parsed) = parse_mft_attributes(slice) else {
+                    let Some(parsed) =
+                        parse_mft_file(slice, full_frn, total_clusters, &mut other_records)
+                    else {
                         continue;
                     };
                     MftRecordV2 {
@@ -905,6 +947,13 @@ fn try_run_sequential_mft_scan(
     }
 
     *volume_handle = None;
+    if unreadable_records > 0 {
+        // Failing the scan would repeat it for ever, because the damage stays.
+        scan_output.record_failure_diagnostic(
+            &format!("skipped-damaged-file-records={unreadable_records}"),
+            ERROR_FILE_CORRUPT,
+        );
+    }
     Some(if scan_output.write_failed {
         if !should_stop.load(Ordering::Acquire) {
             scan_output
@@ -1106,6 +1155,8 @@ pub fn run_volume_scan(
         );
     };
 
+    let mut other_records = VolumeFileRecords::new(handle.as_raw(), &volume_data);
+    let total_clusters = volume_data.TotalClusters.max(0) as u64;
     let mut enum_buffer = vec![0u8; K_ENUM_BUFFER_SIZE];
     let mut batch: Vec<MftRecordV2> = Vec::with_capacity(K_BATCH_SIZE);
     let max_batch_records_bytes = max_scan_batch_records_bytes(negotiated_version);
@@ -1253,7 +1304,8 @@ pub fn run_volume_scan(
                 }
             }
 
-            let Some(parsed) = parse_mft_attributes(scratch) else {
+            let Some(parsed) = parse_mft_file(scratch, frn, total_clusters, &mut other_records)
+            else {
                 continue;
             };
 
@@ -1387,5 +1439,55 @@ mod tests {
             assert_eq!(single.len(), 1);
             assert_eq!(single[0].1, 900);
         }
+    }
+
+    struct WholeRecord(Option<Vec<u8>>);
+
+    impl MftSource for WholeRecord {
+        fn record(&mut self, segment: u64) -> Option<Vec<u8>> {
+            assert_eq!(segment, 77);
+            self.0.take()
+        }
+
+        fn clusters(
+            &mut self,
+            _extents: &[ff_ntfs_parser::mft::MftExtent],
+            _length: usize,
+        ) -> Option<Vec<u8>> {
+            None
+        }
+    }
+
+    #[test]
+    fn p5_record_caught_while_being_written_is_read_again() {
+        let mut whole = vec![0u8; 1024];
+        whole[..4].copy_from_slice(b"FILE");
+        whole[4] = 48;
+        whole[6] = 3;
+        whole[22] = 1;
+        whole[48..50].copy_from_slice(&[9, 9]);
+        whole[200] = 1;
+        // The first half has been written, the second is still the old one.
+        let mut torn = whole.clone();
+        torn[510..512].copy_from_slice(&[9, 9]);
+        torn[1022..1024].copy_from_slice(&[8, 8]);
+
+        let mut record = torn.clone();
+        let mut source = WholeRecord(Some(whole.clone()));
+        assert_eq!(
+            prepare_raw_record(&mut record, 512, 77, &mut source),
+            RawRecord::Usable
+        );
+        assert_eq!(record, whole);
+        assert_eq!(
+            prepare_raw_record(&mut torn, 512, 77, &mut source),
+            RawRecord::Unreadable
+        );
+        whole[22] = 0;
+        let mut unused = WholeRecord(None);
+        assert_eq!(
+            prepare_raw_record(&mut whole, 512, 77, &mut unused),
+            RawRecord::Absent
+        );
     }
 }

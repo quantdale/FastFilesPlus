@@ -44,8 +44,9 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_SYNCHRONIZE, TerminateProcess, WaitForSingleObject,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, HWND_MESSAGE,
-    MSG, PostMessageW, TranslateMessage, WM_ENDSESSION, WM_QUERYENDSESSION, WM_QUIT, WNDPROC,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, MSG,
+    PostMessageW, TranslateMessage, WM_CLOSE, WM_ENDSESSION, WM_QUERYENDSESSION, WM_QUIT, WNDPROC,
+    WS_POPUP,
 };
 
 #[repr(C)]
@@ -196,18 +197,23 @@ unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> i32 {
         ctrl_type,
         CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT
     ) {
-        let mut guard = TEARDOWN_DONE_LOCK.lock();
-        let deadline = Instant::now() + K_CONSOLE_CTRL_DRAIN_WAIT;
-        while !SHUTDOWN_COMPLETED.load(Ordering::Acquire) {
-            if TEARDOWN_DONE_CV
-                .wait_until(&mut guard, deadline)
-                .timed_out()
-            {
-                break;
-            }
-        }
+        wait_for_teardown();
     }
     1
+}
+
+/// Windows may end the process as soon as its shutdown notice is answered.
+fn wait_for_teardown() {
+    let mut guard = TEARDOWN_DONE_LOCK.lock();
+    let deadline = Instant::now() + K_CONSOLE_CTRL_DRAIN_WAIT;
+    while !SHUTDOWN_COMPLETED.load(Ordering::Acquire) {
+        if TEARDOWN_DONE_CV
+            .wait_until(&mut guard, deadline)
+            .timed_out()
+        {
+            break;
+        }
+    }
 }
 
 unsafe extern "system" fn message_wnd_proc(
@@ -221,9 +227,12 @@ unsafe extern "system" fn message_wnd_proc(
         WM_ENDSESSION => {
             if wparam != 0 {
                 request_shutdown();
+                wait_for_teardown();
             }
             0
         }
+        // Nobody can see this window to close it.
+        WM_CLOSE => 0,
         _ => {
             // SAFETY: Standard Win32 default window procedure forwarding.
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -255,18 +264,19 @@ fn run_hidden_message_loop() {
         let _ = RegisterClassExW(&wc);
     }
 
-    // SAFETY: Creates a hidden `HWND_MESSAGE` window for logoff/shutdown notifications.
+    // Only top-level windows are told that Windows is shutting down; message-only ones are not.
+    // SAFETY: Creates a top-level window that is never shown, with a registered class.
     let hwnd = unsafe {
         CreateWindowExW(
             0,
             class_name.as_ptr(),
             ptr::null(),
+            WS_POPUP,
             0,
             0,
             0,
             0,
-            0,
-            HWND_MESSAGE,
+            ptr::null_mut(),
             ptr::null_mut(),
             hinstance,
             ptr::null(),
@@ -887,6 +897,13 @@ fn main() {
         ShutdownCompactSnapshot::StoreNotOpen => {}
     }
 
+    // Everything is saved. The message thread may be waiting for that in order to let Windows go on.
+    SHUTDOWN_COMPLETED.store(true, Ordering::Release);
+    {
+        let _done_guard = TEARDOWN_DONE_LOCK.lock();
+        TEARDOWN_DONE_CV.notify_all();
+    }
+
     teardown.begin_step(K_TEARDOWN_WATCHDOG_TIMEOUT);
     if let Some(h) = msg_thread {
         let hwnd = MESSAGE_WINDOW_HWND.load(Ordering::Acquire);
@@ -900,10 +917,5 @@ fn main() {
     }
 
     teardown.finish();
-    SHUTDOWN_COMPLETED.store(true, Ordering::Release);
-    {
-        let _done_guard = TEARDOWN_DONE_LOCK.lock();
-        TEARDOWN_DONE_CV.notify_all();
-    }
     let _ = WAIT_OBJECT_0;
 }

@@ -34,6 +34,7 @@ use ff_protocol::version::{
     K_CURRENT_PROTOCOL_VERSION, ProtocolVersion, supports_scan_attempt_started,
 };
 use parking_lot::{Condvar, Mutex};
+use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
 
 use crate::index_pipeline::{IndexPipeline, ReconciliationPassOutcome};
 use crate::privileged_connection::{ConnectionState, PrivilegedConnection, UnavailableReason};
@@ -42,6 +43,8 @@ use crate::volume_identity::{
 };
 
 const K_BATCH_PUBLISH_INTERVAL: Duration = Duration::from_millis(1500);
+/// Gives a drive that was just plugged in time to become readable.
+const K_RELIST_DELAY: Duration = Duration::from_secs(2);
 const K_SCHEDULER_INTERVAL: Duration = Duration::from_secs(10 * 60);
 const K_FAILED_SCAN_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 const K_RECONCILIATION_INTERVAL_SECS: u64 = 6 * 60 * 60;
@@ -170,6 +173,12 @@ struct ManagerState {
     settings_cache: Vec<VolumeSetting>,
     last_emitted_statuses: Vec<VolumeStatusRecord>,
     idle_drop_pending: bool,
+    /// Whether the service has named its volumes since it was connected.
+    volume_list_received: bool,
+    /// Drive letters present when the service was last asked for its volumes.
+    listed_drive_mask: u32,
+    /// When to ask again because drives came or went.
+    relist_due: Option<Instant>,
     retry_interval: Duration,
 }
 
@@ -192,8 +201,20 @@ impl ManagerState {
             settings_cache: Vec::new(),
             last_emitted_statuses: Vec::new(),
             idle_drop_pending: false,
+            volume_list_received: false,
+            listed_drive_mask: 0,
+            relist_due: None,
             retry_interval: K_FAILED_SCAN_RETRY_INTERVAL,
         }
+    }
+
+    /// Whether the service must be asked for its volumes again, given the letters now in use.
+    fn is_relist_due(&mut self, drive_mask: u32, now: Instant) -> bool {
+        if drive_mask != self.listed_drive_mask {
+            self.listed_drive_mask = drive_mask;
+            self.relist_due = Some(now + K_RELIST_DELAY);
+        }
+        self.relist_due.take_if(|due| *due <= now).is_some()
     }
 
     fn is_drive_paused(&self, drive_letter: u16) -> bool {
@@ -597,6 +618,28 @@ impl VolumeSessionManager {
         self.state.lock().connection_state == ConnectionState::Active
     }
 
+    /// Whether the service indexes `drive_letter`, so that the crawler must leave it alone. Until
+    /// the service has named its volumes, that is taken to be true of every drive.
+    #[must_use]
+    pub fn serves_drive(&self, drive_letter: u16) -> bool {
+        let state = self.state.lock();
+        state.connection_state == ConnectionState::Active
+            && (!state.volume_list_received
+                || state.sessions_by_ephemeral.values().any(|session| {
+                    drive_letter != 0 && session.drive_letter == ascii_upper_u16(drive_letter)
+                }))
+    }
+
+    /// The volumes the service indexes, with their drive letters.
+    #[must_use]
+    pub fn served_volumes(&self) -> Vec<(u16, VolumeRowId)> {
+        let state = self.state.lock();
+        let sessions = state.sessions_by_ephemeral.values();
+        sessions
+            .map(|session| (session.drive_letter, session.volume_row_id))
+            .collect()
+    }
+
     /// Whether the change journal keeps this volume's index current. Otherwise its rows are only
     /// as fresh as the last scan or crawl.
     #[must_use]
@@ -629,6 +672,17 @@ impl VolumeSessionManager {
         if inserted {
             self.emit_status_if_changed();
         }
+    }
+
+    /// Drops drive letters that are no longer in use from the reported statuses.
+    pub fn forget_absent_drive_letters(&self, drive_mask: u32) {
+        self.state.lock().observed_letters.retain(|&letter| {
+            letter
+                .checked_sub(u16::from(b'A'))
+                .and_then(|bit| drive_mask.checked_shr(u32::from(bit)))
+                .is_some_and(|rest| rest & 1 != 0)
+        });
+        self.emit_status_if_changed();
     }
 
     #[must_use]
@@ -858,7 +912,7 @@ impl VolumeSessionManager {
         let mut enumerate_needed = false;
         let mut aborted_reconciliations = Vec::new();
         let mut should_wake = false;
-        let now_ts = current_unix_secs();
+        let mut ended_sessions = Vec::new();
 
         {
             let mut guard = self.state.lock();
@@ -868,6 +922,9 @@ impl VolumeSessionManager {
             if conn_state == ConnectionState::Active {
                 guard.negotiated_version = self.connection.negotiated_version();
                 guard.idle_drop_pending = false;
+                guard.volume_list_received = false;
+                guard.listed_drive_mask = current_drive_mask();
+                guard.relist_due = None;
                 enumerate_needed = true;
                 should_wake = true;
             } else if conn_state == ConnectionState::Disconnected {
@@ -883,9 +940,7 @@ impl VolumeSessionManager {
                         aborted_reconciliations
                             .push((session.volume_row_id, session.reconcile_pass_id));
                     }
-                    let _ =
-                        self.pipeline
-                            .set_volume_available(session.volume_row_id, false, now_ts);
+                    ended_sessions.push((session.volume_row_id, session.drive_letter));
                 }
                 guard.sessions_by_ephemeral.clear();
                 guard.ephemeral_by_row.clear();
@@ -895,6 +950,18 @@ impl VolumeSessionManager {
         for (row_id, pass_id) in aborted_reconciliations {
             self.pipeline
                 .abort_crawl_reconciliation_pass(row_id, pass_id);
+        }
+        // Losing the service does not take the drives away: their rows stay in search, and the
+        // crawler carries on. Only a drive that is really gone is hidden.
+        for (row_id, drive_letter) in ended_sessions {
+            let present = self.pipeline.get_volume_metadata(row_id).is_some_and(|m| {
+                resolve_volume_key_for_drive_letter(drive_letter).as_ref() == Some(&m.key)
+            });
+            if !present {
+                let _ = self
+                    .pipeline
+                    .set_volume_available(row_id, false, current_unix_secs());
+            }
         }
         self.update_bulk_scan_flag();
 
@@ -942,8 +1009,9 @@ impl VolumeSessionManager {
             for old in guard.sessions_by_ephemeral.values() {
                 previously_active_rows.push(old.volume_row_id);
             }
-            guard.sessions_by_ephemeral.clear();
+            let mut previous = std::mem::take(&mut guard.sessions_by_ephemeral);
             guard.ephemeral_by_row.clear();
+            guard.volume_list_received = true;
 
             for vol in volumes {
                 let Some(key) = resolver(&vol) else {
@@ -961,6 +1029,17 @@ impl VolumeSessionManager {
                 });
                 if drive_letter != 0 {
                     guard.observed_letters.insert(drive_letter);
+                }
+
+                // The list was asked for again because another drive came or went. What runs on
+                // this one goes on.
+                if previous.get(&vol.id.0).is_some_and(|session| {
+                    session.volume_row_id == row_id && session.drive_letter == drive_letter
+                }) && let Some(session) = previous.remove(&vol.id.0)
+                {
+                    guard.ephemeral_by_row.insert(row_id.0, vol.id);
+                    guard.sessions_by_ephemeral.insert(vol.id.0, session);
+                    continue;
                 }
 
                 let _ = self.pipeline.set_volume_available(row_id, true, now_ts);
@@ -1018,6 +1097,10 @@ impl VolumeSessionManager {
             }
             guard.scan_attempt_seq = attempt_seq;
 
+            for ended in previous.values().filter(|session| session.reconciling) {
+                self.pipeline
+                    .abort_crawl_reconciliation_pass(ended.volume_row_id, ended.reconcile_pass_id);
+            }
             let current_rows: HashSet<i64> = guard.ephemeral_by_row.keys().copied().collect();
             for old_row in previously_active_rows {
                 if !current_rows.contains(&old_row.0) {
@@ -1758,6 +1841,14 @@ impl VolumeSessionManager {
         self.on_volume_list_with_resolver(volumes, &|_| Some(test_key));
     }
 
+    /// Test helper: stands in for an established connection to the service.
+    #[cfg(test)]
+    pub(crate) fn mark_connected_for_testing(&self) {
+        let mut guard = self.state.lock();
+        guard.running = true;
+        guard.connection_state = ConnectionState::Active;
+    }
+
     /// Test helper: synthesizes a v1 USN batch delivery directly.
     pub fn inject_usn_v1_batch_for_testing(
         &self,
@@ -1783,6 +1874,9 @@ impl VolumeSessionManager {
 
                 let now = Instant::now();
                 let active = guard.connection_state == ConnectionState::Active;
+                if active && guard.is_relist_due(current_drive_mask(), now) {
+                    commands.push(OutboundCommand::EnumerateVolumes);
+                }
                 let globally_paused = guard.globally_paused;
                 let paused_drives = guard.paused_drives.clone();
                 let protocol = guard.negotiated_version;
@@ -2164,9 +2258,21 @@ fn enqueue_session_activation(
 }
 
 fn find_setting_for_drive(settings: &[VolumeSetting], drive_letter: u16) -> VolumeSetting {
-    match char::from_u32(u32::from(drive_letter)) {
-        Some(letter) if letter.is_ascii_alphabetic() => VolumeSetting::for_drive(settings, letter),
-        _ => VolumeSetting::default(),
+    let upper_drive = ascii_upper_u16(drive_letter);
+    let key = if upper_drive != 0 {
+        format!("{}:", char::from_u32(u32::from(upper_drive)).unwrap_or('C'))
+    } else {
+        String::new()
+    };
+    for s in settings {
+        if !key.is_empty() && s.key.eq_ignore_ascii_case(&key) {
+            return s.clone();
+        }
+    }
+    VolumeSetting {
+        key,
+        enabled: true,
+        rules: Vec::new(),
     }
 }
 
@@ -2176,6 +2282,11 @@ const fn ascii_upper_u16(ch: u16) -> u16 {
     } else {
         ch
     }
+}
+
+fn current_drive_mask() -> u32 {
+    // SAFETY: `GetLogicalDrives` takes no pointers and returns a 26-bit drive mask.
+    unsafe { GetLogicalDrives() }
 }
 
 fn current_unix_secs() -> u64 {
@@ -2635,5 +2746,61 @@ mod tests {
         engine
             .pipeline
             .abort_crawl_reconciliation_pass(engine.row, crawl_pass);
+    }
+
+    #[test]
+    fn e5_new_drive_is_asked_for_and_leaves_running_scans_alone() {
+        let now = Instant::now();
+        let mut state = ManagerState::new();
+        state.listed_drive_mask = 0b100;
+        assert!(!state.is_relist_due(0b100, now));
+        assert!(
+            !state.is_relist_due(0b1100, now),
+            "the drive may not be ready"
+        );
+        assert!(state.is_relist_due(0b1100, now + K_RELIST_DELAY));
+        assert!(!state.is_relist_due(0b1100, now + K_RELIST_DELAY * 2));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let engine = J5Engine::open(&tmp.path().join("e5.db"));
+        assert!(engine.manager.serves_drive(b'Q' as u16), "not known yet");
+        engine.connect();
+        assert!(engine.manager.serves_drive(b'Z' as u16));
+        assert!(!engine.manager.serves_drive(b'Q' as u16));
+        engine.serve_scan(Some(1));
+        let cursor = engine.session_cursor();
+        assert!(!cursor.is_empty());
+        engine.connect();
+        // The scan was neither restarted nor made to wait for a new start marker.
+        assert_eq!(engine.manager.state.lock().scan_attempt_seq, 1);
+        assert!(engine.state().scan_active);
+        assert_eq!(engine.session_cursor(), cursor);
+    }
+
+    #[test]
+    fn e11_drives_stay_visible_when_only_the_service_stops() {
+        let letter = ascii_upper_u16(u16::from(
+            std::env::temp_dir().to_string_lossy().as_bytes()[0],
+        ));
+        let real = resolve_volume_key_for_drive_letter(letter).unwrap();
+        for (key, letter, stays) in [(real, letter, true), (j5_key(), b'Z' as u16, false)] {
+            let tmp = tempfile::tempdir().unwrap();
+            let engine = J5Engine::open(&tmp.path().join("e11.db"));
+            let id = VolumeId(9);
+            engine.manager.inject_volume_list_for_testing(
+                vec![VolumeInfo {
+                    id,
+                    drive_letter: letter,
+                }],
+                key,
+            );
+            let row = engine.pipeline.resolve_volume(&key);
+            let available = || engine.pipeline.get_volume_metadata(row).unwrap().available;
+            assert!(available());
+            engine
+                .manager
+                .on_connection_state_change(ConnectionState::Disconnected, UnavailableReason::None);
+            assert_eq!(available(), stays);
+        }
     }
 }
