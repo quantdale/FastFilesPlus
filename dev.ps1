@@ -566,7 +566,8 @@ try {
 # Optional: Enable Option A Privileged MFT/USN Indexing for FastFiles+
 # Run from an elevated PowerShell or pass -Elevate:
 & "$repoRoot\dev.ps1" install-local-service -Elevate
-& "$repoRoot\dev.ps1" verify-live-service
+# After a first installation, sign out of Windows and in again. Then check the service with:
+#   & "$repoRoot\dev.ps1" verify-live-service
 "@
             [IO.File]::WriteAllText((Join-Path $destDir 'Enable-NtfsService.ps1'), $helperScript, [Text.UTF8Encoding]::new($false))
             $quickStart = @'

@@ -1319,6 +1319,25 @@ pub fn read_authenticated_package_manifest(
 /// Ensures `package_root` contains ONLY `.manifest`, `.manifest.p7s`, and the exact
 /// expected payload files (no stray files, subdirectories, or reparse points).
 pub fn has_exact_package_directory_inventory(package_root: &Path, expected_names: &[&str]) -> bool {
+    has_package_directory_inventory(package_root, expected_names, false)
+}
+
+/// What an interrupted upgrade leaves in the installation directory.
+pub const INSTALL_BACKUP_DIRECTORY_NAME: &str = "Backup";
+/// What an uninstall leaves there until Windows restarts, if it could not delete its own program.
+pub const RETIRED_SETUP_FILE_NAME: &str = "FastFilesSetup.exe.old";
+
+/// Like [`has_exact_package_directory_inventory`] for an installation directory, where Setup itself
+/// may have left something. A link never passes for that.
+pub fn has_installed_directory_inventory(install_dir: &Path, expected_names: &[&str]) -> bool {
+    has_package_directory_inventory(install_dir, expected_names, true)
+}
+
+fn has_package_directory_inventory(
+    package_root: &Path,
+    expected_names: &[&str],
+    allow_setup_leftovers: bool,
+) -> bool {
     if expected_names.is_empty() || get_final_directory_path(package_root).is_none() {
         return false;
     }
@@ -1334,10 +1353,14 @@ pub fn has_exact_package_directory_inventory(package_root: &Path, expected_names
     let mut payload_count = 0usize;
     loop {
         let name = wide_null_to_string(&data.cFileName);
-        if name != "." && name != ".." {
-            if (data.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))
-                != 0
-            {
+        let kind =
+            data.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT);
+        let is_leftover = allow_setup_leftovers
+            && ((kind == FILE_ATTRIBUTE_DIRECTORY
+                && ordinal_eq_ignore_case(&name, INSTALL_BACKUP_DIRECTORY_NAME))
+                || (kind == 0 && ordinal_eq_ignore_case(&name, RETIRED_SETUP_FILE_NAME)));
+        if name != "." && name != ".." && !is_leftover {
+            if kind != 0 {
                 valid = false;
                 break;
             }
@@ -1489,11 +1512,46 @@ pub fn validate_trusted_package_set(
     signer_selector: &dyn Fn(&str) -> Vec<Thumbprint>,
     custom_verifier: Option<PayloadSignatureVerifier<'_>>,
 ) -> bool {
+    has_exact_package_directory_inventory(package_root, expected_names)
+        && validate_package_files(
+            package_root,
+            manifest,
+            expected_names,
+            signer_selector,
+            custom_verifier,
+        )
+}
+
+/// Like [`validate_trusted_package_set`] for the files of an installation, next to which an earlier
+/// run of Setup may have left something of its own.
+pub fn validate_installed_package_set(
+    install_dir: &Path,
+    manifest: &PackageManifest,
+    expected_names: &[&str],
+    signer_selector: &dyn Fn(&str) -> Vec<Thumbprint>,
+    custom_verifier: Option<PayloadSignatureVerifier<'_>>,
+) -> bool {
+    has_installed_directory_inventory(install_dir, expected_names)
+        && validate_package_files(
+            install_dir,
+            manifest,
+            expected_names,
+            signer_selector,
+            custom_verifier,
+        )
+}
+
+fn validate_package_files(
+    package_root: &Path,
+    manifest: &PackageManifest,
+    expected_names: &[&str],
+    signer_selector: &dyn Fn(&str) -> Vec<Thumbprint>,
+    custom_verifier: Option<PayloadSignatureVerifier<'_>>,
+) -> bool {
     if !manifest.signature_verified
         || manifest.detached_signature.is_empty()
         || manifest.schema_version != PACKAGE_MANIFEST_SCHEMA_V2
         || !has_exact_package_file_set(manifest, expected_names)
-        || !has_exact_package_directory_inventory(package_root, expected_names)
     {
         return false;
     }

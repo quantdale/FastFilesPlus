@@ -116,12 +116,12 @@ pub const fn decide_fresh_install_rollback(
 
 #[must_use]
 pub fn backup_root_directory(install_dir: &Path) -> PathBuf {
-    install_dir.join("Backup")
+    install_dir.join(ff_setup::package_trust::INSTALL_BACKUP_DIRECTORY_NAME)
 }
 
 #[must_use]
 pub fn backup_payload_directory(install_dir: &Path) -> PathBuf {
-    install_dir.join("Backup").join("payload")
+    backup_root_directory(install_dir).join("payload")
 }
 
 #[must_use]

@@ -22,7 +22,7 @@ use ff_setup::package_trust::{
     approved_package_signers, compare_product_versions, copy_trusted_package_file,
     find_package_manifest_entry, has_exact_package_file_set, open_trusted_package_file,
     promote_verified_package_file, read_authenticated_package_manifest, serialize_package_manifest,
-    validate_trusted_package_set, verify_package_file_at_path,
+    validate_installed_package_set, validate_trusted_package_set, verify_package_file_at_path,
 };
 use ff_setup::pinned_signatures::Thumbprint;
 use ff_setup::pinned_signatures::{
@@ -490,6 +490,18 @@ fn stage_and_install_manifest(
 fn validate_payload_set(root: &Path, manifest: &PackageManifest) -> bool {
     validate_trusted_package_set(
         root,
+        manifest,
+        &PACKAGE_BINARY_NAMES,
+        &approved_signers_for_payload,
+        None,
+    )
+}
+
+/// Checks the files of the current installation. What an interrupted upgrade or an uninstall left
+/// next to them does not matter: refusing it would block every later upgrade.
+fn validate_installed_set(install_dir: &Path, manifest: &PackageManifest) -> bool {
+    validate_installed_package_set(
+        install_dir,
         manifest,
         &PACKAGE_BINARY_NAMES,
         &approved_signers_for_payload,
@@ -1127,7 +1139,7 @@ fn backup_service_state(
     prior_account: &ServiceAccountOptions,
     prior_manifest: &PackageManifest,
 ) -> bool {
-    if !validate_payload_set(install_dir, prior_manifest) {
+    if !validate_installed_set(install_dir, prior_manifest) {
         eprintln!(
             "FastFilesSetup: prior installation failed package trust validation; rollback unavailable"
         );
@@ -1547,7 +1559,7 @@ pub fn run_install(client_user: Option<&str>) -> i32 {
             );
             return 1;
         };
-        if !validate_payload_set(&install_dir, &prior_manifest) {
+        if !validate_installed_set(&install_dir, &prior_manifest) {
             eprintln!(
                 "FastFilesSetup: prior installation is untrusted or incomplete; automatic rollback unavailable"
             );
@@ -1732,8 +1744,18 @@ pub fn run_uninstall(running_installer_path: Option<&Path>) -> i32 {
         return 1;
     }
 
+    let code = remove_installation(running_installer_path);
+    // The entry in Settings is how the user tries again, as long as it leads to a program.
+    let can_try_again =
+        code != 0 && get_install_directory().is_some_and(|dir| dir.join(SETUP_EXE_NAME).is_file());
+    if !can_try_again {
+        unregister_uninstall_metadata();
+    }
+    code
+}
+
+fn remove_installation(running_installer_path: Option<&Path>) -> i32 {
     remove_start_menu_shortcut();
-    unregister_uninstall_metadata();
     let mut clean = true;
     for (what, result) in [
         ("scheduled task", unregister_engine_scheduled_task()),

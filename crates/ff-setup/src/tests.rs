@@ -40,11 +40,13 @@ use crate::identifiers::{
 };
 use crate::install_dir_acl::apply_directory_dacl;
 use crate::package_trust::{
-    PACKAGE_MANIFEST_FILE_NAME, PACKAGE_MANIFEST_SCHEMA_V2, PACKAGE_MANIFEST_SIGNATURE_FILE_NAME,
-    PackageManifest, PackageManifestEntry, PackageReleaseIdentity, approved_package_signers,
+    INSTALL_BACKUP_DIRECTORY_NAME, PACKAGE_MANIFEST_FILE_NAME, PACKAGE_MANIFEST_SCHEMA_V2,
+    PACKAGE_MANIFEST_SIGNATURE_FILE_NAME, PackageManifest, PackageManifestEntry,
+    PackageReleaseIdentity, RETIRED_SETUP_FILE_NAME, approved_package_signers,
     compare_product_versions, compute_sha256_file_at_path, copy_trusted_package_file,
-    has_exact_package_directory_inventory, has_exact_package_file_set, is_within_directory,
-    open_trusted_package_file, package_component_role_for_file_name, package_file_metadata_matches,
+    has_exact_package_directory_inventory, has_exact_package_file_set,
+    has_installed_directory_inventory, is_within_directory, open_trusted_package_file,
+    package_component_role_for_file_name, package_file_metadata_matches,
     promote_verified_package_file, read_authenticated_package_manifest, read_package_manifest,
     serialize_package_manifest, validate_trusted_package_set, verify_package_file_at_path,
 };
@@ -743,7 +745,27 @@ fn package_trust_roles_versions_manifest_antimix_and_promote() {
         Some(&|_h, _p, _s| true),
     ));
 
+    // What Setup may leave behind itself is accepted in an installation, but not in a package.
+    let installed = || has_installed_directory_inventory(&pkg_root, &["FastFilesEngine.exe"]);
+    let packaged = || has_exact_package_directory_inventory(&pkg_root, &["FastFilesEngine.exe"]);
+    let backup = pkg_root.join(INSTALL_BACKUP_DIRECTORY_NAME);
+    let retired = pkg_root.join(RETIRED_SETUP_FILE_NAME);
+    fs::create_dir(&backup).expect("backup");
+    fs::write(&retired, b"old").expect("retired setup");
+    assert!(installed() && !packaged());
+    // The names only stand for what Setup leaves: a folder and a file.
+    fs::remove_file(&retired).expect("remove");
+    fs::create_dir(&retired).expect("folder");
+    assert!(!installed());
+    fs::remove_dir(&retired).expect("remove");
+    fs::remove_dir(&backup).expect("remove");
+    fs::write(&backup, b"file").expect("file");
+    assert!(!installed());
+    fs::remove_file(&backup).expect("remove");
+    assert!(installed() && packaged());
+
     fs::write(pkg_root.join("stray.dll"), b"bad").expect("write stray");
+    assert!(!installed());
     assert!(!has_exact_package_directory_inventory(
         &pkg_root,
         &["FastFilesEngine.exe"]
