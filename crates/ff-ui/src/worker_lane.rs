@@ -91,6 +91,8 @@ pub const K_MAX_PREVIEW_WORKERS: usize = 16;
 pub const K_MAX_IMAGE_WORKERS: usize = 16;
 /// Gallery scans alive in this process, cancelled ones that have not ended yet included.
 pub const K_MAX_GALLERY_SCANS: usize = 16;
+/// Lookups of typed network paths alive in this process; one can take long if a server is away.
+pub const K_MAX_PATH_LOOKUPS: usize = 8;
 /// An image worker without work ends after this time, so that other windows can have its place.
 pub const K_IMAGE_WORKER_IDLE: Duration =
     Duration::from_millis(if cfg!(test) { 200 } else { 5000 });
@@ -153,6 +155,15 @@ impl WorkerPool {
     pub fn gallery_scans() -> Self {
         static POOL: LazyLock<WorkerPool> = LazyLock::new(|| {
             WorkerPool::new(K_MAX_GALLERY_SCANS, WorkerLifetimeConfig::default().spawner)
+        });
+        POOL.clone()
+    }
+
+    /// The pool of the lookups of typed network paths.
+    #[must_use]
+    pub fn path_lookups() -> Self {
+        static POOL: LazyLock<WorkerPool> = LazyLock::new(|| {
+            WorkerPool::new(K_MAX_PATH_LOOKUPS, WorkerLifetimeConfig::default().spawner)
         });
         POOL.clone()
     }

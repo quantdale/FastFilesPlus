@@ -22,6 +22,7 @@ use crate::app_messages::{
     WM_APP_GALLERY_ITEMS_READY, WM_APP_ICON_READY, WM_APP_THUMBNAIL_READY,
 };
 use crate::features::command_palette::load_shortcuts_from_disk;
+use crate::worker_lane::WorkerPool;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
@@ -110,12 +111,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
     SetWindowPlacement, SetWindowPos, ShowWindow, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN,
     TrackPopupMenu, WINDOW_EX_STYLE, WINDOWPLACEMENT, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR,
-    WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DEVICECHANGE, WM_DPICHANGED,
-    WM_ENDSESSION, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY,
-    WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_PAINT,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE, WM_SYSKEYDOWN,
-    WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW, WPF_RESTORETOMAXIMIZED, WS_CLIPCHILDREN,
+    WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DEVICECHANGE,
+    WM_DPICHANGED, WM_ENDSESSION, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE,
+    WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE,
+    WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCOLORCHANGE,
+    WM_SYSKEYDOWN, WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW, WPF_RESTORETOMAXIMIZED, WS_CLIPCHILDREN,
     WS_OVERLAPPEDWINDOW,
 };
 use windows_core::{HRESULT, HSTRING, Interface, PCWSTR, w};
@@ -531,6 +532,41 @@ enum FocusRegion {
     Inspector,
 }
 
+/// What a typed path leads to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FoundPath {
+    Folder,
+    File,
+    Nothing,
+}
+
+impl FoundPath {
+    /// Asks the disk or the network, which can take long.
+    fn look_up(path: &str) -> Self {
+        if is_directory_on_disk(path) {
+            Self::Folder
+        } else if path_exists_on_disk(path) {
+            Self::File
+        } else {
+            Self::Nothing
+        }
+    }
+}
+
+/// A path being looked up on the network, and where the user was when it was typed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PathLookup {
+    path: String,
+    pane_idx: usize,
+    from: NavigationLocation,
+}
+
+impl PathLookup {
+    fn status(&self) -> String {
+        format!("Looking for {}\u{2026}", self.path)
+    }
+}
+
 #[derive(Debug, Clone)]
 enum ShellAction {
     Back,
@@ -582,6 +618,8 @@ enum ShellAction {
     },
     FileContextMenu(Option<usize>, ScreenPoint, usize),
     PathContextMenu(String, ScreenPoint),
+    /// A typed network path was looked up.
+    PathLookedUp(PathLookup, FoundPath),
     RenameItem(ExplorerFileItem, String),
     TogglePin(String, bool),
     InspectorSetMode(InspectorPaneMode),
@@ -842,6 +880,8 @@ pub struct WindowShell {
     nc_max_state: NcMaximizeButtonState,
     tracking_mouse_leave: bool,
     marquee_timer_active: bool,
+    /// The typed network path that is being looked up; a later navigation takes its place.
+    path_lookup: Option<PathLookup>,
     shortcuts: ShortcutMap,
     drop_target: Option<IDropTarget>,
 
@@ -1017,6 +1057,7 @@ impl WindowShell {
             nc_max_state: NcMaximizeButtonState::default(),
             tracking_mouse_leave: false,
             marquee_timer_active: false,
+            path_lookup: None,
             shortcuts: ShortcutMap::new(),
             drop_target: None,
             engine: Arc::new(EngineClient::new()),
@@ -2097,7 +2138,8 @@ impl WindowShell {
                 self.refresh_drives();
                 self.sync_ui_to_active_context_with_mode(true, true);
             }
-            ShellAction::NavigatePath(raw) => self.navigate_to_input(&raw),
+            ShellAction::NavigatePath(raw) => self.navigate_to_input(&raw, true),
+            ShellAction::PathLookedUp(lookup, found) => self.finish_path_lookup(&lookup, found),
             ShellAction::ShowBreadcrumbMenu(path, pt) => self.show_breadcrumb_popup(&path, pt),
             ShellAction::SelectTab(idx) => {
                 self.clear_all_searches();
@@ -2551,8 +2593,10 @@ impl WindowShell {
         true
     }
 
-    /// Leaves a search on screen unless there is somewhere to go: its rows belong to it.
-    fn navigate_to_input(&mut self, raw: &str) {
+    /// Leaves a search on screen unless there is somewhere to go: its rows belong to it. With
+    /// `may_finish_later`, a network path is looked up without holding up the window.
+    fn navigate_to_input(&mut self, raw: &str, may_finish_later: bool) {
+        self.path_lookup = None;
         let trimmed = raw.trim();
         if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("home") {
             self.clear_active_search();
@@ -2589,15 +2633,133 @@ impl WindowShell {
             self.set_transient_status(reason);
             return;
         }
-        if is_directory_on_disk(&parsed.path) {
-            self.clear_active_search();
-            self.workspace.navigate_path(&parsed.path);
-            self.sync_ui_to_active_context(true);
-        } else if path_exists_on_disk(&parsed.path) {
-            let _ = QuickActions::open_with_default_application(self.hwnd, &parsed.path);
+        if may_finish_later && self.is_network_path(&parsed.path) {
+            self.start_path_lookup(parsed.path, FoundPath::look_up);
         } else {
-            self.set_transient_status(&format!("Path not found: {}", parsed.path));
+            let found = FoundPath::look_up(&parsed.path);
+            self.open_found_path(&parsed.path, found);
         }
+    }
+
+    fn open_found_path(&mut self, path: &str, found: FoundPath) {
+        match found {
+            FoundPath::Folder => {
+                self.clear_active_search();
+                self.workspace.navigate_path(path);
+                self.sync_ui_to_active_context(true);
+            }
+            FoundPath::File => {
+                let _ = QuickActions::open_with_default_application(self.hwnd, path);
+            }
+            FoundPath::Nothing => self.set_transient_status(&format!("Path not found: {path}")),
+        }
+    }
+
+    fn is_network_path(&self, path: &str) -> bool {
+        path.starts_with(r"\\")
+            || self.drives.iter().any(|drive| {
+                drive.is_network()
+                    && path
+                        .get(..2)
+                        .zip(drive.root_path.get(..2))
+                        .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
+            })
+    }
+
+    fn start_path_lookup(&mut self, path: String, look_up: fn(&str) -> FoundPath) {
+        let lookup = PathLookup {
+            path,
+            pane_idx: self.workspace.active_pane_index().min(1),
+            from: location_of(self.workspace.active_context()),
+        };
+        let actions = Arc::clone(&self.actions);
+        let hwnd = self.hwnd.0 as usize;
+        let asked = lookup.clone();
+        let started = WorkerPool::path_lookups().start("ff-path-lookup", move || {
+            let found = look_up(&asked.path);
+            if let Ok(mut actions) = actions.lock() {
+                actions.push_back(ShellAction::PathLookedUp(asked, found));
+            }
+            // SAFETY: Waking the window; a window that is gone ignores it.
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(hwnd as *mut c_void)),
+                    K_WM_APP_SHELL_ACTION,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
+        if started {
+            // Stays until the answer is there, so without the timer of other notices.
+            self.transient_status = lookup.status();
+            self.path_lookup = Some(lookup);
+            self.request_repaint();
+        } else {
+            self.set_transient_status("Windows is still looking for other network locations");
+        }
+    }
+
+    /// Opens what was found, unless the user has gone elsewhere since.
+    fn finish_path_lookup(&mut self, lookup: &PathLookup, found: FoundPath) {
+        let is_awaited = self.path_lookup.as_ref() == Some(lookup);
+        if self.transient_status == lookup.status() {
+            self.transient_status.clear();
+            self.request_repaint();
+        }
+        if !is_awaited {
+            return;
+        }
+        self.path_lookup = None;
+        if self.workspace.active_pane_index().min(1) == lookup.pane_idx
+            && location_of(self.workspace.active_context()) == lookup.from
+        {
+            self.open_found_path(&lookup.path, found);
+        }
+    }
+
+    /// Opens the menu that a right-click on the selection opens, or on the empty part of a list.
+    fn keyboard_menu_action(&self) -> Option<ShellAction> {
+        if self.focus_region == FocusRegion::Sidebar {
+            return None;
+        }
+        if let Some(pane_idx) = self.visible_list_pane() {
+            let bounds = self.active_pane_rect(pane_idx);
+            let list = &self.panes[pane_idx].file_list;
+            let selected = list.selected_indices();
+            let item = list
+                .focused_index()
+                .filter(|index| selected.contains(index))
+                .or_else(|| selected.first().copied());
+            let rect = item.map_or(bounds, |index| list.get_item_rect(index, bounds));
+            let x = (rect.left + 24.0).min(bounds.right);
+            let y = ((rect.top + rect.bottom) * 0.5)
+                .min(bounds.bottom)
+                .max(bounds.top);
+            let pt = self.screen_point_from_dip(x, y);
+            Some(ShellAction::FileContextMenu(item, pt, pane_idx))
+        } else if let Some(item) = self.selected_item_outside_list() {
+            let bounds = self.left_pane_rect;
+            let x = (bounds.left + bounds.right) * 0.5;
+            let y = (bounds.top + bounds.bottom) * 0.5;
+            let pt = self.screen_point_from_dip(x, y);
+            Some(ShellAction::PathContextMenu(item.full_path, pt))
+        } else {
+            None
+        }
+    }
+
+    fn screen_point_from_dip(&self, x: f32, y: f32) -> ScreenPoint {
+        let scale = self.renderer.dpi_scale().max(1.0);
+        let mut pt = POINT {
+            x: (x * scale) as i32,
+            y: (y * scale) as i32,
+        };
+        // SAFETY: Translating a point of the live window to screen coordinates.
+        unsafe {
+            let _ = ClientToScreen(self.hwnd, &mut pt);
+        }
+        ScreenPoint { x: pt.x, y: pt.y }
     }
 
     fn sync_storage_views_for_scope(&mut self, scope: &str) {
@@ -4241,7 +4403,7 @@ impl WindowShell {
             }
             "app.last-operation-errors" => self.show_last_operation_errors(),
             "app.open-logs" => match logs_directory() {
-                Some(dir) => self.navigate_to_input(&dir),
+                Some(dir) => self.navigate_to_input(&dir, false),
                 None => self.set_transient_status("The logs folder is not available"),
             },
             "home.clear-recent" => {
@@ -4300,7 +4462,7 @@ impl WindowShell {
             }
             "item.open-containing-folder" => {
                 if let Some(first) = self.active_selected_paths().into_iter().next() {
-                    self.navigate_to_input(&parent_directory_of(&first));
+                    self.navigate_to_input(&parent_directory_of(&first), false);
                     let pane_idx = self.workspace.active_pane_index().min(1);
                     self.panes[pane_idx].file_list.select_when_listed(&first);
                 }
@@ -7496,6 +7658,13 @@ impl WindowShell {
                 self.drain_actions();
                 LRESULT(0)
             }
+            // The menu key or Shift+F10; the mouse has its menus above.
+            WM_CONTEXTMENU if lparam.0 as i32 == -1 => {
+                if let Some(action) = self.keyboard_menu_action() {
+                    self.execute_action(action);
+                }
+                LRESULT(0)
+            }
             WM_MOUSEWHEEL => {
                 let delta = (((wparam.0 >> 16) & 0xFFFF) as u16) as i16 as i32;
                 let mut pt = POINT::default();
@@ -9338,6 +9507,7 @@ mod tests {
             nc_max_state: NcMaximizeButtonState::default(),
             tracking_mouse_leave: false,
             marquee_timer_active: false,
+            path_lookup: None,
             shortcuts: ShortcutMap::new(),
             drop_target: None,
             engine: Arc::new(EngineClient::new()),
@@ -9592,17 +9762,57 @@ mod tests {
     #[test]
     fn address_bar_explains_a_path_it_cannot_open_and_expands_variables() {
         let mut shell = new_headless_shell_for_uia_test();
-        shell.navigate_to_input("not a path");
+        shell.navigate_to_input("not a path", true);
         assert_eq!(
             shell.transient_status,
             "Paths must begin with a drive or UNC root."
         );
-        shell.navigate_to_input(r"%SystemRoot%\ff-no-such-folder");
+        shell.navigate_to_input(r"%SystemRoot%\ff-no-such-folder", true);
         let root = std::env::var("SystemRoot").expect("SystemRoot");
         assert_eq!(
             shell.transient_status,
             format!(r"Path not found: {root}\ff-no-such-folder")
         );
+    }
+
+    #[test]
+    fn a_network_path_is_looked_up_without_holding_up_the_window() {
+        let answer = |shell: &mut WindowShell| {
+            for _ in 0..500 {
+                let action = shell.actions.lock().unwrap().pop_front();
+                if let Some(action) = action {
+                    assert!(matches!(action, ShellAction::PathLookedUp(..)));
+                    shell.execute_action(action);
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("no answer");
+        };
+        let mut shell = new_headless_shell_for_uia_test();
+        let shown = location_of(shell.workspace.active_context());
+        assert!(shell.is_network_path(r"\\server\share"));
+        assert!(!shell.is_network_path(r"C:\Work"));
+
+        shell.start_path_lookup(r"\\server\share".to_owned(), |_| FoundPath::Nothing);
+        assert!(shell.transient_status.starts_with("Looking for"));
+        answer(&mut shell);
+        assert_eq!(shell.transient_status, r"Path not found: \\server\share");
+        assert_eq!(location_of(shell.workspace.active_context()), shown);
+
+        shell.start_path_lookup(r"\\server\share".to_owned(), |_| FoundPath::Folder);
+        answer(&mut shell);
+        assert_eq!(shell.transient_status, "");
+        let opened = location_of(shell.workspace.active_context());
+        assert_eq!(opened.path(), r"\\server\share");
+
+        // Whoever has gone elsewhere stays there.
+        shell.start_path_lookup(r"\\server\late".to_owned(), |_| FoundPath::Folder);
+        shell.navigate_to_input("This PC", true);
+        let elsewhere = location_of(shell.workspace.active_context());
+        answer(&mut shell);
+        assert_eq!(location_of(shell.workspace.active_context()), elsewhere);
+        assert_eq!(shell.transient_status, "");
     }
 
     #[test]

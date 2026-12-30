@@ -11,8 +11,6 @@ pub mod preview_model;
 pub mod seams;
 pub mod selection_model;
 pub mod storage;
-pub mod ui_animation;
-pub mod ui_state_palette;
 pub mod ui_theme;
 
 pub mod home_data {

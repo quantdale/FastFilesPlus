@@ -134,7 +134,7 @@ fn select_all_leaves_a_hidden_list_alone() {
 fn leaving_a_folder_drops_its_rows() {
     let mut shell = new_headless_shell_for_uia_test();
     select_rows(&mut shell, 0);
-    shell.navigate_to_input("This PC");
+    shell.navigate_to_input("This PC", true);
     assert!(shell.panes[0].file_list.items().is_empty());
     assert!(shell.panes[0].current_loaded_path.is_empty());
 }
@@ -243,4 +243,30 @@ fn a_drop_never_lands_in_a_folder_hidden_behind_another_view() {
         assert_eq!(destination(&mut shell, 300), "", "{location}");
         assert_eq!(destination(&mut shell, 800), "", "{location}");
     }
+}
+
+#[test]
+fn the_menu_key_opens_the_menu_of_the_selection_on_screen() {
+    let mut shell = new_headless_shell_for_uia_test();
+    show(&mut shell, r"C:\Work");
+    let Some(ShellAction::FileContextMenu(None, _, 0)) = shell.keyboard_menu_action() else {
+        panic!("an empty folder has its own menu");
+    };
+    select_rows(&mut shell, 0);
+    let Some(ShellAction::FileContextMenu(Some(index), _, 0)) = shell.keyboard_menu_action() else {
+        panic!("the selected rows have a menu");
+    };
+    assert!(shell.panes[0].file_list.selected_indices().contains(&index));
+
+    // Like the other keys, it leaves the list alone while the sidebar has the focus.
+    shell.focus_region = FocusRegion::Sidebar;
+    assert!(shell.keyboard_menu_action().is_none());
+    shell.focus_region = FocusRegion::CenterView;
+
+    // The rows behind another view are not on screen.
+    show(&mut shell, "Home");
+    assert!(!matches!(
+        shell.keyboard_menu_action(),
+        Some(ShellAction::FileContextMenu(..))
+    ));
 }
