@@ -2,7 +2,7 @@
 //! Zip-Slip canonical traversal guard and cooperative cancellation (`ArchiveOperations.*`).
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::windows::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 
 use ff_protocol::windows_path::strip_windows_path_prefix;
-use flate2::read::GzDecoder;
+use flate2::bufread::GzDecoder;
 use parking_lot::Mutex;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
@@ -72,6 +72,43 @@ fn copy_cancellable_bounded<R: Read, W: Write>(
         writer.write_all(&buf[..n]).map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+/// Reads every member of a gzip file. Several members one after another are one valid file
+/// (log rotation, `pigz`, `bgzip`); padding after the last one is ignored.
+struct GzipMembers<R: BufRead> {
+    member: Option<GzDecoder<R>>,
+}
+
+impl<R: BufRead> GzipMembers<R> {
+    fn new(reader: R) -> Self {
+        Self {
+            member: Some(GzDecoder::new(reader)),
+        }
+    }
+}
+
+impl<R: BufRead> Read for GzipMembers<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        const K_GZIP_FIRST_MAGIC_BYTE: u8 = 0x1F;
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        while let Some(member) = self.member.as_mut() {
+            let n = member.read(buf)?;
+            if n > 0 {
+                return Ok(n);
+            }
+            let Some(finished) = self.member.take() else {
+                break;
+            };
+            let mut rest = finished.into_inner();
+            if rest.fill_buf()?.first() == Some(&K_GZIP_FIRST_MAGIC_BYTE) {
+                self.member = Some(GzDecoder::new(rest));
+            }
+        }
+        Ok(0)
+    }
 }
 
 /// Completion payload emitted by asynchronous archive operations.
@@ -881,7 +918,7 @@ fn extract_archive_with_limit(
             compressed_bytes,
         )
     } else if lower.ends_with(".tgz") || lower.ends_with(".tar.gz") {
-        let gz = GzDecoder::new(BufReader::new(archive_file));
+        let gz = GzipMembers::new(BufReader::new(archive_file));
         extract_tar_reader(
             tar::Archive::new(gz),
             guard.path(),
@@ -898,7 +935,7 @@ fn extract_archive_with_limit(
             let clean_rel = validate_archive_entry_path(out_name)?;
             let target = guard.path().join(clean_rel);
             ensure_within_root(guard.path(), &target)?;
-            let mut gz = GzDecoder::new(BufReader::new(archive_file));
+            let mut gz = GzipMembers::new(BufReader::new(archive_file));
             let mut out = create_exclusive_extract_file(&target)?;
             let mut budget = ExtractBudget::new(compressed_bytes);
             copy_cancellable_bounded(&mut gz, &mut out, cancelled, &mut budget)?;
@@ -1539,6 +1576,55 @@ mod tests {
             fs::read(gz_out.join("single.bin").join("keep.txt")).expect("gz sentinel"),
             b"GZ_KEEP"
         );
+    }
+
+    /// Several gzip members in a row are one file; stopping at the first loses the rest.
+    #[test]
+    fn every_member_of_a_gzip_file_is_extracted() {
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+
+        fn member(data: &[u8]) -> Vec<u8> {
+            let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+            encoder.write_all(data).expect("gzip");
+            encoder.finish().expect("gzip end")
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let extract = |name: &str, bytes: &[u8]| {
+            let path = dir.path().join(name);
+            fs::write(&path, bytes).expect("archive");
+            let done = extract_archive_sync(
+                &path.to_string_lossy(),
+                &dir.path().to_string_lossy(),
+                &AtomicBool::new(false),
+            );
+            assert!(done.succeeded, "{name}: {}", done.summary);
+            PathBuf::from(done.output_path)
+        };
+
+        let mut log = member(b"first,");
+        log.extend(member(b""));
+        log.extend(member(b"second"));
+        log.extend([0u8; 512]); // Padding, as left by tape and block tools.
+        let out = extract("app.log.gz", &log);
+        assert_eq!(fs::read(out.join("app.log")).expect("log"), b"first,second");
+
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            for name in ["one.txt", "two.txt"] {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(4);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, name, b"data".as_slice())
+                    .expect("entry");
+            }
+            builder.finish().expect("tar end");
+        }
+        let (head, tail) = tar_bytes.split_at(700);
+        let out = extract("split.tar.gz", &[member(head), member(tail)].concat());
+        assert_eq!(fs::read(out.join("two.txt")).expect("two"), b"data");
     }
 
     #[test]
