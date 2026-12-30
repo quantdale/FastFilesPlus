@@ -118,3 +118,34 @@ fn a_search_does_not_follow_into_another_tab_or_layout() {
         assert_eq!(shell.chrome.search_text(), "");
     });
 }
+
+#[test]
+fn a_theme_change_keeps_the_view_the_user_chose() {
+    let mut shell = new_headless_shell_for_uia_test();
+    shell.panes[0]
+        .file_list
+        .set_display_mode(FileDisplayMode::LargeIcons);
+    shell.handle_message(HWND::default(), WM_THEMECHANGED, WPARAM(0), LPARAM(0));
+    assert_eq!(
+        shell.panes[0].file_list.display_mode(),
+        FileDisplayMode::LargeIcons
+    );
+
+    let mut next = shell.settings.clone();
+    next.show_hidden_files = !next.show_hidden_files;
+    shell.apply_reloaded_settings(next.clone());
+    assert_eq!(
+        shell.panes[0].file_list.display_mode(),
+        FileDisplayMode::LargeIcons
+    );
+
+    // Choosing another default still applies at once.
+    next.default_view_mode = BrowseViewMode::Grid;
+    shell.apply_reloaded_settings(next.clone());
+    next.default_view_mode = BrowseViewMode::Details;
+    shell.apply_reloaded_settings(next);
+    assert_eq!(
+        shell.panes[0].file_list.display_mode(),
+        FileDisplayMode::Details
+    );
+}

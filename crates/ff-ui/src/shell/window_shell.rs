@@ -1431,6 +1431,7 @@ impl WindowShell {
         self.this_pc_view.set_drives(self.drives.clone());
 
         self.apply_settings_to_views();
+        self.apply_default_view_mode();
         self.recompute_layout();
         self.sync_ui_to_active_context(true);
     }
@@ -4798,10 +4799,6 @@ impl WindowShell {
             self.inspector.clear_preview_bitmap();
         }
 
-        let display_mode = match self.settings.default_view_mode {
-            BrowseViewMode::Columns | BrowseViewMode::Details => FileDisplayMode::Details,
-            BrowseViewMode::Grid => FileDisplayMode::LargeIcons,
-        };
         let compact = profile == UiDensityProfile::Compact;
         let folders_first = self.settings.folders_first;
         let natural_sort = self.settings.natural_sort;
@@ -4809,7 +4806,6 @@ impl WindowShell {
         for p in &mut self.panes {
             p.file_list.set_compact_mode(compact);
             p.file_list.set_show_folder_size_bars(true);
-            p.file_list.set_display_mode(display_mode);
             if p.file_list.set_sort_options(folders_first, natural_sort) {
                 let sf = p.file_list.sort_field();
                 let sa = p.file_list.sort_ascending();
@@ -4823,6 +4819,17 @@ impl WindowShell {
             self.mark_or_refresh_uia_structure(false);
         }
         self.sync_committed_storage_categories();
+    }
+
+    /// Shows both panes in the default view, replacing the one chosen in this window.
+    fn apply_default_view_mode(&mut self) {
+        let display_mode = match self.settings.default_view_mode {
+            BrowseViewMode::Columns | BrowseViewMode::Details => FileDisplayMode::Details,
+            BrowseViewMode::Grid => FileDisplayMode::LargeIcons,
+        };
+        for p in &mut self.panes {
+            p.file_list.set_display_mode(display_mode);
+        }
     }
 
     fn sync_committed_storage_categories(&mut self) {
@@ -4881,8 +4888,12 @@ impl WindowShell {
         let hidden_changed = self.settings.show_hidden_files != next.show_hidden_files;
         let order_changed = self.settings.folders_first != next.folders_first
             || self.settings.natural_sort != next.natural_sort;
+        let view_mode_changed = self.settings.default_view_mode != next.default_view_mode;
         self.settings = next;
         self.apply_settings_to_views();
+        if view_mode_changed {
+            self.apply_default_view_mode();
+        }
         let pane_count = if self.workspace.is_dual_pane() { 2 } else { 1 };
         for idx in 0..pane_count {
             if self.panes[idx].search_state.active {
