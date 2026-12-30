@@ -3375,6 +3375,23 @@ impl WindowShell {
     }
 
     fn apply_directory_error_to_pane(&mut self, pane_idx: usize, reason: DirectoryErrorReason) {
+        // Neither reason says that the folder is unreadable; the disk itself decides that.
+        if matches!(
+            reason,
+            DirectoryErrorReason::PublishFailed | DirectoryErrorReason::EnumerationFailed
+        ) && self.folder_worker.is_some()
+        {
+            let pane = &mut self.panes[pane_idx];
+            let has_disk_listing =
+                matches!(pane.cached_listing, Some(FolderListingSource::Local(_)));
+            if !has_disk_listing && !pane.file_list.is_loading() {
+                pane.current_dir_from_snapshot = false;
+                pane.file_list.set_loading(true);
+                let path = pane.current_loaded_path.clone();
+                self.submit_folder_load(pane_idx, &path, true, None);
+            }
+            return;
+        }
         let status = directory_error_reason_to_status(reason);
         apply_terminal_directory_error(&mut self.panes[pane_idx].file_list, status);
         self.panes[pane_idx].directory_status = status;
