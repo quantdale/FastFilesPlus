@@ -77,6 +77,9 @@ const DLGC_WANTALLKEYS_VAL: isize = 0x0004;
 
 const K_CAPTION_BUTTON_WIDTH: f32 = 46.0;
 const K_TAB_STRIP_LEFT_PAD: f32 = 8.0;
+const K_TAB_GAP: f32 = 2.0;
+/// Narrowest tab with room for its title next to the icon.
+const K_TAB_TITLE_MIN_WIDTH: f32 = 64.0;
 const K_TAB_NEW_BUTTON_WIDTH: f32 = 32.0;
 const K_TAB_NEW_BUTTON_HEIGHT: f32 = 28.0;
 const K_TAB_DRAG_RESERVE: f32 = 44.0;
@@ -1080,6 +1083,23 @@ impl ExplorerChrome {
     }
 
     #[must_use]
+    #[cfg(test)]
+    pub(crate) fn up_button_for_test(&mut self) -> (f32, f32) {
+        self.update_nav_bar_geometry(RectF::new(0.0, 40.0, 1000.0, 84.0));
+        self.can_up = true;
+        let rect = self.nav_up_rect;
+        (
+            (rect.left + rect.right) * 0.5,
+            (rect.top + rect.bottom) * 0.5,
+        )
+    }
+
+    #[must_use]
+    pub const fn is_tab_pressed(&self) -> bool {
+        self.tab_drag_candidate
+    }
+
+    #[must_use]
     pub const fn is_dragging_tab(&self) -> bool {
         self.dragging_tab
     }
@@ -1774,10 +1794,13 @@ impl ExplorerChrome {
             let vk = wparam.0 as u16;
             if vk == b'A' as u16 {
                 // Ctrl+A select all inside address or search box
+                // AltGr reports Ctrl and Alt, and types a letter on some keyboards.
                 // SAFETY: `GetKeyState` queries sync modifier key state.
                 let ctrl = unsafe {
-                    (windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x11) as u16 & 0x8000)
-                        != 0
+                    use windows::Win32::UI::Input::KeyboardAndMouse::{
+                        GetKeyState, VK_CONTROL, VK_MENU,
+                    };
+                    GetKeyState(VK_CONTROL.0 as i32) < 0 && GetKeyState(VK_MENU.0 as i32) >= 0
                 };
                 if ctrl {
                     // SAFETY: Selecting all text in `hwnd`.
@@ -1951,7 +1974,8 @@ impl ExplorerChrome {
             - K_TAB_DRAG_RESERVE)
             .max(80.0);
         let tab_count = tabs.len().max(1);
-        let tab_w = (avail_for_tabs / tab_count as f32).clamp(110.0, 224.0);
+        // Tabs get as narrow as it takes, or the last ones would lie under the caption buttons.
+        let tab_w = (avail_for_tabs / tab_count as f32 - K_TAB_GAP).clamp(2.0, 224.0);
 
         self.tab_layouts.clear();
         let mut cursor_x = tab_bar_rect.left + K_TAB_STRIP_LEFT_PAD;
@@ -1968,7 +1992,7 @@ impl ExplorerChrome {
                 close_rect,
                 show_close: tab_w >= 120.0,
             });
-            cursor_x += tab_w + 2.0;
+            cursor_x += tab_w + K_TAB_GAP;
         }
 
         let new_y = tab_top + (bottom - tab_top - K_TAB_NEW_BUTTON_HEIGHT) * 0.5;
@@ -2667,12 +2691,17 @@ impl ExplorerChrome {
                 draw_top_rounded_tab(ctx, layout.rect, 6.0, &brush);
             }
 
-            let icon_rect = RectF::new(
-                layout.rect.left + 10.0,
-                layout.rect.top,
-                layout.rect.left + 28.0,
-                layout.rect.bottom,
-            );
+            let has_title = layout.rect.width() >= K_TAB_TITLE_MIN_WIDTH;
+            let icon_rect = if has_title {
+                RectF::new(
+                    layout.rect.left + 10.0,
+                    layout.rect.top,
+                    layout.rect.left + 28.0,
+                    layout.rect.bottom,
+                )
+            } else {
+                layout.rect
+            };
             let glyph_col = if tab.active {
                 theme.accent
             } else {
@@ -2705,14 +2734,16 @@ impl ExplorerChrome {
             } else {
                 theme.text_tertiary
             };
-            draw_text_format_leading(
-                ctx,
-                renderer,
-                TextStyle::Body,
-                &tab.title,
-                text_rect,
-                text_col,
-            );
+            if has_title {
+                draw_text_format_leading(
+                    ctx,
+                    renderer,
+                    TextStyle::Body,
+                    &tab.title,
+                    text_rect,
+                    text_col,
+                );
+            }
 
             if layout.show_close {
                 let close_hov = self.hovered
@@ -3852,6 +3883,29 @@ mod status_tests {
         );
         status.transient_notice = "Copied to clipboard".to_owned();
         assert_eq!(status_summary(&status), "Copied to clipboard");
+    }
+
+    #[test]
+    fn every_tab_can_be_reached_however_many_are_open() {
+        let mut chrome = ExplorerChrome::new();
+        for width in [640.0, 1000.0, 1600.0] {
+            for count in [1, 8, 9, 20, 40] {
+                let tabs: Vec<ExplorerTabInfo> =
+                    (0..count).map(|_| ExplorerTabInfo::default()).collect();
+                let tab_bar = RectF::new(0.0, 0.0, width, 40.0);
+                chrome.last_rects.tab_bar = tab_bar;
+                chrome.update_tab_bar_geometry(tab_bar, &tabs, false);
+                assert!(
+                    chrome.new_tab_rect.right <= chrome.caption_min_rect.left,
+                    "{count} tabs in {width}"
+                );
+                for (index, tab) in chrome.tab_layouts.iter().enumerate() {
+                    let x = (tab.rect.left + tab.rect.right) * 0.5;
+                    let hit = chrome.hit_test(x, 30.0);
+                    assert_eq!((hit.kind, hit.index), (HitKind::Tab, index));
+                }
+            }
+        }
     }
 
     #[test]

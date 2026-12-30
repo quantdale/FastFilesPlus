@@ -1062,6 +1062,18 @@ impl FileListView {
         self.sort_ascending
     }
 
+    /// Ends a mouse gesture whose button release will never arrive, without its click.
+    pub fn cancel_pointer_gesture(&mut self) {
+        self.resizing_column = None;
+        self.scrollbar_dragging = false;
+        self.pending_drag = false;
+        self.pending_drag_index = None;
+        self.pressed_empty_action = false;
+        self.deferred_collapse_index = None;
+        self.marquee_pending = false;
+        self.marquee_active = false;
+    }
+
     #[must_use]
     pub const fn is_marquee_or_scrollbar_dragging(&self) -> bool {
         self.marquee_active || self.scrollbar_dragging

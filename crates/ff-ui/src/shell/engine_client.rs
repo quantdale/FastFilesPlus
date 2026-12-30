@@ -3355,6 +3355,11 @@ fn enumerate_local_fallback_find_first(
     classify_enumeration_error(final_err)
 }
 
+/// Held by a test that counts the handles of the process and by those that open a window, the
+/// first of which makes Windows open some for good.
+#[cfg(test)]
+pub(crate) static PROCESS_HANDLES: Mutex<()> = Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6165,6 +6170,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(10));
             }
         };
+        let _no_window_opens = PROCESS_HANDLES.lock();
         run_cycle();
         let baseline_handles = current_process_handle_count();
         for _ in 0..8 {

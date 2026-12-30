@@ -1,20 +1,6 @@
-//! Searches, tabs, panes and settings as the user moves around (S5-S7, S10-S12).
-
-use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+//! Searches, tabs, panes and settings as the user moves around (S5-S7, S10-S12, S15).
 
 use super::*;
-
-/// Runs `check` on the shell of a hidden window, which has the real text boxes and timers.
-fn with_window(check: impl FnOnce(&mut WindowShell)) {
-    let tmp = TempDir::new().expect("tempdir");
-    let hwnd = WindowShell::create(tmp.path().to_str(), SW_HIDE.0).expect("window");
-    // SAFETY: `hwnd` is a live shell window created on this thread.
-    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowShell;
-    // SAFETY: The window owns the shell until it is destroyed below.
-    check(unsafe { &mut *ptr });
-    // SAFETY: Destroying the window created above on its own thread.
-    unsafe { DestroyWindow(hwnd) }.expect("destroy");
-}
 
 fn search(shell: &mut WindowShell, query: &str) {
     shell.chrome.set_search_text(query, false);
@@ -159,5 +145,78 @@ fn a_cleared_notice_stops_its_timer() {
         assert!(shell.transient_status.is_empty());
         // SAFETY: Querying a timer of a live window of this thread.
         assert!(unsafe { KillTimer(Some(hwnd), K_TIMER_NOTICE_CLEAR) }.is_err());
+    });
+}
+
+/// The engine may be unable to deliver a folder that this process reads without trouble.
+#[test]
+fn an_engine_failure_does_not_empty_a_readable_folder() {
+    let tmp = TempDir::new().expect("tempdir");
+    let path = tmp.path().to_string_lossy().into_owned();
+    let mut shell = shell_with_folder_worker(|_| {
+        Some(SnapshotDirectory {
+            status: DirectoryEnumerationStatus::Success,
+            entries: vec![SnapshotDirectoryEntry {
+                name: "kept.txt".encode_utf16().collect(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+    });
+    shell.workspace.navigate_path(&path);
+    let fail = |shell: &mut WindowShell, reason: DirectoryErrorReason| {
+        let msg = Box::into_raw(Box::new(DirectoryErrorMsg {
+            path: path.clone(),
+            reason,
+        }));
+        shell.handle_message(
+            HWND::default(),
+            K_WM_APP_ENGINE_DIRECTORY_ERROR,
+            WPARAM(0),
+            LPARAM(msg as isize),
+        );
+    };
+    for reason in [
+        DirectoryErrorReason::PublishFailed,
+        DirectoryErrorReason::EnumerationFailed,
+    ] {
+        // The answer of the engine may come before or after that of the disk.
+        shell.sync_ui_to_active_context(true);
+        fail(&mut shell, reason);
+        settle_folder_work(&mut shell);
+        assert_eq!(shell.panes[0].file_list.items().len(), 1, "{reason:?}");
+        fail(&mut shell, reason);
+        settle_folder_work(&mut shell);
+        assert_eq!(shell.panes[0].file_list.items().len(), 1, "{reason:?}");
+
+        // An earlier listing from the engine is replaced by one from the disk.
+        shell.panes[0].current_dir_from_snapshot = true;
+        shell.panes[0].cached_listing = None;
+        shell.panes[0]
+            .file_list
+            .set_items(vec![ExplorerFileItem::default(); 2], false);
+        fail(&mut shell, reason);
+        settle_folder_work(&mut shell);
+        assert_eq!(shell.panes[0].file_list.items().len(), 1, "{reason:?}");
+    }
+    fail(&mut shell, DirectoryErrorReason::AccessDenied);
+    assert!(shell.panes[0].file_list.items().is_empty());
+}
+
+#[test]
+fn a_drive_that_is_plugged_in_or_removed_updates_the_window() {
+    with_window(|shell| {
+        let hwnd = shell.hwnd;
+        for event in [DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE] {
+            shell.drives.clear();
+            shell.sidebar.set_drives(Vec::new());
+            let _ = shell.handle_message(hwnd, WM_DEVICECHANGE, WPARAM(event as usize), LPARAM(0));
+            // SAFETY: Asking whether the timer of this live window runs, which stops it.
+            unsafe { KillTimer(Some(hwnd), K_TIMER_DRIVES_CHANGED) }.expect("refresh scheduled");
+            let timer = WPARAM(K_TIMER_DRIVES_CHANGED);
+            shell.handle_message(hwnd, WM_TIMER, timer, LPARAM(0));
+            assert!(!shell.drives.is_empty());
+            assert_eq!(shell.sidebar.drives().len(), shell.drives.len());
+        }
     });
 }

@@ -100,15 +100,16 @@ const K_WM_MOUSELEAVE: u32 = 0x02A3;
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CREATESTRUCTW, CS_DBLCLKS, CW_USEDEFAULT, CreatePopupMenu, CreateWindowExW,
-    DefWindowProcW, DestroyMenu, DestroyWindow, FindWindowExW, GWLP_USERDATA, GWLP_WNDPROC,
-    GetClassNameW, GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowPlacement, IDC_ARROW,
-    IsWindow, IsZoomed, KillTimer, LoadCursorW, LoadIconW, MB_ICONINFORMATION, MB_OK, MF_SEPARATOR,
-    MF_STRING, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, SHOW_WINDOW_CMD,
-    SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWMINIMIZED, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetForegroundWindow,
-    SetTimer, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, ShowWindow, TPM_LEFTALIGN,
-    TPM_RETURNCMD, TPM_TOPALIGN, TrackPopupMenu, WINDOW_EX_STYLE, WINDOWPLACEMENT, WM_ACTIVATE,
-    WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED,
+    DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE, DefWindowProcW, DestroyMenu, DestroyWindow,
+    FindWindowExW, GWLP_USERDATA, GWLP_WNDPROC, GetClassNameW, GetClientRect, GetCursorPos,
+    GetWindowLongPtrW, GetWindowPlacement, IDC_ARROW, IsWindow, IsZoomed, KillTimer, LoadCursorW,
+    LoadIconW, MB_ICONINFORMATION, MB_OK, MF_SEPARATOR, MF_STRING, MessageBoxW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SHOW_WINDOW_CMD, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE,
+    SW_RESTORE, SW_SHOW, SW_SHOWMINIMIZED, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    SetWindowPlacement, SetWindowPos, ShowWindow, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_TOPALIGN,
+    TrackPopupMenu, WINDOW_EX_STYLE, WINDOWPLACEMENT, WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR,
+    WM_CLOSE, WM_COMMAND, WM_CREATE, WM_CTLCOLOREDIT, WM_DESTROY, WM_DEVICECHANGE, WM_DPICHANGED,
     WM_ENDSESSION, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY,
     WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE, WM_PAINT,
@@ -188,6 +189,7 @@ use crate::shell::session_store::{self, SaveScope};
 const K_SHELL_CLASS_NAME: &str = "FastFilesMainWindow";
 
 const K_TIMER_NOTICE_CLEAR: usize = 2;
+const K_TIMER_DRIVES_CHANGED: usize = 6;
 const K_TIMER_MARQUEE_SCROLL: usize = 3;
 const K_TIMER_STORAGE_SCAN_POLL: usize = 4;
 /// Collects worker results whose wake message could not be posted (Q6).
@@ -2035,9 +2037,7 @@ impl WindowShell {
                 self.sync_ui_to_active_context(true);
             }
             ShellAction::Refresh => {
-                self.drives = query_all_drive_metadata();
-                self.sidebar.set_drives(self.drives.clone());
-                self.this_pc_view.set_drives(self.drives.clone());
+                self.refresh_drives();
                 self.sync_ui_to_active_context_with_mode(true, true);
             }
             ShellAction::NavigatePath(raw) => self.navigate_to_input(&raw),
@@ -3375,6 +3375,23 @@ impl WindowShell {
     }
 
     fn apply_directory_error_to_pane(&mut self, pane_idx: usize, reason: DirectoryErrorReason) {
+        // Neither reason says that the folder is unreadable; the disk itself decides that.
+        if matches!(
+            reason,
+            DirectoryErrorReason::PublishFailed | DirectoryErrorReason::EnumerationFailed
+        ) && self.folder_worker.is_some()
+        {
+            let pane = &mut self.panes[pane_idx];
+            let has_disk_listing =
+                matches!(pane.cached_listing, Some(FolderListingSource::Local(_)));
+            if !has_disk_listing && !pane.file_list.is_loading() {
+                pane.current_dir_from_snapshot = false;
+                pane.file_list.set_loading(true);
+                let path = pane.current_loaded_path.clone();
+                self.submit_folder_load(pane_idx, &path, true, None);
+            }
+            return;
+        }
         let status = directory_error_reason_to_status(reason);
         apply_terminal_directory_error(&mut self.panes[pane_idx].file_list, status);
         self.panes[pane_idx].directory_status = status;
@@ -4713,6 +4730,36 @@ impl WindowShell {
         }
     }
 
+    fn stop_marquee_timer(&mut self) {
+        if self.marquee_timer_active {
+            // SAFETY: Stopping a timer of this live window.
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), K_TIMER_MARQUEE_SCROLL);
+            }
+            self.marquee_timer_active = false;
+        }
+    }
+
+    /// Ends every drag and press in progress as if it had not been finished.
+    fn cancel_pointer_gestures(&mut self) {
+        self.stop_marquee_timer();
+        self.splitter_dragging = None;
+        let _ = self.chrome.on_mouse_leave();
+        for pane in &mut self.panes {
+            pane.file_list.cancel_pointer_gesture();
+        }
+        // A release outside every control ends a drag without clicking anything.
+        let outside = -1.0e6;
+        let _ = self.sidebar.on_lbutton_up(outside, outside);
+        let _ = self.home_view.on_lbutton_up(outside, outside);
+        let _ = self.this_pc_view.on_lbutton_up(outside, outside);
+        let _ = self.gallery_view.on_lbutton_up(outside, outside);
+        let _ = self.disk_map.on_lbutton_up(outside, outside);
+        let _ = self.storage_analysis.on_lbutton_up(outside, outside);
+        let _ = self.inspector.on_lbutton_up(outside, outside);
+        self.request_repaint();
+    }
+
     fn active_pane_rect(&self, pane_idx: usize) -> RectF {
         if self.workspace.is_dual_pane() && pane_idx == 1 {
             self.right_pane_rect
@@ -5961,6 +6008,12 @@ impl WindowShell {
         bookmarks.iter().map(|b| b.path.clone()).collect()
     }
 
+    fn refresh_drives(&mut self) {
+        self.drives = query_all_drive_metadata();
+        self.sidebar.set_drives(self.drives.clone());
+        self.this_pc_view.set_drives(self.drives.clone());
+    }
+
     /// Shows the current pinned and recent folders in the sidebar and on Home.
     fn refresh_places(&mut self) {
         let pinned = self.pinned_paths();
@@ -6019,6 +6072,7 @@ impl WindowShell {
             // SAFETY: Revoking OLE drop target and timers on `WM_DESTROY`.
             unsafe {
                 let _ = KillTimer(Some(self.hwnd), K_TIMER_NOTICE_CLEAR);
+                let _ = KillTimer(Some(self.hwnd), K_TIMER_DRIVES_CHANGED);
                 let _ = KillTimer(Some(self.hwnd), K_TIMER_MARQUEE_SCROLL);
                 let _ = KillTimer(Some(self.hwnd), K_TIMER_STORAGE_SCAN_POLL);
                 let _ = KillTimer(Some(self.hwnd), K_TIMER_WORKER_DELIVERY_POLL);
@@ -6642,6 +6696,20 @@ impl WindowShell {
                 self.request_repaint();
                 LRESULT(0)
             }
+            WM_DEVICECHANGE => {
+                if matches!(
+                    wparam.0 as u32,
+                    DBT_DEVICEARRIVAL | DBT_DEVICEREMOVECOMPLETE
+                ) {
+                    // One disk may announce several volumes, so wait for the last of them.
+                    // SAFETY: Starting or restarting a timer of this live window.
+                    unsafe {
+                        let _ = SetTimer(Some(hwnd), K_TIMER_DRIVES_CHANGED, 500, None);
+                    }
+                }
+                // SAFETY: Default handling allows every device event.
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
             WM_THEMECHANGED | WM_SETTINGCHANGE | WM_SYSCOLORCHANGE => {
                 ff_ui_win32::ui_style::invalidate_system_high_contrast_cache();
                 self.apply_settings_to_views();
@@ -6904,9 +6972,14 @@ impl WindowShell {
                     }
                 }
                 if self.splitter_dragging.is_some()
+                    || self.chrome.is_tab_pressed()
                     || self.sidebar.is_dragging_scrollbar()
-                    || self.panes[0].file_list.is_marquee_or_scrollbar_dragging()
-                    || self.panes[1].file_list.is_marquee_or_scrollbar_dragging()
+                    || self.disk_map.is_capturing_pointer()
+                    || self.storage_analysis.is_capturing_pointer()
+                    || self
+                        .panes
+                        .iter()
+                        .any(|p| p.file_list.is_capturing_pointer())
                     || self.inspector.is_dragging_scrollbar()
                 {
                     // SAFETY: Capturing pointer during active drag operation.
@@ -6929,18 +7002,15 @@ impl WindowShell {
                 }
                 LRESULT(0)
             }
+            WM_CAPTURECHANGED => {
+                // The button release goes to the window that took the mouse.
+                if lparam.0 != hwnd.0 as isize {
+                    self.cancel_pointer_gestures();
+                }
+                LRESULT(0)
+            }
             WM_LBUTTONUP => {
-                // SAFETY: Releasing pointer capture on mouse button release.
-                unsafe {
-                    let _ = ReleaseCapture();
-                }
-                if self.marquee_timer_active {
-                    // SAFETY: Stopping marquee auto-scroll timer on button release.
-                    unsafe {
-                        let _ = KillTimer(Some(hwnd), K_TIMER_MARQUEE_SCROLL);
-                    }
-                    self.marquee_timer_active = false;
-                }
+                self.stop_marquee_timer();
                 self.splitter_dragging = None;
                 let (x, y) = self.dip_from_lparam(lparam);
                 let ctrl = (wparam.0 & K_MK_CONTROL) != 0;
@@ -6962,6 +7032,11 @@ impl WindowShell {
                         .file_list
                         .on_lbutton_up(x, y, self.right_pane_rect, ctrl, shift);
                 repaint |= self.inspector.on_lbutton_up(x, y);
+                // Only now: losing the capture cancels whatever is still pressed.
+                // SAFETY: Releasing pointer capture on mouse button release.
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
                 self.drain_actions();
                 if repaint {
                     self.request_repaint();
@@ -6970,6 +7045,12 @@ impl WindowShell {
             }
             WM_LBUTTONDBLCLK => {
                 let (x, y) = self.dip_from_lparam(lparam);
+                let rects = self.current_rects;
+                if !point_in_rect(rects.sidebar, x, y) && !point_in_rect(rects.content, x, y) {
+                    // The controls around the content have no double-click of their own, so
+                    // this is the second of two quick presses.
+                    return self.handle_message(hwnd, WM_LBUTTONDOWN, wparam, lparam);
+                }
                 let mut repaint = self
                     .sidebar
                     .on_lbutton_dblclk(x, y, self.current_rects.sidebar);
@@ -7245,6 +7326,15 @@ impl WindowShell {
                         let _ = KillTimer(Some(hwnd), K_TIMER_NOTICE_CLEAR);
                     }
                     self.transient_status.clear();
+                    self.request_repaint();
+                } else if wparam.0 == K_TIMER_DRIVES_CHANGED {
+                    // SAFETY: Stopping a timer of this live window.
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), K_TIMER_DRIVES_CHANGED);
+                    }
+                    self.refresh_drives();
+                    self.mark_or_refresh_uia_structure(false);
+                    self.notify_uia_event(UiaEventKind::StructureChanged);
                     self.request_repaint();
                 } else if wparam.0 == K_TIMER_MARQUEE_SCROLL {
                     let pane_idx = self.workspace.active_pane_index().min(1);
@@ -8308,9 +8398,10 @@ mod tests {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         SetKeyboardState, VIRTUAL_KEY, VK_F4, VK_LCONTROL, VK_SPACE,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{MSG, SW_HIDE};
+    use windows::Win32::UI::WindowsAndMessaging::{MSG, SW_HIDE, SetWindowTextW};
 
     mod navigation_tests;
+    mod pointer_tests;
     mod selection_tests;
     mod storage_refresh_tests;
 
@@ -9044,6 +9135,19 @@ mod tests {
         }
     }
 
+    /// Runs `check` on the shell of a hidden window, which has the real text boxes and timers.
+    fn with_window(check: impl FnOnce(&mut WindowShell)) {
+        let _handles = crate::shell::engine_client::PROCESS_HANDLES.lock();
+        let tmp = TempDir::new().expect("tempdir");
+        let hwnd = WindowShell::create(tmp.path().to_str(), SW_HIDE.0).expect("window");
+        // SAFETY: `hwnd` is a live shell window created on this thread.
+        let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowShell;
+        // SAFETY: The window owns the shell until it is destroyed below.
+        check(unsafe { &mut *ptr });
+        // SAFETY: Destroying the window created above on its own thread.
+        unsafe { DestroyWindow(hwnd) }.expect("destroy");
+    }
+
     /// Runs the shortcut code as if `keys` were held while `vk` is pressed.
     fn press(shell: &mut WindowShell, keys: &[VIRTUAL_KEY], vk: u16, in_edit: bool) -> bool {
         let mut state = [0u8; 256];
@@ -9088,7 +9192,7 @@ mod tests {
     fn keys_that_type_or_belong_to_windows_are_left_alone() {
         let mut shell = shell_with_default_shortcuts();
         let alt_gr = [VK_CONTROL, VK_LCONTROL, VK_MENU, VK_RMENU];
-        for vk in [b'E', b'Q', b'V', b'2', b'L', b'N'] {
+        for vk in *b"EQV2LN" {
             assert!(!press(&mut shell, &alt_gr, vk.into(), false), "AltGr+{vk}");
             assert!(!press(&mut shell, &alt_gr, vk.into(), true), "AltGr+{vk}");
         }
@@ -9097,10 +9201,38 @@ mod tests {
         assert_eq!(shell.workspace.tab_count(), 1);
     }
 
+    #[test]
+    fn alt_gr_with_a_does_not_select_the_text_it_is_typed_into() {
+        const EM_GETSEL: u32 = 0x00B0;
+        with_window(|shell| {
+            let edit = shell.chrome.address_edit_hwnd();
+            for (keys, selects_all) in [
+                (&[VK_CONTROL, VK_MENU, VK_RMENU][..], false),
+                (&[VK_CONTROL][..], true),
+            ] {
+                let mut state = [0u8; 256];
+                for key in keys {
+                    state[usize::from(key.0)] = 0x80;
+                }
+                // SAFETY: Messages to a live text box of this thread, whose key state is
+                // changed for this test thread only.
+                let selection = unsafe {
+                    SetWindowTextW(edit, windows::core::w!("abc")).expect("text");
+                    SetKeyboardState(&state).expect("keyboard state");
+                    SendMessageW(edit, WM_KEYDOWN, Some(WPARAM(b'A'.into())), None);
+                    SetKeyboardState(&[0u8; 256]).expect("keyboard state");
+                    SendMessageW(edit, EM_GETSEL, None, None).0
+                };
+                assert_eq!(selection == 3 << 16, selects_all, "{keys:?}");
+            }
+        });
+    }
+
     /// Closing the window from a menu, a queued action or a modal loop returns into code of
     /// that window, which must still find its data (S2).
     #[test]
     fn a_window_destroyed_inside_its_own_code_outlives_that_code() {
+        let _handles = crate::shell::engine_client::PROCESS_HANDLES.lock();
         let tmp = TempDir::new().expect("tempdir");
         let hwnd = WindowShell::create(tmp.path().to_str(), SW_HIDE.0).expect("window");
         // SAFETY: `hwnd` is a live shell window created on this thread.
