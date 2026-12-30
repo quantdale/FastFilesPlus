@@ -955,6 +955,8 @@ struct WatchedEntry {
     source: WatchSource,
     owner_token: u64,
     last_touch: u64,
+    /// When the disk was read for `directory`, as given by `begin_listing`.
+    listed_at: u64,
     /// Working-set revision that last replaced `directory`. Never reused for other content.
     content_rev: u64,
     /// The `content_rev` that the current generation holds, if clients can read this entry there.
@@ -979,6 +981,7 @@ struct DirectoryDemand {
 struct WorkingSetState {
     stopping: bool,
     touch_seq: u64,
+    listing_seq: u64,
     revision: u64,
     next_owner_token: u64,
     indexed_count: usize,
@@ -996,6 +999,7 @@ impl Default for WorkingSetState {
         Self {
             stopping: false,
             touch_seq: 0,
+            listing_seq: 0,
             revision: 0,
             next_owner_token: 1,
             indexed_count: 0,
@@ -1014,6 +1018,22 @@ impl WorkingSetState {
         let tok = self.next_owner_token.max(1);
         self.next_owner_token = tok.wrapping_add(1).max(1);
         tok
+    }
+
+    /// Orders listings by when their reading began. Of two, the later one is the one to keep,
+    /// whichever finishes first.
+    fn begin_listing(&mut self) -> u64 {
+        self.listing_seq += 1;
+        self.listing_seq
+    }
+
+    /// The listing of `key` if it is from disk, succeeded and was begun after `listed_at`.
+    fn newer_listing(&self, key: &[u16], listed_at: u64) -> Option<&SnapshotDirectory> {
+        let entry = self.directories.get(key)?;
+        (entry.listed_at > listed_at
+            && !entry.source.is_indexed()
+            && entry.directory.status == DirectoryEnumerationStatus::Success)
+            .then_some(&entry.directory)
     }
 
     fn record_release(&mut self, normalized_roots: Vec<Vec<u16>>) {
@@ -1087,6 +1107,7 @@ impl WorkingSetState {
                 source,
                 owner_token,
                 last_touch: seq,
+                listed_at: 0,
                 content_rev: self.revision,
                 visible_rev: None,
                 identity_epoch: None,
@@ -3104,25 +3125,12 @@ impl UiServer {
         }
 
         let mut error_reason: Option<DirectoryErrorReason> = None;
+        let listed_at = self.working_set.lock().begin_listing();
         if indexed_source.is_none() {
             let (degraded_dir, reason) = self.enumerate_degraded_to_snapshot(&work.path_u16);
             dir = degraded_dir;
             error_reason = reason;
         }
-
-        let source = match indexed_source {
-            Some((volume_row_id, source_epoch)) => WatchSource::Indexed {
-                volume_row_id,
-                source_epoch,
-            },
-            None => WatchSource::Degraded {
-                watch_state: if error_reason.is_some() {
-                    DegradedWatchState::Uncovered
-                } else {
-                    DegradedWatchState::Registering
-                },
-            },
-        };
 
         // Per-path release check before inserting into working set so releasing an
         // unrelated path never cancels this request, while releasing this path or stopping does.
@@ -3134,7 +3142,31 @@ impl UiServer {
             if ws.was_path_released_since(&work.path_u16, work.release_seq_at_enqueue) {
                 return;
             }
+            let key: Vec<u16> = work.path_u16.iter().map(|&c| fold_ascii_char(c)).collect();
+            if indexed_source.is_none()
+                && let Some(newer) = ws.newer_listing(&key, listed_at)
+            {
+                // The watch has read the folder again in the meantime.
+                dir = newer.clone();
+                error_reason = None;
+            }
+            let source = match indexed_source {
+                Some((volume_row_id, source_epoch)) => WatchSource::Indexed {
+                    volume_row_id,
+                    source_epoch,
+                },
+                None => WatchSource::Degraded {
+                    watch_state: if error_reason.is_some() {
+                        DegradedWatchState::Uncovered
+                    } else {
+                        DegradedWatchState::Registering
+                    },
+                },
+            };
             let touched = ws.touch_or_insert(work.path_u16.clone(), dir, source);
+            if let Some(entry) = ws.directories.get_mut(&key) {
+                entry.listed_at = entry.listed_at.max(listed_at);
+            }
             // Enumeration failures are answered below.
             if error_reason.is_none() {
                 ws.register_demand(&work.path_u16, &work.requesters);
@@ -3309,6 +3341,7 @@ impl UiServer {
         // Without the index service nothing else tells the index about this change.
         self.background_crawler.note_folder_changed(&canonical);
 
+        let listed_at = self.working_set.lock().begin_listing();
         let (fresh_dir, error_reason) = self.enumerate_degraded_to_snapshot(&canonical);
 
         self.invoke_directory_hook(
@@ -3330,6 +3363,11 @@ impl UiServer {
             {
                 return;
             }
+            // A listing begun later is already there and has everything this one has.
+            if entry.listed_at > listed_at {
+                return;
+            }
+            entry.listed_at = listed_at;
             // Both normal notifications and overflow rescans publish fresh entries on
             // success, or a terminal failure status with empty entries (no stale rows)
             // on failure.
@@ -3972,6 +4010,36 @@ mod tests {
             let names = entries.iter().map(|e| String::from_utf16_lossy(&e.name));
             names.collect()
         }
+    }
+
+    #[test]
+    fn e9_a_listing_that_took_longer_does_not_replace_a_newer_one() {
+        let fixture = ServerFixture::new();
+        let dir = tempfile::tempdir().unwrap();
+        let path = wide_path(dir.path());
+        let token = fixture.open_folder(&path);
+        let nested = AtomicBool::new(false);
+        let (server, file) = (Arc::downgrade(&fixture.server), dir.path().join("new.txt"));
+        *fixture.server.directory_hook.lock() = Some(Arc::new(move |point, path: &[u16]| {
+            // The first listing is done but not stored when a second one overtakes it.
+            if point == UiServerDirectoryHookPoint::BeforeWatchCallbackApply
+                && !nested.swap(true, Ordering::AcqRel)
+            {
+                std::fs::write(&file, b"x").unwrap();
+                let server = server.upgrade().unwrap();
+                server.on_watched_directory_changed(path, token, false);
+            }
+        }));
+        fixture
+            .server
+            .on_watched_directory_changed(&path, token, false);
+        assert_eq!(fixture.listed(&path), ["new.txt"]);
+
+        // The same for a request: what it read before the change is not kept.
+        let ws = fixture.server.working_set.lock();
+        let key: Vec<u16> = path.iter().map(|&c| fold_ascii_char(c)).collect();
+        assert!(ws.newer_listing(&key, 1).is_some());
+        assert!(ws.newer_listing(&key, ws.listing_seq).is_none());
     }
 
     #[test]
