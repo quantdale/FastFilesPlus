@@ -3005,7 +3005,7 @@ impl IndexPipeline {
                 {
                     // One record can tell of both, for a folder that is new or one kept open since.
                     let created = (record.fixed.reason & K_USN_REASON_FILE_CREATE) != 0;
-                    renamed_dirs.insert(entry.id, created);
+                    *renamed_dirs.entry(entry.id).or_insert(false) |= created;
                 } else if (record.fixed.reason & K_USN_REASON_FILE_CREATE) != 0 {
                     created.insert(entry.id);
                 }
@@ -3036,7 +3036,7 @@ impl IndexPipeline {
                 {
                     // One record can tell of both, for a folder that is new or one kept open since.
                     let created = (record.fixed.reason & K_USN_REASON_FILE_CREATE) != 0;
-                    renamed_dirs.insert(entry.id, created);
+                    *renamed_dirs.entry(entry.id).or_insert(false) |= created;
                 } else if (record.fixed.reason & K_USN_REASON_FILE_CREATE) != 0 {
                     created.insert(entry.id);
                 }

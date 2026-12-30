@@ -2,8 +2,8 @@
 
 use ff_ntfs_parser::mft::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_RECORD_DIRECTORY_FLAG, FILE_RECORD_IN_USE_FLAG, FixupResult,
-    MAX_MFT_DATA_RUN_EXTENTS, MftExtent, UPDATE_SEQUENCE_STRIDE, apply_fixup_and_validate,
-    parse_mft_attributes, parse_mft_data_runs,
+    MAX_MFT_DATA_RUN_EXTENTS, MftExtent, MftSource, UPDATE_SEQUENCE_STRIDE,
+    apply_fixup_and_validate, parse_mft_attributes, parse_mft_data_runs, parse_mft_file,
 };
 use ff_ntfs_parser::usn::{
     MAX_USN_FILE_NAME_CHARS, USN_RECORD_V2_MIN_SIZE, USN_RECORD_V3_MIN_SIZE, decode_usn_buffer,
@@ -1061,4 +1061,144 @@ fn usn_v2_and_v3_decoding_and_fail_closed_rejections() {
     let mut trailing = ioctl_buf;
     trailing.extend_from_slice(&[0xAA, 0xBB, 0xCC]);
     assert_eq!(decode_usn_buffer(&trailing), None);
+}
+
+// ---------------------------------------------------------------------------
+// Damaged input
+// ---------------------------------------------------------------------------
+
+/// Pseudo-random numbers that are the same in every run (xorshift64*).
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, limit: usize) -> usize {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        (self.0.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 33) as usize % limit
+    }
+
+    /// Changes a few places, often to values at the edge of a length or an offset.
+    fn damage(&mut self, bytes: &mut [u8]) {
+        for _ in 0..=self.below(4) {
+            let at = self.below(bytes.len());
+            let edge = [0, 1, 2, 7, 8, 0x7F, 0x80, 0xFF][self.below(8)];
+            match self.below(3) {
+                0 => bytes[at] ^= 1 << self.below(8),
+                1 => bytes[at] = edge,
+                _ => {
+                    let end = (at + 1 + self.below(8)).min(bytes.len());
+                    bytes[at..end].fill(edge);
+                }
+            }
+        }
+    }
+}
+
+/// Answers with damaged records, so that lists and extension records are followed.
+struct DamagedSource<'a> {
+    records: &'a [Vec<u8>],
+    random: &'a mut Random,
+    asked: usize,
+}
+
+impl MftSource for DamagedSource<'_> {
+    fn record(&mut self, segment: u64) -> Option<Vec<u8>> {
+        self.asked += 1;
+        let mut record = self.records[segment as usize % self.records.len()].clone();
+        self.random.damage(&mut record);
+        Some(record)
+    }
+
+    fn clusters(&mut self, _extents: &[MftExtent], length: usize) -> Option<Vec<u8>> {
+        self.asked += 1;
+        assert!(length <= 16 * 1024 * 1024, "asked for {length} bytes");
+        Some((0..length).map(|_| self.random.below(256) as u8).collect())
+    }
+}
+
+/// The service reads these bytes from the disk with the rights of the system: whatever they hold, it
+/// must neither panic nor run on.
+#[test]
+fn damaged_records_never_panic_or_run_on() {
+    let name = utf16("report.txt");
+    let mut plain = SyntheticMftBuilder::new(1024, FILE_RECORD_IN_USE_FLAG);
+    plain.add_standard_info(1, 2, 3, 0x20);
+    plain.add_file_name(5, 4096, 1234, 1, &name);
+    plain.add_resident_data(b"contents", &[]);
+    plain.finalize(7, true);
+    let mut listed = SyntheticMftBuilder::new(1024, FILE_RECORD_IN_USE_FLAG);
+    listed.add_standard_info(1, 2, 3, 0x20);
+    // An attribute list with one entry each for a name and for the data, in record 11.
+    let mut list = Vec::new();
+    for kind in [0x30u32, 0x80] {
+        let mut entry = vec![0u8; 32];
+        write_u32_le(&mut entry, 0, kind);
+        write_u16_le(&mut entry, 4, 32);
+        entry[7] = 26;
+        write_u64_le(&mut entry, 16, 11);
+        list.extend_from_slice(&entry);
+    }
+    let list_at = listed.write_pos;
+    listed.add_resident_data(&list, &[]);
+    write_u32_le(&mut listed.buf, list_at, 0x20);
+    listed.finalize(7, true);
+    let mut extension = SyntheticMftBuilder::new(1024, FILE_RECORD_IN_USE_FLAG);
+    extension.set_base_file_record_segment(8);
+    extension.add_file_name(5, 4096, 1234, 1, &name);
+    extension.add_non_resident_data_with_runs(
+        &[0x21, 0x10, 0x00, 0x01, 0x11, 0x08, 0x20, 0x00],
+        24 * 4096,
+        90_000,
+        90_000,
+        0,
+        0,
+        64,
+    );
+    extension.finalize(7, true);
+    let mut records = vec![plain.buf, listed.buf, extension.buf];
+    for record in &mut records {
+        assert_eq!(apply_fixup_and_validate(record, 512), FixupResult::Ok);
+    }
+
+    let mut random = Random(0x9E37_79B9_7F4A_7C15);
+    let (mut parsed, mut asked) = (0, 0);
+    for round in 0..60_000 {
+        let mut record = records[round % records.len()].clone();
+        random.damage(&mut record);
+        let _ = apply_fixup_and_validate(&mut record.clone(), 512);
+        let _ = parse_mft_attributes(&record);
+        if let Some(runs) = parse_mft_data_runs(&record, 1 << 20) {
+            assert!(runs.extents.len() <= MAX_MFT_DATA_RUN_EXTENTS);
+        }
+        let mut source = DamagedSource {
+            records: &records,
+            random: &mut random,
+            asked: 0,
+        };
+        let found = parse_mft_file(&record, 8, 1 << 20, &mut source);
+        parsed += usize::from(found.is_some());
+        asked += source.asked;
+        assert!(source.asked <= 4096, "asked {} times", source.asked);
+    }
+    assert!(
+        parsed > 1000 && asked > 1000,
+        "parsed {parsed}, asked {asked}"
+    );
+
+    let mut journal = 77u64.to_le_bytes().to_vec();
+    journal.extend(build_usn_v2_record(9, 5, 80, 1, 0x100, 0x20, &name, true));
+    journal.extend(build_usn_v3_record(
+        9, 0, 5, 0, 90, 1, 0x200, 0x20, &name, true,
+    ));
+    assert_eq!(decode_usn_buffer(&journal).unwrap().records.len(), 2);
+    for _ in 0..60_000 {
+        let mut bytes = journal.clone();
+        random.damage(&mut bytes);
+        bytes.truncate(1 + random.below(2 * bytes.len()));
+        let _ = decode_usn_record(&bytes);
+        if let Some(buffer) = decode_usn_buffer(&bytes) {
+            assert!(buffer.records.len() <= bytes.len() / USN_RECORD_V2_MIN_SIZE);
+        }
+    }
 }
