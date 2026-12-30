@@ -92,6 +92,7 @@ pub enum DestinationSaveStatus {
     Saved,
     SerializationFailed,
     WriteFailed,
+    ReadFailed,
     MissingPath,
 }
 
@@ -100,7 +101,7 @@ impl DestinationSaveStatus {
     pub const fn is_failure(self) -> bool {
         matches!(
             self,
-            Self::SerializationFailed | Self::WriteFailed | Self::MissingPath
+            Self::SerializationFailed | Self::WriteFailed | Self::ReadFailed | Self::MissingPath
         )
     }
 }
@@ -217,6 +218,9 @@ fn describe_save_status(label: &str, status: DestinationSaveStatus) -> Option<St
             Some(format!("{label}: failed to serialize (unsaved)"))
         }
         DestinationSaveStatus::WriteFailed => Some(format!("{label}: failed to write (unsaved)")),
+        DestinationSaveStatus::ReadFailed => Some(format!(
+            "{label}: the existing file cannot be read, so it was not replaced (unsaved)"
+        )),
         DestinationSaveStatus::MissingPath => {
             Some(format!("{label}: destination path unavailable (unsaved)"))
         }
@@ -251,6 +255,7 @@ fn commit_staged_drafts(
                 DestinationSaveStatus::SerializationFailed
             }
             Err(SettingsSaveError::WriteFailed) => DestinationSaveStatus::WriteFailed,
+            Err(SettingsSaveError::ReadFailed) => DestinationSaveStatus::ReadFailed,
             Err(SettingsSaveError::MissingPath) => DestinationSaveStatus::MissingPath,
         }
     } else {

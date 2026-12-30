@@ -115,6 +115,8 @@ pub enum SettingsSaveError {
     MissingPath,
     SerializationFailed,
     WriteFailed,
+    /// The existing file could not be read, so replacing it could lose settings.
+    ReadFailed,
 }
 
 /// Field-level delta applied atomically against the latest committed settings on disk
@@ -781,7 +783,9 @@ fn read_settings_input(path: &str) -> Option<SettingsInput> {
         }
     }
 
-    let root = std::str::from_utf8(&bytes).ok().and_then(JsonReader::parse);
+    // Some editors save UTF-8 with a byte order mark.
+    let text = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    let root = std::str::from_utf8(text).ok().and_then(JsonReader::parse);
     Some(SettingsInput {
         bytes,
         root,
@@ -789,13 +793,14 @@ fn read_settings_input(path: &str) -> Option<SettingsInput> {
     })
 }
 
-fn preserve_fallback_input(path: &str, input: &SettingsInput, log_path: Option<&str>) {
+/// Copies `input` to `<path>.bak` and tells whether the copy exists.
+fn preserve_fallback_input(path: &str, input: &SettingsInput, log_path: Option<&str>) -> bool {
     if !input.complete {
         log_fallback(
             log_path,
             "Settings fallback; source retained unchanged; incomplete or oversized input was not copied.",
         );
-        return;
+        return false;
     }
     let bak_path = format!("{path}.bak");
     let preserved = write_bytes_atomically(&bak_path, &input.bytes);
@@ -807,6 +812,7 @@ fn preserve_fallback_input(path: &str, input: &SettingsInput, log_path: Option<&
             "Settings fallback; backup failed; source retained unchanged."
         },
     );
+    preserved
 }
 
 fn apply_parsed_settings(
@@ -1117,7 +1123,7 @@ pub fn load_settings_from_path(
     };
     let Some(ref root) = input.root else {
         if preserve_corrupt_file {
-            preserve_fallback_input(path, &input, log_path);
+            let _ = preserve_fallback_input(path, &input, log_path);
         } else {
             log_fallback(
                 log_path,
@@ -1128,9 +1134,35 @@ pub fn load_settings_from_path(
     };
     let (result, invalid_section) = apply_parsed_settings(root, defaults, log_path);
     if invalid_section && preserve_corrupt_file {
-        preserve_fallback_input(path, &input, log_path);
+        let _ = preserve_fallback_input(path, &input, log_path);
     }
     result
+}
+
+/// Loads the settings a commit builds on. Unlike [`load_settings_from_path`] it does not pass
+/// defaults off as the stored settings, because the commit then replaces the file with them.
+fn load_settings_for_commit(path: &str) -> Result<Settings, SettingsSaveError> {
+    let defaults = default_settings();
+    let Some(input) = read_settings_input(path) else {
+        return if path_is_missing(path) {
+            Ok(defaults)
+        } else if Path::new(path).is_dir() {
+            Err(SettingsSaveError::WriteFailed)
+        } else {
+            Err(SettingsSaveError::ReadFailed)
+        };
+    };
+    if !input.complete {
+        return Err(SettingsSaveError::ReadFailed);
+    }
+    let (settings, damaged) = match input.root {
+        Some(ref root) => apply_parsed_settings(root, defaults, None),
+        None => (defaults, true),
+    };
+    if damaged && !preserve_fallback_input(path, &input, None) {
+        return Err(SettingsSaveError::WriteFailed);
+    }
+    Ok(settings)
 }
 
 #[must_use]
@@ -1202,6 +1234,8 @@ fn write_serialized_settings_unlocked(
 /// Serializes and atomically commits ONLY the fields specified in `patch` onto the
 /// latest committed settings stored at `path`, preserving unrelated newer values
 /// written by other windows (E1).
+///
+/// A file that cannot be read is left alone. One that is damaged is first copied to `<path>.bak`.
 pub fn commit_settings_patch_to_path(
     patch: &SettingsPatch,
     path: &str,
@@ -1209,10 +1243,10 @@ pub fn commit_settings_patch_to_path(
     let _guard = SETTINGS_WRITE_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    let mut current = load_settings_from_path(path, false, None);
     if patch.is_empty() {
-        return Ok(current);
+        return Ok(load_settings_from_path(path, false, None));
     }
+    let mut current = load_settings_for_commit(path)?;
     patch.apply_to(&mut current);
     write_serialized_settings_unlocked(&current, path)?;
     Ok(current)
@@ -1503,5 +1537,83 @@ mod tests {
             commit_settings_patch_to_path(&small_patch, &blocked_str),
             Err(SettingsSaveError::WriteFailed)
         );
+    }
+
+    #[test]
+    fn commit_never_replaces_settings_it_could_not_read() {
+        let dir = TempDir::new().unwrap();
+        let settings_file = dir.path().join("settings.json");
+        let path = settings_file.to_string_lossy().into_owned();
+        let bak = dir.path().join("settings.json.bak");
+        let patch = SettingsPatch {
+            show_hidden_files: Some(true),
+            ..Default::default()
+        };
+        let mut custom = default_settings();
+        custom.preferred_terminal = "PowerShell".to_owned();
+
+        // Another program holds the file: nothing may be written, even though the lock could be
+        // gone by the time of the replacement.
+        assert!(save_settings_to_path(&custom, &path));
+        let before = std::fs::read(&settings_file).unwrap();
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let _locked = std::fs::OpenOptions::new()
+                .read(true)
+                .share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_DELETE)
+                .open(&settings_file)
+                .unwrap();
+            assert_eq!(
+                commit_settings_patch_to_path(&patch, &path),
+                Err(SettingsSaveError::ReadFailed)
+            );
+        }
+        assert_eq!(std::fs::read(&settings_file).unwrap(), before);
+
+        // Oversized: it cannot be copied aside, so it stays as it is.
+        let oversized = vec![b' '; K_MAX_SETTINGS_BYTES + 1];
+        std::fs::write(&settings_file, &oversized).unwrap();
+        assert_eq!(
+            commit_settings_patch_to_path(&patch, &path),
+            Err(SettingsSaveError::ReadFailed)
+        );
+        assert_eq!(std::fs::read(&settings_file).unwrap(), oversized);
+        assert!(!bak.exists());
+
+        // Damaged: the user's text is kept as `.bak` before a valid file takes its place.
+        let damaged = br#"{ "schemaVersion": 1, "tools": "#;
+        std::fs::write(&settings_file, damaged).unwrap();
+        let saved = commit_settings_patch_to_path(&patch, &path).unwrap();
+        assert!(saved.show_hidden_files);
+        assert_eq!(std::fs::read(&bak).unwrap(), damaged);
+
+        // One damaged section: the others survive, and the original is kept as well.
+        let partly =
+            br#"{"schemaVersion": 1, "appearance": {"theme": "Dark"}, "search": {"retainSearchHistory": 7}}"#;
+        std::fs::write(&settings_file, partly).unwrap();
+        let saved = commit_settings_patch_to_path(&patch, &path).unwrap();
+        assert_eq!(saved.theme, ThemePreference::Dark);
+        assert_eq!(std::fs::read(&bak).unwrap(), partly);
+
+        // No way to keep a copy: the damaged file is not replaced.
+        std::fs::remove_file(&bak).unwrap();
+        std::fs::create_dir(&bak).unwrap();
+        std::fs::write(&settings_file, damaged).unwrap();
+        assert_eq!(
+            commit_settings_patch_to_path(&patch, &path),
+            Err(SettingsSaveError::WriteFailed)
+        );
+        assert_eq!(std::fs::read(&settings_file).unwrap(), damaged);
+    }
+
+    #[test]
+    fn settings_saved_with_a_byte_order_mark_are_read() {
+        let dir = TempDir::new().unwrap();
+        let settings_file = dir.path().join("settings.json");
+        let mut bytes = b"\xEF\xBB\xBF".to_vec();
+        bytes.extend_from_slice(br#"{"schemaVersion": 1, "appearance": {"theme": "Dark"}}"#);
+        std::fs::write(&settings_file, bytes).unwrap();
+        let loaded = load_settings_from_path(&settings_file.to_string_lossy(), false, None);
+        assert_eq!(loaded.theme, ThemePreference::Dark);
     }
 }
