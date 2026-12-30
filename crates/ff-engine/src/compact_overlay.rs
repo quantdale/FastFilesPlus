@@ -39,6 +39,14 @@ pub(crate) struct OverlayLog {
 }
 
 impl OverlayLog {
+    /// A log of what is committed after the snapshot of `generation` an index is built from.
+    pub(crate) fn since(generation: u64) -> Self {
+        Self {
+            span: Some((generation, generation)),
+            ..Self::default()
+        }
+    }
+
     /// Records a commit that touched `ids`.
     ///
     /// `generation` and `index_is_current` describe the pipeline *before* the commit, and
@@ -48,7 +56,7 @@ impl OverlayLog {
         generation: u64,
         index_is_current: bool,
         advances: bool,
-        ids: impl ExactSizeIterator<Item = EntryIdentity>,
+        ids: impl ExactSizeIterator<Item = EntryIdentity> + Clone,
     ) {
         let continues = self.span.is_some_and(|(_, to)| to == generation);
         if index_is_current {

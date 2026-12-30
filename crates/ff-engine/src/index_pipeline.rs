@@ -747,6 +747,9 @@ pub struct CompactRebuildOutcome {
     pub built: bool,
     pub published: bool,
     pub superseded: bool,
+    /// Entries changed during the build, and searches now use the new index together with those
+    /// changes. Set along with `superseded`.
+    pub published_with_changes: bool,
     pub covered_generation: u64,
     pub error: Option<CompactBuildError>,
     pub save: CompactSaveOutcome,
@@ -1000,6 +1003,15 @@ impl CompactRefreshScheduler {
             if persist_requested {
                 self.disk_cache_dirty = true;
             }
+            if outcome.published_with_changes {
+                self.last_compact_refresh = now;
+                self.rebuild_retry_failures = 0;
+                self.next_rebuild_retry_at = None;
+                self.dirty_since = Some(now);
+            } else {
+                // Changes that keep coming would defeat the next build as well.
+                self.schedule_rebuild_retry(now);
+            }
         } else if outcome
             .error
             .is_some_and(CompactBuildError::is_capacity_limit)
@@ -1012,17 +1024,21 @@ impl CompactRefreshScheduler {
                 self.disk_cache_dirty = true;
             }
         } else {
-            self.rebuild_retry_failures = self.rebuild_retry_failures.saturating_add(1);
-            let delay = Self::bounded_backoff(
-                self.config.rebuild_retry_initial_delay,
-                self.config.rebuild_retry_max_delay,
-                self.rebuild_retry_failures,
-            );
-            self.next_rebuild_retry_at = Some(now.saturating_add(delay));
+            self.schedule_rebuild_retry(now);
             if persist_requested {
                 self.disk_cache_dirty = true;
             }
         }
+    }
+
+    fn schedule_rebuild_retry(&mut self, now: Duration) {
+        self.rebuild_retry_failures = self.rebuild_retry_failures.saturating_add(1);
+        let delay = Self::bounded_backoff(
+            self.config.rebuild_retry_initial_delay,
+            self.config.rebuild_retry_max_delay,
+            self.rebuild_retry_failures,
+        );
+        self.next_rebuild_retry_at = Some(now.saturating_add(delay));
     }
 
     pub fn record_save_outcome(&mut self, now: Duration, outcome: CompactSaveOutcome) {
@@ -1100,6 +1116,8 @@ struct PipelineState {
     reconciliation_chunk_committed_hook: Option<ReconciliationChunkCommittedHook>,
     last_reconciliation_diagnostics: HashMap<VolumeRowId, ReconciliationDiagnostics>,
     compact_overlay: OverlayLog,
+    /// What was committed since the compact index being built took its snapshot.
+    compact_build_log: OverlayLog,
 }
 
 struct PipelineCounters {
@@ -1208,6 +1226,7 @@ impl IndexPipeline {
                 reconciliation_chunk_committed_hook: None,
                 last_reconciliation_diagnostics: HashMap::new(),
                 compact_overlay: OverlayLog::default(),
+                compact_build_log: OverlayLog::default(),
             }),
             counters: Arc::new(PipelineCounters::default()),
             compact_index: parking_lot::RwLock::new(None),
@@ -1240,11 +1259,15 @@ impl IndexPipeline {
         count: u64,
         changes: &[EntryChange],
     ) {
+        let generation = self.compact_source_generation.load(Ordering::Acquire);
+        let ids = changes.iter().map(|c| (volume_id, c.record.id));
+        s.compact_build_log
+            .record(generation, false, count > 0, ids.clone());
         s.compact_overlay.record(
-            self.compact_source_generation.load(Ordering::Acquire),
+            generation,
             self.compact_mutations_since_build.load(Ordering::Acquire) == 0,
             count > 0,
-            changes.iter().map(|c| (volume_id, c.record.id)),
+            ids,
         );
         self.note_compact_source_mutation_locked(count);
     }
@@ -1512,6 +1535,7 @@ impl IndexPipeline {
             let hooks = s.compact_test_hooks.clone();
             let limits = hooks.build_limits.unwrap_or_default();
             let build_gen = self.compact_source_generation.load(Ordering::Acquire);
+            s.compact_build_log = OverlayLog::since(build_gen);
             let build_lifecycle = self.counters.lifecycle_epoch.load(Ordering::Acquire);
             let db_path = s.store.database_path_utf8().to_owned();
             if cache_path.is_some() {
@@ -1580,6 +1604,7 @@ impl IndexPipeline {
                             built: false,
                             published: false,
                             superseded: false,
+                            published_with_changes: false,
                             covered_generation: build_gen,
                             error: Some(err),
                             save: CompactSaveOutcome::default(),
@@ -1671,6 +1696,7 @@ impl IndexPipeline {
                                 built: false,
                                 published: false,
                                 superseded: false,
+                                published_with_changes: false,
                                 covered_generation: build_gen,
                                 error: Some(err),
                                 save: CompactSaveOutcome::default(),
@@ -1711,6 +1737,7 @@ impl IndexPipeline {
                         built: false,
                         published: false,
                         superseded: false,
+                        published_with_changes: false,
                         covered_generation: build_gen,
                         error: Some(CompactBuildError::StoreReadFailed {
                             volume_row_id: VolumeRowId(0),
@@ -1738,6 +1765,7 @@ impl IndexPipeline {
                             built: false,
                             published: false,
                             superseded: false,
+                            published_with_changes: false,
                             covered_generation: build_gen,
                             error: Some(err),
                             save: CompactSaveOutcome::default(),
@@ -1774,7 +1802,7 @@ impl IndexPipeline {
         // Phase 3: Publish and acknowledge dirty state atomically under canonical
         // `state -> compact_index` lock order. Never allow an older generation to replace a
         // newer one or clear pending mutations committed after `build_gen` was captured.
-        let (published, superseded) = {
+        let (published, superseded, published_with_changes) = {
             let mut s = self.state.lock();
             let mut slot = self.compact_index.write();
             let cur_lifecycle = self.counters.lifecycle_epoch.load(Ordering::Acquire);
@@ -1784,10 +1812,12 @@ impl IndexPipeline {
                     .as_ref()
                     .is_some_and(|existing| existing.covered_generation >= build_gen)
             {
-                (false, true)
-            } else if cur_gen != build_gen {
+                (false, true, false)
+            } else if cur_gen != build_gen
+                && s.compact_build_log.base_generation(cur_gen) != Some(build_gen)
+            {
                 self.distrust_compact_index_locked(&mut s);
-                (false, true)
+                (false, true, false)
             } else {
                 *slot = Some(PublishedCompactIndex {
                     excluded: excluded_records_locked(&s, &arc),
@@ -1796,9 +1826,16 @@ impl IndexPipeline {
                     proven_fresh: true,
                     pre_open_loaded: false,
                 });
-                self.compact_mutations_since_build
-                    .store(0, Ordering::Release);
-                (true, false)
+                if cur_gen == build_gen {
+                    self.compact_mutations_since_build
+                        .store(0, Ordering::Release);
+                    (true, false, false)
+                } else {
+                    // Files change all the time on a busy drive. Dropping the build whenever one
+                    // did would leave such a drive without an index for good.
+                    s.compact_overlay = std::mem::take(&mut s.compact_build_log);
+                    (false, true, true)
+                }
             }
         };
 
@@ -1823,6 +1860,7 @@ impl IndexPipeline {
             built: true,
             published,
             superseded,
+            published_with_changes,
             covered_generation: build_gen,
             error: None,
             save,

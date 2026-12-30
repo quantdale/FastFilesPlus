@@ -8,8 +8,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use ff_engine::index_pipeline::{
-    CompactRefreshAction, CompactRefreshConfig, CompactRefreshScheduler, CompactTestHooks,
-    IndexPipeline, SearchTimings, ShutdownCompactSnapshot,
+    CompactRebuildOutcome, CompactRefreshAction, CompactRefreshConfig, CompactRefreshScheduler,
+    CompactTestHooks, IndexPipeline, SearchTimings, ShutdownCompactSnapshot,
 };
 use ff_indexstore::compact_cache::{
     is_compact_cache_fresh_for_db, load_compact_cache, save_compact_cache,
@@ -1301,6 +1301,27 @@ fn i4_disk_save_failure_retains_dirty_state_bounded_fake_clock_retry_and_restart
         ),
         CompactRefreshAction::Rebuild { persist_disk: true }
     );
+
+    // A build that changes made useless is not repeated at once, or it would never end.
+    let mut busy = sched.clone();
+    let superseded = CompactRebuildOutcome {
+        built: true,
+        superseded: true,
+        ..Default::default()
+    };
+    for (at, wait) in [(4, 5), (9, 10), (19, 20)] {
+        busy.record_rebuild_outcome(Duration::from_secs(at), true, superseded);
+        for t in at..at + wait {
+            assert_eq!(
+                busy.decide(Duration::from_secs(t), false, 1, 1, true),
+                CompactRefreshAction::None
+            );
+        }
+        assert!(matches!(
+            busy.decide(Duration::from_secs(at + wait), false, 1, 1, true),
+            CompactRefreshAction::Rebuild { .. }
+        ));
+    }
 
     // Build succeeds in memory, disk replacement fails.
     let outcome = pipe.rebuild_compact_index_detailed(Some(&cache_path));

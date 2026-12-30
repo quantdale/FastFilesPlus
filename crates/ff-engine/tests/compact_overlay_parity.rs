@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
-use ff_engine::index_pipeline::{IndexPipeline, SearchTimings};
+use ff_engine::index_pipeline::{CompactTestHooks, IndexPipeline, SearchTimings};
 use ff_indexstore::identity::{VolumeKey, VolumeRowId};
 use ff_protocol::records::{
     K_USN_FIELD_MASK_ALL, MftRecordFixedV2, MftRecordV2, UsnDeltaFixedV2, UsnDeltaV2,
@@ -575,6 +575,52 @@ fn folder_changes_match_the_read_plane() {
         pair.commit(&[change]);
         assert_eq!(pair.compare(&requests), 0);
     }
+}
+
+/// On a busy drive files change during every build. The new index is used all the same.
+#[test]
+fn an_index_built_while_files_change_is_used_with_the_changes() {
+    let mut rng = Rng(11);
+    let entries = corpus(&mut rng);
+    let pair = Arc::new(Pair::new(&entries));
+    // More changes than an overlay holds, so only a new index can answer from here on.
+    let many: Vec<_> = (0..2_100)
+        .map(|i| Entry::file(10_000 + i, 101, &format!("bulk {i}.txt")).usn(CREATE))
+        .collect();
+    pair.commit(&many);
+    let requests = request_matrix(&[(ALL, ""), (SUBTREE, r"C:\Sub1")]);
+    assert_eq!(pair.compare(&requests), 0);
+
+    let commit_during_build = |round: u64| {
+        let weak = Arc::downgrade(&pair);
+        let deleted = entries[30].usn(DELETE);
+        CompactTestHooks {
+            on_before_publish: Some(Arc::new(move |_| {
+                if let Some(pair) = weak.upgrade() {
+                    pair.commit(&[
+                        Entry::file(20_000 + round, 102, "report during build.txt").usn(CREATE),
+                        deleted.clone(),
+                    ]);
+                }
+            })),
+            ..Default::default()
+        }
+    };
+    for round in 0..2 {
+        pair.indexed
+            .set_compact_test_hooks(commit_during_build(round));
+        let outcome = pair.indexed.rebuild_compact_index_detailed(None);
+        assert!(outcome.superseded && outcome.published_with_changes);
+        assert!(pair.indexed.compact_pending_mutations() > 0);
+        assert!(pair.compare(&requests) > requests.len() / 3);
+    }
+    pair.indexed
+        .set_compact_test_hooks(CompactTestHooks::default());
+    pair.commit(&[Entry::file(30_000, 103, "report after.txt").usn(CREATE)]);
+    assert!(pair.compare(&requests) > requests.len() / 3);
+    assert!(pair.indexed.rebuild_compact_index(None));
+    let requests = request_matrix(&[(SUBTREE, r"C:\Sub1")]);
+    assert_eq!(pair.compare(&requests), requests.len());
 }
 
 /// The index keeps entries whose folder is unknown. The read plane does not return them.
