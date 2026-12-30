@@ -577,6 +577,39 @@ fn folder_changes_match_the_read_plane() {
     }
 }
 
+/// Maintenance locks the database for longer than a commit waits for it. A commit that failed for
+/// that reason made the engine scan the whole drive again.
+#[test]
+fn commits_succeed_while_the_store_is_maintained() {
+    let pair = Pair::new(&corpus(&mut Rng(5)));
+    let running = Arc::new(AtomicBool::new(true));
+    let maintenance = {
+        let (pipe, running) = (Arc::clone(&pair.indexed), Arc::clone(&running));
+        thread::spawn(move || {
+            // Called again and again while SQLite works, which keeps the database locked.
+            let slow: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(|| {
+                thread::sleep(std::time::Duration::from_millis(400));
+                false
+            });
+            pipe.run_store_maintenance(true, 0, 0, Some(slow));
+            running.store(false, Ordering::Release);
+        })
+    };
+    let mut commits = 0;
+    while running.load(Ordering::Acquire) {
+        let change = Entry::file(20_000 + commits, 101, "during.txt").usn(CREATE);
+        assert!(
+            pair.indexed.apply_usn_batch_v2(pair.volume, &[change]),
+            "commit {commits} failed"
+        );
+        assert!(pair.indexed.set_journal_position(pair.volume, 1, commits));
+        commits += 1;
+        thread::sleep(std::time::Duration::from_millis(20));
+    }
+    maintenance.join().expect("maintenance");
+    assert!(commits > 0);
+}
+
 /// On a busy drive files change during every build. The new index is used all the same.
 #[test]
 fn an_index_built_while_files_change_is_used_with_the_changes() {

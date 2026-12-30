@@ -2170,6 +2170,33 @@ impl IndexPipeline {
             .fetch_add(1, Ordering::AcqRel);
     }
 
+    /// Locks the state once store maintenance does not hold the database.
+    ///
+    /// `VACUUM` and `ANALYZE` write through a connection of their own, for much longer than a
+    /// commit waits for the database. The commit would fail, and a failed journal batch costs a
+    /// scan of the whole drive. Maintenance gets some time to finish and then has to stop.
+    fn lock_state_for_write(&self) -> parking_lot::MutexGuard<'_, PipelineState> {
+        const K_MAINTENANCE_GRACE: Duration = Duration::from_secs(10);
+        const K_MAX_WAIT: Duration = Duration::from_secs(30);
+        let started = Instant::now();
+        let mut told_to_stop = false;
+        loop {
+            // Maintenance registers itself under this lock, so none starts while it is held.
+            let state = self.state.lock();
+            if self.counters.active_maintenance_ops.load(Ordering::Acquire) == 0
+                || started.elapsed() >= K_MAX_WAIT
+            {
+                return state;
+            }
+            drop(state);
+            if !told_to_stop && started.elapsed() >= K_MAINTENANCE_GRACE {
+                told_to_stop = true;
+                self.notify_user_activity();
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     pub fn try_emergency_close(&self) {
         self.begin_shutdown();
         let Some(mut s) = self.state.try_lock() else {
@@ -2722,8 +2749,12 @@ impl IndexPipeline {
 
     fn apply_mft_batch_changes(&self, volume_id: VolumeRowId, changes: &[EntryChange]) -> bool {
         let mut evidence = None;
-        let applied =
-            self.apply_mft_batch_locked(&mut self.state.lock(), volume_id, changes, &mut evidence);
+        let applied = self.apply_mft_batch_locked(
+            &mut self.lock_state_for_write(),
+            volume_id,
+            changes,
+            &mut evidence,
+        );
         deliver_evidence(evidence);
         applied
     }
@@ -2987,7 +3018,7 @@ impl IndexPipeline {
     ) -> bool {
         let mut evidence = None;
         let needs_reconciliation = self.apply_usn_batch_locked(
-            &mut self.state.lock(),
+            &mut self.lock_state_for_write(),
             volume_id,
             changes,
             renamed_dirs,
@@ -3268,7 +3299,7 @@ impl IndexPipeline {
         available: bool,
         now_timestamp: u64,
     ) -> bool {
-        let mut s = self.state.lock();
+        let mut s = self.lock_state_for_write();
         let Some(visibility_changed) = s.store.set_volume_available(id, available, now_timestamp)
         else {
             return false;
@@ -3290,7 +3321,7 @@ impl IndexPipeline {
     }
 
     pub fn set_scan_cursor(&self, id: VolumeRowId, cursor: &[u8]) -> bool {
-        let s = self.state.lock();
+        let s = self.lock_state_for_write();
         if s.volume_write_fault_injector
             .as_ref()
             .is_some_and(|f| f(VolumeWriteFaultBoundary::SetScanCursor, id))
@@ -3305,7 +3336,7 @@ impl IndexPipeline {
     }
 
     pub fn mark_scan_complete(&self, id: VolumeRowId) -> bool {
-        let s = self.state.lock();
+        let s = self.lock_state_for_write();
         if s.volume_write_fault_injector
             .as_ref()
             .is_some_and(|f| f(VolumeWriteFaultBoundary::MarkScanComplete, id))
@@ -3320,7 +3351,7 @@ impl IndexPipeline {
     }
 
     pub fn set_journal_position(&self, id: VolumeRowId, journal_id: u64, resume_usn: u64) -> bool {
-        let s = self.state.lock();
+        let s = self.lock_state_for_write();
         if s.volume_write_fault_injector
             .as_ref()
             .is_some_and(|f| f(VolumeWriteFaultBoundary::SetJournalPosition, id))
@@ -3335,7 +3366,7 @@ impl IndexPipeline {
     }
 
     pub fn invalidate_volume_for_reconciliation(&self, id: VolumeRowId) -> bool {
-        let s = self.state.lock();
+        let s = self.lock_state_for_write();
         if s.volume_write_fault_injector
             .as_ref()
             .is_some_and(|f| f(VolumeWriteFaultBoundary::InvalidateForReconciliation, id))
@@ -3355,7 +3386,7 @@ impl IndexPipeline {
         now_timestamp: u64,
         journal_baseline: Option<(u64, u64)>,
     ) -> bool {
-        let s = self.state.lock();
+        let s = self.lock_state_for_write();
         if let Some(f) = s.volume_write_fault_injector.as_ref()
             && (f(VolumeWriteFaultBoundary::SetLastReconciliationTime, id)
                 || f(VolumeWriteFaultBoundary::MarkScanComplete, id)
@@ -3398,7 +3429,7 @@ impl IndexPipeline {
     }
 
     pub fn set_last_reconciliation_time(&self, id: VolumeRowId, now_timestamp: u64) -> bool {
-        let s = self.state.lock();
+        let s = self.lock_state_for_write();
         if s.volume_write_fault_injector
             .as_ref()
             .is_some_and(|f| f(VolumeWriteFaultBoundary::SetLastReconciliationTime, id))
@@ -3413,7 +3444,7 @@ impl IndexPipeline {
     }
 
     pub fn forget_volume(&self, id: VolumeRowId) -> bool {
-        let mut s = self.state.lock();
+        let mut s = self.lock_state_for_write();
         if !s.store.forget_volume(id) {
             return false;
         }
@@ -3597,7 +3628,7 @@ impl IndexPipeline {
         // scratch files alive until the lock is released.
         let mut evidence: Option<Arc<ReconciliationEvidence>> = None;
         let (pass_id, config_epoch, start_lifecycle_epoch, spill_dir) = {
-            let mut s = self.state.lock();
+            let mut s = self.lock_state_for_write();
             evidence.clone_from(
                 &s.reconciliation_seen
                     .get(&id)
@@ -3646,7 +3677,7 @@ impl IndexPipeline {
         let seen_set = evidence.as_ref().and_then(|e| e.finish());
         diag.evidence_wait_ms = wait_t0.elapsed().as_secs_f64() * 1000.0;
         let Some(seen_set) = seen_set else {
-            let mut s = self.state.lock();
+            let mut s = self.lock_state_for_write();
             let lock_t0 = Instant::now();
             if s.reconciliation_seen
                 .get(&id)
@@ -3660,9 +3691,9 @@ impl IndexPipeline {
             return ReconciliationPassOutcome::Incomplete;
         };
 
-        // Sort resident run / open spill merge readers OUTSIDE `self.state.lock()`.
+        // Sort resident run / open spill merge readers OUTSIDE `self.lock_state_for_write()`.
         let Ok(mut seen_cursor) = seen_set.into_sorted_cursor() else {
-            let mut s = self.state.lock();
+            let mut s = self.lock_state_for_write();
             let lock_t0 = Instant::now();
             if s.reconciliation_seen
                 .get(&id)
@@ -3701,7 +3732,7 @@ impl IndexPipeline {
             // Step 1: read one page of indexed IDs under the lock.
             let has_more = {
                 let wait_t0 = Instant::now();
-                let mut s = self.state.lock();
+                let mut s = self.lock_state_for_write();
                 record_lock_wait(&mut diag, wait_t0);
                 let lock_t0 = Instant::now();
                 let res = self
@@ -3766,7 +3797,7 @@ impl IndexPipeline {
             // `concurrent_seen`, which is also checked again right before each removal.
             {
                 let wait_t0 = Instant::now();
-                let mut s = self.state.lock();
+                let mut s = self.lock_state_for_write();
                 record_lock_wait(&mut diag, wait_t0);
                 let lock_t0 = Instant::now();
                 let mut res = self.check_sweep_locked(
@@ -3813,7 +3844,7 @@ impl IndexPipeline {
             // Stage removals into bounded queue (spilling to disk if needed) OUTSIDE lock.
             for &rm_id in &page_removals {
                 if removal_spill.push(rm_id).is_err() {
-                    let mut s = self.state.lock();
+                    let mut s = self.lock_state_for_write();
                     let lock_t0 = Instant::now();
                     if s.reconciliation_seen
                         .get(&id)
@@ -3849,7 +3880,7 @@ impl IndexPipeline {
 
         // Fast path: unchanged volume (0 removals staged).
         if removal_spill.is_empty() {
-            let mut s = self.state.lock();
+            let mut s = self.lock_state_for_write();
             let lock_t0 = Instant::now();
             let outcome = if !s.store.is_open()
                 || self.counters.lifecycle_epoch.load(Ordering::Acquire) != start_lifecycle_epoch
@@ -3885,7 +3916,7 @@ impl IndexPipeline {
 
         // --- Phase B: Bounded, fenced chunked removal with per-chunk visibility ---
         if removal_spill.finish_staging().is_err() {
-            let mut s = self.state.lock();
+            let mut s = self.lock_state_for_write();
             let lock_t0 = Instant::now();
             if s.reconciliation_seen
                 .get(&id)
@@ -3915,7 +3946,7 @@ impl IndexPipeline {
                 Ok(true) => {}
                 Ok(false) => break,
                 Err(_) => {
-                    let mut s = self.state.lock();
+                    let mut s = self.lock_state_for_write();
                     let lock_t0 = Instant::now();
                     if s.reconciliation_seen
                         .get(&id)
@@ -3931,7 +3962,7 @@ impl IndexPipeline {
 
             let committed_hook = {
                 let wait_t0 = Instant::now();
-                let mut s = self.state.lock();
+                let mut s = self.lock_state_for_write();
                 record_lock_wait(&mut diag, wait_t0);
                 let lock_t0 = Instant::now();
 
@@ -4065,7 +4096,7 @@ impl IndexPipeline {
         }
 
         // Finalize pass cleanly under brief lock.
-        let mut s = self.state.lock();
+        let mut s = self.lock_state_for_write();
         let lock_t0 = Instant::now();
         let outcome = if !s.store.is_open()
             || self.counters.lifecycle_epoch.load(Ordering::Acquire) != start_lifecycle_epoch
