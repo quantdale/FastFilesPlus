@@ -1307,8 +1307,11 @@ const fn swar_splat(b: u8) -> u64 {
 
 #[inline(always)]
 const fn swar_eq_mask(word: u64, splat: u64) -> u64 {
+    // Exact per byte. The shorter `(x - LO) & !x & HI` borrows across bytes and also marks
+    // a byte that differs by one right after a match, which is a wrong hit here because
+    // two masks are combined.
     let x = word ^ splat;
-    x.wrapping_sub(SWAR_LO) & !x & SWAR_HI
+    !(((x & !SWAR_HI) + !SWAR_HI) | x) & SWAR_HI
 }
 
 /// SWAR 8-bytes-at-a-time substring search on pre-folded ASCII byte slices.

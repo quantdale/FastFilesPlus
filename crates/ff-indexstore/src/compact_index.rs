@@ -1065,9 +1065,76 @@ pub struct CompactSearchIndex {
     pub child_values: Vec<u32>,
     pub trigrams: CsrTrigramIndex,
     pub extensions: CsrExtensionIndex,
+    /// Sorted records that have text after a dot but no `ext_id`: folders, dotfiles, and
+    /// extensions the interner refuses (`c++`, very long, or past the 16-bit ID space).
+    /// Derived from `records`, so it is not stored in the cache file.
+    pub unlisted_extensions: Vec<u32>,
+}
+
+/// Text after the last dot of a folded name; `None` when there is no dot or nothing after it.
+#[inline]
+pub fn folded_extension(folded: &[u8]) -> Option<&[u8]> {
+    let dot = folded.iter().rposition(|&b| b == b'.')?;
+    let tail = &folded[dot + 1..];
+    (!tail.is_empty()).then_some(tail)
+}
+
+/// Builds [`CompactSearchIndex::unlisted_extensions`].
+pub(crate) fn collect_unlisted_extensions(
+    records: &[CompactRecord],
+    names_folded: &[u8],
+) -> Vec<u32> {
+    let mut out: Vec<u32> = records
+        .iter()
+        .enumerate()
+        .filter(|(_, rec)| {
+            let start = rec.name_offset as usize;
+            rec.ext_id == 0
+                && names_folded
+                    .get(start..start.saturating_add(rec.name_len as usize))
+                    .is_some_and(|name| folded_extension(name).is_some())
+        })
+        .map(|(i, _)| i as u32)
+        .collect();
+    out.shrink_to_fit();
+    out
 }
 
 impl CompactSearchIndex {
+    /// Every record whose name ends in one of the lowercase ASCII extensions, folders and
+    /// dotfiles included. `None` when there are more than `max_candidates`.
+    pub fn records_with_extensions(
+        &self,
+        exts_lower: &[&str],
+        max_candidates: usize,
+    ) -> Option<ExtLookupRef<'_>> {
+        let listed = self
+            .extensions
+            .lookup_extensions_ref(exts_lower, max_candidates)?;
+        let mut unlisted = self
+            .unlisted_extensions
+            .iter()
+            .copied()
+            .filter(|&i| {
+                folded_extension(self.name_folded_bytes_at(&self.records[i as usize]))
+                    .is_some_and(|tail| exts_lower.iter().any(|ext| ext.as_bytes() == tail))
+            })
+            .peekable();
+        if unlisted.peek().is_none() {
+            return Some(listed);
+        }
+        let mut merged = match listed {
+            ExtLookupRef::Borrowed(s) => s.to_vec(),
+            ExtLookupRef::Owned(v) => v,
+        };
+        merged.extend(unlisted);
+        if max_candidates != 0 && merged.len() > max_candidates {
+            return None;
+        }
+        merged.sort_unstable();
+        Some(ExtLookupRef::Owned(merged))
+    }
+
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.records.is_empty()
@@ -2204,6 +2271,7 @@ fn finalize_compact_index(
     extensions.offsets.shrink_to_fit();
     extensions.values.shrink_to_fit();
 
+    let unlisted_extensions = collect_unlisted_extensions(&ordered_records, &names_folded);
     CompactSearchIndex {
         source_db_size,
         source_db_mtime_100ns: 0,
@@ -2219,6 +2287,7 @@ fn finalize_compact_index(
         child_values,
         trigrams,
         extensions,
+        unlisted_extensions,
     }
 }
 

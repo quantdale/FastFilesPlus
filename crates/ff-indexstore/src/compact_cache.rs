@@ -717,6 +717,8 @@ pub fn load_compact_cache(path: &Path) -> Option<CompactSearchIndex> {
         return None;
     }
 
+    let unlisted_extensions =
+        crate::compact_index::collect_unlisted_extensions(&records, &names_folded);
     Some(CompactSearchIndex {
         source_db_size,
         source_db_mtime_100ns,
@@ -742,6 +744,7 @@ pub fn load_compact_cache(path: &Path) -> Option<CompactSearchIndex> {
             offsets: ext_offsets,
             values: ext_values,
         },
+        unlisted_extensions,
     })
 }
 

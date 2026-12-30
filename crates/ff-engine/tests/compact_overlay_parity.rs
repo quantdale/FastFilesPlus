@@ -301,6 +301,77 @@ fn corpus(rng: &mut Rng) -> Vec<Entry> {
     entries
 }
 
+/// Names on which a shortcut of the compact index once disagreed with the read plane: folders
+/// and dotfiles with an extension, extensions with unusual characters, and names in which the
+/// byte after a match differs from the search term by one.
+#[test]
+fn unusual_names_match_the_read_plane() {
+    let mut entries = vec![Entry::dir(5, 5, "C:"), Entry::dir(100, 5, "src.rs")];
+    let names = [
+        "main.rs",
+        "MAIN.RS",
+        ".rs",
+        ".gitignore",
+        "list.c++",
+        "list.c",
+        "a.7z",
+        "b.x-y",
+        "c.averyveryverylongextensionname",
+        "no_extension",
+        "trailing.",
+        "archive.tar.gz",
+        "photo.é",
+        "translation.txt",
+        "moon.txt",
+        "book_on_noon.txt",
+        "nnoonnoo.txt",
+        "ooonnnonon.txt",
+    ];
+    for (i, name) in names.iter().enumerate() {
+        entries.push(Entry::file(1_000 + i as u64, 100, name));
+        entries.push(Entry::dir(2_000 + i as u64, 5, &format!("dir {name}")));
+    }
+    // Enough distinct extensions to need more than one lookup page, none of them special.
+    for i in 0..300u64 {
+        entries.push(Entry::file(5_000 + i, 100, &format!("filler{i}.ext{i}")));
+    }
+    let pair = Pair::new(&entries);
+    let mut requests = Vec::new();
+    for query in [
+        "ext:rs",
+        "*.rs",
+        "ext:rs is:folder",
+        "ext:rs is:file",
+        "-ext:rs a",
+        "ext:gitignore",
+        "ext:c++",
+        "ext:c;c++",
+        "ext:c++;txt",
+        "ext:x-y",
+        "ext:averyveryverylongextensionname",
+        "ext:é",
+        "ext:c;é",
+        "ext:rs ext:c",
+        "ext:gz",
+        "*.tar.gz",
+        "kind:code",
+        "oo",
+        "on",
+        "no",
+        "nn",
+        "noo",
+        "onn",
+        "nono",
+    ] {
+        for (scope, path) in [(ALL, ""), (SUBTREE, r"C:\src.rs"), (FOLDER, r"C:\")] {
+            for limit in [3, 500] {
+                requests.push(request(query, scope, path, 0, limit));
+            }
+        }
+    }
+    assert_eq!(pair.compare(&requests), requests.len());
+}
+
 #[test]
 fn random_file_changes_match_the_read_plane() {
     let scopes = [

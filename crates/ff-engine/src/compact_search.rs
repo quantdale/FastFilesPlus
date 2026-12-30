@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use ff_indexstore::compact_index::{
     CompactRecord, CompactSearchIndex, ExtLookupRef, TrigramLookupRef, compute_needle_char_mask,
-    intersect_sorted_gallop,
+    folded_extension, intersect_sorted_gallop,
 };
 use ff_protocol::ui_protocol::{
     IndexedSearchCandidate, IndexedSearchRequest, IndexedSearchResponse, IndexedSearchStatus,
@@ -1163,11 +1163,7 @@ impl CompactQueryPlan {
 
 #[inline]
 fn has_ascii_extension_bytes(folded: &[u8], exts_lower: &[Vec<u8>]) -> bool {
-    let Some(dot) = folded.iter().rposition(|&b| b == b'.') else {
-        return false;
-    };
-    let tail = &folded[dot + 1..];
-    exts_lower.iter().any(|ext| tail == ext.as_slice())
+    folded_extension(folded).is_some_and(|tail| exts_lower.iter().any(|ext| tail == ext.as_slice()))
 }
 
 // --- Hit scoring, lazy parent folder cache, top-K cutoff, and canonical comparison ---
@@ -2203,9 +2199,7 @@ fn select_candidates<'a>(
     // 3. Gather selective CSR Extension candidates (borrowed when single ext).
     let ext_cands: Option<ExtLookupRef<'a>> = if !has_or && !positive_exts.is_empty() {
         let refs: Vec<&str> = positive_exts.iter().map(String::as_str).collect();
-        index
-            .extensions
-            .lookup_extensions_ref(&refs, K_MAX_EXT_CANDIDATES)
+        index.records_with_extensions(&refs, K_MAX_EXT_CANDIDATES)
     } else {
         None
     };
@@ -3343,8 +3337,11 @@ const fn swar_splat(b: u8) -> u64 {
 
 #[inline(always)]
 const fn swar_eq_mask(word: u64, splat: u64) -> u64 {
+    // Exact per byte. The shorter `(x - LO) & !x & HI` borrows across bytes and also marks
+    // a byte that differs by one right after a match, which is a wrong hit here because
+    // two masks are combined.
     let x = word ^ splat;
-    x.wrapping_sub(SWAR_LO) & !x & SWAR_HI
+    !(((x & !SWAR_HI) + !SWAR_HI) | x) & SWAR_HI
 }
 
 /// SWAR 8-bytes-at-a-time substring search returning the first matching byte offset.
@@ -3464,8 +3461,10 @@ fn extract_drive_prefix(path: &str) -> Option<&str> {
 
 /// Extracts canonical positive lowercase extension filters from tokens like `ext:rs`, `ext:jpg;png`,
 /// `*.pdf`, `kind:code`, or category macros (`code:`, `pic:`, `doc:`, `zip:`, `exe:`, etc.)
-/// using `ff-search`'s canonical extension tables so the CSR `ExtensionIndex` narrows candidates
-/// with 100% parity.
+/// using `ff-search`'s canonical extension tables.
+///
+/// The caller searches only records with one of these extensions, so a token contributes either
+/// every extension it allows or, when one cannot be looked up by its ASCII bytes, none.
 fn extract_positive_extensions_canonical(raw_query: &str) -> Vec<String> {
     let mut out = Vec::new();
     for raw_tok in tokenize_query(raw_query) {
@@ -3485,10 +3484,9 @@ fn extract_positive_extensions_canonical(raw_query: &str) -> Vec<String> {
         if let Some((k, v)) = token.split_once(':') {
             let norm_k = k.to_ascii_lowercase();
             if norm_k == "ext" {
-                for ext in split_extensions(v) {
-                    if ext.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
-                        out.push(ext.to_ascii_lowercase());
-                    }
+                let exts = split_extensions(v);
+                if exts.iter().all(|ext| ext.is_ascii()) {
+                    out.extend(exts.iter().map(|ext| ext.to_ascii_lowercase()));
                 }
             } else if norm_k == "kind" {
                 if let Some(canonical) = normalize_kind_name(v)
@@ -3534,6 +3532,35 @@ mod tests {
             last_modified_time: 200,
             last_access_time: 300,
             attributes: if is_dir { 0x10 } else { 0x20 },
+        }
+    }
+
+    #[test]
+    fn swar_find_matches_naive_for_neighbouring_byte_values() {
+        // `oo` next to `on`: the byte after a match differs from the needle only in bit 0.
+        assert_eq!(find_subslice_pos_bytes(b"translation.txt", b"oo"), None);
+        assert_eq!(find_subslice_pos_bytes(b"xxxxonxxxxx", b"oo"), None);
+        let alphabet = [b'n', b'o', 0x80, 0xEF];
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..20_000 {
+            let hay: Vec<u8> = (0..next() % 40)
+                .map(|_| alphabet[(next() % 4) as usize])
+                .collect();
+            let needle: Vec<u8> = (0..1 + next() % 5)
+                .map(|_| alphabet[(next() % 4) as usize])
+                .collect();
+            let expected = hay.windows(needle.len()).position(|w| w == needle);
+            assert_eq!(
+                find_subslice_pos_bytes(&hay, &needle),
+                expected,
+                "{hay:?} {needle:?}"
+            );
         }
     }
 
