@@ -7237,6 +7237,10 @@ impl WindowShell {
             }
             WM_TIMER => {
                 if wparam.0 == K_TIMER_NOTICE_CLEAR {
+                    // SAFETY: Stopping a timer of this live window; the next notice restarts it.
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), K_TIMER_NOTICE_CLEAR);
+                    }
                     self.transient_status.clear();
                     self.request_repaint();
                 } else if wparam.0 == K_TIMER_MARQUEE_SCROLL {

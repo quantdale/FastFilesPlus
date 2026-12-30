@@ -149,3 +149,15 @@ fn a_theme_change_keeps_the_view_the_user_chose() {
         FileDisplayMode::Details
     );
 }
+
+#[test]
+fn a_cleared_notice_stops_its_timer() {
+    with_window(|shell| {
+        shell.set_transient_status("Copied 1 item(s)");
+        let hwnd = shell.hwnd;
+        shell.handle_message(hwnd, WM_TIMER, WPARAM(K_TIMER_NOTICE_CLEAR), LPARAM(0));
+        assert!(shell.transient_status.is_empty());
+        // SAFETY: Querying a timer of a live window of this thread.
+        assert!(unsafe { KillTimer(Some(hwnd), K_TIMER_NOTICE_CLEAR) }.is_err());
+    });
+}
