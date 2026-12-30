@@ -88,6 +88,7 @@ const K_RENAME_SUBCLASS_ID: usize = 0xFF22;
 const EM_SETSEL_MSG: u32 = 0x00B1;
 const DLGC_WANTALLKEYS_VAL: isize = 0x0004;
 
+const K_COL_PREFERRED_WIDTHS: [f32; 5] = [340.0, 156.0, 136.0, 108.0, 240.0];
 const K_COL_MIN_WIDTHS: [f32; 5] = [140.0, 110.0, 80.0, 76.0, 120.0];
 const K_COL_MAX_WIDTH: f32 = 1200.0;
 
@@ -353,7 +354,7 @@ impl FileListView {
             is_focused: true,
             custom_empty_headline: String::new(),
             custom_empty_action_label: String::new(),
-            col_widths: [340.0, 156.0, 136.0, 108.0, 240.0],
+            col_widths: K_COL_PREFERRED_WIDTHS,
             user_resized_columns: false,
             resizing_column: None,
             resize_start_x: 0.0,
@@ -1824,6 +1825,7 @@ impl FileListView {
         if let Some(col) = self.resizing_column {
             let delta = x - self.resize_start_x;
             let min_w = K_COL_MIN_WIDTHS.get(col).copied().unwrap_or(80.0);
+            self.adopt_shown_column_widths(bounds);
             self.col_widths[col] = (self.resize_start_width + delta).clamp(min_w, K_COL_MAX_WIDTH);
             self.user_resized_columns = true;
             return true;
@@ -1985,7 +1987,7 @@ impl FileListView {
             if let Some(dcol) = div_col {
                 self.resizing_column = Some(dcol);
                 self.resize_start_x = x;
-                self.resize_start_width = self.col_widths[dcol];
+                self.resize_start_width = cols.right[dcol] - cols.left[dcol];
                 return true;
             }
             if let Some(hcol) = hdr_col {
@@ -2718,6 +2720,8 @@ impl FileListView {
         // Before its first layout the pane has no width that columns could be fitted to.
         if !self.user_resized_columns && bounds.width() > 0.0 {
             fit_column_widths(&mut widths[..layout.visible_count], total_avail);
+        } else {
+            restore_dropped_columns(&mut widths[..layout.visible_count], total_avail);
         }
 
         for (i, &w) in widths.iter().enumerate().take(layout.visible_count) {
@@ -2801,6 +2805,18 @@ impl FileListView {
         (None, None)
     }
 
+    /// Until the user sizes a column, the shown widths are fitted to the pane and `col_widths`
+    /// only holds the preferred ones. Sizing one column starts from what is shown, so that the
+    /// others stay as they are.
+    fn adopt_shown_column_widths(&mut self, bounds: RectF) {
+        if !self.user_resized_columns && bounds.width() > 0.0 {
+            let cols = self.compute_details_columns(bounds);
+            for i in 0..cols.visible_count {
+                self.col_widths[i] = cols.right[i] - cols.left[i];
+            }
+        }
+    }
+
     fn auto_fit_details_column(&mut self, col_index: usize, bounds: RectF) {
         if col_index >= 5 {
             return;
@@ -2815,7 +2831,7 @@ impl FileListView {
                 max_w = max_w.max(20.0 + (item.type_label.len() as f32) * 7.2);
             }
         }
-        let _ = bounds;
+        self.adopt_shown_column_widths(bounds);
         self.col_widths[col_index] = max_w.clamp(K_COL_MIN_WIDTHS[col_index], 520.0);
         self.user_resized_columns = true;
     }
@@ -4319,6 +4335,17 @@ fn fit_column_widths(widths: &mut [f32], available: f32) {
     widths[0] = (available - room).clamp(K_COL_MIN_WIDTHS[0], 680.0);
 }
 
+/// Brings back columns that had no room when the user began to size another one, as soon as
+/// there is room for them.
+fn restore_dropped_columns(widths: &mut [f32], available: f32) {
+    for i in 1..widths.len() {
+        let free = available - widths.iter().sum::<f32>();
+        if widths[i] <= 0.0 && free >= K_COL_MIN_WIDTHS[i] {
+            widths[i] = K_COL_PREFERRED_WIDTHS[i].min(free);
+        }
+    }
+}
+
 fn draw_fmt_text(
     ctx: &ID2D1DeviceContext,
     renderer: &mut D2DRenderer,
@@ -4943,6 +4970,41 @@ mod tests {
         // SAFETY: Destroys the windows created above.
         unsafe {
             DestroyWindow(parent).expect("destroy test window");
+        }
+    }
+
+    #[test]
+    fn sizing_a_column_leaves_the_others_where_they_are() {
+        let shown = |view: &FileListView, bounds: RectF| {
+            let cols = view.compute_details_columns(bounds);
+            (0..cols.visible_count)
+                .map(|i| cols.right[i] - cols.left[i])
+                .collect::<Vec<_>>()
+        };
+        for pane_width in [420.0, 700.0, 1400.0] {
+            let bounds = RectF::new(0.0, 0.0, pane_width, 600.0);
+            let mut view = FileListView::new();
+            view.set_items(named(&["a.txt", "b.txt"]), false);
+            view.display_mode = FileDisplayMode::Details;
+            let before = shown(&view, bounds);
+            let cols = view.compute_details_columns(bounds);
+            let (x, y) = (cols.right[0], bounds.top + 8.0);
+            assert!(view.on_lbutton_down(x, y, bounds, false, false));
+            // Pressing the divider alone changes nothing.
+            assert_eq!(shown(&view, bounds), before);
+            view.on_mouse_move(x - 10.0, y, bounds, 1);
+            let after = shown(&view, bounds);
+            let sized = (before[0] - 10.0).max(K_COL_MIN_WIDTHS[0]);
+            assert!((after[0] - sized).abs() < 0.01, "{before:?} {after:?}");
+            for i in 1..before.len() {
+                assert!(
+                    (after[i] - before[i]).abs() < 0.01,
+                    "{pane_width}: column {i}"
+                );
+            }
+            // Columns that had no room come back in a wide pane.
+            let wide = shown(&view, RectF::new(0.0, 0.0, 1400.0, 600.0));
+            assert!(wide.iter().all(|&w| w > 0.0), "{wide:?}");
         }
     }
 }
