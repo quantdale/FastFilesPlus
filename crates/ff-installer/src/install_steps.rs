@@ -30,15 +30,16 @@ use ff_setup::pinned_signatures::{
 };
 use ff_setup::scheduled_task::{register_engine_scheduled_task, unregister_engine_scheduled_task};
 use ff_setup::security_descriptors::{
-    build_admin_or_system_security_descriptor, lookup_account_sid,
+    build_admin_or_system_security_descriptor, is_user_account, lookup_account_sid,
 };
 use ff_setup::service_registration::{
     ServiceAccountOptions, ServiceAccountType, query_index_service_account, register_index_service,
     unregister_index_service,
 };
 use windows_sys::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SERVICE_DOES_NOT_EXIST, GetLastError, HANDLE,
-    HWND, INVALID_HANDLE_VALUE, LPARAM, WAIT_TIMEOUT,
+    ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SERVICE_DOES_NOT_EXIST,
+    ERROR_SERVICE_MARKED_FOR_DELETE, GetLastError, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM,
+    WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{SE_FILE_OBJECT, SetNamedSecurityInfoW};
 use windows_sys::Win32::Security::{
@@ -293,7 +294,8 @@ pub(crate) fn get_install_directory() -> Option<PathBuf> {
     Some(program_files_dir()?.join("FastFiles"))
 }
 
-fn get_current_user_sam_name() -> Option<String> {
+/// `DOMAIN\name` of the user this process runs as.
+pub fn get_current_user_sam_name() -> Option<String> {
     let mut buf = vec![0u16; 512];
     let mut size = buf.len() as u32;
     // SAFETY: `buf` has capacity `size` UTF-16 code units.
@@ -301,6 +303,16 @@ fn get_current_user_sam_name() -> Option<String> {
         return None;
     }
     Some(wide_null_to_string(&buf[..size as usize]))
+}
+
+/// The user who gets access to the service: the one who started Setup. After a UAC prompt that was
+/// answered with another account this process runs as that account, so the unelevated process says
+/// in `requested` who it was. Only a person's account is accepted, never a group.
+fn client_user_to_enrol(requested: Option<&str>) -> Option<String> {
+    match requested {
+        Some(name) => is_user_account(name).then(|| name.to_owned()),
+        None => get_current_user_sam_name(),
+    }
 }
 
 pub fn approved_signers_for_payload(exe_name: &str) -> Vec<Thumbprint> {
@@ -1089,6 +1101,27 @@ fn account_type_from_int(v: i32) -> Option<ServiceAccountType> {
     }
 }
 
+/// Creates empty `Backup` and `Backup\payload` directories. The caller has just verified the
+/// installed files, so a `Backup` that a crash or a failed clean-up left behind is of no more use.
+/// It is deleted unless it is a link or, with `require_admin_owner`, someone else's.
+fn create_backup_directories(install_dir: &Path, require_admin_owner: bool) -> bool {
+    let backup_dir = backup_root_directory(install_dir);
+    let wide_backup = path_to_wide_null(&backup_dir);
+    let wide_payload = path_to_wide_null(&backup_payload_directory(install_dir));
+
+    let _ = delete_directory_tree_safe(&backup_dir, require_admin_owner);
+    // SAFETY: Creating the `Backup` directory; one that could not be deleted is rejected.
+    if unsafe { CreateDirectoryW(wide_backup.as_ptr(), std::ptr::null()) } == 0 {
+        return false;
+    }
+    // SAFETY: Creating `Backup\payload` directory.
+    if unsafe { CreateDirectoryW(wide_payload.as_ptr(), std::ptr::null()) } == 0 {
+        let _ = delete_directory_tree_safe(&backup_dir, require_admin_owner);
+        return false;
+    }
+    true
+}
+
 fn backup_service_state(
     install_dir: &Path,
     prior_account: &ServiceAccountOptions,
@@ -1103,16 +1136,7 @@ fn backup_service_state(
 
     let backup_dir = backup_root_directory(install_dir);
     let payload_dir = backup_payload_directory(install_dir);
-    let wide_backup = path_to_wide_null(&backup_dir);
-    let wide_payload = path_to_wide_null(&payload_dir);
-
-    // SAFETY: Reject pre-existing ambiguous backup directory.
-    if unsafe { CreateDirectoryW(wide_backup.as_ptr(), std::ptr::null()) } == 0 {
-        return false;
-    }
-    // SAFETY: Creating `Backup\payload` directory.
-    if unsafe { CreateDirectoryW(wide_payload.as_ptr(), std::ptr::null()) } == 0 {
-        let _ = delete_directory_tree_safe(&backup_dir, true);
+    if !create_backup_directories(install_dir, true) {
         return false;
     }
 
@@ -1261,6 +1285,12 @@ fn restore_service_state(install_dir: &Path, scratch_dir: &Path, client_group_si
     {
         eprintln!("FastFilesSetup: rollback failed to re-register the prior service");
         return false;
+    }
+    // The restored files still carry the administrators-only ACL of the scratch directory.
+    if !apply_install_directory_security(install_dir).success {
+        eprintln!(
+            "FastFilesSetup: rollback could not ACL the install directory; only administrators can start FastFiles"
+        );
     }
     start_index_service();
 
@@ -1416,7 +1446,9 @@ fn delete_installed_binaries(install_dir: &Path) {
 }
 
 /// Runs a fresh install or transactional upgrade (`0` = success, `1` = failure).
-pub fn run_install() -> i32 {
+///
+/// `client_user` is the account that started Setup, if that was a process before elevation.
+pub fn run_install(client_user: Option<&str>) -> i32 {
     let Some(mutex_sd) = build_admin_or_system_security_descriptor() else {
         eprintln!(
             "FastFilesSetup: failed to construct admin mutex security descriptor -- aborting"
@@ -1486,7 +1518,7 @@ pub fn run_install() -> i32 {
     };
 
     let group_created_this_run = lookup_account_sid(AUTHORIZED_CLIENT_GROUP_NAME).is_none();
-    let Some(user_name) = get_current_user_sam_name() else {
+    let Some(user_name) = client_user_to_enrol(client_user) else {
         eprintln!("FastFilesSetup: failed to create/populate the authorized client group");
         return 1;
     };
@@ -1699,16 +1731,28 @@ pub fn run_uninstall(running_installer_path: Option<&Path>) -> i32 {
 
     remove_start_menu_shortcut();
     unregister_uninstall_metadata();
-    let _ = unregister_engine_scheduled_task();
-    let _ = unregister_index_service();
-    let _ = delete_authorized_client_group();
+    let mut clean = true;
+    for (what, result) in [
+        ("scheduled task", unregister_engine_scheduled_task()),
+        ("indexing service", unregister_index_service()),
+        ("FastFilesUsers group", delete_authorized_client_group()),
+    ] {
+        // A service that is marked for deletion is gone once the last program lets go of it.
+        if !result.success && result.error_code != ERROR_SERVICE_MARKED_FOR_DELETE {
+            eprintln!(
+                "FastFilesSetup: could not remove the {what} (error {:#x})",
+                result.error_code
+            );
+            clean = false;
+        }
+    }
 
     let Some(install_dir) = get_install_directory() else {
         remove_diagnostic_state();
-        return 0;
+        return i32::from(!clean);
     };
 
-    let mut clean = stop_running_client_processes(&install_dir);
+    clean &= stop_running_client_processes(&install_dir);
     let expected_self_path = install_dir.join(SETUP_EXE_NAME);
     let self_is_installed =
         running_installer_path.is_some_and(|p| same_file_location(p, &expected_self_path));
@@ -1720,11 +1764,8 @@ pub fn run_uninstall(running_installer_path: Option<&Path>) -> i32 {
         // SAFETY: Thread-local `GetLastError` read.
         let err = unsafe { GetLastError() };
         remove_diagnostic_state();
-        return if err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND {
-            0
-        } else {
-            1
-        };
+        clean &= err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND;
+        return i32::from(!clean);
     }
     if (root_attrs & FILE_ATTRIBUTE_DIRECTORY) == 0
         || (root_attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
@@ -1832,5 +1873,50 @@ pub fn query_install_status() -> InstallStatus {
         service_running,
         group_present,
         installed_version,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_persons_account_is_given_access_to_the_service() {
+        let me = get_current_user_sam_name().expect("current user");
+        assert_eq!(client_user_to_enrol(None).as_ref(), Some(&me));
+        assert_eq!(client_user_to_enrol(Some(&me)).as_ref(), Some(&me));
+        for not_a_person in ["", r"NT SERVICE\TrustedInstaller", r"no-such-host\nobody"] {
+            assert_eq!(client_user_to_enrol(Some(not_a_person)), None);
+        }
+    }
+
+    #[test]
+    fn a_backup_left_by_an_interrupted_upgrade_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let backup = backup_root_directory(dir.path());
+        let payload = backup_payload_directory(dir.path());
+        fs::create_dir_all(&payload).unwrap();
+        fs::write(payload.join(UI_EXE_NAME), b"old").unwrap();
+        fs::write(backup_state_file_path(dir.path()), b"old").unwrap();
+
+        // The temp directory belongs to the user who runs the test, not to an administrator.
+        assert!(create_backup_directories(dir.path(), false));
+        assert!(!backup_state_file_path(dir.path()).exists());
+        assert_eq!(fs::read_dir(&payload).unwrap().count(), 0);
+
+        // A link in its place is not followed and still stops the upgrade.
+        fs::remove_dir_all(&backup).unwrap();
+        let elsewhere = dir.path().join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        fs::write(elsewhere.join("keep.txt"), b"keep").unwrap();
+        let linked = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&backup)
+            .arg(&elsewhere)
+            .output()
+            .unwrap();
+        assert!(linked.status.success());
+        assert!(!create_backup_directories(dir.path(), false));
+        assert!(elsewhere.join("keep.txt").exists());
     }
 }

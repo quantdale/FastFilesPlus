@@ -39,6 +39,8 @@ function Invoke-Step {
         [Parameter(Mandatory)] [scriptblock] $Action
     )
     Write-Host "==> $Title" -ForegroundColor Cyan
+    # Only a program sets this. Without one it is missing, or left over from an earlier command.
+    $global:LASTEXITCODE = 0
     & $Action
     if ($LASTEXITCODE -ne 0) {
         throw "Step failed ($Title) with exit code $LASTEXITCODE"
@@ -171,6 +173,16 @@ function Get-LocalWorkstationPaths {
         UiExe         = Join-Path $releaseDir 'FastFiles.exe'
         EngineExe     = Join-Path $releaseDir 'FastFilesEngine.exe'
         ServiceExe    = Join-Path $releaseDir 'FastFilesIndexSvc.exe'
+    }
+}
+
+# The service admits members of FastFilesUsers, and Windows notices a new membership only when the
+# user signs in.
+function Write-SignInHint {
+    $group = Get-LocalGroup -Name 'FastFilesUsers' -ErrorAction SilentlyContinue
+    $groups = [Security.Principal.WindowsIdentity]::GetCurrent().Groups
+    if ($null -ne $group -and $groups -notcontains $group.SID) {
+        Write-Host 'Sign out of Windows and in again before you use the service: FastFiles+ cannot reach it, and verify-live-service fails, until then.' -ForegroundColor Yellow
     }
 }
 
@@ -412,10 +424,11 @@ function Invoke-UninstallLocalService {
         if ($Elevate) {
             $pwshExe = (Get-Process -Id $PID).Path
             $proc = Start-Process -FilePath $pwshExe -Verb RunAs -Wait -PassThru -ArgumentList @(
-                '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath, 'uninstall-local-service'
+                # Start-Process joins these with spaces and adds no quotes.
+                '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"", 'uninstall-local-service'
             )
             if ($proc.ExitCode -ne 0) {
-                throw "Elevated uninstall-local-service failed with exit code $($proc.ExitCode)."
+                throw "Elevated uninstall-local-service failed with exit code $($proc.ExitCode). Run it from an elevated PowerShell to see why."
             }
             return
         }
@@ -426,16 +439,31 @@ function Invoke-UninstallLocalService {
     if ($null -ne $svc) {
         if ($svc.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Stopped) {
             Stop-Service -Name 'FastFilesIndexSvc' -Force -ErrorAction SilentlyContinue | Out-Null
+            try { $svc.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Stopped, [TimeSpan]::FromSeconds(30)) } catch { }
         }
         & sc.exe delete FastFilesIndexSvc | Out-Null
+        # 1072: already deleted, and gone as soon as the last program lets go of it.
+        if ($LASTEXITCODE -notin 0, 1072) {
+            throw "FastFilesIndexSvc could not be removed (sc.exe delete: exit code $LASTEXITCODE)."
+        }
     }
     $installDir = Join-Path $env:ProgramFiles 'FastFiles'
     if (Test-Path -LiteralPath $installDir) {
-        Remove-Item -LiteralPath $installDir -Recurse -Force -ErrorAction SilentlyContinue
+        # The service program can hold its file for a moment after it reports that it has stopped.
+        $deadline = [DateTime]::UtcNow.AddSeconds(5)
+        do {
+            Remove-Item -LiteralPath $installDir -Recurse -Force -ErrorAction SilentlyContinue
+            $left = Test-Path -LiteralPath $installDir
+            if ($left) { Start-Sleep -Milliseconds 250 }
+        } while ($left -and [DateTime]::UtcNow -lt $deadline)
+        if ($left) {
+            throw "The service is removed, but not all of '$installDir'. Close FastFiles+ and run uninstall-local-service again."
+        }
     }
     Write-Host 'PASS: FastFilesIndexSvc uninstalled.' -ForegroundColor Green
 }
 
+$callerDir = (Get-Location -PSProvider FileSystem).ProviderPath
 Push-Location $repoRoot
 try {
     switch ($Command) {
@@ -516,7 +544,7 @@ try {
             $destDir = if ([string]::IsNullOrWhiteSpace($Destination)) {
                 Join-Path ([Environment]::GetFolderPath('Desktop')) 'FastFilesPlus'
             } else {
-                [IO.Path]::GetFullPath($Destination)
+                [IO.Path]::GetFullPath($Destination, $callerDir)
             }
             if (-not $SkipBuild) {
                 Invoke-Step 'cargo build --bins --profile release-test --features ff-setup/release-test' {
@@ -563,14 +591,22 @@ These are unsigned builds for your own computer. Do not pass them on to other pe
                 [Security.Principal.WindowsIdentity]::GetCurrent().Name
             }
             if (Test-IsElevatedAdministrator) {
+                # -CallerUser means that the unelevated script below built everything and started this one.
+                if ([string]::IsNullOrWhiteSpace($CallerUser)) {
+                    $null = Invoke-PrepareLocalServiceBuild
+                }
                 Invoke-ElevatedLocalServiceInstall -TargetUser $targetUser
+                if ([string]::IsNullOrWhiteSpace($CallerUser)) {
+                    Write-SignInHint
+                }
             } else {
                 $prep = Invoke-PrepareLocalServiceBuild
                 if ($Elevate) {
                     $pwshExe = (Get-Process -Id $PID).Path
                     $proc = Start-Process -FilePath $pwshExe -Verb RunAs -Wait -PassThru -ArgumentList @(
-                        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $PSCommandPath,
-                        'install-local-service', '-CallerUser', $targetUser
+                        # Start-Process joins these with spaces and adds no quotes.
+                        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"",
+                        'install-local-service', '-CallerUser', "`"$targetUser`""
                     )
                     if ($proc.ExitCode -ne 0) {
                         throw "Elevated install-local-service failed with exit code $($proc.ExitCode)."
@@ -585,6 +621,7 @@ These are unsigned builds for your own computer. Do not pass them on to other pe
                     Copy-Item -LiteralPath $prep.Paths.EngineExe -Destination (Join-Path $plusPrograms 'FastFilesEngine.exe') -Force
                     Copy-Item -LiteralPath $prep.Paths.ServiceExe -Destination (Join-Path $plusPrograms 'FastFilesIndexSvc.exe') -Force
                     Write-Host "PASS: Updated signed pinned FastFilesPlus.exe at '$desktopExe'." -ForegroundColor Green
+                    Write-SignInHint
                 } else {
                     Write-Host 'Prepared signed local-release binaries in target\local-release\ and .local\workstation-pin.env.' -ForegroundColor Green
                     Write-Host 'To finish installing FastFilesIndexSvc, re-run with -Elevate:' -ForegroundColor Yellow

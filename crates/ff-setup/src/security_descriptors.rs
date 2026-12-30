@@ -14,9 +14,9 @@ use windows_sys::Win32::Security::{
     CreateWellKnownSid, GetAclInformation, GetSecurityDescriptorDacl, GetTokenInformation,
     InitializeSecurityDescriptor, IsValidSecurityDescriptor, LookupAccountNameW,
     MakeSelfRelativeSD, NO_INHERITANCE, OBJECT_INHERIT_ACE, PSECURITY_DESCRIPTOR, PSID,
-    SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE, SetSecurityDescriptorDacl,
-    TOKEN_QUERY, TOKEN_USER, TokenUser, WELL_KNOWN_SID_TYPE, WinBuiltinAdministratorsSid,
-    WinLocalSystemSid,
+    SECURITY_ATTRIBUTES, SECURITY_DESCRIPTOR, SECURITY_MAX_SID_SIZE, SID_NAME_USE,
+    SetSecurityDescriptorDacl, SidTypeUser, TOKEN_QUERY, TOKEN_USER, TokenUser,
+    WELL_KNOWN_SID_TYPE, WinBuiltinAdministratorsSid, WinBuiltinUsersSid, WinLocalSystemSid,
 };
 
 const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
@@ -262,6 +262,15 @@ fn get_well_known_sid(sid_type: WELL_KNOWN_SID_TYPE) -> Option<OwnedSid> {
 
 /// Resolves an account or local group name to its SID.
 pub fn lookup_account_sid(account_name: &str) -> Option<OwnedSid> {
+    lookup_account(account_name).map(|(sid, _)| sid)
+}
+
+/// Whether `account_name` names one person's account, not a group or a well-known identity.
+pub fn is_user_account(account_name: &str) -> bool {
+    lookup_account(account_name).is_some_and(|(_, sid_use)| sid_use == SidTypeUser)
+}
+
+fn lookup_account(account_name: &str) -> Option<(OwnedSid, SID_NAME_USE)> {
     if account_name.is_empty() {
         return None;
     }
@@ -288,7 +297,7 @@ pub fn lookup_account_sid(account_name: &str) -> Option<OwnedSid> {
         return None;
     }
     sid_buf.truncate(sid_size as usize);
-    Some(OwnedSid::from_bytes(sid_buf))
+    Some((OwnedSid::from_bytes(sid_buf), sid_use))
 }
 
 /// Returns the well-known `NT AUTHORITY\SYSTEM` (`S-1-5-18`) SID.
@@ -407,7 +416,12 @@ pub fn build_service_object_security_descriptor(
 
 /// Install-directory security descriptor constructed from pre-resolved SIDs:
 /// - `LocalSystem` & `Administrators`: `FILE_ALL_ACCESS`
-/// - `service_sid` & `client_group_sid`: `GENERIC_READ | GENERIC_EXECUTE`
+/// - `service_sid`, `client_group_sid` & `BUILTIN\Users`: `GENERIC_READ | GENERIC_EXECUTE`
+///
+/// `BUILTIN\Users` gets what `%ProgramFiles%` grants by default, which this protected DACL would
+/// otherwise take away. Without it only administrators and members of `FastFilesUsers` could start
+/// FastFiles, and a new member counts only after signing in again. The folder holds only the
+/// published programs and manifest; the right to reach the service still comes from the pipe DACL.
 pub fn build_install_dir_security_descriptor_for_sids(
     client_group_sid: PSID,
     service_sid: PSID,
@@ -417,12 +431,15 @@ pub fn build_install_dir_security_descriptor_for_sids(
     }
     let system_sid = get_local_system_sid()?;
     let admin_sid = get_builtin_administrators_sid()?;
+    let users_sid = get_well_known_sid(WinBuiltinUsersSid)?;
     let inherit = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
+    let read = GENERIC_READ | GENERIC_EXECUTE;
     let mut entries = [
         make_grant(system_sid.as_psid(), FILE_ALL_ACCESS, inherit),
         make_grant(admin_sid.as_psid(), FILE_ALL_ACCESS, inherit),
-        make_grant(service_sid, GENERIC_READ | GENERIC_EXECUTE, inherit),
-        make_grant(client_group_sid, GENERIC_READ | GENERIC_EXECUTE, inherit),
+        make_grant(service_sid, read, inherit),
+        make_grant(client_group_sid, read, inherit),
+        make_grant(users_sid.as_psid(), read, inherit),
     ];
     build_from_explicit_access(&mut entries)
 }

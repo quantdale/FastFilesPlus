@@ -4,9 +4,11 @@ use std::mem::size_of;
 use std::path::{Path, PathBuf};
 
 use ff_installer::install_steps::{
-    approved_signers_for_payload, query_install_status, run_install, run_uninstall,
+    approved_signers_for_payload, get_current_user_sam_name, query_install_status, run_install,
+    run_uninstall,
 };
 use ff_setup::authenticode::verify_authenticode_and_get_thumbprint_at_path;
+use ff_setup::group_setup::is_current_token_in_authorized_client_group;
 use ff_setup::identifiers::SETUP_EXE_NAME;
 use ff_setup::package_trust::{
     approved_package_signers, find_package_manifest_entry, read_authenticated_package_manifest,
@@ -21,8 +23,8 @@ use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, DELETE, FILE_ATTRIBUTE_NORMAL, FILE_DISPOSITION_FLAG_DELETE,
     FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
     FILE_DISPOSITION_INFO_EX, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FileDispositionInfoEx, MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW,
-    OPEN_EXISTING, SetFileInformationByHandle,
+    FILE_SHARE_WRITE, FileDispositionInfoEx, MOVEFILE_DELAY_UNTIL_REBOOT,
+    MOVEFILE_REPLACE_EXISTING, MoveFileExW, OPEN_EXISTING, SetFileInformationByHandle,
 };
 use windows_sys::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -171,7 +173,8 @@ fn is_installed_uninstaller(own_path: &Path) -> bool {
         .eq_ignore_ascii_case(&expected.to_string_lossy())
 }
 
-fn schedule_self_deletion(own_path: &Path) -> bool {
+/// Deletes the running image, now or at the next restart through `delete_at_restart`.
+fn schedule_self_deletion(own_path: &Path, delete_at_restart: &dyn Fn(&Path) -> bool) -> bool {
     let wide = path_to_wide_null(own_path);
     // SAFETY: Opening own image with `DELETE` and `FILE_FLAG_OPEN_REPARSE_POINT`.
     let handle = unsafe {
@@ -208,7 +211,25 @@ fn schedule_self_deletion(own_path: &Path) -> bool {
             return true;
         }
     }
-    // SAFETY: System-managed deletion fallback at reboot.
+
+    // Windows deletes by name at the restart. Give up the name first, or a setup that is installed
+    // again before then would be deleted in place of this one.
+    let aside = PathBuf::from(format!("{}.old", own_path.to_string_lossy()));
+    let wide_aside = path_to_wide_null(&aside);
+    // SAFETY: Both paths are NUL-terminated. A running image can be renamed.
+    let renamed = unsafe {
+        MoveFileExW(
+            wide.as_ptr(),
+            wide_aside.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING,
+        )
+    } != 0;
+    delete_at_restart(if renamed { &aside } else { own_path })
+}
+
+fn delete_at_restart(path: &Path) -> bool {
+    let wide = path_to_wide_null(path);
+    // SAFETY: `wide` is NUL-terminated; a null target asks for deletion at the next restart.
     unsafe { MoveFileExW(wide.as_ptr(), std::ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT) != 0 }
 }
 
@@ -249,19 +270,53 @@ fn verify_installer_before_elevation(own_path: &Path, require_package_manifest: 
     !require_package_manifest && verify_approved_signature_only(own_path)
 }
 
-fn parse_command(args: &[String]) -> Option<InstallerCommand> {
+/// Tells the elevated process who started Setup; see `elevated_arguments`.
+const CLIENT_USER_ARGUMENT: &str = "/user:";
+
+/// The command, and for an install the user named by `elevated_arguments`.
+fn parse_command(args: &[String]) -> Option<(InstallerCommand, Option<&str>)> {
     if args.len() <= 1 {
-        return Some(InstallerCommand::Install);
+        return Some((InstallerCommand::Install, None));
     }
-    if args.len() != 2 {
-        return None;
-    }
-    match args[1].as_str() {
-        "/install" | "install" => Some(InstallerCommand::Install),
-        "/upgrade" | "upgrade" => Some(InstallerCommand::Upgrade),
-        "/uninstall" | "/uninstall-final" | "uninstall" => Some(InstallerCommand::Uninstall),
-        "/status" | "status" => Some(InstallerCommand::Status),
+    let command = match args[1].as_str() {
+        "/install" | "install" => InstallerCommand::Install,
+        "/upgrade" | "upgrade" => InstallerCommand::Upgrade,
+        "/uninstall" | "/uninstall-final" | "uninstall" => InstallerCommand::Uninstall,
+        "/status" | "status" => InstallerCommand::Status,
+        _ => return None,
+    };
+    match &args[2..] {
+        [] => Some((command, None)),
+        [user]
+            if matches!(
+                command,
+                InstallerCommand::Install | InstallerCommand::Upgrade
+            ) =>
+        {
+            Some((command, Some(user.strip_prefix(CLIENT_USER_ARGUMENT)?)))
+        }
         _ => None,
+    }
+}
+
+/// Command line of the elevated process. `client_user` is quoted because names may hold spaces;
+/// account names cannot contain a quote or end in a backslash.
+fn elevated_arguments(command: InstallerCommand, client_user: &str) -> String {
+    match command {
+        InstallerCommand::Install => format!("/install \"{CLIENT_USER_ARGUMENT}{client_user}\""),
+        InstallerCommand::Upgrade => format!("/upgrade \"{CLIENT_USER_ARGUMENT}{client_user}\""),
+        InstallerCommand::Uninstall => "/uninstall".to_owned(),
+        InstallerCommand::Status => "/status".to_owned(),
+    }
+}
+
+/// The service admits members of `FastFilesUsers`, and Windows notices a new membership only when
+/// the user signs in.
+fn print_sign_in_hint() {
+    if !is_current_token_in_authorized_client_group() {
+        println!(
+            "FastFiles is installed. Sign out of Windows and in again to use the indexing service."
+        );
     }
 }
 
@@ -273,7 +328,7 @@ fn main() {
     }
 
     let args: Vec<String> = std::env::args().collect();
-    let Some(command) = parse_command(&args) else {
+    let Some((command, client_user)) = parse_command(&args) else {
         eprintln!(
             "usage: FastFilesSetup [install|/install|upgrade|/upgrade|uninstall|/uninstall|/uninstall-final|status|/status]"
         );
@@ -309,21 +364,25 @@ fn main() {
         if !verify_installer_before_elevation(&own_path, require_manifest) {
             std::process::exit(1);
         }
-        let relaunch_arg = match command {
-            InstallerCommand::Install => "/install",
-            InstallerCommand::Upgrade => "/upgrade",
-            InstallerCommand::Uninstall => "/uninstall",
-            InstallerCommand::Status => "/status",
-        };
+        let own_user = get_current_user_sam_name();
+        let client_user = client_user.or(own_user.as_deref());
+        if require_manifest && client_user.is_none() {
+            eprintln!("FastFilesSetup: could not determine the current user -- aborting");
+            std::process::exit(1);
+        }
+        let relaunch_args = elevated_arguments(command, client_user.unwrap_or_default());
         // Initialize COM for ShellExecuteExW if needed.
         // SAFETY: Best-effort STA COM init for `ShellExecuteExW("runas")`.
         let com_hr = unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
-        let code = relaunch_elevated(&own_path, relaunch_arg);
+        let code = relaunch_elevated(&own_path, &relaunch_args);
         if com_hr >= 0 {
             // SAFETY: Paired with `CoInitializeEx` on this thread.
             unsafe {
                 CoUninitialize();
             }
+        }
+        if code == 0 && require_manifest {
+            print_sign_in_hint();
         }
         std::process::exit(code);
     }
@@ -333,12 +392,19 @@ fn main() {
     }
 
     let exit_code = match command {
-        InstallerCommand::Install | InstallerCommand::Upgrade => run_install(),
+        InstallerCommand::Install | InstallerCommand::Upgrade => {
+            let result = run_install(client_user);
+            // With a client user, the process that started this one tells them.
+            if result == 0 && client_user.is_none() {
+                print_sign_in_hint();
+            }
+            result
+        }
         InstallerCommand::Uninstall => {
             let result = run_uninstall(Some(&own_path));
             if result == 0
                 && is_installed_uninstaller(&own_path)
-                && !schedule_self_deletion(&own_path)
+                && !schedule_self_deletion(&own_path, &delete_at_restart)
             {
                 1
             } else {
@@ -348,4 +414,97 @@ fn main() {
         InstallerCommand::Status => 0,
     };
     std::process::exit(exit_code);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::process::{Command, Stdio};
+
+    use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
+
+    use super::*;
+
+    fn split_command_line(command_line: &str) -> Vec<String> {
+        let wide = to_wide_null(command_line);
+        let mut count = 0;
+        // SAFETY: `wide` is NUL-terminated and `count` is writable.
+        let argv = unsafe { CommandLineToArgvW(wide.as_ptr(), &mut count) };
+        assert!(!argv.is_null());
+        // SAFETY: `argv` holds `count` pointers to NUL-terminated strings. It is never freed.
+        let argv = unsafe { std::slice::from_raw_parts(argv, count as usize) };
+        argv.iter()
+            .map(|&arg| {
+                let mut len = 0;
+                // SAFETY: Each argument is NUL-terminated.
+                while unsafe { *arg.add(len) } != 0 {
+                    len += 1;
+                }
+                // SAFETY: `len` units precede the terminator.
+                String::from_utf16(unsafe { std::slice::from_raw_parts(arg, len) }).unwrap()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_elevated_setup_learns_who_started_it() {
+        let user = "PC-1\\Zo\u{eb} van Dam";
+        for command in [InstallerCommand::Install, InstallerCommand::Upgrade] {
+            let line = format!("Setup.exe {}", elevated_arguments(command, user));
+            assert_eq!(
+                parse_command(&split_command_line(&line)),
+                Some((command, Some(user)))
+            );
+        }
+        let line = format!(
+            "Setup.exe {}",
+            elevated_arguments(InstallerCommand::Uninstall, user)
+        );
+        assert_eq!(
+            parse_command(&split_command_line(&line)),
+            Some((InstallerCommand::Uninstall, None))
+        );
+
+        let parse = |line: &str| parse_command(&split_command_line(line)).is_some();
+        assert!(parse("Setup.exe") && parse("Setup.exe upgrade"));
+        for refused in [
+            "/install Jane",
+            "/uninstall /user:Jane",
+            "/install /user:Jane Doe",
+        ] {
+            assert!(!parse(&format!("Setup.exe {refused}")), "{refused}");
+        }
+    }
+
+    #[test]
+    fn a_setup_installed_again_before_the_restart_is_not_deleted_by_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let setup = dir.path().join(SETUP_EXE_NAME);
+        // Any program that runs for a while: a running image cannot simply be deleted.
+        std::fs::copy(
+            Path::new(&std::env::var("SystemRoot").unwrap()).join(r"System32\ping.exe"),
+            &setup,
+        )
+        .unwrap();
+        let mut running = Command::new(&setup)
+            .args(["-n", "60", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+
+        let at_restart = RefCell::new(Vec::new());
+        let scheduled = schedule_self_deletion(&setup, &|path| {
+            at_restart.borrow_mut().push(path.to_path_buf());
+            true
+        });
+        let name_is_free = !setup.exists();
+        running.kill().unwrap();
+        running.wait().unwrap();
+
+        assert!(scheduled);
+        assert!(name_is_free);
+        let at_restart = at_restart.into_inner();
+        assert!(!at_restart.contains(&setup), "{at_restart:?}");
+        assert!(at_restart.iter().all(|path| path.exists()));
+    }
 }

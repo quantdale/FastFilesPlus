@@ -37,9 +37,12 @@ A production `release` build only compiles when it knows the certificate its par
 
    ```powershell
    .\dev.ps1 install-local-service -Elevate
+   # The first time: sign out of Windows and in again
    .\dev.ps1 verify-live-service
    .\dev.ps1 uninstall-local-service -Elevate   # Remove the service later if desired
    ```
+
+   The service answers only members of the group `FastFilesUsers`. Installing adds you to it, but Windows notices that only when you sign in, so sign out and in again once. Until then FastFiles+ works as without the service.
 
    Installing creates a self-signed certificate named `CN=FastFiles Local Workstation`, trusts it for the whole computer, creates the group `FastFilesUsers`, and installs to `%ProgramFiles%\FastFiles`. Uninstalling removes the service and that folder. It leaves the certificate, the group and `%LOCALAPPDATA%\Programs\FastFiles`; remove those by hand if you no longer want them.
 

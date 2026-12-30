@@ -9,16 +9,19 @@ use std::path::Path;
 use std::process::Command;
 
 use tempfile::TempDir;
-use windows_sys::Win32::Foundation::ERROR_SERVICE_MARKED_FOR_DELETE;
+use windows_sys::Win32::Foundation::{
+    ERROR_SERVICE_MARKED_FOR_DELETE, GENERIC_EXECUTE, GENERIC_READ,
+};
+use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION, AclSizeInformation,
-    CreateWellKnownSid, EqualSid, GetAce, GetAclInformation, GetSecurityDescriptorDacl,
-    IsValidSecurityDescriptor, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
-    SECURITY_MAX_SID_SIZE, WinBuiltinUsersSid, WinLocalServiceSid,
+    CreateWellKnownSid, DACL_SECURITY_INFORMATION, EqualSid, GetAce, GetAclInformation,
+    GetSecurityDescriptorDacl, IsValidSecurityDescriptor, PSECURITY_DESCRIPTOR, PSID,
+    SECURITY_ATTRIBUTES, SECURITY_MAX_SID_SIZE, WinBuiltinUsersSid, WinLocalServiceSid,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    DELETE, FILE_ALL_ACCESS, FILE_CREATE_PIPE_INSTANCE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
-    WRITE_DAC, WRITE_OWNER,
+    DELETE, FILE_ALL_ACCESS, FILE_CREATE_PIPE_INSTANCE, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
+    FILE_GENERIC_WRITE, WRITE_DAC, WRITE_OWNER,
 };
 use windows_sys::Win32::System::Services::{
     SERVICE_ALL_ACCESS, SERVICE_CHANGE_CONFIG, SERVICE_QUERY_CONFIG, SERVICE_QUERY_STATUS,
@@ -35,6 +38,7 @@ use crate::identifiers::{
     SETUP_EXE_NAME, SNAPSHOT_SECTION_NAME_PREFIX, UI_EXE_NAME, snapshot_section_name_for_session,
     ui_ctrl_pipe_name,
 };
+use crate::install_dir_acl::apply_directory_dacl;
 use crate::package_trust::{
     PACKAGE_MANIFEST_FILE_NAME, PACKAGE_MANIFEST_SCHEMA_V2, PACKAGE_MANIFEST_SIGNATURE_FILE_NAME,
     PackageManifest, PackageManifestEntry, PackageReleaseIdentity, approved_package_signers,
@@ -53,6 +57,7 @@ use crate::security_descriptors::{
     build_admin_or_system_security_descriptor, build_current_user_pipe_security_descriptor,
     build_install_dir_security_descriptor_for_sids, build_pipe_security_descriptor,
     build_service_object_security_descriptor, get_builtin_administrators_sid, get_local_system_sid,
+    lookup_account_sid,
 };
 use crate::service_registration::{
     ServiceAccountOptions, ServiceAccountType, resolve_service_start_name,
@@ -61,6 +66,7 @@ use crate::service_stop_policy::{
     SERVICE_STOP_TIMEOUT_MS, is_retryable_create_error, should_keep_waiting_for_service_stop,
 };
 use crate::setup_result::SetupResult;
+use crate::win32_util::{LocalFreeGuard, path_to_wide_null};
 
 fn make_well_known_users_sid() -> OwnedSid {
     let mut buf = vec![0u8; SECURITY_MAX_SID_SIZE as usize];
@@ -145,6 +151,75 @@ fn find_access_mask(sa: &SECURITY_ATTRIBUTES, target_sid: PSID) -> Option<u32> {
         }
     }
     None
+}
+
+fn find_file_access_mask(path: &Path, target_sid: PSID) -> Option<u32> {
+    let wide = path_to_wide_null(path);
+    let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: `wide` is NUL-terminated and only the descriptor itself is requested.
+    let status = unsafe {
+        GetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut descriptor,
+        )
+    };
+    assert_eq!(status, 0, "read the DACL of {path:?}");
+    let _guard = LocalFreeGuard::new(descriptor);
+    find_access_mask(
+        &SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor,
+            bInheritHandle: 0,
+        },
+        target_sid,
+    )
+}
+
+/// What an upgrade and its rollback rely on: a file promoted out of the scratch directory is closed
+/// to users until the install directory's ACL is applied again.
+#[test]
+fn promoted_files_open_to_users_only_when_the_install_acl_is_applied_again() {
+    let users_sid = make_well_known_users_sid();
+    let svc_sid = make_well_known_local_service_sid();
+    // Stands in for the service account, so that this unelevated test may move and delete files.
+    let me = lookup_account_sid(&std::env::var("USERNAME").unwrap()).expect("current user SID");
+    let scratch_sd = build_admin_only_security_descriptor_for_sid(me.as_psid()).unwrap();
+    let install_sd =
+        build_install_dir_security_descriptor_for_sids(svc_sid.as_psid(), svc_sid.as_psid())
+            .unwrap();
+
+    let dir = TempDir::new().unwrap();
+    let (scratch, install) = (dir.path().join("scratch"), dir.path().join("install"));
+    fs::create_dir(&scratch).unwrap();
+    fs::create_dir(&install).unwrap();
+    assert!(apply_directory_dacl(&scratch, &scratch_sd).success);
+    assert!(apply_directory_dacl(&install, &install_sd).success);
+    assert_eq!(
+        find_file_access_mask(&install, users_sid.as_psid()),
+        Some(FILE_GENERIC_READ | FILE_GENERIC_EXECUTE)
+    );
+
+    // The move itself needs write access to the target, which only an elevated setup has.
+    assert!(apply_directory_dacl(&install, &scratch_sd).success);
+    fs::write(scratch.join(UI_EXE_NAME), b"payload").unwrap();
+    let promoted = install.join(UI_EXE_NAME);
+    fs::rename(scratch.join(UI_EXE_NAME), &promoted).unwrap();
+    assert_eq!(find_file_access_mask(&promoted, users_sid.as_psid()), None);
+
+    let applied = apply_directory_dacl(&install, &install_sd).success;
+    let users_mask = find_file_access_mask(&promoted, users_sid.as_psid());
+    let my_mask = find_file_access_mask(&promoted, me.as_psid());
+    // Let the temp directory go again before anything can fail.
+    assert!(apply_directory_dacl(&install, &scratch_sd).success);
+    assert!(applied);
+    assert_eq!(users_mask, Some(FILE_GENERIC_READ | FILE_GENERIC_EXECUTE));
+    assert_eq!(my_mask, None, "the scratch directory's ACL is gone");
 }
 
 fn create_junction(junction: &Path, target: &Path) -> bool {
@@ -291,6 +366,16 @@ fn security_descriptors_enforce_d4_acl_invariants() {
     let client_dir_mask =
         find_access_mask(&install_sa, users_sid.as_psid()).expect("client dir ace");
     assert_eq!(client_dir_mask & (DELETE | WRITE_DAC | WRITE_OWNER), 0);
+
+    // 4b. Everyone who signs in can start the installed programs, and nothing more: read and
+    // execute is what %ProgramFiles% gives them, and the protected DACL does not inherit it.
+    let install_sd =
+        build_install_dir_security_descriptor_for_sids(svc_sid.as_psid(), svc_sid.as_psid())
+            .expect("install sd");
+    assert_eq!(
+        find_access_mask(&install_sd.as_security_attributes(), users_sid.as_psid()),
+        Some(GENERIC_READ | GENERIC_EXECUTE)
+    );
 
     // 5. Admin-only SD: client group is completely absent.
     let admin_only =

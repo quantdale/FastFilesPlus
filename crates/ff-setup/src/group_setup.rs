@@ -8,10 +8,10 @@ use windows_sys::Win32::NetworkManagement::NetManagement::{
     NERR_GroupExists, NERR_GroupNotFound, NERR_Success, NERR_UserInGroup, NetApiBufferFree,
     NetLocalGroupAdd, NetLocalGroupAddMembers, NetLocalGroupDel, NetLocalGroupGetMembers,
 };
-use windows_sys::Win32::Security::{EqualSid, PSID};
+use windows_sys::Win32::Security::{CheckTokenMembership, EqualSid, PSID};
 
 use crate::identifiers::AUTHORIZED_CLIENT_GROUP_NAME;
-use crate::security_descriptors::OwnedSid;
+use crate::security_descriptors::{OwnedSid, lookup_account_sid};
 use crate::setup_result::SetupResult;
 use crate::win32_util::to_wide_null;
 
@@ -102,6 +102,19 @@ pub fn is_sid_in_authorized_client_group(user_sid: &OwnedSid) -> bool {
     }
     // SAFETY: `user_sid` owns a valid Win32 SID buffer for the duration of this call.
     unsafe { is_user_in_authorized_client_group(user_sid.as_psid()) }
+}
+
+/// Whether this process may use what is granted to `FastFilesUsers`. Unlike the live membership
+/// below this is fixed when the user signs in, so it stays false for a user who was just added.
+pub fn is_current_token_in_authorized_client_group() -> bool {
+    let Some(group_sid) = lookup_account_sid(AUTHORIZED_CLIENT_GROUP_NAME) else {
+        return false;
+    };
+    let mut is_member = 0;
+    // SAFETY: `group_sid` is a valid SID; a null token means the calling thread's own.
+    let ok =
+        unsafe { CheckTokenMembership(std::ptr::null_mut(), group_sid.as_psid(), &mut is_member) };
+    ok != 0 && is_member != 0
 }
 
 /// Queries live membership of `FastFilesUsers` via `NetLocalGroupGetMembers`
