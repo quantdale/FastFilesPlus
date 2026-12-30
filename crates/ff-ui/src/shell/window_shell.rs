@@ -7021,6 +7021,12 @@ impl WindowShell {
             }
             WM_LBUTTONDBLCLK => {
                 let (x, y) = self.dip_from_lparam(lparam);
+                let rects = self.current_rects;
+                if !point_in_rect(rects.sidebar, x, y) && !point_in_rect(rects.content, x, y) {
+                    // The controls around the content have no double-click of their own, so
+                    // this is the second of two quick presses.
+                    return self.handle_message(hwnd, WM_LBUTTONDOWN, wparam, lparam);
+                }
                 let mut repaint = self
                     .sidebar
                     .on_lbutton_dblclk(x, y, self.current_rects.sidebar);

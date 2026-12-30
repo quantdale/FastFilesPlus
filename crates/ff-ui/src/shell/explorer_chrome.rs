@@ -1080,6 +1080,18 @@ impl ExplorerChrome {
     }
 
     #[must_use]
+    #[cfg(test)]
+    pub(crate) fn up_button_for_test(&mut self) -> (f32, f32) {
+        self.update_nav_bar_geometry(RectF::new(0.0, 40.0, 1000.0, 84.0));
+        self.can_up = true;
+        let rect = self.nav_up_rect;
+        (
+            (rect.left + rect.right) * 0.5,
+            (rect.top + rect.bottom) * 0.5,
+        )
+    }
+
+    #[must_use]
     pub const fn is_tab_pressed(&self) -> bool {
         self.tab_drag_candidate
     }

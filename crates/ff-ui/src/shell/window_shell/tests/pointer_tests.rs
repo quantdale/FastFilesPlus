@@ -1,4 +1,4 @@
-//! Mouse gestures that leave the window or are cut short (S13).
+//! Mouse gestures that leave the window or are cut short (S13), and fast clicks (V12).
 
 use windows::Win32::UI::Input::KeyboardAndMouse::GetCapture;
 
@@ -104,5 +104,22 @@ fn a_drag_that_loses_the_mouse_ends_without_a_click() {
         mouse(shell, WM_LBUTTONDOWN, x, y);
         mouse(shell, WM_LBUTTONUP, x, y);
         assert_eq!(shell.panes[0].file_list.selected_count(), 1);
+    });
+}
+
+/// Windows reports the second of two quick presses as a double-click.
+#[test]
+fn quick_clicks_on_a_toolbar_button_all_count() {
+    with_window(|shell| {
+        let up = shell.chrome.up_button_for_test();
+        shell.workspace.navigate_path(r"C:\Work\one\two\three");
+        for message in [WM_LBUTTONDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN] {
+            mouse(shell, message, up.0, up.1);
+            mouse(shell, WM_LBUTTONUP, up.0, up.1);
+        }
+        assert_eq!(
+            location_of(shell.workspace.active_context()).path(),
+            r"C:\Work"
+        );
     });
 }
