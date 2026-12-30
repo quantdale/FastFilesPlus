@@ -284,6 +284,8 @@ trait DirPageStream {
     fn next_page(&mut self) -> DirPageRead;
 }
 
+/// Turns a file's identity, folder and name into the ID its row is stored under.
+type FileRefResolver<'a> = dyn Fn([u8; 16], &[u16], &[u16]) -> Option<u64> + 'a;
 type OpenedDir = (Option<[u8; 16]>, Box<dyn DirPageStream>);
 
 trait CrawlDirSource: Send + Sync {
@@ -1466,7 +1468,7 @@ fn make_dir_record_v2(frn: u64, parent_frn: u64, name: &[u16]) -> MftRecordV2 {
 
 fn build_root_and_ancestor_chain(
     dir_source: &dyn CrawlDirSource,
-    resolve_id: &dyn Fn([u8; 16], &[u16], &[u16]) -> Option<u64>,
+    resolve_id: &FileRefResolver<'_>,
     drive_letter: u16,
     root_frn: u64,
     target_dir: &[u16],

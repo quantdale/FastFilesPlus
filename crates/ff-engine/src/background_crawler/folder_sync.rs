@@ -653,8 +653,8 @@ mod tests {
         std::fs::write(base.join("sync_first.dat"), b"1").unwrap();
         std::fs::write(base.join("sync_second.dat"), b"2").unwrap();
         fixture.sync(&base);
-        assert_eq!(fixture.found_in("sync_first"), [base.clone()]);
-        assert_eq!(fixture.found_in("sync_second"), [base.clone()]);
+        assert_eq!(fixture.found_in("sync_first"), std::slice::from_ref(&base));
+        assert_eq!(fixture.found_in("sync_second"), std::slice::from_ref(&base));
 
         std::fs::rename(base.join("sync_first.dat"), base.join("sync_renamed.dat")).unwrap();
         std::fs::remove_file(base.join("sync_second.dat")).unwrap();
@@ -701,7 +701,10 @@ mod tests {
         std::fs::write(nested.join("sync_doomed.dat"), b"1").unwrap();
         std::fs::write(nested.join("sync_saved.dat"), b"1").unwrap();
         fixture.sync(&nested);
-        assert_eq!(fixture.found_in("sync_doomed"), [nested.clone()]);
+        assert_eq!(
+            fixture.found_in("sync_doomed"),
+            std::slice::from_ref(&nested)
+        );
 
         std::fs::rename(nested.join("sync_saved.dat"), base.join("sync_saved.dat")).unwrap();
         std::fs::remove_dir_all(base.join("doomed")).unwrap();
