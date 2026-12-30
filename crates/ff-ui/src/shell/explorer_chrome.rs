@@ -1794,10 +1794,13 @@ impl ExplorerChrome {
             let vk = wparam.0 as u16;
             if vk == b'A' as u16 {
                 // Ctrl+A select all inside address or search box
+                // AltGr reports Ctrl and Alt, and types a letter on some keyboards.
                 // SAFETY: `GetKeyState` queries sync modifier key state.
                 let ctrl = unsafe {
-                    (windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(0x11) as u16 & 0x8000)
-                        != 0
+                    use windows::Win32::UI::Input::KeyboardAndMouse::{
+                        GetKeyState, VK_CONTROL, VK_MENU,
+                    };
+                    GetKeyState(VK_CONTROL.0 as i32) < 0 && GetKeyState(VK_MENU.0 as i32) >= 0
                 };
                 if ctrl {
                     // SAFETY: Selecting all text in `hwnd`.

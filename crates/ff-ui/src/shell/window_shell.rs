@@ -8395,7 +8395,7 @@ mod tests {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         SetKeyboardState, VIRTUAL_KEY, VK_F4, VK_LCONTROL, VK_SPACE,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{MSG, SW_HIDE};
+    use windows::Win32::UI::WindowsAndMessaging::{MSG, SW_HIDE, SetWindowTextW};
 
     mod navigation_tests;
     mod pointer_tests;
@@ -9189,13 +9189,40 @@ mod tests {
     fn keys_that_type_or_belong_to_windows_are_left_alone() {
         let mut shell = shell_with_default_shortcuts();
         let alt_gr = [VK_CONTROL, VK_LCONTROL, VK_MENU, VK_RMENU];
-        for vk in [b'E', b'Q', b'V', b'2', b'L', b'N'] {
+        for vk in *b"EQV2LN" {
             assert!(!press(&mut shell, &alt_gr, vk.into(), false), "AltGr+{vk}");
             assert!(!press(&mut shell, &alt_gr, vk.into(), true), "AltGr+{vk}");
         }
         assert!(!press(&mut shell, &[VK_MENU], VK_SPACE.0, false));
         assert!(!press(&mut shell, &[VK_MENU], VK_F4.0, false));
         assert_eq!(shell.workspace.tab_count(), 1);
+    }
+
+    #[test]
+    fn alt_gr_with_a_does_not_select_the_text_it_is_typed_into() {
+        const EM_GETSEL: u32 = 0x00B0;
+        with_window(|shell| {
+            let edit = shell.chrome.address_edit_hwnd();
+            for (keys, selects_all) in [
+                (&[VK_CONTROL, VK_MENU, VK_RMENU][..], false),
+                (&[VK_CONTROL][..], true),
+            ] {
+                let mut state = [0u8; 256];
+                for key in keys {
+                    state[usize::from(key.0)] = 0x80;
+                }
+                // SAFETY: Messages to a live text box of this thread, whose key state is
+                // changed for this test thread only.
+                let selection = unsafe {
+                    SetWindowTextW(edit, windows::core::w!("abc")).expect("text");
+                    SetKeyboardState(&state).expect("keyboard state");
+                    SendMessageW(edit, WM_KEYDOWN, Some(WPARAM(b'A'.into())), None);
+                    SetKeyboardState(&[0u8; 256]).expect("keyboard state");
+                    SendMessageW(edit, EM_GETSEL, None, None).0
+                };
+                assert_eq!(selection == 3 << 16, selects_all, "{keys:?}");
+            }
+        });
     }
 
     /// Closing the window from a menu, a queued action or a modal loop returns into code of
