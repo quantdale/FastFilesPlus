@@ -932,6 +932,13 @@ impl ExplorerChrome {
         self.address_editing
     }
 
+    /// Whether a click lands on the edge around the address being edited. It must not take the
+    /// focus, which would discard the typed text.
+    #[must_use]
+    pub fn is_edge_of_address_edit(&self, x_dip: f32, y_dip: f32) -> bool {
+        self.address_editing && self.hit_test(x_dip, y_dip).kind == HitKind::AddressBarEmpty
+    }
+
     #[must_use]
     pub const fn is_search_focused(&self) -> bool {
         self.search_focused
@@ -1327,7 +1334,9 @@ impl ExplorerChrome {
                 }
             }
             HitKind::BreadcrumbSegment => {
+                // "Search Results" is no place to go to.
                 if let Some(seg) = self.breadcrumbs.get(hit.index)
+                    && self.cached_breadcrumb_view_kind != ExplorerViewKind::Search
                     && let Some(ref cb) = self.callbacks.on_navigate_path
                 {
                     cb(&seg.target_path);

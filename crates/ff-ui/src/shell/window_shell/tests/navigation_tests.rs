@@ -396,3 +396,132 @@ fn a_drive_that_is_plugged_in_or_removed_updates_the_window() {
         }
     });
 }
+
+fn file_rows(folder: &str, names: &[&str]) -> Vec<ExplorerFileItem> {
+    names
+        .iter()
+        .map(|name| ExplorerFileItem {
+            name: (*name).to_owned(),
+            full_path: format!(r"{folder}\{name}"),
+            ..Default::default()
+        })
+        .collect()
+}
+
+#[test]
+fn going_somewhere_in_one_pane_leaves_the_other_one_alone() {
+    let tmp = TempDir::new().expect("tempdir");
+    let folder = tmp.path().to_string_lossy().into_owned();
+    let mut shell = new_headless_shell_for_uia_test();
+    shell.workspace.navigate_path(&folder);
+    shell.workspace.enable_dual_pane();
+    shell.workspace.activate_pane(1);
+    shell.workspace.navigate_path(&folder);
+    shell.sync_ui_to_active_context(true);
+
+    let rows = file_rows(&folder, &["a.txt", "b.txt"]);
+    shell.panes[1].file_list.set_items(rows, false);
+    shell.panes[1]
+        .file_list
+        .select_when_listed(&format!(r"{folder}\b.txt"));
+    let epoch = shell.panes[1].pane_epoch;
+    shell.workspace.activate_pane(0);
+    for place in ["This PC", "Home", folder.as_str()] {
+        shell.execute_action(ShellAction::NavigatePath(place.to_owned()));
+        assert_eq!(shell.panes[1].file_list.selected_items().len(), 1);
+        assert_eq!(shell.panes[1].pane_epoch, epoch, "{place}");
+    }
+
+    // A search there goes on as well.
+    shell.workspace.activate_pane(1);
+    search(&mut shell, "report");
+    shell.workspace.activate_pane(0);
+    shell.execute_action(ShellAction::NavigatePath("This PC".to_owned()));
+    assert_eq!(shell.panes[1].search_state.query, "report");
+
+    // The rows of a search that ends are not those of the folder.
+    shell.clear_all_searches();
+    assert_eq!(shell.panes[1].shown_location, None);
+    shell.sync_ui_to_active_context(true);
+    assert_ne!(shell.panes[1].shown_location, None);
+}
+
+#[test]
+fn enter_does_not_open_a_row_from_before_the_search() {
+    let mut shell = new_headless_shell_for_uia_test();
+    let rows = file_rows(r"C:\Work", &["old"])
+        .into_iter()
+        .map(|item| ExplorerFileItem {
+            is_directory: true,
+            ..item
+        });
+    let rows: Vec<_> = rows.collect();
+    let before = location_of(shell.workspace.active_context());
+    let pane = &mut shell.panes[0];
+    pane.file_list.set_items(rows, false);
+    pane.search_state.active = true;
+    pane.search_state.searching = true;
+    pane.active_search = Some(ActiveSearchContext {
+        pane_epoch: pane.pane_epoch,
+        engine_request_id: 1,
+        local_gen: 0,
+        effective_query: "new".to_owned(),
+        scope_code: 0,
+        scope_path: r"C:\Work".to_owned(),
+        everywhere: false,
+        show_hidden: false,
+        sort_field: pane.file_list.sort_field(),
+        sort_ascending: true,
+        sort_supported_by_engine: true,
+        used_hidden_filter_clause: false,
+        scope_coverage: ScopeCoverage::Covered,
+        rows: SearchRows::Replace,
+    });
+    shell.on_search_submit();
+    assert_eq!(location_of(shell.workspace.active_context()), before);
+
+    shell.panes[0].search_rows_are_new = true;
+    shell.on_search_submit();
+    assert_eq!(
+        location_of(shell.workspace.active_context()).path(),
+        r"C:\Work\old"
+    );
+}
+
+#[test]
+fn a_new_item_is_selected_where_its_folder_is_shown() {
+    let mut shell = new_headless_shell_for_uia_test();
+    shell.workspace.navigate_path(r"C:\Left");
+    shell.workspace.enable_dual_pane();
+    shell.workspace.activate_pane(1);
+    shell.workspace.navigate_path(r"C:\Right");
+    for (pane, folder) in [(0, r"C:\Left"), (1, r"C:\Right")] {
+        let rows = file_rows(folder, &["old.txt", "new.txt"]);
+        shell.panes[pane].file_list.set_items(rows, false);
+    }
+    shell.select_new_item(r"C:\Left\new.txt");
+    shell.select_new_item(r"C:\Elsewhere\new.txt");
+    assert_eq!(shell.panes[0].file_list.selected_items().len(), 1);
+    assert!(shell.panes[1].file_list.selected_items().is_empty());
+}
+
+#[test]
+fn a_middle_click_on_a_storage_view_opens_that_view() {
+    let mut shell = new_headless_shell_for_uia_test();
+    shell.wire_callbacks();
+    let open = shell.sidebar.on_open_in_new_tab.take().expect("callback");
+    for (kind, view) in [
+        (SidebarItemKind::DiskMap, ExplorerViewKind::DiskMap),
+        (
+            SidebarItemKind::StorageAnalysis,
+            ExplorerViewKind::StorageAnalysis,
+        ),
+    ] {
+        open(&crate::shell::explorer_sidebar::SidebarItem {
+            kind,
+            ..Default::default()
+        });
+        shell.drain_actions();
+        assert_eq!(current_view(&shell), view);
+    }
+}

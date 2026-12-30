@@ -370,7 +370,7 @@ impl ExplorerInspectorPane {
         if let Some(item) = single_item {
             self.items.push(item);
         }
-        self.multi_selection = multi_selection;
+        let prev_multi_selection = std::mem::replace(&mut self.multi_selection, multi_selection);
         self.folder_summary_title = folder_summary_title.to_owned();
         self.folder_item_count = folder_item_count;
         self.folder_summary_total_bytes = folder_summary_total_bytes;
@@ -388,7 +388,13 @@ impl ExplorerInspectorPane {
             self.preview_bitmap_generation = 0;
             self.preview_scroll_y = 0.0;
         }
-        self.details_scroll_y = 0.0;
+        if primary_changed
+            || prev_was_empty != next_is_empty
+            || prev_multi_selection != self.multi_selection
+            || (next_is_empty && summary_path_changed)
+        {
+            self.details_scroll_y = 0.0;
+        }
         self.hovered_body_idx = None;
         self.copied_payload = None;
     }

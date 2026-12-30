@@ -192,8 +192,11 @@ const K_SHELL_CLASS_NAME: &str = "FastFilesMainWindow";
 
 const K_TIMER_NOTICE_CLEAR: usize = 2;
 const K_TIMER_DRIVES_CHANGED: usize = 7;
+const K_TIMER_RENDER_RETRY: usize = 8;
 // The file list starts its own timer on this window.
-const _: () = assert!(K_TIMER_DRIVES_CHANGED != K_TIMER_TYPE_AHEAD);
+const _: () = assert!(
+    K_TIMER_DRIVES_CHANGED != K_TIMER_TYPE_AHEAD && K_TIMER_RENDER_RETRY != K_TIMER_TYPE_AHEAD
+);
 const K_TIMER_MARQUEE_SCROLL: usize = 3;
 const K_TIMER_STORAGE_SCAN_POLL: usize = 4;
 /// Collects worker results whose wake message could not be posted (Q6).
@@ -515,6 +518,8 @@ struct UiaPublishedSignature {
     enabled_buttons: u64,
     window_w_tenths: i32,
     window_h_tenths: i32,
+    content_tenths: [i32; 4],
+    dpi: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -702,6 +707,8 @@ struct DirectoryErrorMsg {
 
 struct PaneViewState {
     file_list: FileListView,
+    /// The place whose content the pane holds. `None` when it has to be loaded again.
+    shown_location: Option<NavigationLocation>,
     search_state: ExplorerSearchState,
     explicit_search_scope: Option<bool>,
     last_search_request_id: u64,
@@ -795,6 +802,7 @@ impl PaneViewState {
 
         Self {
             file_list,
+            shown_location: None,
             search_state: ExplorerSearchState::default(),
             explicit_search_scope: None,
             last_search_request_id: 0,
@@ -1602,10 +1610,22 @@ impl WindowShell {
         self.sidebar.on_open_in_new_tab = {
             let qq = Arc::clone(&q);
             Some(Box::new(move |item| {
+                let storage_view = |prefix: &str| {
+                    let scope = if item.path.is_empty() {
+                        default_system_drive_root()
+                    } else {
+                        normalize_folder_path(&item.path)
+                    };
+                    format!("{prefix}{scope}")
+                };
                 let target = match item.kind {
                     SidebarItemKind::Home => "Home".to_owned(),
                     SidebarItemKind::Gallery => "Gallery".to_owned(),
                     SidebarItemKind::ThisPc => "This PC".to_owned(),
+                    SidebarItemKind::DiskMap => storage_view(K_SPECIAL_DISK_MAP_PREFIX),
+                    SidebarItemKind::StorageAnalysis => {
+                        storage_view(K_SPECIAL_STORAGE_ANALYSIS_PREFIX)
+                    }
                     _ => item.path.clone(),
                 };
                 if let Ok(mut guard) = qq.lock() {
@@ -2127,13 +2147,16 @@ impl WindowShell {
                 } else {
                     self.workspace.enable_dual_pane();
                 }
+                // Nothing kept a hidden pane up to date.
+                self.panes[1].shown_location = None;
+                self.focus_active_list();
                 self.recompute_layout();
                 self.sync_ui_to_active_context(true);
             }
             ShellAction::SearchTextChanged(text) => self.on_search_query_changed(&text),
             ShellAction::SearchSubmit => self.on_search_submit(),
             ShellAction::SearchFocusResults => {
-                self.focus_region = FocusRegion::CenterView;
+                self.focus_active_list();
                 // SAFETY: Moving focus from Search EDIT back to shell HWND.
                 unsafe {
                     let _ = SetFocus(Some(self.hwnd));
@@ -2446,6 +2469,42 @@ impl WindowShell {
         self.show_active_pane_search();
     }
 
+    /// Lets the keyboard act on what the active pane shows.
+    fn focus_active_list(&mut self) {
+        self.focus_region =
+            if self.workspace.is_dual_pane() && self.workspace.active_pane_index() == 1 {
+                FocusRegion::SplitRightView
+            } else {
+                FocusRegion::CenterView
+            };
+    }
+
+    /// Shows what belongs to the pane that has just become the active one.
+    fn on_active_pane_changed(&mut self) {
+        self.show_active_pane_search();
+        let loc = location_of(self.workspace.active_context());
+        if matches!(
+            location_to_view_kind(&loc),
+            ExplorerViewKind::DiskMap | ExplorerViewKind::StorageAnalysis
+        ) {
+            // Both panes share one Disk Map and one Storage Analysis.
+            self.sync_storage_views_for_scope(&display_path_for_location(&loc));
+        }
+    }
+
+    /// Selects a new item in the pane that shows its folder, the active one first.
+    fn select_new_item(&mut self, full_path: &str) {
+        let folder = parent_directory_of(full_path);
+        let active = self.workspace.active_pane_index().min(1);
+        let other = self.workspace.is_dual_pane().then_some(1 - active);
+        for pane_idx in std::iter::once(active).chain(other) {
+            if windows_path_equal(&self.pane_location_path(pane_idx), &folder) {
+                self.panes[pane_idx].file_list.select_when_listed(full_path);
+                return;
+            }
+        }
+    }
+
     /// Makes the search box and the search strip show the search of the active pane.
     fn show_active_pane_search(&mut self) {
         let pane_idx = self.workspace.active_pane_index().min(1);
@@ -2466,6 +2525,8 @@ impl WindowShell {
             return false;
         }
         self.cancel_pane_search_work(pane_idx);
+        // The rows are those of the search.
+        self.panes[pane_idx].shown_location = None;
         self.panes[pane_idx].explicit_search_scope = None;
         self.panes[pane_idx].search_state.active = false;
         self.panes[pane_idx].search_state.searching = false;
@@ -2887,6 +2948,7 @@ impl WindowShell {
     fn invalidate_pane_async_work(&mut self, pane_idx: usize) {
         let idx = pane_idx.min(1);
         self.panes[idx].pane_epoch = self.panes[idx].pane_epoch.wrapping_add(1).max(1);
+        self.panes[idx].shown_location = None;
         self.cancel_pane_search_work(idx);
         if let Some(worker) = self.folder_worker.as_ref() {
             worker.invalidate_pane(idx);
@@ -2920,6 +2982,14 @@ impl WindowShell {
             };
             let loc = location_of(&ctx);
             let vk = location_to_view_kind(&loc);
+            // Going somewhere in one pane leaves the search, selection and scroll position of
+            // the other one alone.
+            if !preserve_interaction
+                && pane_idx != self.workspace.active_pane_index().min(1)
+                && self.panes[pane_idx].shown_location.as_ref() == Some(&loc)
+            {
+                continue;
+            }
             if preserve_interaction && self.panes[pane_idx].search_state.active {
                 let query = self.panes[pane_idx].search_state.query.clone();
                 // An answer that was still coming in has no complete rows to hold on to.
@@ -2968,6 +3038,9 @@ impl WindowShell {
                     self.sync_storage_views_for_scope(&target);
                 }
                 ExplorerViewKind::Search => {}
+            }
+            if load_directory || vk != ExplorerViewKind::Folder {
+                self.panes[pane_idx].shown_location = Some(loc);
             }
         }
         self.release_inactive_storage_resources();
@@ -3159,6 +3232,19 @@ impl WindowShell {
         }
 
         self.engine.request_directory(&norm);
+    }
+
+    /// Tells a newly started engine which folders are on screen. It knows only those it was
+    /// asked for, and would neither watch the others nor send their listings.
+    fn request_visible_folders(&self) {
+        let pane_count = if self.workspace.is_dual_pane() { 2 } else { 1 };
+        for ctx in (0..pane_count).filter_map(|idx| self.workspace.pane_context(idx)) {
+            let loc = location_of(ctx);
+            if location_to_view_kind(&loc) == ExplorerViewKind::Folder {
+                self.engine
+                    .request_directory(&normalize_folder_path(loc.path()));
+            }
+        }
     }
 
     fn pane_sort_order(&self, pane_idx: usize) -> ListSortOrder {
@@ -3886,7 +3972,18 @@ impl WindowShell {
     fn on_search_submit(&mut self) {
         let pane_idx = self.workspace.active_pane_index().min(1);
         // Without a query the list holds the folder itself, where nothing was searched for.
-        if !self.panes[pane_idx].search_state.active {
+        let pane = &self.panes[pane_idx];
+        if !pane.search_state.active {
+            return;
+        }
+        // Until the first answer arrives, the rows are those from before this query.
+        let rows_are_older = pane.search_state.searching
+            && !pane.search_rows_are_new
+            && pane
+                .active_search
+                .as_ref()
+                .is_some_and(|ctx| ctx.rows == SearchRows::Replace);
+        if rows_are_older {
             return;
         }
         if let Some(first) = self.panes[pane_idx]
@@ -3976,7 +4073,7 @@ impl WindowShell {
                 state.sidebar_collapsed = !state.sidebar_collapsed;
                 self.workspace.mark_state_dirty();
                 if self.focus_region == FocusRegion::Sidebar {
-                    self.focus_region = FocusRegion::CenterView;
+                    self.focus_active_list();
                 }
                 self.recompute_layout();
                 self.mark_or_refresh_uia_structure(true);
@@ -4328,7 +4425,7 @@ impl WindowShell {
                 }
             }
             if self.workspace.active_pane_index().min(1) != prev_pane {
-                self.show_active_pane_search();
+                self.on_active_pane_changed();
                 self.mark_or_refresh_uia_structure(false);
                 self.notify_uia_event(UiaEventKind::StructureChanged);
             } else {
@@ -5343,6 +5440,11 @@ impl WindowShell {
         let split_active = self.workspace.is_dual_pane();
 
         let Some(ctx_ref) = self.renderer.begin_frame() else {
+            // The graphics device is not back yet, and nothing else asks for a new frame.
+            // SAFETY: Starting a timer of this live window on its thread.
+            unsafe {
+                let _ = SetTimer(Some(self.hwnd), K_TIMER_RENDER_RETRY, 500, None);
+            }
             return;
         };
         let ctx: ID2D1DeviceContext = ctx_ref.clone();
@@ -5547,6 +5649,10 @@ impl WindowShell {
         self.thumbnail_cache = thumb_cache;
 
         self.renderer.end_frame();
+        if !self.renderer.has_device() {
+            // Nothing was shown, so this frame has to be drawn again.
+            self.request_repaint();
+        }
         if self.renderer.consume_device_recreated() {
             if let Some(ic) = self.icon_cache.as_ref() {
                 ic.flush();
@@ -5633,6 +5739,14 @@ impl WindowShell {
             enabled_buttons: self.chrome.uia_enabled_buttons(),
             window_w_tenths: (self.current_rects.window.width() * 10.0).round() as i32,
             window_h_tenths: (self.current_rects.window.height() * 10.0).round() as i32,
+            content_tenths: [
+                self.current_rects.content.left,
+                self.current_rects.content.top,
+                self.current_rects.content.right,
+                self.current_rects.content.bottom,
+            ]
+            .map(|edge| (edge * 10.0).round() as i32),
+            dpi: (dpi_scale_for_window(self.hwnd) * 96.0).round() as u32,
         }
     }
 
@@ -6095,7 +6209,7 @@ impl WindowShell {
             }
         }
         if self.workspace.active_pane_index().min(1) != prev_pane {
-            self.show_active_pane_search();
+            self.on_active_pane_changed();
         }
         self.drain_actions();
         if any_changed {
@@ -6201,6 +6315,7 @@ impl WindowShell {
             unsafe {
                 let _ = KillTimer(Some(self.hwnd), K_TIMER_NOTICE_CLEAR);
                 let _ = KillTimer(Some(self.hwnd), K_TIMER_DRIVES_CHANGED);
+                let _ = KillTimer(Some(self.hwnd), K_TIMER_RENDER_RETRY);
                 let _ = KillTimer(Some(self.hwnd), K_TIMER_MARQUEE_SCROLL);
                 let _ = KillTimer(Some(self.hwnd), K_TIMER_STORAGE_SCAN_POLL);
                 let _ = KillTimer(Some(self.hwnd), K_TIMER_WORKER_DELIVERY_POLL);
@@ -6824,6 +6939,7 @@ impl WindowShell {
                     sd.on_dpi_changed();
                 }
                 self.recompute_layout();
+                self.mark_or_refresh_uia_structure(false);
                 self.request_repaint();
                 LRESULT(0)
             }
@@ -7019,11 +7135,14 @@ impl WindowShell {
                 LRESULT(0)
             }
             WM_LBUTTONDOWN => {
+                let (x, y) = self.dip_from_lparam(lparam);
+                if self.chrome.is_edge_of_address_edit(x, y) {
+                    return LRESULT(0);
+                }
                 // SAFETY: Capturing focus on shell window on click outside edit controls.
                 unsafe {
                     let _ = SetFocus(Some(hwnd));
                 }
-                let (x, y) = self.dip_from_lparam(lparam);
                 let ctrl = (wparam.0 & K_MK_CONTROL) != 0;
                 let shift = (wparam.0 & K_MK_SHIFT) != 0;
                 let prev_pane = self.workspace.active_pane_index().min(1);
@@ -7040,7 +7159,8 @@ impl WindowShell {
                 } else if self.chrome.on_lbutton_down(x, y) {
                     handled = true;
                 } else if point_in_rect(self.current_rects.sidebar, x, y) {
-                    self.focus_region = FocusRegion::Sidebar;
+                    // The sidebar handles no keys, so they keep acting on the list.
+                    self.focus_active_list();
                     handled = self
                         .sidebar
                         .on_lbutton_down(x, y, self.current_rects.sidebar);
@@ -7086,6 +7206,9 @@ impl WindowShell {
                                     ctrl,
                                     shift,
                                 );
+                            } else if !point_in_rect(self.left_pane_rect, x, y) {
+                                // The status bar and the edges between the panes.
+                                handled = false;
                             } else {
                                 if self.workspace.is_dual_pane() {
                                     self.workspace.activate_pane(0);
@@ -7120,7 +7243,7 @@ impl WindowShell {
                 }
                 self.drain_actions();
                 if self.workspace.active_pane_index().min(1) != prev_pane {
-                    self.show_active_pane_search();
+                    self.on_active_pane_changed();
                     self.mark_or_refresh_uia_structure(false);
                     self.notify_uia_event(UiaEventKind::StructureChanged);
                     self.notify_uia_event(UiaEventKind::FocusChanged);
@@ -7142,7 +7265,9 @@ impl WindowShell {
             }
             WM_LBUTTONUP => {
                 self.stop_marquee_timer();
-                self.splitter_dragging = None;
+                if self.splitter_dragging.take().is_some() {
+                    self.mark_or_refresh_uia_structure(false);
+                }
                 let (x, y) = self.dip_from_lparam(lparam);
                 let ctrl = (wparam.0 & K_MK_CONTROL) != 0;
                 let shift = (wparam.0 & K_MK_SHIFT) != 0;
@@ -7256,7 +7381,7 @@ impl WindowShell {
                                 self.panes[1]
                                     .file_list
                                     .on_rbutton_down(x, y, self.right_pane_rect);
-                        } else {
+                        } else if point_in_rect(self.left_pane_rect, x, y) {
                             if self.workspace.is_dual_pane() {
                                 self.workspace.activate_pane(0);
                             }
@@ -7267,7 +7392,7 @@ impl WindowShell {
                                     .on_rbutton_down(x, y, self.left_pane_rect);
                         }
                         if self.workspace.active_pane_index().min(1) != prev_pane {
-                            self.show_active_pane_search();
+                            self.on_active_pane_changed();
                             self.mark_or_refresh_uia_structure(false);
                             self.notify_uia_event(UiaEventKind::StructureChanged);
                             self.notify_uia_event(UiaEventKind::FocusChanged);
@@ -7462,6 +7587,12 @@ impl WindowShell {
                     }
                     self.transient_status.clear();
                     self.request_repaint();
+                } else if wparam.0 == K_TIMER_RENDER_RETRY {
+                    // SAFETY: Stopping a timer of this live window; a failed frame restarts it.
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), K_TIMER_RENDER_RETRY);
+                    }
+                    self.request_repaint();
                 } else if wparam.0 == K_TIMER_DRIVES_CHANGED {
                     // SAFETY: Stopping a timer of this live window.
                     unsafe {
@@ -7538,15 +7669,23 @@ impl WindowShell {
                 LRESULT(0)
             }
             K_WM_APP_ENGINE_STATUS_CHANGED => {
-                self.engine_state = match wparam.0 {
+                let state = match wparam.0 {
                     1 => EngineConnectionState::Connected,
                     2 => EngineConnectionState::Unavailable,
                     _ => EngineConnectionState::Starting,
                 };
+                let state_changed = std::mem::replace(&mut self.engine_state, state) != state;
                 self.engine_privileged_active = lparam.0 != 0;
                 self.engine_has_coverage = self.engine.has_persistent_coverage();
                 if let Some(sd) = self.settings_dialog.as_mut() {
                     sd.set_engine_active(self.engine_state == EngineConnectionState::Connected);
+                }
+                if state_changed {
+                    if state == EngineConnectionState::Connected {
+                        self.request_visible_folders();
+                    }
+                    // A folder size that was waited for may now never come, or be there to ask for.
+                    self.update_inspector_selection();
                 }
                 self.request_repaint();
                 LRESULT(0)
@@ -7856,8 +7995,7 @@ impl WindowShell {
                             })
                             .collect();
                         if let [created] = ev.bridge.created_paths.as_slice() {
-                            let pane_idx = self.workspace.active_pane_index().min(1);
-                            self.panes[pane_idx].file_list.select_when_listed(created);
+                            self.select_new_item(created);
                         }
                     }
                     if let Some(sequence) = finished_cut_sequence(&ev.bridge) {
@@ -7919,10 +8057,7 @@ impl WindowShell {
                     let res = unsafe { Box::from_raw(lparam.0 as *mut ArchiveOperationResult) };
                     self.set_transient_status(&res.summary);
                     if res.succeeded {
-                        let pane_idx = self.workspace.active_pane_index().min(1);
-                        self.panes[pane_idx]
-                            .file_list
-                            .select_when_listed(&res.output_path);
+                        self.select_new_item(&res.output_path);
                         self.execute_action(ShellAction::Refresh);
                     }
                 }

@@ -2,10 +2,10 @@
 //! shared Fluent 2 draggable scrollbar (`ExplorerSpecialViews.*`).
 
 use crate::app_messages::WM_APP_GALLERY_ITEMS_READY;
+use crate::worker_lane::WorkerPool;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread::JoinHandle;
 
 use ff_protocol::windows_path::windows_path_equal;
 use ff_ui_core::explorer_types::ExplorerFileItem;
@@ -2798,7 +2798,6 @@ pub struct GalleryView {
     scan_generation: Arc<AtomicU64>,
     scanning: Arc<AtomicBool>,
     cancel_flag: Arc<AtomicBool>,
-    scan_thread: Option<JoinHandle<()>>,
 }
 
 impl Default for GalleryView {
@@ -2847,7 +2846,6 @@ impl GalleryView {
             scan_generation: Arc::new(AtomicU64::new(0)),
             scanning: Arc::new(AtomicBool::new(false)),
             cancel_flag: Arc::new(AtomicBool::new(false)),
-            scan_thread: None,
         }
     }
 
@@ -2954,11 +2952,9 @@ impl GalleryView {
         }
     }
 
+    /// Never waits for the scan: it may be held up by a network share that does not answer.
     pub fn stop_scan(&mut self) {
         self.cancel_flag.store(true, Ordering::Release);
-        if let Some(handle) = self.scan_thread.take() {
-            let _ = handle.join();
-        }
         self.scanning.store(false, Ordering::Release);
     }
 
@@ -2967,22 +2963,22 @@ impl GalleryView {
         let generation = self.scan_generation.fetch_add(1, Ordering::AcqRel) + 1;
         let cancel = Arc::new(AtomicBool::new(false));
         self.cancel_flag = Arc::clone(&cancel);
-        self.scanning.store(true, Ordering::Release);
+        // Each scan has its own flag, so that the end of an old one does not end this one.
+        self.scanning = Arc::new(AtomicBool::new(true));
 
         let roots = self.resolve_active_roots();
         let pending = Arc::clone(&self.pending_payload);
-        let current_gen = Arc::clone(&self.scan_generation);
         let scanning = Arc::clone(&self.scanning);
         let notify = Arc::clone(&self.notify_hwnd);
 
-        self.scan_thread = Some(std::thread::spawn(move || {
+        let started = WorkerPool::images().start("ff-gallery-scan", move || {
             let items = scan_gallery_images(&roots, &cancel);
-            if cancel.load(Ordering::Acquire) || current_gen.load(Ordering::Acquire) != generation {
-                scanning.store(false, Ordering::Release);
-                return;
-            }
             let groups = group_gallery_by_month(&items);
             if let Ok(mut guard) = pending.lock() {
+                // Under the lock, because a later scan may have put its result here already.
+                if cancel.load(Ordering::Acquire) {
+                    return;
+                }
                 *guard = Some(GalleryScanPayload {
                     generation,
                     items,
@@ -3002,7 +2998,10 @@ impl GalleryView {
                     );
                 }
             }
-        }));
+        });
+        if !started {
+            self.scanning.store(false, Ordering::Release);
+        }
     }
 
     pub fn consume_pending_results(&mut self) -> bool {
@@ -3922,6 +3921,34 @@ mod tests {
             items,
         });
         assert!(view.consume_pending_results());
+    }
+
+    #[test]
+    fn stopping_a_scan_neither_waits_for_it_nor_shows_its_pictures() {
+        let folder = tempfile::tempdir().expect("tempdir");
+        std::fs::write(folder.path().join("a.jpg"), b"picture").expect("write");
+        let mut view = GalleryView::new(0);
+        view.custom_source_folders = vec![folder.path().to_string_lossy().into_owned()];
+        let pending = Arc::clone(&view.pending_payload);
+
+        // The scan cannot finish while its result cannot be stored.
+        let held = pending.lock().unwrap();
+        view.start_refresh();
+        assert!(view.is_scanning());
+        let first = Arc::clone(&view.scanning);
+        view.stop_scan();
+        assert!(!view.is_scanning());
+        view.start_refresh();
+        assert!(!first.load(Ordering::Acquire) && view.is_scanning());
+        drop(held);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while view.is_scanning() {
+            assert!(std::time::Instant::now() < deadline, "the scan did not end");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(view.consume_pending_results());
+        assert_eq!(view.items.len(), 1);
     }
 
     #[test]

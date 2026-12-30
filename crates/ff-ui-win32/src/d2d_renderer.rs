@@ -622,6 +622,12 @@ impl D2DRenderer {
         }
     }
 
+    /// `false` after a lost device could not be replaced.
+    #[must_use]
+    pub const fn has_device(&self) -> bool {
+        self.d2d_context.is_some()
+    }
+
     /// Begins a Direct2D frame. Returns `None` if device recreation failed.
     pub fn begin_frame(&mut self) -> Option<&ID2D1DeviceContext> {
         if self.d2d_context.is_none() && !self.recreate_device_chain() {

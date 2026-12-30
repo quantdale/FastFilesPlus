@@ -2299,6 +2299,12 @@ impl FileListView {
             return false;
         }
         if vk == VK_BACK.0 {
+            // While a name is being typed, this corrects it.
+            if self.type_ahead_buffer.pop().is_some() {
+                // SAFETY: `GetTickCount64` takes no pointers.
+                self.type_ahead_timestamp_ms = unsafe { GetTickCount64() };
+                return true;
+            }
             if let Some(ref cb) = self.callbacks.on_navigate_up {
                 cb();
                 return true;
@@ -5224,6 +5230,26 @@ mod tests {
         }
         assert_eq!(top(&view), before);
         view.cancel_inline_rename();
+    }
+
+    #[test]
+    fn backspace_corrects_the_typed_name_before_it_goes_up() {
+        let mut view = FileListView::new();
+        let ups = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sink = std::sync::Arc::clone(&ups);
+        view.callbacks = FileListCallbacks {
+            on_navigate_up: Some(Box::new(move || {
+                sink.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            })),
+            ..Default::default()
+        };
+        view.set_items(make_items(3), false);
+        assert!(view.on_char('i'));
+        assert!(view.on_key_down(VK_BACK.0, false, false));
+        assert!(!view.has_active_type_ahead());
+        assert_eq!(ups.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(view.on_key_down(VK_BACK.0, false, false));
+        assert_eq!(ups.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 
     #[test]

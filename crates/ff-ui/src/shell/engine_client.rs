@@ -1940,12 +1940,15 @@ impl Inner {
                 UiMessageType::ReleaseDirectoryWatchesAck => {
                     if let Some(ack) = ReleaseDirectoryWatchesAckPayload::decode(&frame.payload) {
                         let (lock, cv) = &session.release_acks;
-                        let waiter = lock.lock().remove(&ack.request_id);
-                        if let Some(w) = waiter {
+                        // Held until the waiter is told: it tests `completed` under this lock,
+                        // and would otherwise sleep through a change made after its test.
+                        let mut acks = lock.lock();
+                        if let Some(w) = acks.remove(&ack.request_id) {
                             let mut wg = w.lock();
                             wg.released_count = ack.released_count;
                             wg.completed = true;
                         }
+                        drop(acks);
                         cv.notify_all();
                     }
                 }
