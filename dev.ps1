@@ -418,7 +418,7 @@ function Invoke-UninstallLocalService {
                 '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"", 'uninstall-local-service'
             )
             if ($proc.ExitCode -ne 0) {
-                throw "Elevated uninstall-local-service failed with exit code $($proc.ExitCode)."
+                throw "Elevated uninstall-local-service failed with exit code $($proc.ExitCode). Run it from an elevated PowerShell to see why."
             }
             return
         }
@@ -429,12 +429,26 @@ function Invoke-UninstallLocalService {
     if ($null -ne $svc) {
         if ($svc.Status -ne [System.ServiceProcess.ServiceControllerStatus]::Stopped) {
             Stop-Service -Name 'FastFilesIndexSvc' -Force -ErrorAction SilentlyContinue | Out-Null
+            try { $svc.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Stopped, [TimeSpan]::FromSeconds(30)) } catch { }
         }
         & sc.exe delete FastFilesIndexSvc | Out-Null
+        # 1072: already deleted, and gone as soon as the last program lets go of it.
+        if ($LASTEXITCODE -notin 0, 1072) {
+            throw "FastFilesIndexSvc could not be removed (sc.exe delete: exit code $LASTEXITCODE)."
+        }
     }
     $installDir = Join-Path $env:ProgramFiles 'FastFiles'
     if (Test-Path -LiteralPath $installDir) {
-        Remove-Item -LiteralPath $installDir -Recurse -Force -ErrorAction SilentlyContinue
+        # The service program can hold its file for a moment after it reports that it has stopped.
+        $deadline = [DateTime]::UtcNow.AddSeconds(5)
+        do {
+            Remove-Item -LiteralPath $installDir -Recurse -Force -ErrorAction SilentlyContinue
+            $left = Test-Path -LiteralPath $installDir
+            if ($left) { Start-Sleep -Milliseconds 250 }
+        } while ($left -and [DateTime]::UtcNow -lt $deadline)
+        if ($left) {
+            throw "The service is removed, but not all of '$installDir'. Close FastFiles+ and run uninstall-local-service again."
+        }
     }
     Write-Host 'PASS: FastFilesIndexSvc uninstalled.' -ForegroundColor Green
 }

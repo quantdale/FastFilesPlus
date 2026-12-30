@@ -37,8 +37,9 @@ use ff_setup::service_registration::{
     unregister_index_service,
 };
 use windows_sys::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SERVICE_DOES_NOT_EXIST, GetLastError, HANDLE,
-    HWND, INVALID_HANDLE_VALUE, LPARAM, WAIT_TIMEOUT,
+    ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SERVICE_DOES_NOT_EXIST,
+    ERROR_SERVICE_MARKED_FOR_DELETE, GetLastError, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM,
+    WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Security::Authorization::{SE_FILE_OBJECT, SetNamedSecurityInfoW};
 use windows_sys::Win32::Security::{
@@ -1730,16 +1731,28 @@ pub fn run_uninstall(running_installer_path: Option<&Path>) -> i32 {
 
     remove_start_menu_shortcut();
     unregister_uninstall_metadata();
-    let _ = unregister_engine_scheduled_task();
-    let _ = unregister_index_service();
-    let _ = delete_authorized_client_group();
+    let mut clean = true;
+    for (what, result) in [
+        ("scheduled task", unregister_engine_scheduled_task()),
+        ("indexing service", unregister_index_service()),
+        ("FastFilesUsers group", delete_authorized_client_group()),
+    ] {
+        // A service that is marked for deletion is gone once the last program lets go of it.
+        if !result.success && result.error_code != ERROR_SERVICE_MARKED_FOR_DELETE {
+            eprintln!(
+                "FastFilesSetup: could not remove the {what} (error {:#x})",
+                result.error_code
+            );
+            clean = false;
+        }
+    }
 
     let Some(install_dir) = get_install_directory() else {
         remove_diagnostic_state();
-        return 0;
+        return i32::from(!clean);
     };
 
-    let mut clean = stop_running_client_processes(&install_dir);
+    clean &= stop_running_client_processes(&install_dir);
     let expected_self_path = install_dir.join(SETUP_EXE_NAME);
     let self_is_installed =
         running_installer_path.is_some_and(|p| same_file_location(p, &expected_self_path));
@@ -1751,11 +1764,8 @@ pub fn run_uninstall(running_installer_path: Option<&Path>) -> i32 {
         // SAFETY: Thread-local `GetLastError` read.
         let err = unsafe { GetLastError() };
         remove_diagnostic_state();
-        return if err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND {
-            0
-        } else {
-            1
-        };
+        clean &= err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND;
+        return i32::from(!clean);
     }
     if (root_attrs & FILE_ATTRIBUTE_DIRECTORY) == 0
         || (root_attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
