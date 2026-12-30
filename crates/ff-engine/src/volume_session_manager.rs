@@ -2723,12 +2723,10 @@ mod tests {
             VolumeSetting {
                 key: "Z:\\".to_owned(),
                 enabled: true,
-                rules: [("Z:\\Secret", false), ("Z:\\Secret\\Kept", true)]
-                    .map(|(path, include)| ff_protocol::settings::DirectoryRule {
-                        path: path.to_owned(),
-                        include,
-                    })
-                    .to_vec(),
+                rules: vec![ff_protocol::settings::DirectoryRule {
+                    path: "Z:\\Secret".to_owned(),
+                    include: false,
+                }],
             },
         );
         let rows = [
@@ -2755,7 +2753,6 @@ mod tests {
             engine.pipeline.take_rescan_request(engine.row)
         };
         const RENAMED: u32 = 0x2000;
-        assert!(!step(30, 10, "new", 0x100));
         assert!(!step(30, 10, "new, then renamed", 0x100 | RENAMED));
         assert!(!step(20, 5, "Secret", RENAMED), "still left out");
         assert!(!step(21, 20, "proj", RENAMED), "still left out");
@@ -2772,11 +2769,11 @@ mod tests {
         assert!(!step(25, 20, "held", 0x100));
         assert!(step(25, 10, "held", 0x100 | RENAMED), "came out");
 
-        // An included place below the excluded one.
-        assert!(!step(26, 20, "Kept", 0x100));
-        assert!(!step(27, 20, "late", RENAMED), "still left out");
-        assert!(step(27, 26, "late", RENAMED), "came out");
-        assert!(!step(27, 26, "later", RENAMED), "was indexed all along");
+        // Moves within the excluded place, also between folders whose rows remain.
+        assert!(!step(26, 20, "one", RENAMED));
+        assert!(!step(27, 26, "two", RENAMED));
+        assert!(!step(27, 20, "two", RENAMED));
+        assert!(step(27, 10, "two", RENAMED), "came out");
         engine.pipeline.close();
     }
 

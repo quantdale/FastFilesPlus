@@ -2986,9 +2986,8 @@ impl IndexPipeline {
 
     pub fn apply_usn_batch_v2(&self, volume_id: VolumeRowId, records: &[UsnDeltaV2]) -> bool {
         let mut changes = Vec::with_capacity(records.len());
-        let mut renamed_dirs = HashSet::new();
-        // What was created in this batch has no contents that could have been left out. A later
-        // record repeats the creation as long as the folder is kept open.
+        let mut renamed_dirs = HashMap::new();
+        // What is new has no contents that could have been left out.
         let mut created = HashSet::new();
         for record in records {
             if (record.fixed.reason & K_USN_REASON_FILE_DELETE) != 0 {
@@ -3004,7 +3003,9 @@ impl IndexPipeline {
                     && !created.contains(&entry.id)
                     && (entry.attributes & K_FILE_ATTRIBUTE_DIRECTORY) != 0
                 {
-                    renamed_dirs.insert(entry.id);
+                    // One record can tell of both, for a folder that is new or one kept open since.
+                    let created = (record.fixed.reason & K_USN_REASON_FILE_CREATE) != 0;
+                    renamed_dirs.insert(entry.id, created);
                 } else if (record.fixed.reason & K_USN_REASON_FILE_CREATE) != 0 {
                     created.insert(entry.id);
                 }
@@ -3016,9 +3017,8 @@ impl IndexPipeline {
 
     pub fn apply_usn_batch_v3(&self, volume_id: VolumeRowId, records: &[UsnDeltaV3]) -> bool {
         let mut changes = Vec::with_capacity(records.len());
-        let mut renamed_dirs = HashSet::new();
-        // What was created in this batch has no contents that could have been left out. A later
-        // record repeats the creation as long as the folder is kept open.
+        let mut renamed_dirs = HashMap::new();
+        // What is new has no contents that could have been left out.
         let mut created = HashSet::new();
         for record in records {
             if (record.fixed.reason & K_USN_REASON_FILE_DELETE) != 0 {
@@ -3034,7 +3034,9 @@ impl IndexPipeline {
                     && !created.contains(&entry.id)
                     && (entry.attributes & K_FILE_ATTRIBUTE_DIRECTORY) != 0
                 {
-                    renamed_dirs.insert(entry.id);
+                    // One record can tell of both, for a folder that is new or one kept open since.
+                    let created = (record.fixed.reason & K_USN_REASON_FILE_CREATE) != 0;
+                    renamed_dirs.insert(entry.id, created);
                 } else if (record.fixed.reason & K_USN_REASON_FILE_CREATE) != 0 {
                     created.insert(entry.id);
                 }
@@ -3048,7 +3050,7 @@ impl IndexPipeline {
         &self,
         volume_id: VolumeRowId,
         changes: &[EntryChange],
-        renamed_dirs: &HashSet<FileId>,
+        renamed_dirs: &HashMap<FileId, bool>,
     ) -> bool {
         let mut evidence = None;
         let applied = self.apply_usn_batch_locked(
@@ -3067,7 +3069,7 @@ impl IndexPipeline {
         s: &mut PipelineState,
         volume_id: VolumeRowId,
         changes: &[EntryChange],
-        renamed_dirs: &HashSet<FileId>,
+        renamed_dirs: &HashMap<FileId, bool>,
         evidence: &mut Option<AdmittedEvidence>,
     ) -> bool {
         if !note_rules_of_new_rows_locked(s, volume_id) {
@@ -3085,8 +3087,11 @@ impl IndexPipeline {
             unindexed_moved_dirs.extend(
                 renamed_dirs
                     .iter()
-                    .copied()
-                    .filter(|&dir| !is_stored_folder_included(s, volume_id, dir)),
+                    .filter(|&(&dir, &created)| {
+                        (!created || s.store.find_entry(volume_id, dir).is_some())
+                            && !is_stored_folder_included(s, volume_id, dir)
+                    })
+                    .map(|(&dir, _)| dir),
             );
         }
 
@@ -7741,8 +7746,7 @@ fn request_rescan_locked(s: &mut PipelineState, volume_id: VolumeRowId) {
 }
 
 /// Whether the rules include a folder at the place that the store has for it. Works without the
-/// projection, which may not be loaded. If the way to the drive's root is not stored, an included
-/// place lies below an excluded one: its folders are stored, and those of excluded places are not.
+/// projection, which may not be loaded, and says no if the way to the drive's root is not stored.
 fn is_stored_folder_included(s: &PipelineState, volume_id: VolumeRowId, folder: FileId) -> bool {
     let Some(rules) = s.compiled_volume_rules.get(&volume_id) else {
         return false;
@@ -7751,8 +7755,7 @@ fn is_stored_folder_included(s: &PipelineState, volume_id: VolumeRowId, folder: 
     let mut id = folder;
     loop {
         let Some(entry) = s.store.find_entry(volume_id, id) else {
-            // The folder itself and the one that it is in.
-            return names.len() >= 2;
+            return false;
         };
         if entry.parent_id == id {
             break;
