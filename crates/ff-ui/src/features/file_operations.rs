@@ -5616,7 +5616,8 @@ fn query_path_file_id(path: &str) -> Option<FileObjectId> {
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
             None,
             OPEN_EXISTING,
-            FILE_FLAG_OPEN_REPARSE_POINT,
+            // Without backup semantics a folder cannot be opened and would have no identity.
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
             None,
         )
         .ok()?
@@ -7022,6 +7023,43 @@ mod tests {
             .filter_map(|e| e.ok())
             .filter(|e| e.file_name().to_string_lossy().starts_with(K_STAGE_PREFIX))
             .count()
+    }
+
+    /// A folder put at a renamed folder's new name by someone else is not ours to move.
+    #[test]
+    fn rename_rollback_leaves_a_foreign_folder_where_it_is() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let at = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        for name in ["ours", "blocked_staging", "blocked_source"] {
+            std::fs::create_dir(at(name)).expect("folder");
+        }
+        let ours_id = query_path_file_id(&at("ours"));
+        assert!(ours_id.is_some(), "folders have an identity too");
+        std::fs::create_dir(at("target")).expect("foreign folder");
+        std::fs::write(dir.path().join("target").join("foreign.txt"), b"x").expect("foreign");
+
+        let mut items = vec![
+            StagedRename {
+                root_index: 0,
+                source: at("source"),
+                staging: at("staging"),
+                target: at("target"),
+                file_id: ours_id,
+                state: StagedItemState::Committed,
+            },
+            StagedRename {
+                root_index: 1,
+                source: at("blocked_source"),
+                staging: at("blocked_staging"),
+                target: at("unused"),
+                file_id: query_path_file_id(&at("blocked_staging")),
+                state: StagedItemState::Staged,
+            },
+        ];
+        rollback_staged_renames(&mut items, None);
+        assert_eq!(items[0].state, StagedItemState::Committed);
+        assert!(dir.path().join("target").join("foreign.txt").is_file());
+        assert!(!dir.path().join("source").exists());
     }
 
     #[test]
