@@ -3225,10 +3225,7 @@ impl IndexPipeline {
                         }
                     } else {
                         if (change.record.attributes & K_FILE_ATTRIBUTE_DIRECTORY) != 0 {
-                            if left_out_folders.len() >= K_MAX_LEFT_OUT_FOLDERS {
-                                left_out_folders.clear();
-                            }
-                            left_out_folders.insert(folder);
+                            remember_left_out_folder(left_out_folders, folder);
                         }
                         let mut stack = Vec::new();
                         if excluded_frns.insert(change.record.id) {
@@ -3246,6 +3243,10 @@ impl IndexPipeline {
                                         continue;
                                     }
                                     rule_excluded.push(EntryChange::remove(child.frn));
+                                    if (child.attributes & K_FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                                        let folder = (volume_id, child.frn);
+                                        remember_left_out_folder(left_out_folders, folder);
+                                    }
                                     stack.push((child.frn, depth + 1));
                                 }
                             }
@@ -7761,6 +7762,16 @@ fn degrade_volume_cold_locked(
 fn request_rescan_locked(s: &mut PipelineState, volume_id: VolumeRowId) {
     s.rescan_requests.insert(volume_id);
     let _ = s.store.set_scanned_rules(volume_id, K_MIXED_RULES);
+}
+
+fn remember_left_out_folder(
+    folders: &mut HashSet<(VolumeRowId, FileId)>,
+    folder: (VolumeRowId, FileId),
+) {
+    if folders.len() >= K_MAX_LEFT_OUT_FOLDERS {
+        folders.clear();
+    }
+    folders.insert(folder);
 }
 
 /// Whether the rules include a folder at the place that the store has for it. Works without the

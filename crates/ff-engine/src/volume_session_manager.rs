@@ -2765,6 +2765,11 @@ mod tests {
         assert!(!step(29, 28, "in it.txt", 0x100));
         assert!(step(28, 5, "Public", 0x100 | RENAMED), "came out");
         assert!(!step(28, 5, "Public 2", 0x100 | RENAMED), "only once");
+        // Its row goes only when a later record brings the excluded folder back.
+        assert!(!step(31, 5, "Secret", 0x100));
+        assert!(!step(32, 31, "sub", 0x100));
+        assert!(!step(31, 5, "Secret", 0x8000));
+        assert!(step(32, 10, "sub", 0x100 | RENAMED), "came out");
         engine.pipeline.unload_volume_from_projection(engine.row);
         assert!(!step(11, 10, "known2", RENAMED), "was indexed all along");
         assert!(!step(22, 20, "other", RENAMED), "still left out");

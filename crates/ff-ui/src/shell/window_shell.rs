@@ -618,7 +618,7 @@ enum ShellAction {
     },
     FileContextMenu(Option<usize>, ScreenPoint, usize),
     PathContextMenu(String, ScreenPoint),
-    /// A typed network path was looked up.
+    /// A network path that was typed or picked has been looked up.
     PathLookedUp(PathLookup, FoundPath),
     RenameItem(ExplorerFileItem, String),
     TogglePin(String, bool),
@@ -880,7 +880,7 @@ pub struct WindowShell {
     nc_max_state: NcMaximizeButtonState,
     tracking_mouse_leave: bool,
     marquee_timer_active: bool,
-    /// The typed network path that is being looked up; a later navigation takes its place.
+    /// The network path, typed or picked, that is being looked up; a later navigation takes its place.
     path_lookup: Option<PathLookup>,
     shortcuts: ShortcutMap,
     drop_target: Option<IDropTarget>,
@@ -2281,6 +2281,10 @@ impl WindowShell {
                 } else {
                     let _ = QuickActions::open_with_default_application(self.hwnd, &item.full_path);
                 }
+            }
+            ShellAction::OpenPath(path, false) if self.is_network_path(&path) => {
+                self.drop_path_lookup();
+                self.start_path_lookup(path, FoundPath::look_up);
             }
             ShellAction::OpenPath(path, is_dir) => {
                 if is_dir || is_directory_on_disk(&path) {
@@ -9854,6 +9858,14 @@ mod tests {
         answer(&mut shell);
         let opened = location_of(shell.workspace.active_context());
         assert_eq!(opened.path(), r"\\server\share");
+
+        // An item picked on Home and the like; this path only looks like one of a server.
+        let windows = std::env::var("SystemRoot").expect("SystemRoot");
+        let picked = format!(r"\\?\{windows}");
+        shell.execute_action(ShellAction::OpenPath(picked.clone(), false));
+        assert_eq!(location_of(shell.workspace.active_context()), opened);
+        answer(&mut shell);
+        assert_ne!(location_of(shell.workspace.active_context()), opened);
     }
 
     #[test]
