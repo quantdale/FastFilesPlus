@@ -1428,7 +1428,9 @@ impl QuickLookInner {
                 theme.text
             };
             if let Some(tb) = self.solid_brush_color(to_d2d_color(line_col)) {
-                let w_line: Vec<u16> = line.encode_utf16().collect();
+                let w_line: Vec<u16> = ff_ui_core::preview_model::drawable_line_part(line)
+                    .encode_utf16()
+                    .collect();
                 // SAFETY: Drawing syntax-tinted text line.
                 unsafe {
                     rt.DrawText(

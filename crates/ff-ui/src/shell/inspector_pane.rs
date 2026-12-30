@@ -1646,7 +1646,7 @@ impl ExplorerInspectorPane {
                         ctx,
                         renderer,
                         &mono_fmt,
-                        line,
+                        ff_ui_core::preview_model::drawable_line_part(line),
                         RectF::new(left + 8.0, ly, right - 8.0, ly + 18.0),
                         theme.text,
                     );

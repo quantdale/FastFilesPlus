@@ -396,6 +396,16 @@ pub fn sniff_text_content(sample: &[u8]) -> bool {
     suspicious * 20 <= slice.len()
 }
 
+/// The part of a line that is worth laying out. Previews neither wrap nor scroll sideways, and
+/// this many characters are wider than any window; a file written as one line can have millions.
+#[must_use]
+pub fn drawable_line_part(line: &str) -> &str {
+    const MAX_CHARS: usize = 4096;
+    line.char_indices()
+        .nth(MAX_CHARS)
+        .map_or(line, |(end, _)| &line[..end])
+}
+
 fn limit_preview_lines(result: &mut PreviewResult, byte_truncated: bool) {
     let mut lines = 0usize;
     for (idx, ch) in result.text.char_indices() {
@@ -789,5 +799,14 @@ mod tests {
             validate_image_preview_dimensions(20_000, 100),
             Err(PreviewState::TooLarge)
         );
+    }
+
+    #[test]
+    fn only_the_start_of_a_very_long_line_is_drawn() {
+        assert_eq!(drawable_line_part("short é"), "short é");
+        let long = "é".repeat(1_000_000);
+        let part = drawable_line_part(&long);
+        assert_eq!(part.chars().count(), 4096);
+        assert!(long.starts_with(part));
     }
 }
