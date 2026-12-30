@@ -83,6 +83,7 @@ const K_ATTR_CLOUD_MASK: u32 =
     K_ATTR_OFFLINE | K_ATTR_RECALL_ON_OPEN | K_ATTR_RECALL_ON_DATA_ACCESS;
 const K_ATTR_SPARSE_OR_COMPRESSED_MASK: u32 = K_ATTR_SPARSE_FILE | K_ATTR_COMPRESSED;
 
+const K_USN_REASON_FILE_CREATE: u32 = 0x0000_0100;
 const K_USN_REASON_FILE_DELETE: u32 = 0x0000_0200;
 const K_USN_REASON_RENAME_NEW_NAME: u32 = 0x0000_2000;
 const K_WAL_FORCE_CHECKPOINT_THRESHOLD_BYTES: u64 = 4000 * 4096;
@@ -129,7 +130,6 @@ pub enum ProjectionAllocBoundary {
     UsnBatch,
 }
 
-pub type VolumeReconciliationCallback = Arc<dyn Fn(VolumeRowId) + Send + Sync>;
 pub type ReadSessionFaultCallback = Arc<dyn Fn(ReadSessionFaultPoint) -> bool + Send + Sync>;
 pub type SecondaryPruningFaultInjector =
     Arc<dyn Fn(SecondaryPruningBoundary, VolumeRowId, &[EntryChange]) -> bool + Send + Sync>;
@@ -1094,7 +1094,8 @@ struct PipelineState {
     search_test_hooks: SearchTestHooks,
     compact_test_hooks: CompactTestHooks,
     read_session_fault_injector: Option<ReadSessionFaultCallback>,
-    on_volume_reconciliation_needed: Option<VolumeReconciliationCallback>,
+    /// Volumes with a folder whose contents a rule kept out until it was moved.
+    rescan_requests: HashSet<VolumeRowId>,
     secondary_pruning_fault_injector: Option<SecondaryPruningFaultInjector>,
     projection_alloc_fault_injector: Option<ProjectionAllocFaultInjector>,
     volume_write_fault_injector: Option<VolumeWriteFaultInjector>,
@@ -1206,7 +1207,7 @@ impl IndexPipeline {
                 search_test_hooks: SearchTestHooks::default(),
                 compact_test_hooks: CompactTestHooks::default(),
                 read_session_fault_injector: None,
-                on_volume_reconciliation_needed: None,
+                rescan_requests: HashSet::new(),
                 secondary_pruning_fault_injector: None,
                 projection_alloc_fault_injector: None,
                 volume_write_fault_injector: None,
@@ -2270,8 +2271,10 @@ impl IndexPipeline {
         self.state.lock().read_session_fault_injector = injector;
     }
 
-    pub fn set_volume_reconciliation_callback(&self, cb: Option<VolumeReconciliationCallback>) {
-        self.state.lock().on_volume_reconciliation_needed = cb;
+    /// Whether a folder came out of a place that a rule leaves out, so that only a scan can find
+    /// what is in it. Asked once per move.
+    pub fn take_rescan_request(&self, volume_id: VolumeRowId) -> bool {
+        self.state.lock().rescan_requests.remove(&volume_id)
     }
 
     #[doc(hidden)]
@@ -2979,6 +2982,8 @@ impl IndexPipeline {
     pub fn apply_usn_batch_v2(&self, volume_id: VolumeRowId, records: &[UsnDeltaV2]) -> bool {
         let mut changes = Vec::with_capacity(records.len());
         let mut renamed_dirs = HashSet::new();
+        // What is new has no contents that could have been left out.
+        let mut created = HashSet::new();
         for record in records {
             if (record.fixed.reason & K_USN_REASON_FILE_DELETE) != 0 {
                 changes.push(EntryChange::remove(FileId::from_ntfs(
@@ -2989,7 +2994,10 @@ impl IndexPipeline {
                     return false;
                 };
                 let entry = usn_v2_to_entry_record(record);
-                if (record.fixed.reason & K_USN_REASON_RENAME_NEW_NAME) != 0
+                if (record.fixed.reason & K_USN_REASON_FILE_CREATE) != 0 {
+                    created.insert(entry.id);
+                } else if (record.fixed.reason & K_USN_REASON_RENAME_NEW_NAME) != 0
+                    && !created.contains(&entry.id)
                     && (entry.attributes & K_FILE_ATTRIBUTE_DIRECTORY) != 0
                 {
                     renamed_dirs.insert(entry.id);
@@ -3003,6 +3011,8 @@ impl IndexPipeline {
     pub fn apply_usn_batch_v3(&self, volume_id: VolumeRowId, records: &[UsnDeltaV3]) -> bool {
         let mut changes = Vec::with_capacity(records.len());
         let mut renamed_dirs = HashSet::new();
+        // What is new has no contents that could have been left out.
+        let mut created = HashSet::new();
         for record in records {
             if (record.fixed.reason & K_USN_REASON_FILE_DELETE) != 0 {
                 changes.push(EntryChange::remove(FileId::from_ntfs(
@@ -3013,7 +3023,10 @@ impl IndexPipeline {
                     return false;
                 };
                 let entry = usn_v3_to_entry_record(record);
-                if (record.fixed.reason & K_USN_REASON_RENAME_NEW_NAME) != 0
+                if (record.fixed.reason & K_USN_REASON_FILE_CREATE) != 0 {
+                    created.insert(entry.id);
+                } else if (record.fixed.reason & K_USN_REASON_RENAME_NEW_NAME) != 0
+                    && !created.contains(&entry.id)
                     && (entry.attributes & K_FILE_ATTRIBUTE_DIRECTORY) != 0
                 {
                     renamed_dirs.insert(entry.id);
@@ -3031,7 +3044,7 @@ impl IndexPipeline {
         renamed_dirs: &HashSet<FileId>,
     ) -> bool {
         let mut evidence = None;
-        let needs_reconciliation = self.apply_usn_batch_locked(
+        let applied = self.apply_usn_batch_locked(
             &mut self.lock_state_for_write(),
             volume_id,
             changes,
@@ -3039,16 +3052,9 @@ impl IndexPipeline {
             &mut evidence,
         );
         deliver_evidence(evidence);
-        let Some(needs_reconciliation) = needs_reconciliation else {
-            return false;
-        };
-        if let Some(cb) = needs_reconciliation {
-            cb(volume_id);
-        }
-        true
+        applied
     }
 
-    /// Returns `None` if the batch failed, or the callback to run when a rename needs a rescan.
     fn apply_usn_batch_locked(
         &self,
         s: &mut PipelineState,
@@ -3056,19 +3062,25 @@ impl IndexPipeline {
         changes: &[EntryChange],
         renamed_dirs: &HashSet<FileId>,
         evidence: &mut Option<AdmittedEvidence>,
-    ) -> Option<Option<VolumeReconciliationCallback>> {
+    ) -> bool {
         if !note_rules_of_new_rows_locked(s, volume_id) {
-            return None;
+            return false;
         }
         let mut non_internal_mutations = 0usize;
         let has_rules = s.volume_rules.contains_key(&volume_id);
-        let mut prev_unindexed_moved_dirs = HashSet::new();
-        if has_rules && !renamed_dirs.is_empty() {
-            for &dir_id in renamed_dirs {
-                if s.projection.find(volume_id, dir_id).is_none() {
-                    prev_unindexed_moved_dirs.insert(dir_id);
-                }
-            }
+        let has_custom_path_rules = s
+            .compiled_volume_rules
+            .get(&volume_id)
+            .is_some_and(|c| c.enabled && !c.rules.is_empty());
+        // Rows of an excluded folder can remain, but without the way up to the drive's root.
+        let mut unindexed_moved_dirs = Vec::new();
+        if has_custom_path_rules {
+            unindexed_moved_dirs.extend(
+                renamed_dirs
+                    .iter()
+                    .copied()
+                    .filter(|&dir| !is_stored_folder_included(s, volume_id, dir)),
+            );
         }
 
         // Evaluate owned-artifact exclusion BEFORE applying the batch so moves/renames
@@ -3092,7 +3104,9 @@ impl IndexPipeline {
             }
         }
 
-        let usn_stats = s.store.apply_batch_detailed(volume_id, changes)?;
+        let Some(usn_stats) = s.store.apply_batch_detailed(volume_id, changes) else {
+            return false;
+        };
         let usn_effective = usn_stats.effective_changes();
         // Ignore self-induced USN churn ONLY from proven managed engine locations so
         // persisting `fastfiles.ffidx`, checkpointing `fastfiles.db`, or rotating
@@ -3111,10 +3125,6 @@ impl IndexPipeline {
             note_bulk_insert_for_planner_stats_locked(s, upsert_count);
         }
 
-        let has_custom_path_rules = s
-            .compiled_volume_rules
-            .get(&volume_id)
-            .is_some_and(|c| c.enabled && !c.rules.is_empty());
         let skip_projection_for_cold =
             s.projection.needs_reload(volume_id) && !has_custom_path_rules;
 
@@ -3129,8 +3139,7 @@ impl IndexPipeline {
                 volume_id,
                 !changes.is_empty(),
                 has_rules,
-            )
-            .then_some(None);
+            );
         }
 
         if !skip_projection_for_cold {
@@ -3147,7 +3156,6 @@ impl IndexPipeline {
             }
         }
 
-        let mut needs_recon = false;
         let mut rule_excluded = Vec::new();
         {
             let PipelineState {
@@ -3191,16 +3199,7 @@ impl IndexPipeline {
                         {
                             rec.record_seen(change.record.id, evidence);
                         }
-                        if prev_unindexed_moved_dirs.contains(&change.record.id) {
-                            needs_recon = true;
-                        }
                     } else {
-                        if projection.needs_reload(volume_id)
-                            && ((change.record.attributes & K_FILE_ATTRIBUTE_DIRECTORY) != 0
-                                || renamed_dirs.contains(&change.record.id))
-                        {
-                            needs_recon = true;
-                        }
                         let mut stack = Vec::new();
                         if excluded_frns.insert(change.record.id) {
                             rule_excluded.push(EntryChange::remove(change.record.id));
@@ -3282,7 +3281,7 @@ impl IndexPipeline {
                     }
                     maybe_report_projection_memory_pressure_locked(s);
                 }
-                return None;
+                return false;
             }
         }
 
@@ -3303,11 +3302,13 @@ impl IndexPipeline {
         } else {
             record_metadata_only_update(&self.counters);
         }
-        if needs_recon {
-            Some(s.on_volume_reconciliation_needed.clone())
-        } else {
-            Some(None)
+        if unindexed_moved_dirs
+            .iter()
+            .any(|&dir| is_stored_folder_included(s, volume_id, dir))
+        {
+            s.rescan_requests.insert(volume_id);
         }
+        true
     }
 
     pub fn set_volume_available(
@@ -7723,6 +7724,33 @@ fn degrade_volume_cold_locked(
     }
     maybe_report_projection_memory_pressure_locked(s);
     !(recon_active || has_rules)
+}
+
+/// Whether the rules include a folder at the place that the store has for it. Works without the
+/// projection, which may not be loaded, and says no if the way to the drive's root is not stored.
+fn is_stored_folder_included(s: &PipelineState, volume_id: VolumeRowId, folder: FileId) -> bool {
+    let Some(rules) = s.compiled_volume_rules.get(&volume_id) else {
+        return false;
+    };
+    let mut names: Vec<Vec<u16>> = Vec::new();
+    let mut id = folder;
+    loop {
+        let Some(entry) = s.store.find_entry(volume_id, id) else {
+            return false;
+        };
+        if entry.parent_id == id {
+            break;
+        }
+        if names.len() >= 4096 {
+            return false;
+        }
+        names.push(entry.name);
+        id = entry.parent_id;
+    }
+    names.reverse();
+    let mut path = rules.prefix_u16.clone();
+    path.extend(names.join(&(b'\\' as u16)));
+    rules.eval_path(&path).0
 }
 
 #[cfg(test)]

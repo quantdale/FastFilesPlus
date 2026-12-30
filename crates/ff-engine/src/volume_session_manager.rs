@@ -92,6 +92,8 @@ struct VolumeSession {
     advertised_tail_usn: u64,
     pending_journal_baseline: Option<(u64, u64)>,
     last_reconciliation_time: u64,
+    /// The regular reconciliation is to run now, because the index lacks something.
+    reconcile_now: bool,
     scan_active: bool,
     attempt_id: u64,
     awaiting_attempt_start: bool,
@@ -1097,6 +1099,7 @@ impl VolumeSessionManager {
                     last_usn: meta.as_ref().map_or(0, |m| m.resume_usn),
                     advertised_tail_usn: 0,
                     pending_journal_baseline: None,
+                    reconcile_now: false,
                     last_reconciliation_time: meta
                         .as_ref()
                         .map_or(0, |m| m.last_reconciliation_time),
@@ -1749,6 +1752,7 @@ impl VolumeSessionManager {
             return;
         }
 
+        let rescan = self.pipeline.take_rescan_request(row_id);
         let mut cleared_degraded = false;
         {
             let mut guard = self.state.lock();
@@ -1758,6 +1762,7 @@ impl VolumeSessionManager {
                 && session.journal_active
             {
                 session.last_usn = target_usn;
+                session.reconcile_now |= rescan;
                 if session.journal_retry.phase != RetryPhase::None
                     || session.journal_retry.attempt_count > 0
                 {
@@ -2010,10 +2015,18 @@ impl VolumeSessionManager {
                         }
                     }
 
-                    if now.duration_since(guard.last_scheduler_tick) >= K_SCHEDULER_INTERVAL {
+                    let tick =
+                        now.duration_since(guard.last_scheduler_tick) >= K_SCHEDULER_INTERVAL;
+                    if tick {
                         guard.last_scheduler_tick = now;
                         run_maintenance = true;
-
+                    }
+                    if tick
+                        || guard
+                            .sessions_by_ephemeral
+                            .values()
+                            .any(|session| session.reconcile_now)
+                    {
                         for session in guard.sessions_by_ephemeral.values_mut() {
                             if paused_drives.contains(&ascii_upper_u16(session.drive_letter))
                                 || !session.setting.enabled
@@ -2024,7 +2037,8 @@ impl VolumeSessionManager {
                                 continue;
                             }
                             let elapsed = now_unix.saturating_sub(session.last_reconciliation_time);
-                            if elapsed >= K_RECONCILIATION_INTERVAL_SECS {
+                            if elapsed >= K_RECONCILIATION_INTERVAL_SECS || session.reconcile_now {
+                                session.reconcile_now = false;
                                 if session.journal_active || session.journal_opening {
                                     commands.push(OutboundCommand::CloseJournal {
                                         ephemeral_id: session.ephemeral_id,
@@ -2687,6 +2701,59 @@ mod tests {
     }
 
     #[test]
+    fn folder_moved_out_of_an_excluded_place_asks_for_a_scan() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let engine = J5Engine::open(&dir.path().join("moved.db"));
+        engine.pipeline.set_volume_rules(
+            engine.row,
+            VolumeSetting {
+                key: "Z:\\".to_owned(),
+                enabled: true,
+                rules: vec![ff_protocol::settings::DirectoryRule {
+                    path: "Z:\\Secret".to_owned(),
+                    include: false,
+                }],
+            },
+        );
+        let rows = [
+            j5_record(5, 5, ".", true),
+            j5_record(10, 5, "Work", true),
+            j5_record(11, 10, "known", true),
+        ];
+        assert!(engine.pipeline.apply_mft_batch_v2(engine.row, &rows));
+        let step = |id: u64, parent: u64, name: &str, reason: u32| {
+            let file_name: Vec<u16> = name.encode_utf16().collect();
+            let delta = UsnDeltaV2 {
+                fixed: ff_protocol::records::UsnDeltaFixedV2 {
+                    file_reference_number: id,
+                    parent_file_reference_number: parent,
+                    reason,
+                    file_attributes: 0x10,
+                    field_mask: ff_protocol::records::K_USN_FIELD_MASK_ALL,
+                    file_name_length_chars: file_name.len() as u16,
+                    ..Default::default()
+                },
+                file_name,
+            };
+            assert!(engine.pipeline.apply_usn_batch_v2(engine.row, &[delta]));
+            engine.pipeline.take_rescan_request(engine.row)
+        };
+        const RENAMED: u32 = 0x2000;
+        assert!(!step(30, 10, "new, then renamed", 0x100 | RENAMED));
+        assert!(!step(20, 5, "Secret", RENAMED), "still left out");
+        assert!(!step(21, 20, "proj", RENAMED), "still left out");
+        assert!(!step(23, 20, "hidden.txt", 0x100));
+        assert!(!step(24, 21, "deeper.txt", 0x100));
+        assert!(engine.names().is_empty(), "nothing of it is found");
+        assert!(step(21, 10, "proj", RENAMED), "came out");
+        engine.pipeline.unload_volume_from_projection(engine.row);
+        assert!(!step(11, 10, "known2", RENAMED), "was indexed all along");
+        assert!(!step(22, 20, "other", RENAMED), "still left out");
+        assert!(step(22, 10, "other", RENAMED), "came out");
+        engine.pipeline.close();
+    }
+
+    #[test]
     fn late_journal_answer_does_not_close_the_stream_in_use() {
         let dir = tempfile::tempdir().expect("tempdir");
         let engine = J5Engine::open(&dir.path().join("late.db"));
@@ -2714,6 +2781,8 @@ mod tests {
         }
         let sent = engine.manager.sent_commands.lock().clone();
         assert!(sent.is_empty(), "{sent:?}");
+        engine.manager.on_journal_batch(K_J5_VOLUME, 6_000, vec![]);
+        assert!(!engine.manager.state.lock().sessions_by_ephemeral[&K_J5_VOLUME.0].reconcile_now);
 
         // A stream that nobody wants is still closed.
         engine.manager.set_paused(true);
