@@ -26,9 +26,8 @@ pub fn apply_selection_click(
         if !selected.remove(&item_index) {
             selected.insert(item_index);
         }
-        if anchor.is_none() {
-            *anchor = Some(item_index);
-        }
+        // A later Shift+click extends from the row last clicked, as in Explorer.
+        *anchor = Some(item_index);
         *focus = Some(item_index);
         return;
     }
@@ -57,6 +56,8 @@ pub fn select_all_items(
     }
 }
 
+/// The row that a move of `delta_rows` leads to. Without a focused row, the first step goes to
+/// the first or the last row. A move by the whole list (Home and End) always reaches its end.
 #[must_use]
 pub fn list_focus_target(
     current_focus: Option<usize>,
@@ -69,13 +70,9 @@ pub fn list_focus_target(
     let last = (item_count - 1) as isize;
     let base = match current_focus {
         Some(f) if f < item_count => f as isize,
-        _ => {
-            if delta_rows >= 0 {
-                0
-            } else {
-                last
-            }
-        }
+        _ if delta_rows.unsigned_abs() >= item_count => 0,
+        _ if delta_rows >= 0 => return Some(0),
+        _ => return Some(item_count - 1),
     };
     let target = base.saturating_add(delta_rows).clamp(0, last);
     Some(target as usize)
@@ -97,4 +94,30 @@ pub fn apply_keyboard_focus_move(
         return;
     }
     apply_selection_click(selected, anchor, focus, t, false, shift);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shift_click_extends_from_the_row_last_control_clicked() {
+        let (mut selected, mut anchor, mut focus) = (BTreeSet::new(), None, None);
+        for (row, control, shift) in [(1, false, false), (10, true, false), (12, false, true)] {
+            apply_selection_click(&mut selected, &mut anchor, &mut focus, row, control, shift);
+        }
+        assert_eq!(selected, BTreeSet::from([10, 11, 12]));
+    }
+
+    #[test]
+    fn the_first_step_without_a_focused_row_reaches_the_edge_row() {
+        assert_eq!(list_focus_target(None, 20, 1), Some(0));
+        assert_eq!(list_focus_target(None, 20, 5), Some(0));
+        assert_eq!(list_focus_target(None, 20, -1), Some(19));
+        assert_eq!(list_focus_target(Some(99), 20, 1), Some(0));
+        assert_eq!(list_focus_target(None, 20, 20), Some(19), "End");
+        assert_eq!(list_focus_target(None, 20, -20), Some(0), "Home");
+        assert_eq!(list_focus_target(Some(0), 20, 1), Some(1));
+        assert_eq!(list_focus_target(None, 0, 1), None);
+    }
 }

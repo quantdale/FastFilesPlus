@@ -68,6 +68,24 @@ fn c4_navigation_location_and_drive_roots() {
     assert!(parsed_unc.error.is_empty());
     assert_eq!(parsed_unc.path, r"\\server\share\sub");
 
+    for (typed, opened) in [
+        ("d:", r"d:\"),
+        (r"C:\", r"C:\"),
+        (r"C:\Users\..", r"C:\"),
+        (r"C:\..\..\Users", r"C:\Users"),
+        (r"C:\Users\.\Public\", r"C:\Users\Public"),
+        (r"C:\\Users//Public", r"C:\Users\Public"),
+        (r"C:\a...\..b", r"C:\a...\..b"),
+        (r"\\server\share\", r"\\server\share"),
+        (r"\\server\share\..\..\sub", r"\\server\share\sub"),
+        (r"\\server", r"\\server"),
+        (r"\\?\C:\a\..", r"\\?\C:\a\.."),
+    ] {
+        let parsed = parse_navigation_path(typed);
+        assert_eq!((parsed.path.as_str(), parsed.error.as_str()), (opened, ""));
+    }
+    assert!(!parse_navigation_path("d:sub").error.is_empty());
+
     let parsed_ext_unc = parse_navigation_path(r"\\?\UNC\server\share\sub");
     assert!(parsed_ext_unc.error.is_empty());
 

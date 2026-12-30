@@ -12,6 +12,8 @@ use crate::seams::display_path::{
 
 pub const K_MAX_RECENT_FOLDERS_PERSISTED: usize = 50;
 pub const K_HOME_RECENT_FOLDERS_SHOWN: usize = 10;
+/// Only guards against a damaged session file: every tab a person opens is kept.
+const K_MAX_OPEN_TABS_PERSISTED: usize = 1024;
 pub const K_MAX_RECENTLY_CLOSED_TABS: usize = 16;
 
 // ---------------------------------------------------------------------------
@@ -1307,7 +1309,7 @@ pub fn deserialize_state(json: &str) -> Option<WorkspaceState> {
     }
 
     if let Some(open) = obj.get("openTabs").and_then(|v| v.as_array()) {
-        for item in open.iter().take(32) {
+        for item in open.iter().take(K_MAX_OPEN_TABS_PERSISTED) {
             if let Some(loc) = parse_loc(item) {
                 out.open_tabs.push(loc);
             }
@@ -1400,7 +1402,7 @@ pub fn merge_workspace_state_for_write(
     };
 
     for tab in &on_disk.open_tabs {
-        if merged.open_tabs.len() >= 32 {
+        if merged.open_tabs.len() >= K_MAX_OPEN_TABS_PERSISTED {
             break;
         }
         if is_tab_tombstoned(tab) {
@@ -1456,6 +1458,35 @@ pub fn is_absolute_navigation_path(path: &str) -> bool {
         || (b.len() >= 3 && b[0] == b'\\' && b[1] == b'\\' && b[2] != b'\\')
 }
 
+/// Resolves `.`, `..` and repeated separators in an absolute path. The folder is opened with a
+/// `\\?\` prefix, and Windows takes such a path literally.
+fn resolve_path_segments(path: &str) -> String {
+    let unc = path.starts_with("\\\\");
+    let mut segments = path.split('\\').filter(|segment| !segment.is_empty());
+    let root_len = if unc { 2 } else { 1 };
+    let root: Vec<&str> = segments.by_ref().take(root_len).collect();
+    let mut below: Vec<&str> = Vec::new();
+    for segment in segments {
+        match segment {
+            "." => {}
+            ".." => {
+                below.pop();
+            }
+            name => below.push(name),
+        }
+    }
+    let mut out = String::with_capacity(path.len());
+    if unc {
+        out.push_str("\\\\");
+    }
+    out.push_str(&root.join("\\"));
+    if !unc || !below.is_empty() {
+        out.push('\\');
+    }
+    out.push_str(&below.join("\\"));
+    out
+}
+
 #[must_use]
 pub fn parse_navigation_path_with<E>(input: &str, mut expand_env: E) -> ParsedPath
 where
@@ -1477,6 +1508,11 @@ where
         return ParsedPath::default();
     }
     value = expand_env(&value).replace('/', "\\");
+    if let [letter, b':'] = value.as_bytes()
+        && letter.is_ascii_alphabetic()
+    {
+        value.push('\\');
+    }
     let extended_path = value.starts_with("\\\\?\\");
     if value.starts_with("\\\\.\\") {
         return ParsedPath {
@@ -1498,9 +1534,7 @@ where
         };
     }
     if !extended_path {
-        while value.len() > 3 && value.ends_with('\\') {
-            value.pop();
-        }
+        value = resolve_path_segments(&value);
     }
     ParsedPath {
         path: value,
