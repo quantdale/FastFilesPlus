@@ -100,10 +100,11 @@ unsafe extern "system" {
 }
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_RENAMEONCOLLISION, FOF_SILENT,
-    FOF_WANTNUKEWARNING, FOFX_ADDUNDORECORD, FOFX_RECYCLEONDELETE, FileOperation, GPFIDL_DEFAULT,
-    IFileOperation, IFileOperationProgressSink, IFileOperationProgressSink_Impl, IShellItem,
-    IShellLinkW, SHCreateItemFromIDList, SHCreateItemFromParsingName, SHGetIDListFromObject,
+    COPYENGINE_E_SHARING_VIOLATION_DEST, COPYENGINE_E_SHARING_VIOLATION_SRC, FOF_ALLOWUNDO,
+    FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_RENAMEONCOLLISION, FOF_SILENT, FOF_WANTNUKEWARNING,
+    FOFX_ADDUNDORECORD, FOFX_RECYCLEONDELETE, FileOperation, GPFIDL_DEFAULT, IFileOperation,
+    IFileOperationProgressSink, IFileOperationProgressSink_Impl, IShellItem, IShellLinkW,
+    SHCreateItemFromIDList, SHCreateItemFromParsingName, SHGetIDListFromObject,
     SHGetPathFromIDListEx, SICHINT_CANONICAL, SIGDN_FILESYSPATH, ShellLink,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -126,8 +127,8 @@ const K_PROGRESS_POST_INTERVAL: Duration = Duration::from_millis(34);
 const K_DEFAULT_MAX_QUEUED_FILE_OPS: usize = 256;
 const K_WORKER_RETRY_POLL_MS: u32 = 25;
 
-const K_COPYENGINE_E_SHARING_VIOLATION_SRC: i32 = 0x8027_0001u32 as i32;
-const K_COPYENGINE_E_SHARING_VIOLATION_DEST: i32 = 0x8027_0002u32 as i32;
+const K_COPYENGINE_E_SHARING_VIOLATION_SRC: i32 = COPYENGINE_E_SHARING_VIOLATION_SRC.0;
+const K_COPYENGINE_E_SHARING_VIOLATION_DEST: i32 = COPYENGINE_E_SHARING_VIOLATION_DEST.0;
 
 const fn hresult_from_win32(err: u32) -> i32 {
     if err == 0 {
@@ -238,6 +239,14 @@ impl PartialOrd for PathKey {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
     }
+}
+
+/// `true` when a failure is an actual error. With its error dialogs off, the Shell reports a
+/// phase as aborted for any failed item, so an abort alone does not mean the user cancelled.
+fn has_real_failure(failures: &[BridgeFileOpFailure]) -> bool {
+    failures
+        .iter()
+        .any(|f| !is_requested_cancellation_failure(f.hresult, true))
 }
 
 /// Preserves an unreported phase error before recording unexecuted replacements.
@@ -4503,9 +4512,8 @@ impl FileOperations {
                 &event.history_outcomes,
             );
         }
-        if event.bridge.kind == BridgeFileOpEventKind::Completed
-            && let Some(op) = &event.reversible_operation
-        {
+        // A cancelled operation still moved, renamed or recycled whatever it lists here.
+        if let Some(op) = &event.reversible_operation {
             let _ = hist.record_completed_normal_with_id(event.operation_id, op.clone());
         }
         HistoryReconcileResult::default()
@@ -6658,7 +6666,8 @@ fn execute_shell_file_op(
         }
         // SAFETY: Checking whether Shell aborted operations.
         if let Ok(aborted) = unsafe { operation.GetAnyOperationsAborted() } {
-            operations_aborted = aborted;
+            operations_aborted =
+                (aborted.as_bool() && !has_real_failure(&sink_ref.state.lock().failures)).into();
         }
     }
 
@@ -6811,10 +6820,6 @@ fn execute_shell_file_op(
         }
     }
 
-    let cancelled = ctx.cancel_requested.load(Ordering::Acquire)
-        || operations_aborted.as_bool()
-        || submit_hr == hresult_from_win32(ERROR_CANCELLED.0);
-
     let (mut failures, mut all_completed_paths, mut all_completed_roots, sink_completed) = {
         let mut st = sink_ref.state.lock();
         (
@@ -6863,6 +6868,10 @@ fn execute_shell_file_op(
         }
     }
     populate_lock_attribution(&mut failures, &extra_locked);
+
+    let cancelled = ctx.cancel_requested.load(Ordering::Acquire)
+        || ((operations_aborted.as_bool() || submit_hr == hresult_from_win32(ERROR_CANCELLED.0))
+            && !has_real_failure(&failures));
 
     let total =
         (req.bridge.sources.len() + rejected_sources.len() + skipped as usize).max(1) as u32;
@@ -7013,6 +7022,25 @@ mod tests {
             .filter_map(|e| e.ok())
             .filter(|e| e.file_name().to_string_lossy().starts_with(K_STAGE_PREFIX))
             .count()
+    }
+
+    #[test]
+    fn items_moved_before_a_cancel_can_be_undone() {
+        let ops = FileOperations::new();
+        ops.record_completed_event(&FileOpPostedEvent {
+            operation_id: 5,
+            bridge: empty_event(BridgeFileOpEventKind::Cancelled, BridgeFileOpKind::Move),
+            reversible_operation: Some(ReversibleOperation {
+                kind: ReversibleOperationKind::Move,
+                paths: vec![ReversiblePath {
+                    original_path: r"C:\from\a.txt".to_owned(),
+                    resulting_path: r"C:\to\a.txt".to_owned(),
+                    shell_item_id: Vec::new(),
+                }],
+            }),
+            history_outcomes: Vec::new(),
+        });
+        assert!(ops.can_undo());
     }
 
     #[test]

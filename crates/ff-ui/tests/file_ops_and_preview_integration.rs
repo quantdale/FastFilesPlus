@@ -15,7 +15,8 @@ use ff_ui::app_messages::{
     K_MSG_PREVIEW_READY, K_WM_APP_FILE_OPERATION_CONFLICT, K_WM_APP_FILE_OPERATION_EVENT,
 };
 use ff_ui::features::file_operations::{
-    FileOpPostedEvent, FileOperations, FileOpsTestHooks, format_file_op_terminal_status,
+    FileOpPostedEvent, FileOperations, FileOpsTestHooks, describe_file_operation_failure,
+    format_file_op_terminal_status,
 };
 use ff_ui::features::{
     NewFileWriter, PreviewController, PreviewDelivery, PreviewDeliverySlot, PreviewProvider,
@@ -3299,4 +3300,75 @@ fn names_with_a_trailing_dot_or_space_never_act_on_their_neighbour() {
         fs::remove_dir_all(extended_length_path(&odd)).expect("clear odd folder");
     }
     ops.stop();
+}
+
+/// A file another program holds open stops its own move only. The result is a failure that
+/// names it, and what did move can be undone.
+#[test]
+fn a_locked_file_is_reported_as_a_failure_and_the_rest_can_be_undone() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    for locked_index in 0..3 {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let host = TestHostWindow::new(ConflictChoice::Cancel);
+        let ops = FileOperations::new();
+        assert!(ops.start(host.bridge_hwnd()));
+        let dest = dir.path().join("dest");
+        fs::create_dir(&dest).expect("dest");
+        let paths: Vec<_> = ["a.txt", "b.txt", "c.txt"]
+            .iter()
+            .map(|name| dir.path().join(name))
+            .collect();
+        for path in &paths {
+            fs::write(path, b"payload").expect("source");
+        }
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&paths[locked_index])
+            .expect("lock");
+
+        ops.enqueue(BridgeFileOpRequest {
+            sources: paths
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect(),
+            ..simple_request(BridgeFileOpKind::Move, &paths[0], &dest, "")
+        });
+        let done = host.wait_for_file_op_terminal(&ops, Duration::from_secs(20));
+        drop(lock);
+        assert_eq!(done.bridge.kind, BridgeFileOpEventKind::Completed);
+        let locked = paths[locked_index].to_string_lossy();
+        let failure = done
+            .bridge
+            .failures
+            .iter()
+            .find(|f| f.path.eq_ignore_ascii_case(&locked))
+            .expect("the locked file is named");
+        assert!(
+            describe_file_operation_failure(failure.hresult).contains("in use"),
+            "{failure:?}"
+        );
+        assert!(paths[locked_index].is_file());
+        let moved = paths.iter().filter(|p| !p.exists()).count();
+        assert_eq!(done.bridge.completed as usize, moved);
+        assert_eq!(
+            moved + done.bridge.failures.len(),
+            paths.len(),
+            "every item is either moved or reported: {:?}",
+            done.bridge.failures
+        );
+        assert_eq!(ops.can_undo(), moved > 0);
+        if moved > 0 {
+            assert!(ops.execute_undo());
+            let undone = host.wait_for_file_op_terminal(&ops, Duration::from_secs(20));
+            assert!(
+                undone.bridge.failures.is_empty(),
+                "{:?}",
+                undone.bridge.failures
+            );
+        }
+        assert!(paths.iter().all(|p| p.is_file()));
+        ops.stop();
+    }
 }
