@@ -4774,6 +4774,10 @@ impl IndexPipeline {
         let mut compiled_rules_opt: Option<CompiledVolumeRules> = None;
 
         for meta in all_vols {
+            // Another drive may have the letter of one that was unplugged.
+            if !meta.available {
+                continue;
+            }
             let mut prefix = Vec::new();
             if let Some(rule) = s.volume_rules.get(&meta.row_id) {
                 if !rule.enabled {
@@ -5691,7 +5695,8 @@ impl IndexPipeline {
             let mut rule_filter_active = false;
 
             for meta_entry in metadata {
-                if disabled_volumes.contains(&meta_entry.row_id) {
+                // An unplugged drive keeps its rows, but they lead nowhere until it is back.
+                if !meta_entry.available || disabled_volumes.contains(&meta_entry.row_id) {
                     continue;
                 }
                 let prefix = if let Some(p) = configured_prefixes.get(&meta_entry.row_id) {
@@ -7427,6 +7432,9 @@ type CapturedOverlay = (
 fn compact_volumes_are_current_locked(s: &PipelineState, index: &CompactSearchIndex) -> bool {
     let mut searchable = 0usize;
     for meta in s.store.get_all_volumes_without_entry_counts() {
+        if !meta.available {
+            continue;
+        }
         let prefix = match s.volume_rules.get(&meta.row_id) {
             Some(rule) if !rule.enabled => continue,
             Some(rule) => Some(normalize_volume_prefix_u16(&rule.key)).filter(|p| !p.is_empty()),
@@ -7447,7 +7455,7 @@ fn compact_volumes_are_current_locked(s: &PipelineState, index: &CompactSearchIn
         }
         searchable += 1;
     }
-    searchable == index.volumes.len()
+    searchable == index.volumes.iter().filter(|v| v.available).count()
 }
 
 /// Rows of one pinned store snapshot, in the form the read plane searches them.

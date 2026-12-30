@@ -789,7 +789,8 @@ impl VolumeSessionManager {
         self.pipeline
             .get_all_volumes()
             .into_iter()
-            .filter(|v| !active_rows.contains(&v.row_id) && v.entry_count > 0)
+            // Without the service no volume has a session, but the mounted ones are available.
+            .filter(|v| !v.available && !active_rows.contains(&v.row_id) && v.entry_count > 0)
             .map(|v| UnavailableVolumeRecord {
                 volume_row_id: v.row_id.0,
                 volume_guid: v.key.volume_guid,
@@ -808,13 +809,11 @@ impl VolumeSessionManager {
         if is_active {
             return ForgetUnavailableVolumeStatus::VolumeAvailable;
         }
-        let exists = self
-            .pipeline
-            .get_all_volumes()
-            .iter()
-            .any(|v| v.row_id == row_id);
-        if !exists {
+        let Some(volume) = self.pipeline.get_volume_metadata(row_id) else {
             return ForgetUnavailableVolumeStatus::NotFound;
+        };
+        if volume.available {
+            return ForgetUnavailableVolumeStatus::VolumeAvailable;
         }
         if self.pipeline.forget_volume(row_id) {
             self.publish_snapshot();
@@ -2258,21 +2257,9 @@ fn enqueue_session_activation(
 }
 
 fn find_setting_for_drive(settings: &[VolumeSetting], drive_letter: u16) -> VolumeSetting {
-    let upper_drive = ascii_upper_u16(drive_letter);
-    let key = if upper_drive != 0 {
-        format!("{}:", char::from_u32(u32::from(upper_drive)).unwrap_or('C'))
-    } else {
-        String::new()
-    };
-    for s in settings {
-        if !key.is_empty() && s.key.eq_ignore_ascii_case(&key) {
-            return s.clone();
-        }
-    }
-    VolumeSetting {
-        key,
-        enabled: true,
-        rules: Vec::new(),
+    match char::from_u32(u32::from(drive_letter)) {
+        Some(letter) if letter.is_ascii_alphabetic() => VolumeSetting::for_drive(settings, letter),
+        _ => VolumeSetting::default(),
     }
 }
 
@@ -2300,6 +2287,47 @@ mod tests {
     use ff_protocol::records::MftRecordFixedV2;
 
     use super::*;
+
+    /// Without the service no drive has a session, yet the crawler indexes the mounted ones.
+    #[test]
+    fn only_drives_that_are_gone_are_offered_to_be_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let pipeline = Arc::new(IndexPipeline::new());
+        assert!(pipeline.open(&dir.path().join("index.db").to_string_lossy(), None));
+        let manager =
+            VolumeSessionManager::new(Arc::new(PrivilegedConnection::new()), Arc::clone(&pipeline));
+        let mounted = pipeline.resolve_volume(&VolumeKey::new([6u8; 16], 6));
+        let gone = pipeline.resolve_volume(&VolumeKey::new([7u8; 16], 7));
+        let root = MftRecordV2 {
+            fixed: MftRecordFixedV2 {
+                file_reference_number: 5,
+                parent_file_reference_number: 5,
+                file_attributes: 0x10,
+                file_name_length_chars: 1,
+                ..Default::default()
+            },
+            file_name: vec![b'.' as u16],
+        };
+        for row in [mounted, gone] {
+            assert!(pipeline.apply_mft_batch_v2(row, std::slice::from_ref(&root)));
+        }
+        assert!(pipeline.set_volume_available(gone, false, 1));
+        let offered = || {
+            let volumes = manager.get_unavailable_volumes();
+            volumes.iter().map(|v| v.volume_row_id).collect::<Vec<_>>()
+        };
+
+        assert_eq!(offered(), [gone.0]);
+        assert_eq!(
+            manager.forget_unavailable_volume(mounted.0),
+            ForgetUnavailableVolumeStatus::VolumeAvailable
+        );
+        assert_eq!(
+            manager.forget_unavailable_volume(gone.0),
+            ForgetUnavailableVolumeStatus::Removed
+        );
+        assert_eq!(offered(), Vec::<i64>::new());
+    }
 
     #[test]
     fn volume_session_manager_ordering_barrier_discards_batches_until_attempt_started() {

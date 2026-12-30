@@ -736,12 +736,17 @@ fn changes_that_reach_past_single_entries_use_the_read_plane() {
     // The volume's visibility changed.
     let pair = Pair::new(&entries);
     pair.commit(std::slice::from_ref(&create));
-    for available in [false, true] {
-        for pipe in [&*pair.indexed, &pair.plain] {
-            assert!(pipe.set_volume_available(pair.volume, available, 2));
+    for pipe in [&*pair.indexed, &pair.plain] {
+        assert!(pipe.set_volume_available(pair.volume, false, 2));
+        // The files of an unplugged drive are not found, on either path.
+        for request in &requests {
+            let response = pipe.search_indexed(request, None, None);
+            assert_eq!(response.status, IndexedSearchStatus::Unavailable);
+            assert!(response.candidates.is_empty());
         }
-        assert_eq!(pair.compare(&requests), 0);
+        assert!(pipe.set_volume_available(pair.volume, true, 2));
     }
+    assert_eq!(pair.compare(&requests), 0);
 }
 
 /// A committed change is visible to every search that starts after it, while others are running.
